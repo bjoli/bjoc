@@ -1,0 +1,1340 @@
+;; (bjoc lexer) — a port of the F# compiler's `Lexer.fs`.
+;;
+;; - `tokenize` returns the tokens of UTF-8 text, or the message of the first
+;;   syntax error. Tokens, ranges and messages are those of `Lexer.tokenize`.
+;; - Lines count from 1. Columns count code points from 0, as the F#
+;;   lexer's do: a character above U+FFFF is one column, and so is `\r`.
+;; - Names are interned with `(bjoc name)`. A name the table has seen costs no
+;;   allocation.
+;; - Not ported: `Gensym.reserve` of the names the text writes, and
+;;   `tokenizeSource`'s record of user-written names. Both are compiler state.
+;;
+;; Each function names the F# function it ports in its comment. Where the F#
+;; lexer indexes UTF-16 units, this one indexes bytes, and the two agree on
+;; every column.
+
+(export Tok Token tokenize)
+
+(import (std prelude))
+(import (only (std unicode grapheme) string-cursor-next-grapheme))
+(import (bjoc name))
+
+(import/class
+  ;; What a syntax error raises inside this module. `tokenize` catches it.
+  (LexFailure (: System.FormatException (-> string LexFailure) #:no-raise)))
+
+;; ---------------------------------------------------------------------------
+;; Tokens
+;; ---------------------------------------------------------------------------
+
+;; `Lexer.Token`. `TQuoted` is `QuotedSymbol`, which `'name` and `%name` are.
+;; The F# `TypeVar` case is not here: the lexer never makes one.
+(type (: Tok (Union TLParen
+                    TRParen
+                    TLBracket
+                    TRBracket
+                    TLBrace
+                    TRBrace
+                    THash
+                    TQuote
+                    TComma
+                    TCommaAt
+                    TSynQuote
+                    TColon
+                    TDot
+                    TSpread
+                    (: TString string)
+                    (: TChar int)
+                    (: TBool bool)
+                    (: TResolved int)
+                    (: TNumber string)
+                    (: TKeyword int)
+                    (: TSymbol int)
+                    (: TQuoted int))))
+
+;; `Lexer.LexedToken`: a token and where it starts and ends. The file is the
+;; one `tokenize` was given.
+(type (: Token (Record (: tok Tok)
+                       (: sl int)
+                       (: sc int)
+                       (: el int)
+                       (: ec int))))
+
+;; ---------------------------------------------------------------------------
+;; The lexer's state
+;; ---------------------------------------------------------------------------
+
+;; - `b`: the UTF-8 text.
+;; - `label`: the file's name without its directory, for a message.
+;; - `out` and `n`: the tokens so far.
+;; - `line` and `col`: where the lexer is.
+;; - `message`: the error, set just before `fail` raises.
+(type (: Lexer (Record (: b (Array byte))
+                       (: label string)
+                       (: out (Array Token) #:mutable)
+                       (: n int #:mutable)
+                       (: line int #:mutable)
+                       (: col int #:mutable)
+                       (: message string #:mutable))))
+
+(: (-> Lexer Token void))
+(defun (push! lx t)
+  (def n (record-ref lx n))
+  (def a (record-ref lx out))
+  (if (< n (array-length a))
+      (array-set! a n t)
+      (let ((bigger (array-resize a (* 2 n))))
+        (array-set! bigger n t)
+        (record-set! lx (out bigger))))
+  (record-set! lx (n (+ n 1))))
+
+;; `Lexer.formatAt`: `file.bjo:12:5`, with the column from 1.
+(: (-> Lexer int int string))
+(defun (at lx line col)
+  (str (record-ref lx label) ":" (int->string line) ":" (int->string (+ col 1))))
+
+;; Raises the syntax error `message`.
+(: (-> Lexer string %a))
+(defun (fail lx message)
+  (record-set! lx (message message))
+  (raise (cast Exception (LexFailure. message))))
+
+;; `fileLabel`: the part of `file` after its last `/`, or `<unknown>`.
+(: (-> string string))
+(defun (file-label file)
+  (def b (string->bytes file))
+  (def n (array-length b))
+  (def start
+    (let go ((i (- n 1)))
+      (cond
+        ((< i 0) 0)
+        ((= (byte-at b i) 47) (+ i 1))
+        (else (go (- i 1))))))
+  (if (= n 0)
+      "<unknown>"
+      (bytes->string/lossy b #:start start #:end n)))
+
+;; ---------------------------------------------------------------------------
+;; Bytes and characters
+;; ---------------------------------------------------------------------------
+
+(: (-> (Array byte) int int))
+(defun (byte-at b i)
+  (cast int (array-ref b i)))
+
+;; How many bytes the character with the lead byte `lead` has.
+(: (-> int int))
+(defun (seq-len lead)
+  (cond
+    ((< lead 128) 1)
+    ((< lead 224) 2)
+    ((< lead 240) 3)
+    (else 4)))
+
+(: (-> int bool))
+(defun (continuation? x)
+  (= (bitwise-and x 192) 128))
+
+;; The code point of the character at `i`.
+(: (-> (Array byte) int int))
+(defun (code-at b i)
+  (def lead (byte-at b i))
+  (defun (more k) (bitwise-and (byte-at b (+ i k)) 63))
+  (cond
+    ((< lead 128) lead)
+    ((< lead 224) (bitwise-ior (shift-left (bitwise-and lead 31) 6) (more 1)))
+    ((< lead 240)
+     (bitwise-ior (shift-left (bitwise-and lead 15) 12)
+                  (bitwise-ior (shift-left (more 1) 6) (more 2))))
+    (else
+     (bitwise-ior (bitwise-ior (shift-left (bitwise-and lead 7) 18) (shift-left (more 1) 12))
+                  (bitwise-ior (shift-left (more 2) 6) (more 3))))))
+
+;; How many code points the bytes from `from` to `to` hold.
+(: (-> (Array byte) int int int))
+(defun (code-points b from to)
+  (let go ((i from) (k 0))
+    (cond
+      ((>= i to) k)
+      ((continuation? (byte-at b i)) (go (+ i 1) k))
+      (else (go (+ i 1) (+ k 1))))))
+
+;; The properties the lexer asks of a character:
+;; - `Char.IsWhiteSpace` is the property White_Space.
+;; - `Char.IsDigit` is a decimal digit, category Nd.
+;; - `Char.IsLetterOrDigit` is a letter, category L, or a decimal digit.
+(: (-> int bool))
+(defun (unicode-space? cp)
+  (char-whitespace? (int->char cp)))
+
+(: (-> int bool))
+(defun (unicode-digit? cp)
+  (some? (digit-value (int->char cp))))
+
+(: (-> int bool))
+(defun (unicode-letter-or-digit? cp)
+  (case (symbol->string (char-general-category (int->char cp)))
+    (("Lu" "Ll" "Lt" "Lm" "Lo" "Nd") #t)
+    (else #f)))
+
+;; `isSymbolChar`, of a code point.
+(: (-> int bool))
+(defun (symbol-char-code? cp)
+  (case cp
+    ((40 41 91 93 123 125 44 58 34 59 39) #f)
+    (else (not (unicode-space? cp)))))
+
+;; The answers of `pred` for the code points below 128.
+(: (-> (-> int bool) (Array bool)))
+(defun (ascii-table pred)
+  (def a (make-array 128))
+  (let go ((i 0))
+    (when (< i 128)
+      (array-set! a i (pred i))
+      (go (+ i 1))))
+  a)
+
+(: (Array bool))
+(def ascii-space (ascii-table unicode-space?))
+
+(: (Array bool))
+(def ascii-digit (ascii-table unicode-digit?))
+
+(: (Array bool))
+(def ascii-letter-or-digit (ascii-table unicode-letter-or-digit?))
+
+(: (Array bool))
+(def ascii-symbol (ascii-table symbol-char-code?))
+
+;; The bytes that start a symbol with nothing else to decide: a symbol
+;; character that is not `#`, `%`, `-`, `.`, `<` or a digit.
+(: (Array bool))
+(def ascii-plain-start
+  (ascii-table (fun (x)
+                 (and (symbol-char-code? x)
+                      (not (unicode-digit? x))
+                      (case x
+                        ((35 37 45 46 60) #f)
+                        (else #t))))))
+
+(: (-> int bool))
+(defun (space? cp)
+  (if (< cp 128) (array-ref ascii-space cp) (unicode-space? cp)))
+
+(: (-> int bool))
+(defun (digit? cp)
+  (if (< cp 128) (array-ref ascii-digit cp) (unicode-digit? cp)))
+
+;; Whether the character at `i`, before `limit`, is a symbol character.
+(: (-> (Array byte) int int bool))
+(defun (symbol-char-at? b i limit)
+  (and (< i limit)
+       (let ((x (byte-at b i)))
+         (if (< x 128)
+             (array-ref ascii-symbol x)
+             (not (unicode-space? (code-at b i)))))))
+
+;; Whether the character at `i`, before `limit`, is a decimal digit.
+(: (-> (Array byte) int int bool))
+(defun (digit-at? b i limit)
+  (and (< i limit) (digit? (code-at b i))))
+
+(: (-> (Array byte) int int int bool))
+(defun (byte-is? b i limit x)
+  (and (< i limit) (= (byte-at b i) x)))
+
+;; `readSymbol`: the end of the run of symbol characters from `i`.
+(: (-> (Array byte) int int int))
+(defun (symbol-end b i limit)
+  (let go ((i i))
+    (cond
+      ((>= i limit) i)
+      (:def x (byte-at b i))
+      ((< x 128) (if (array-ref ascii-symbol x) (go (+ i 1)) i))
+      ((unicode-space? (code-at b i)) i)
+      (else (go (+ i (seq-len x)))))))
+
+;; The index of the byte `x` from `from`, before `limit`, or -1.
+(: (-> (Array byte) int int int int))
+(defun (index-of b x from limit)
+  (let go ((k from))
+    (cond
+      ((>= k limit) -1)
+      ((= (byte-at b k) x) k)
+      (else (go (+ k 1))))))
+
+(: (-> (Array byte) int int string))
+(defun (text-of b from to)
+  (bytes->string/lossy b #:start from #:end to))
+
+;; ---------------------------------------------------------------------------
+;; Positions and emitting
+;; ---------------------------------------------------------------------------
+
+;; `advanceSlice`: moves the lexer's line and column over the bytes from
+;; `from` to `to`.
+(: (-> Lexer int int void))
+(defun (advance! lx from to)
+  (def b (record-ref lx b))
+  (let go ((i from)
+           (l (record-ref lx line))
+           (c (record-ref lx col)))
+    (cond
+      ((>= i to) (record-set! lx (line l) (col c)))
+      (:def x (byte-at b i))
+      ((= x 10) (go (+ i 1) (+ l 1) 0))
+      ((continuation? x) (go (+ i 1) l c))
+      (else (go (+ i 1) l (+ c 1))))))
+
+;; The line and column after the bytes from `from` to `to`, starting at
+;; `line` and `col`. For an error's position.
+(: (-> (Array byte) int int int int (Tuple int int)))
+(defun (position-after b from to line col)
+  (let go ((i from)
+           (l line)
+           (c col))
+    (cond
+      ((>= i to) (Tuple l c))
+      (:def x (byte-at b i))
+      ((= x 10) (go (+ i 1) (+ l 1) 0))
+      ((continuation? x) (go (+ i 1) l c))
+      (else (go (+ i 1) l (+ c 1))))))
+
+;; `emit`: pushes `t`, the bytes from `from` to `to`, and moves past them.
+(: (-> Lexer Tok int int void))
+(defun (emit! lx t from to)
+  (def line (record-ref lx line))
+  (def col (record-ref lx col))
+  (advance! lx from to)
+  (push! lx (Token (tok t) (sl line) (sc col) (el (record-ref lx line)) (ec (record-ref lx col)))))
+
+;; `emit`, for a token without a line break in it.
+(: (-> Lexer Tok int int void))
+(defun (emit-on-line! lx t from to)
+  (def line (record-ref lx line))
+  (def col (record-ref lx col))
+  (def end (+ col (code-points (record-ref lx b) from to)))
+  (record-set! lx (col end))
+  (push! lx (Token (tok t) (sl line) (sc col) (el line) (ec end))))
+
+;; ---------------------------------------------------------------------------
+;; Escapes and strings
+;; ---------------------------------------------------------------------------
+
+(: (-> int bool))
+(defun (hex-digit? x)
+  (or (and (>= x 48) (<= x 57)) (and (>= x 65) (<= x 70)) (and (>= x 97) (<= x 102))))
+
+(: (-> int int))
+(defun (hex-value x)
+  (cond
+    ((<= x 57) (- x 48))
+    ((<= x 70) (- x 55))
+    (else (- x 87))))
+
+;; The first grapheme cluster of `s`, which is not empty.
+(: (-> string string))
+(defun (first-grapheme s)
+  (def start (string-cursor-start s))
+  (substring s start (string-cursor-next-grapheme s start)))
+
+(: (-> Lexer int int string %a))
+(defun (escape-error lx line col what)
+  (fail lx (str "Syntax error at " (at lx line col) ": " what)))
+
+;; `readEscape`: the escape whose backslash is at `i`, with a character after
+;; it before `end`. Adds the text it stands for to `sb` and returns the index
+;; past it. `line` and `col` are where the backslash is, for an error.
+(: (-> Lexer int int bool int int StringBuilder int))
+(defun (read-escape! lx i end allow-dollar line col sb)
+  (def b (record-ref lx b))
+  (case (byte-at b (+ i 1))
+    (110
+     (stringbuilder-add! sb #\newline)
+     (+ i 2))
+    (116
+     (stringbuilder-add! sb #\tab)
+     (+ i 2))
+    (114
+     (stringbuilder-add! sb #\return)
+     (+ i 2))
+    (34
+     (stringbuilder-add! sb #\")
+     (+ i 2))
+    (92
+     (stringbuilder-add! sb #\\)
+     (+ i 2))
+    (36
+     (if allow-dollar
+         (begin
+           (stringbuilder-add! sb #\$)
+           (+ i 2))
+         (escape-error lx
+                       line
+                       col
+                       "\\$ escapes nothing in a plain string: $ opens a hole only in #\"...\". \
+                        Write the $ alone.")))
+    (117
+     (def shape "\\u is written \\u{...}, with 1 to 6 hex digits between the braces, as in \\u{E9} \
+                 or \\u{1F600}.")
+     (def first (+ i 3))
+     (when (or (>= first end) (not (= (byte-at b (+ i 2)) 123)))
+       (escape-error lx line col shape))
+     (def j
+       (let go ((j first))
+         (if (and (< j end) (<= (- j first) 6) (hex-digit? (byte-at b j)))
+             (go (+ j 1))
+             j)))
+     (def count (- j first))
+     (when (or (= count 0) (> count 6) (>= j end) (not (= (byte-at b j) 125)))
+       (escape-error lx line col shape))
+     (def value
+       (let go ((k first) (v 0))
+         (if (< k j)
+             (go (+ k 1) (+ (* v 16) (hex-value (byte-at b k))))
+             v)))
+     (when (or (> value 1114111) (and (>= value 55296) (<= value 57343)))
+       (escape-error lx
+                     line
+                     col
+                     (str "\\u{" (text-of b first j)
+                          "} is not a Unicode scalar value. A surrogate, D800 to DFFF, is half of a \
+                           UTF-16 pair, and nothing is above 10FFFF.")))
+     (stringbuilder-add! sb (int->char value))
+     (+ j 1))
+    (else
+     (if (space? (code-at b (+ i 1)))
+         (escape-error lx
+                       line
+                       col
+                       "a backslash before a space is an escape only at the end of a line, where it \
+                        continues the string on the next. For a backslash, write \\\\.")
+         (escape-error lx
+                       line
+                       col
+                       (str "\\" (first-grapheme (text-of b (+ i 1) end))
+                            " is not an escape. A string's escapes are \\n, \\t, \\r, \\\", \\\\ and \
+                             \\u{...}, and \\$ in #\"...\". For a backslash, write \\\\, or write \
+                             the text as a raw string, \"\"\"...\"\"\"."))))))
+
+;; `continuationEnd`: when the backslash at `i` ends its line, perhaps with
+;; spaces or tabs after it, the index past the line break and past the next
+;; line's spaces and tabs, up to `text-col` of them. -1 when it does not.
+(: (-> (Array byte) int int int int))
+(defun (continuation-end b i end text-col)
+  (def k
+    (let go ((k (+ i 1)))
+      (if (and (< k end) (or (= (byte-at b k) 32) (= (byte-at b k) 9)))
+          (go (+ k 1))
+          k)))
+  (def start
+    (cond
+      ((byte-is? b k end 10) (+ k 1))
+      ((and (< (+ k 1) end) (= (byte-at b k) 13) (= (byte-at b (+ k 1)) 10)) (+ k 2))
+      (else -1)))
+  (if (< start 0)
+      -1
+      (let go ((j start))
+        (if (and (< j end) (< (- j start) text-col) (or (= (byte-at b j) 32) (= (byte-at b j) 9)))
+            (go (+ j 1))
+            j))))
+
+;; `unescapeString`: the text of the string literal whose opening quote is at
+;; `open`, at `line` and `col`, and whose body runs to `end`.
+(: (-> Lexer int int int int string))
+(defun (unescape lx open end line col)
+  (def b (record-ref lx b))
+  (def sb (stringbuilder-empty))
+  (def text-col (+ col 1))
+  (let go ((i (+ open 1)) (run (+ open 1)))
+    (cond
+      ((>= i end)
+       (stringbuilder-add-bytes! sb b run end)
+       (stringbuilder->string sb))
+      ((and (= (byte-at b i) 92) (< (+ i 1) end))
+       (stringbuilder-add-bytes! sb b run i)
+       (def past (continuation-end b i end text-col))
+       (if (>= past 0)
+           (go past past)
+           (match (position-after b open i line col)
+             ((Tuple l c)
+              (def after (read-escape! lx i end #f l c sb))
+              (go after after)))))
+      (else (go (+ i 1) run)))))
+
+;; The end of the plain string whose opening quote is at `pos`: the index past
+;; its closing quote.
+(: (-> Lexer int int int))
+(defun (string-end lx pos limit)
+  (def b (record-ref lx b))
+  (let scan ((k (+ pos 1)))
+    (cond
+      ((>= k limit)
+       (fail lx
+             (str "Unterminated string at "
+                  (at lx (record-ref lx line) (record-ref lx col)))))
+      (:def x (byte-at b k))
+      ((= x 34) (+ k 1))
+      ((and (= x 92) (< (+ k 1) limit)) (scan (+ k 2)))
+      (else (scan (+ k 1))))))
+
+;; ---------------------------------------------------------------------------
+;; Raw strings
+;; ---------------------------------------------------------------------------
+
+(: (-> (Array byte) int int bool))
+(defun (three-quotes? b i limit)
+  (and (byte-is? b i limit 34) (byte-is? b (+ i 1) limit 34) (byte-is? b (+ i 2) limit 34)))
+
+(: (-> (Array byte) int int int))
+(defun (quotes-at b i limit)
+  (let go ((k i))
+    (if (byte-is? b k limit 34)
+        (go (+ k 1))
+        (- k i))))
+
+(: (-> int string))
+(defun (quotes n)
+  (def sb (stringbuilder-empty))
+  (let go ((k 0))
+    (when (< k n)
+      (stringbuilder-add! sb #\")
+      (go (+ k 1))))
+  (stringbuilder->string sb))
+
+;; A line break is `\n`, or `\r\n`.
+(: (-> (Array byte) int int bool))
+(defun (break-at? b i limit)
+  (and (< i limit)
+       (or (= (byte-at b i) 10)
+           (and (= (byte-at b i) 13) (< (+ i 1) limit) (= (byte-at b (+ i 1)) 10)))))
+
+(: (-> (Array byte) int int))
+(defun (after-break b i)
+  (if (= (byte-at b i) 13) (+ i 2) (+ i 1)))
+
+(: (-> (Array byte) int int int))
+(defun (skip-blanks b i limit)
+  (let go ((k i))
+    (if (and (< k limit) (or (= (byte-at b k) 32) (= (byte-at b k) 9)))
+        (go (+ k 1))
+        k)))
+
+;; `posOf`: the position of the byte at `i` of the raw string that starts at
+;; `start`, at `line` and `col`, as text.
+(: (-> Lexer int int int int string))
+(defun (raw-pos lx start line col i)
+  (match (position-after (record-ref lx b) start i line col)
+    ((Tuple l c) (at lx l c))))
+
+(: (-> Lexer int int int int int int %a))
+(defun (too-many-quotes lx start line col n i k)
+  (fail lx
+        (str "A raw string opened with " (int->string n) " quotes has " (int->string k)
+             " in a row at " (raw-pos lx start line col i)
+             ". Open and close it with more quotes than it holds in a row.")))
+
+;; `readRawString`: the raw string whose quotes start at `start`, at `line`
+;; and `col`. Returns its text and the index past its closing quotes.
+(: (-> Lexer int int int int (Tuple string int)))
+(defun (read-raw lx start line col limit)
+  (def b (record-ref lx b))
+  (def here (at lx line col))
+  (def n (quotes-at b start limit))
+  (def delimiter (quotes n))
+  (def opened (+ start n))
+  (def after-opening (skip-blanks b opened limit))
+  (when (>= after-opening limit)
+    (fail lx (str "Unterminated raw string at " here)))
+  (if (not (break-at? b after-opening limit))
+      ;; One line: the text runs to the closing quotes.
+      (let ((sb (stringbuilder-empty)))
+        (let go ((p opened))
+          (cond
+            ((>= p limit) (fail lx (str "Unterminated raw string at " here)))
+            ((break-at? b p limit)
+             (fail
+              lx
+              (str "The raw string at " here
+                   " begins on the line of its opening quotes, so it ends on that line, and it does \
+                    not. A raw string over several lines begins on the line after its opening "
+                   delimiter ".")))
+            ((= (byte-at b p) 34)
+             (def k (quotes-at b p limit))
+             (cond
+               ((= k n) (Tuple (stringbuilder->string sb) (+ p k)))
+               ((> k n) (too-many-quotes lx start line col n p k))
+               (else
+                (stringbuilder-add-string! sb (quotes k))
+                (go (+ p k)))))
+            (else
+             (stringbuilder-add-byte! sb (byte-at b p))
+             (go (+ p 1))))))
+      ;; Several lines, up to the one holding only the closing quotes.
+      (let ((unterminated (str "Unterminated raw string at " here ": it closes with " delimiter
+                               " on a line of its own.")))
+        (let go ((p (after-break b after-opening)) (lines Nil))
+          (when (>= p limit)
+            (fail lx unterminated))
+          (def w (skip-blanks b p limit))
+          (def lead (quotes-at b w limit))
+          (cond
+            ((= lead n)
+             (Tuple (strip-margin lx start line col here delimiter p w (list-reverse lines)) (+ w n)))
+            ((> lead n) (too-many-quotes lx start line col n w lead))
+            (else
+             (def e
+               (let scan ((e (+ w lead)))
+                 (cond
+                   ((or (>= e limit) (break-at? b e limit)) e)
+                   ((= (byte-at b e) 34)
+                    (def k (quotes-at b e limit))
+                    (cond
+                      ((> k n) (too-many-quotes lx start line col n e k))
+                      ((= k n)
+                       (fail lx
+                             (str "The raw string at " here " has " delimiter " inside a line at "
+                                  (raw-pos lx start line col e)
+                                  ". It closes only on a line of its own; for " delimiter
+                                  " in the text, open and close it with more quotes.")))
+                      (else (scan (+ e k)))))
+                   (else (scan (+ e 1))))))
+             (when (>= e limit)
+               (fail lx unterminated))
+             (go (after-break b e) (Cons (Tuple p e) lines))))))))
+
+;; The lines of a raw string over several lines, each without the margin from
+;; `m-start` to `m-end`, joined with `\n`.
+(: (-> Lexer int int int string string int int (List (Tuple int int)) string))
+(defun (strip-margin lx start line col here delimiter m-start m-end lines)
+  (def b (record-ref lx b))
+  (def m (- m-end m-start))
+  (defun (has-margin? from to)
+    (and (>= (- to from) m)
+         (let go ((k 0))
+           (cond
+             ((>= k m) #t)
+             ((= (byte-at b (+ from k)) (byte-at b (+ m-start k))) (go (+ k 1)))
+             (else #f)))))
+  (def sb (stringbuilder-empty))
+  (let go ((rest lines) (first #t))
+    (match rest
+      (Nil (stringbuilder->string sb))
+      ((Cons (Tuple from to) more)
+       (unless first
+         (stringbuilder-add! sb #\newline))
+       (cond
+         ((has-margin? from to) (stringbuilder-add-bytes! sb b (+ from m) to))
+         ((= (skip-blanks b from to) to) unit)
+         (else
+          (fail lx
+                (str "A line of the raw string at " here " does not begin with its margin, at "
+                     (raw-pos lx start line col from) ". The whitespace before the closing "
+                     delimiter
+                     " is removed from every line, so every line with text in it begins with that \
+                      whitespace."))))
+       (go more #f)))))
+
+;; ---------------------------------------------------------------------------
+;; Interpolated strings
+;; ---------------------------------------------------------------------------
+
+;; `InterpSegment`: literal text, or where a hole's text starts and ends and
+;; its line and column.
+(type (: Segment (Union (: SegText string)
+                        (: SegHole int int int int))))
+
+;; A position that `readInterpolatedString` moves a byte at a time.
+(type (: Cur (Record (: p int #:mutable)
+                     (: line int #:mutable)
+                     (: col int #:mutable))))
+
+;; `step`: moves `c` past one byte.
+(: (-> (Array byte) Cur void))
+(defun (step! b c)
+  (def x (byte-at b (record-ref c p)))
+  (cond
+    ((= x 10) (record-set! c (line (+ (record-ref c line) 1)) (col 0)))
+    ((continuation? x) unit)
+    (else (record-set! c (col (+ (record-ref c col) 1)))))
+  (record-set! c (p (+ (record-ref c p) 1))))
+
+(: (-> (Array byte) Cur int void))
+(defun (step-to! b c past)
+  (let go ()
+    (when (< (record-ref c p) past)
+      (step! b c)
+      (go))))
+
+(: int)
+(def str-name (intern-string "str"))
+
+(: int)
+(def displayed-name (intern-string "displayed"))
+
+(: int)
+(def quantity-name (intern-string "quantity"))
+
+;; The literal text so far as a segment before `segments`, and the builder
+;; emptied.
+(: (-> StringBuilder (List Segment) (List Segment)))
+(defun (flush literal segments)
+  (if (= (stringbuilder-length literal) 0)
+      segments
+      (let ((text (stringbuilder->string literal)))
+        (stringbuilder-clear! literal)
+        (Cons (SegText text) segments))))
+
+;; Moves `c` past the `}` that closes the hole it is in. `line` and `col` are
+;; where the `#"` is, and `hole-line` and `hole-col` where the hole's text
+;; starts.
+(: (-> Lexer Cur int int int int int void))
+(defun (skip-hole! lx c limit line col hole-line hole-col)
+  (def b (record-ref lx b))
+  (defun (pos) (record-ref c p))
+  (let go ((depth 1))
+    (when (> depth 0)
+      (when (>= (pos) limit)
+        (fail lx (str "Unterminated ${ ... } in the interpolated string at " (at lx line col))))
+      (def x (byte-at b (pos)))
+      (cond
+        ;; A brace inside a nested string is not a brace of the hole.
+        ((three-quotes? b (pos) limit)
+         (match (read-raw lx (pos) (record-ref c line) (record-ref c col) limit)
+           ((Tuple _ past) (step-to! b c past)))
+         (go depth))
+        ((= x 34)
+         (step! b c)
+         (let in-string ()
+           (cond
+             ((>= (pos) limit)
+              (fail lx (str "Unterminated string inside ${ ... } at " (at lx hole-line hole-col))))
+             ((and (= (byte-at b (pos)) 92) (< (+ (pos) 1) limit))
+              (step! b c)
+              (step! b c)
+              (in-string))
+             ((= (byte-at b (pos)) 34) (step! b c))
+             (else
+              (step! b c)
+              (in-string))))
+         (go depth))
+        ;; Nor is one written as a character literal.
+        ((and (= x 35) (< (+ (pos) 2) limit) (= (byte-at b (+ (pos) 1)) 92))
+         (step! b c)
+         (step! b c)
+         (step! b c)
+         (go depth))
+        ((= x 123)
+         (step! b c)
+         (go (+ depth 1)))
+        ((= x 125)
+         (step! b c)
+         (go (- depth 1)))
+        (else
+         (step! b c)
+         (go depth))))))
+
+;; `readInterpolatedString`: the `#"..."` whose `#` is at `pos`, where the
+;; lexer is. Pushes the tokens it stands for, `(str "a " (displayed x) " b")`,
+;; and returns the index past its closing quote.
+;;
+;; - The tokens the reader writes carry the whole form's range. A hole's own
+;;   tokens keep their positions.
+;; - One part is pushed alone, and no parts is the empty string.
+(: (-> Lexer int int int))
+(defun (read-interpolated! lx pos limit)
+  (def b (record-ref lx b))
+  (def line (record-ref lx line))
+  (def col (record-ref lx col))
+  (def here (at lx line col))
+  (def literal (stringbuilder-empty))
+  (def c (Cur (p (+ pos 2)) (line line) (col (+ col 2))))
+  (defun (now) (record-ref c p))
+  (def segments
+    (let go ((segments Nil))
+      (when (>= (now) limit)
+        (fail lx (str "Unterminated interpolated string at " here)))
+      (def x (byte-at b (now)))
+      (cond
+        ((= x 34)
+         (step! b c)
+         (list-reverse (flush literal segments)))
+        ((and (= x 92) (< (+ (now) 1) limit))
+         (def past (continuation-end b (now) limit (+ col 2)))
+         (if (>= past 0)
+             (step-to! b c past)
+             (step-to!
+              b
+              c
+              (read-escape! lx (now) limit #t (record-ref c line) (record-ref c col) literal)))
+         (go segments))
+        ((and (= x 36) (byte-is? b (+ (now) 1) limit 123))
+         (def before (flush literal segments))
+         (step! b c)
+         (step! b c)
+         (def hole-start (now))
+         (def hole-line (record-ref c line))
+         (def hole-col (record-ref c col))
+         (skip-hole! lx c limit line col hole-line hole-col)
+         (go (Cons (SegHole hole-start (- (now) 1) hole-line hole-col) before)))
+        (else
+         (stringbuilder-add-byte! literal x)
+         (step! b c)
+         (go segments)))))
+  (def el (record-ref c line))
+  (def ec (record-ref c col))
+  (defun (mk t) (Token (tok t) (sl line) (sc col) (el el) (ec ec)))
+  (def many (> (list-length segments) 1))
+  (when many
+    (push! lx (mk TLParen))
+    (push! lx (mk (TResolved str-name))))
+  (list-for-each (fun (segment)
+                   (match segment
+                     ((SegText text) (push! lx (mk (TString text))))
+                     ((SegHole from to hl hc)
+                      (push! lx (mk TLParen))
+                      (push! lx (mk (TResolved displayed-name)))
+                      (def before (record-ref lx n))
+                      (record-set! lx (line hl) (col hc))
+                      (lex-range! lx from to)
+                      (when (= (record-ref lx n) before)
+                        (fail lx
+                              (str "Empty ${} in the interpolated string at " (at lx hl hc)
+                                   ": there is nothing to interpolate.")))
+                      (push! lx (mk TRParen)))))
+                 segments)
+  (cond
+    (many (push! lx (mk TRParen)))
+    ((list-empty? segments) (push! lx (mk (TString ""))))
+    (else unit))
+  (record-set! lx (line el) (col ec))
+  (now))
+
+;; ---------------------------------------------------------------------------
+;; Character literals
+;; ---------------------------------------------------------------------------
+
+;; The value of `digits`, hexadecimal, when `Int32.TryParse` with
+;; `NumberStyles.HexNumber` reads it as one from 0 up; -1 when it does not.
+(: (-> string int))
+(defun (hex-int32 digits)
+  (def b (string->bytes digits))
+  (def n (array-length b))
+  (def start
+    (let go ((i 0))
+      (if (and (< i n) (= (byte-at b i) 48)) (go (+ i 1)) i)))
+  (cond
+    ((= n 0) -1)
+    ((> (- n start) 8) -1)
+    (else
+     (let go ((i start) (v 0L))
+       (cond
+         ((>= i n) (if (>= v 2147483648L) -1 (cast int v)))
+         ((hex-digit? (byte-at b i)) (go (+ i 1) (+ (* v 16L) (cast long (hex-value (byte-at b i))))))
+         (else -1))))))
+
+;; `s` in lower case, a character at a time, as `ToLowerInvariant` does.
+(: (-> string string))
+(defun (downcase s)
+  (list->string (list-map char-downcase (string->list s))))
+
+;; The code point that the name of a character literal names, or -1.
+(: (-> string int))
+(defun (named-char lower)
+  (case lower
+    ("space" 32)
+    (("newline" "linefeed") 10)
+    ("tab" 9)
+    ("return" 13)
+    (("null" "nul") 0)
+    ("alarm" 7)
+    ("backspace" 8)
+    (("delete" "rubout") 127)
+    (("escape" "esc") 27)
+    (else -1)))
+
+;; The `#\` literal whose `#` is at `pos`. Returns the index past it.
+;;
+;; - A character above U+FFFF is one character, before the name rule.
+;; - A run of more than one symbol character is a name.
+;; - Otherwise the literal is the one character after the backslash.
+(: (-> Lexer int int int))
+(defun (lex-char! lx pos limit)
+  (def b (record-ref lx b))
+  (def line (record-ref lx line))
+  (def col (record-ref lx col))
+  (def s (+ pos 2))
+  (def name-end (symbol-end b s limit))
+  (cond
+    ((and (< s limit) (>= (byte-at b s) 240))
+     (emit-on-line! lx (TChar (code-at b s)) pos (+ s 4))
+     (+ s 4))
+    ((and (< s limit) (> name-end (+ s (seq-len (byte-at b s)))))
+     (def name (text-of b s name-end))
+     (def lower (downcase name))
+     (def named (named-char lower))
+     (def code
+       (cond
+         ((>= named 0) named)
+         ((and (string-starts-with? lower "x") (> (string-length lower) 1))
+          (def v (hex-int32 (string-drop lower 1)))
+          (if (or (< v 0) (> v 1114111) (and (>= v 55296) (<= v 57343)))
+              (fail lx
+                    (str "Invalid character literal #\\" name " at " (at lx line col)
+                         ": not a Unicode scalar value."))
+              v))
+         (else (fail lx (str "Unknown character name #\\" name " at " (at lx line col) ".")))))
+     (emit-on-line! lx (TChar code) pos name-end)
+     name-end)
+    ((< s limit)
+     (def past (+ s (seq-len (byte-at b s))))
+     (emit! lx (TChar (code-at b s)) pos past)
+     past)
+    (else (fail lx (str "Unterminated character literal at " (at lx line col) ".")))))
+
+;; ---------------------------------------------------------------------------
+;; Numbers
+;; ---------------------------------------------------------------------------
+
+(: (-> (Array byte) int int int))
+(defun (ascii-digits-end b i to)
+  (let go ((i i))
+    (if (and (< i to) (>= (byte-at b i) 48) (<= (byte-at b i) 57))
+        (go (+ i 1))
+        i)))
+
+;; `(?:[uU][lL]?|[lL])?` and then the end, from `i` to `to`.
+(: (-> (Array byte) int int bool))
+(defun (radix-suffix? b i to)
+  (cond
+    ((= i to) #t)
+    (:def x (byte-at b i))
+    ((or (= x 117) (= x 85))
+     (or (= (+ i 1) to)
+         (and (= (+ i 2) to) (or (= (byte-at b (+ i 1)) 108) (= (byte-at b (+ i 1)) 76)))))
+    ((or (= x 108) (= x 76)) (= (+ i 1) to))
+    (else #f)))
+
+;; `0x`, `0b` or `0o` from `i`: `0`, `lower` or `upper`, one digit or more
+;; that `kind` accepts, and a suffix, to `to`. `kind` is 16, 2 or 8.
+(: (-> (Array byte) int int int int int bool))
+(defun (radix-literal? b i to lower upper kind)
+  (defun (accepts? x)
+    (case kind
+      (16 (hex-digit? x))
+      (2 (or (= x 48) (= x 49)))
+      (else (and (>= x 48) (<= x 55)))))
+  (and (< (+ i 2) to)
+       (= (byte-at b i) 48)
+       (or (= (byte-at b (+ i 1)) lower) (= (byte-at b (+ i 1)) upper))
+       (let ((d (let go ((k (+ i 2)))
+                  (if (and (< k to) (accepts? (byte-at b k))) (go (+ k 1)) k))))
+         (and (> d (+ i 2)) (radix-suffix? b d to)))))
+
+;; `[0-9]+(?:uy|us|[uU][lL]?|s|[lL]|[dD]|[mM]|I)?` to `to`.
+(: (-> (Array byte) int int bool))
+(defun (decimal-integer? b i to)
+  (def d (ascii-digits-end b i to))
+  (and (> d i)
+       (case (- to d)
+         (0 #t)
+         (1
+          (case (byte-at b d)
+            ((117 85 115 108 76 100 68 109 77 73) #t)
+            (else #f)))
+         (2
+          (def x (byte-at b d))
+          (def y (byte-at b (+ d 1)))
+          (or (and (= x 117) (or (= y 121) (= y 115)))
+              (and (or (= x 117) (= x 85)) (or (= y 108) (= y 76)))))
+         (else #f))))
+
+;; `[eE][-+]?[0-9]+` from `i`: the index past it, or -1.
+(: (-> (Array byte) int int int))
+(defun (exponent-end b i to)
+  (cond
+    ((and (< i to) (or (= (byte-at b i) 101) (= (byte-at b i) 69)))
+     (def s
+       (if (and (< (+ i 1) to) (or (= (byte-at b (+ i 1)) 45) (= (byte-at b (+ i 1)) 43)))
+           (+ i 2)
+           (+ i 1)))
+     (def d (ascii-digits-end b s to))
+     (if (> d s) d -1))
+    (else -1)))
+
+;; `[0-9]+(?:\.[0-9]+(?:[eE][-+]?[0-9]+)?|[eE][-+]?[0-9]+)[dDmM]?` to `to`.
+(: (-> (Array byte) int int bool))
+(defun (real? b i to)
+  (def d (ascii-digits-end b i to))
+  (def e
+    (cond
+      ((<= d i) -1)
+      ((byte-is? b d to 46)
+       (def f (ascii-digits-end b (+ d 1) to))
+       (cond
+         ((<= f (+ d 1)) -1)
+         (:def x (exponent-end b f to))
+         ((< x 0) f)
+         (else x)))
+      (else (exponent-end b d to))))
+  (and (>= e 0)
+       (or (= e to)
+           (and (= (+ e 1) to)
+                (case (byte-at b e)
+                  ((100 68 109 77) #t)
+                  (else #f))))))
+
+;; `numberSpelling`: whether the bytes from `from` to `to` spell a number.
+(: (-> (Array byte) int int bool))
+(defun (number-spelling? b from to)
+  (def i (if (byte-is? b from to 45) (+ from 1) from))
+  (or (radix-literal? b i to 120 88 16)
+      (radix-literal? b i to 98 66 2)
+      (radix-literal? b i to 111 79 8)
+      (decimal-integer? b i to)
+      (real? b i to)))
+
+;; `octalToDecimal` of the number from `from` to `to`: an octal literal,
+;; `0o755` or `-0o17L`, is decimal text with its sign and suffix. Any other
+;; number is its text.
+(: (-> (Array byte) int int string))
+(defun (number-text b from to)
+  (def neg? (= (byte-at b from) 45))
+  (def start (if neg? (+ from 1) from))
+  (if (and (< (+ start 2) to)
+           (= (byte-at b start) 48)
+           (or (= (byte-at b (+ start 1)) 111) (= (byte-at b (+ start 1)) 79)))
+      (let go ((i (+ start 2)) (v (cast bigint 0)))
+        (if (and (< i to) (>= (byte-at b i) 48) (<= (byte-at b i) 55))
+            (go (+ i 1) (+ (* v (cast bigint 8)) (cast bigint (- (byte-at b i) 48))))
+            (str (if neg? "-" "") (.ToString v) (text-of b i to))))
+      (text-of b from to)))
+
+;; `readNumber`: the end of the run from `pos` of letters, digits, `.`, `-`,
+;; and a `+` after an `e` or an `E`.
+(: (-> (Array byte) int int int))
+(defun (number-end b pos limit)
+  (let scan ((k pos))
+    (cond
+      ((>= k limit) k)
+      (:def y (byte-at b k))
+      ((< y 128)
+       (if (or (array-ref ascii-letter-or-digit y)
+               (= y 46)
+               (= y 45)
+               (and (= y 43) (or (= (byte-at b (- k 1)) 101) (= (byte-at b (- k 1)) 69))))
+           (scan (+ k 1))
+           k))
+      ((unicode-letter-or-digit? (code-at b k)) (scan (+ k (seq-len y))))
+      (else k))))
+
+;; A number literal at `pos`. Returns the index past it.
+(: (-> Lexer int int int))
+(defun (lex-number! lx pos limit)
+  (def b (record-ref lx b))
+  (def end (number-end b pos limit))
+  (unless (number-spelling? b pos end)
+    (fail lx
+          (str "Syntax error at " (at lx (record-ref lx line) (record-ref lx col)) ": '"
+               (text-of b pos end)
+               "' is not a number. A number is digits, with a fraction and an exponent if it is a \
+                real, as in 1.5 or 2e-3, or 0x, 0o or 0b and hex, octal or binary digits, and one of \
+                the type suffixes. Separate it from what follows with a space.")))
+  (emit-on-line! lx (TNumber (number-text b pos end)) pos end)
+  end)
+
+;; ---------------------------------------------------------------------------
+;; Quantity literals
+;; ---------------------------------------------------------------------------
+
+;; The end of the run of `\d` from `i`. A .NET pattern reads UTF-16 units, so
+;; a digit above U+FFFF, a surrogate pair, is not one.
+(: (-> (Array byte) int int int))
+(defun (digits-end b i to)
+  (let go ((i i))
+    (if (and (< i to) (< (byte-at b i) 240) (digit? (code-at b i)))
+        (go (+ i (seq-len (byte-at b i))))
+        i)))
+
+;; `quantityNumber`: the end of the number at the start of the bytes from
+;; `from` to `to`, `-?(\d+(\.\d*)?|\.\d+)([eE][-+]?\d+)?(\|\d+)?`, or `from`
+;; when there is none.
+(: (-> (Array byte) int int int))
+(defun (quantity-number-end b from to)
+  (def i (if (byte-is? b from to 45) (+ from 1) from))
+  (def d (digits-end b i to))
+  (def mantissa
+    (cond
+      ((> d i) (if (byte-is? b d to 46) (digits-end b (+ d 1) to) d))
+      ((byte-is? b i to 46)
+       (def f (digits-end b (+ i 1) to))
+       (if (> f (+ i 1)) f -1))
+      (else -1)))
+  (if (< mantissa 0)
+      from
+      (let* ((e (if (and (< mantissa to)
+                         (or (= (byte-at b mantissa) 101) (= (byte-at b mantissa) 69)))
+                    (let* ((s (if (and (< (+ mantissa 1) to)
+                                       (or (= (byte-at b (+ mantissa 1)) 45)
+                                           (= (byte-at b (+ mantissa 1)) 43)))
+                                  (+ mantissa 2)
+                                  (+ mantissa 1)))
+                           (x (digits-end b s to)))
+                      (if (> x s) x mantissa))
+                    mantissa))
+             (r (if (byte-is? b e to 124)
+                    (let ((x (digits-end b (+ e 1) to)))
+                      (if (> x (+ e 1)) x e))
+                    e)))
+        r)))
+
+;; The text of the bytes from `from` to `to` without the white space at its
+;; start and end, as `String.Trim` removes it.
+(: (-> (Array byte) int int string))
+(defun (trimmed b from to)
+  (def start
+    (let go ((i from))
+      (if (and (< i to) (space? (code-at b i))) (go (+ i (seq-len (byte-at b i)))) i)))
+  (def end
+    (let go ((i start) (last start))
+      (cond
+        ((>= i to) last)
+        (:def n (seq-len (byte-at b i)))
+        ((space? (code-at b i)) (go (+ i n) last))
+        (else (go (+ i n) (+ i n))))))
+  (text-of b start end))
+
+;; `<9.81 m/s^2>` at `pos`: `(quantity "9.81" "m/s^2")`. Returns the index
+;; past it.
+(: (-> Lexer int int int))
+(defun (lex-quantity! lx pos limit)
+  (def b (record-ref lx b))
+  (def line (record-ref lx line))
+  (def col (record-ref lx col))
+  (def close (index-of b 62 (+ pos 1) limit))
+  (def line-end (index-of b 10 (+ pos 1) limit))
+  (when (or (< close 0) (and (>= line-end 0) (< line-end close)))
+    (fail lx
+          (str "Syntax error at " (at lx line col)
+               ": a quantity literal starting with '<' has no '>' on its line. Write it as <9.81 \
+                m/s^2>; a comparison is (< a b), with a space.")))
+  (def number-end (quantity-number-end b (+ pos 1) close))
+  (def number (text-of b (+ pos 1) number-end))
+  (def unit-text (trimmed b number-end close))
+  (def past (+ close 1))
+  (def end (+ col (code-points b pos past)))
+  (defun (mk t) (Token (tok t) (sl line) (sc col) (el line) (ec end)))
+  (push! lx (mk TLParen))
+  (push! lx (mk (TSymbol quantity-name)))
+  (push! lx (mk (TString number)))
+  (push! lx (mk (TString unit-text)))
+  (push! lx (mk TRParen))
+  (record-set! lx (col end))
+  past)
+
+;; ---------------------------------------------------------------------------
+;; The lexer
+;; ---------------------------------------------------------------------------
+
+;; A symbol from `pos`. Returns the index past it.
+(: (-> Lexer int int int))
+(defun (lex-symbol! lx pos limit)
+  (def b (record-ref lx b))
+  (def end (symbol-end b pos limit))
+  (emit-on-line! lx (TSymbol (intern-span b pos end)) pos end)
+  end)
+
+;; A token after `#` at `pos`, which has a character after it.
+(: (-> Lexer int int int))
+(defun (lex-hash! lx pos limit)
+  (def b (record-ref lx b))
+  (def y (byte-at b (+ pos 1)))
+  (cond
+    ((or (= y 40) (= y 91))
+     (emit-on-line! lx THash pos (+ pos 1))
+     (+ pos 1))
+    ((and (= y 34) (three-quotes? b (+ pos 1) limit))
+     (fail lx
+           (str "An interpolated string cannot be a raw one, at "
+                (at lx (record-ref lx line) (record-ref lx col))
+                ". Write the raw string, and join the values to it with str.")))
+    ((= y 34) (read-interpolated! lx pos limit))
+    ((= y 39)
+     (emit-on-line! lx TSynQuote pos (+ pos 2))
+     (+ pos 2))
+    ((= y 58)
+     (def end (symbol-end b (+ pos 2) limit))
+     (emit-on-line! lx (TKeyword (intern-span b (+ pos 2) end)) pos end)
+     end)
+    ((= y 92) (lex-char! lx pos limit))
+    (else
+     ;; `#t`, `#f`, or a hash macro's name with its bracket right after it.
+     (def end (symbol-end b pos limit))
+     (def bracket-follows (or (byte-is? b end limit 40) (byte-is? b end limit 91)))
+     (cond
+       ((and (= end (+ pos 2)) (= y 116))
+        (emit-on-line! lx (TBool #t) pos end)
+        end)
+       ((and (= end (+ pos 2)) (= y 102))
+        (emit-on-line! lx (TBool #f) pos end)
+        end)
+       ((and (> end (+ pos 1)) bracket-follows)
+        (emit-on-line! lx (TSymbol (intern-span b pos end)) pos end)
+        end)
+       (else
+        (fail lx
+              (str "Unknown reader syntax '" (text-of b pos end) "' at "
+                   (at lx (record-ref lx line) (record-ref lx col))
+                   ". '#' begins a reader form — #t, #f, #\\c, #:keyword, #'template, #(...), \
+                    #[...], #name(...) or #\"...\" — and is not part of a name.")))))))
+
+;; A token at `pos` whose first byte, `x`, is ASCII and not a plain symbol's.
+;; Returns the index past it.
+(: (-> Lexer int int int int))
+(defun (lex-ascii! lx x pos limit)
+  (def b (record-ref lx b))
+  (case x
+    ;; A comment, to the end of its line.
+    (59
+     (def end
+       (let skip ((k pos))
+         (if (or (>= k limit) (= (byte-at b k) 10)) k (skip (+ k 1)))))
+     (advance! lx pos end)
+     end)
+    ((40)
+     (emit-on-line! lx TLParen pos (+ pos 1))
+     (+ pos 1))
+    ((41)
+     (emit-on-line! lx TRParen pos (+ pos 1))
+     (+ pos 1))
+    ((91)
+     (emit-on-line! lx TLBracket pos (+ pos 1))
+     (+ pos 1))
+    ((93)
+     (emit-on-line! lx TRBracket pos (+ pos 1))
+     (+ pos 1))
+    ((123)
+     (emit-on-line! lx TLBrace pos (+ pos 1))
+     (+ pos 1))
+    ((125)
+     (emit-on-line! lx TRBrace pos (+ pos 1))
+     (+ pos 1))
+    ((44)
+     (if (byte-is? b (+ pos 1) limit 64)
+         (begin
+           (emit-on-line! lx TCommaAt pos (+ pos 2))
+           (+ pos 2))
+         (begin
+           (emit-on-line! lx TComma pos (+ pos 1))
+           (+ pos 1))))
+    ((58)
+     (if (symbol-char-at? b (+ pos 1) limit)
+         (let ((end (symbol-end b (+ pos 1) limit)))
+           (emit-on-line! lx (TKeyword (intern-span b (+ pos 1) end)) pos end)
+           end)
+         (begin
+           (emit-on-line! lx TColon pos (+ pos 1))
+           (+ pos 1))))
+    ((46)
+     (cond
+       ((and (byte-is? b (+ pos 1) limit 46) (byte-is? b (+ pos 2) limit 46))
+        (emit-on-line! lx TSpread pos (+ pos 3))
+        (+ pos 3))
+       ((symbol-char-at? b (+ pos 1) limit) (lex-symbol! lx pos limit))
+       (else
+        (emit-on-line! lx TDot pos (+ pos 1))
+        (+ pos 1))))
+    ((34)
+     (if (three-quotes? b pos limit)
+         (match (read-raw lx pos (record-ref lx line) (record-ref lx col) limit)
+           ((Tuple text past)
+            (emit! lx (TString text) pos past)
+            past))
+         (let ((end (string-end lx pos limit)))
+           (emit! lx
+                  (TString (unescape lx pos (- end 1) (record-ref lx line) (record-ref lx col)))
+                  pos
+                  end)
+           end)))
+    ((37)
+     (if (symbol-char-at? b (+ pos 1) limit)
+         (let ((end (symbol-end b (+ pos 1) limit)))
+           (emit-on-line! lx (TQuoted (intern-span b (+ pos 1) end)) pos end)
+           end)
+         (lex-symbol! lx pos limit)))
+    ((39)
+     (cond
+       ((byte-is? b (+ pos 1) limit 40)
+        (emit-on-line! lx TQuote pos (+ pos 1))
+        (+ pos 1))
+       ((symbol-char-at? b (+ pos 1) limit)
+        (def end (symbol-end b (+ pos 1) limit))
+        (emit-on-line! lx (TQuoted (intern-span b (+ pos 1) end)) pos end)
+        end)
+       (else
+        (emit-on-line! lx TQuote pos (+ pos 1))
+        (+ pos 1))))
+    ((60)
+     (if (and (< (+ pos 1) limit)
+              (or (digit-at? b (+ pos 1) limit)
+                  (and (or (= (byte-at b (+ pos 1)) 46) (= (byte-at b (+ pos 1)) 45))
+                       (digit-at? b (+ pos 2) limit))))
+         (lex-quantity! lx pos limit)
+         (lex-symbol! lx pos limit)))
+    ((45)
+     (if (digit-at? b (+ pos 1) limit)
+         (lex-number! lx pos limit)
+         (lex-symbol! lx pos limit)))
+    ((35)
+     (if (< (+ pos 1) limit)
+         (lex-hash! lx pos limit)
+         (begin
+           (emit-on-line! lx THash pos (+ pos 1))
+           (+ pos 1))))
+    (else
+     (if (array-ref ascii-digit x)
+         (lex-number! lx pos limit)
+         (lex-symbol! lx pos limit)))))
+
+;; `tokenizeFrom`: pushes the tokens of the bytes from `from` to `limit`. The
+;; lexer's line and column are where `from` is.
+(: (-> Lexer int int void))
+(defun (lex-range! lx from limit)
+  (def b (record-ref lx b))
+  (let go ((pos from))
+    (when (< pos limit)
+      (def x (byte-at b pos))
+      (cond
+        ((< x 128)
+         (cond
+           ((array-ref ascii-plain-start x) (go (lex-symbol! lx pos limit)))
+           ((= x 10)
+            (record-set! lx (line (+ (record-ref lx line) 1)) (col 0))
+            (go (+ pos 1)))
+           ((array-ref ascii-space x)
+            (record-set! lx (col (+ (record-ref lx col) 1)))
+            (go (+ pos 1)))
+           (else (go (lex-ascii! lx x pos limit)))))
+        (:def cp (code-at b pos))
+        ((unicode-space? cp)
+         (record-set! lx (col (+ (record-ref lx col) 1)))
+         (go (+ pos (seq-len x))))
+        ((unicode-digit? cp) (go (lex-number! lx pos limit)))
+        (else (go (lex-symbol! lx pos limit)))))))
+
+;; `Lexer.tokenize`: the tokens of the UTF-8 text in `b` from `from` to `to`,
+;; read as `file`, or the message of its first syntax error. The text starts
+;; at line 1, column 0.
+(: (-> string (Array byte) int int (Result string (Array Token))))
+(defun (tokenize file b from to)
+  (def lx
+    (Lexer (b b)
+           (label (file-label file))
+           (out (make-array 256))
+           (n 0)
+           (line 1)
+           (col 0)
+           (message "")))
+  (match (try (lex-range! lx from to) #:catch (System.FormatException))
+    ((Ok _) (Ok (array-resize (record-ref lx out) (record-ref lx n))))
+    ((Err _) (Err (record-ref lx message)))))
