@@ -195,6 +195,50 @@ let private benchRead (runs: int) (paths: string list) =
 
         total)
 
+/// The `(cond ...)` forms in `s` and under it, added to `acc`.
+let rec private condForms (acc: SExpr list) (s: SExpr) =
+    match s with
+    | SList(items, _) ->
+        let inner = List.fold condForms acc items
+
+        match items with
+        | SAtom { Token = Symbol n } :: _ when Name.text n = "cond" -> s :: inner
+        | _ -> inner
+    | SAtom _ -> acc
+
+/// Expands every `(cond ...)` form with the transformer of `(std core-macros)`
+/// as `Macro.expand` calls it: converted with `Macro.syntaxOfSExpr`, then
+/// called through reflection. The conversion back, `toSExpr`, is private to
+/// `Macro` and not timed. Times the conversion alone, then conversion and call.
+let private benchCond (runs: int) (stdDir: string) (paths: string list) =
+    let forms =
+        [ for path, text in sourcesOf paths do
+              match (try Some(fst (Pipeline.read (tokenize path text))) with _ -> None) with
+              | Some read -> yield! List.fold condForms [] read
+              | None -> () ]
+
+    let assembly = Reflection.Assembly.LoadFrom(Path.Combine(stdDir, "core-macros.dll"))
+    let cond = assembly.GetType("BjoMod.std.core_macros_Module").GetMethod("cond")
+
+    let inject =
+        Func<BjolangRuntime.Symbol, Bjolang.Runtime.Syntax>(fun sym ->
+            (Bjolang.Runtime.Syntax.SSym sym).WithOrigin(Bjolang.Runtime.SyntaxOrigin.CallSite))
+
+    let compare =
+        Func<Bjolang.Runtime.Syntax, Bjolang.Runtime.Syntax, bool>(fun a b ->
+            not (isNull a.IdentifierName) && a.IdentifierName = b.IdentifierName)
+
+    let expand (form: SExpr) =
+        try
+            cond.Invoke(null, [| box (Macro.syntaxOfSExpr form); box inject; box compare |]) |> ignore
+            1
+        with _ ->
+            0
+
+    printfn $"cond forms %d{List.length forms}"
+    timeRuns runs "conversions" (fun () -> forms |> List.sumBy (fun f -> Macro.syntaxOfSExpr f |> ignore; 1))
+    timeRuns runs "expansions" (fun () -> forms |> List.sumBy expand)
+
 [<EntryPoint>]
 let main args =
     let out = new StreamWriter(Console.OpenStandardOutput(), UTF8Encoding false)
@@ -214,6 +258,10 @@ let main args =
             for p in paths do
                 dumpForms out p
 
+            0
+        | "bench-cond" :: runs :: stdDir :: paths ->
+            out.Flush()
+            benchCond (int runs) stdDir paths
             0
         | "bench-read" :: runs :: paths ->
             out.Flush()

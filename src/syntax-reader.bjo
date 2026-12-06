@@ -1,0 +1,548 @@
+;; (bjoc syntax-reader) — forms from tokens, as `Pipeline.read` in the F#
+;; compiler, as the runtime's `Syntax`: the type a macro takes and returns.
+;;
+;; - `read-syntax` returns the forms of a file's tokens, or the message of the
+;;   error the F# reader raises.
+;; - A form is what `Macro.ofSExpr` makes of the F# reader's form: every node
+;;   has the origin `CallSite`, except a `TResolved` symbol, which has
+;;   `Resolved`. A range has no byte offsets.
+;; - The forms and their ranges are the F# reader's, including what it writes
+;;   for `'(...)`, `#(...)`, `#[...]`, `#name(...)`, `[...]`, `{...}`, `#'`
+;;   and a dot in `(...)`.
+;; - It reads with a stack of open forms instead of a recursion per level. A
+;;   form's items are taken off the stack in one pass when it closes, and the
+;;   `#'` and dot passes run only for a form that has one.
+;; - A fresh name from `#(...)`, `&N__M`, numbers M from 1 in each call, and
+;;   skips the names of that shape the tokens contain.
+
+(export read-syntax)
+
+(import (std prelude))
+(import (bjoc name))
+(import (bjoc lexer))
+
+(import/class
+  ;; What a reader error raises inside this module. `read-syntax` catches it.
+  (ReadFailure (: System.FormatException (-> string ReadFailure) #:no-raise))
+  ;; A .NET string. A range holds its file as one, made once per file.
+  (ClrString (: System.String))
+  (SrcRange (: Bjolang.Runtime.SrcRange (-> ClrString int int int int ClrString int int SrcRange) #:no-raise))
+  (SyntaxOrigin (: Bjolang.Runtime.SyntaxOrigin)))
+
+(import/extern
+  (clr-string (: BjolangRuntime.StringToClr (-> string ClrString) #:no-raise))
+  ;; Each makes a node with its range and origin in one allocation.
+  (sym-at (: Bjolang.Runtime.Syntax.SymAt (-> Symbol SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (datum-at (: Bjolang.Runtime.Syntax.DatumAt (-> Symbol SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (int-at (: Bjolang.Runtime.Syntax.IntAt (-> string SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (str-at (: Bjolang.Runtime.Syntax.StrAt (-> string SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (char-at (: Bjolang.Runtime.Syntax.CharAt (-> char SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (key-at (: Bjolang.Runtime.Syntax.KeyAt (-> Keyword SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (list-at (: Bjolang.Runtime.Syntax.ListAt (-> (List Syntax) SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (punct-at (: Bjolang.Runtime.Syntax.PunctAt (-> string SrcRange SyntaxOrigin Syntax) #:no-raise)))
+
+;; An open form. A frame is reused for every form opened at its depth.
+;; - `bracket`: the token that opened it.
+;; - `from`: the token its range starts at: the bracket, or the `'`, `#` or
+;;   `#name` before it.
+;; - `head`: the name put first, or 0 for none.
+;; - `dot-tuple`: a dot among its items makes it a tuple. Only `(...)`.
+;; - `lambda`: it is a `#(...)`.
+;; - `dotted`, `quoted`: a `.` or a `#'` is among its items.
+;; - `mark`: where its items start on the stack.
+(type (: Frame (Record (: bracket Token #:mutable)
+                       (: from Token #:mutable)
+                       (: head int #:mutable)
+                       (: dot-tuple bool #:mutable)
+                       (: lambda bool #:mutable)
+                       (: dotted bool #:mutable)
+                       (: quoted bool #:mutable)
+                       (: mark int #:mutable))))
+
+;; - `stack`, `top`: the items of the open forms, innermost last.
+;; - `frames`, `depth`: the open forms. Frame 0 is the file.
+;; - `counter`: the last fresh name's number.
+;; - `written`: the names of the shape of a fresh name among the tokens, once
+;;   a `#(...)` needs them.
+;; - `message`: the error, once one is raised.
+;; - `file`, `module`: what each range holds.
+(type (: Reader (Record (: toks (Array Token))
+                        (: label string)
+                        (: file ClrString)
+                        (: module ClrString)
+                        (: stack (Array Syntax) #:mutable)
+                        (: top int #:mutable)
+                        (: frames (Array Frame) #:mutable)
+                        (: depth int #:mutable)
+                        (: counter int #:mutable)
+                        (: written (Option (List int)) #:mutable)
+                        (: message string #:mutable))))
+
+(: int)
+(def quoted-list-name (intern-string "quoted-list"))
+
+(: int)
+(def array-literal-name (intern-string "array-literal"))
+
+(: int)
+(def comprehension-name (intern-string "comprehension"))
+
+(: int)
+(def vec-literal-name (intern-string "vec-literal"))
+
+(: int)
+(def tuple-name (intern-string "Tuple"))
+
+(: int)
+(def syntax-quote-name (intern-string "syntax-quote"))
+
+(: int)
+(def fun-name (intern-string "fun"))
+
+(: int)
+(def amp-name (intern-string "&"))
+
+(: Symbol)
+(def true-symbol (string->symbol "#t"))
+
+(: Symbol)
+(def false-symbol (string->symbol "#f"))
+
+;; ---------------------------------------------------------------------------
+;; Errors and tokens
+;; ---------------------------------------------------------------------------
+
+;; `Lexer.formatPos` of `t`.
+(: (-> Reader Token string))
+(defun (pos rd t)
+  (str (record-ref rd label) ":" (int->string (record-ref t sl)) ":" (int->string (+ (record-ref t sc)
+                                                                                     1))))
+
+;; Raises the reader error `message`.
+(: (-> Reader string %a))
+(defun (fail rd message)
+  (record-set! rd (message message))
+  (raise (cast Exception (ReadFailure. message))))
+
+(: (-> Tok string))
+(defun (bracket-text t)
+  (match t
+    (TLParen "(")
+    (TRParen ")")
+    (TLBracket "[")
+    (TRBracket "]")
+    (TLBrace "{")
+    (TRBrace "}")
+    (_ "?")))
+
+;; 1 for `(` and `)`, 2 for `[` and `]`, 3 for `{` and `}`, and 0 for any
+;; other token.
+(: (-> Tok int))
+(defun (bracket-kind t)
+  (match t
+    ((or TLParen TRParen) 1)
+    ((or TLBracket TRBracket) 2)
+    ((or TLBrace TRBrace) 3)
+    (_ 0)))
+
+;; The bracket that closes the bracket of `kind`.
+(: (-> int Tok))
+(defun (closer-of kind)
+  (case kind
+    (2 TRBracket)
+    (3 TRBrace)
+    (else TRParen)))
+
+;; Whether the name `n` starts with `#`.
+(: (-> int bool))
+(defun (hash-name? n)
+  (= (cast int (array-ref (name-bytes n) 0)) 35))
+
+;; The range from the start of the token `a` to the end of the token `b`.
+(: (-> Reader Token Token SrcRange))
+(defun (span rd a b)
+  (SrcRange. (record-ref rd file)
+             (record-ref a sl)
+             (record-ref a sc)
+             (record-ref b el)
+             (record-ref b ec)
+             (record-ref rd module)
+             -1
+             -1))
+
+;; The range from the start of `a` to the end of `b`.
+(: (-> Reader Syntax Syntax SrcRange))
+(defun (joined rd a b)
+  (def ra (.-Range a))
+  (def rb (.-Range b))
+  (SrcRange. (record-ref rd file)
+             (.-StartLine ra)
+             (.-StartColumn ra)
+             (.-EndLine rb)
+             (.-EndColumn rb)
+             (record-ref rd module)
+             -1
+             -1))
+
+;; The symbol `name` at the range of `t`.
+(: (-> Reader int Token Syntax))
+(defun (symbol-at rd name t)
+  (sym-at (name-symbol name) (span rd t t) SyntaxOrigin.CallSite))
+
+;; `Macro.ofSExpr` of the token `t`, which is not a bracket.
+(: (-> Reader Token Syntax))
+(defun (atom-of rd t)
+  (def range (span rd t t))
+  (def here SyntaxOrigin.CallSite)
+  (match (record-ref t tok)
+    ((TSymbol n) (sym-at (name-symbol n) range here))
+    ((TResolved n) (sym-at (name-symbol n) range SyntaxOrigin.Resolved))
+    ((TQuoted n) (datum-at (name-symbol n) range here))
+    ((TNumber text) (int-at text range here))
+    ((TString text) (str-at text range here))
+    ((TChar c) (char-at (int->char c) range here))
+    ((TBool v) (sym-at (if v true-symbol false-symbol) range here))
+    ((TKeyword n) (key-at (name-keyword n) range here))
+    (TComma (punct-at "," range here))
+    (TCommaAt (punct-at ",@" range here))
+    (TColon (punct-at ":" range here))
+    (TDot (punct-at "." range here))
+    (TSpread (punct-at "..." range here))
+    (THash (punct-at "#" range here))
+    (TQuote (punct-at "'" range here))
+    (TSynQuote (punct-at "#'" range here))
+    (_ (panic! "A bracket is not an atom."))))
+
+(: (-> Syntax bool))
+(defun (dot? s)
+  (match s
+    ((SPunct p) (= p "."))
+    (_ #f)))
+
+;; ---------------------------------------------------------------------------
+;; The stack
+;; ---------------------------------------------------------------------------
+
+(: (-> Reader Syntax void))
+(defun (push! rd s)
+  (def top (record-ref rd top))
+  (when (= top (array-length (record-ref rd stack)))
+    (record-set! rd (stack (array-resize (record-ref rd stack) (* 2 top)))))
+  (array-set! (record-ref rd stack) top s)
+  (record-set! rd (top (+ top 1))))
+
+(: (-> Frame))
+(defun (new-frame)
+  (def none (Token (tok TLParen) (sl 0) (sc 0) (el 0) (ec 0)))
+  (Frame (bracket none)
+         (from none)
+         (head 0)
+         (dot-tuple #f)
+         (lambda #f)
+         (dotted #f)
+         (quoted #f)
+         (mark 0)))
+
+(: (-> Reader Frame))
+(defun (current rd)
+  (array-ref (record-ref rd frames) (record-ref rd depth)))
+
+;; Opens a form at the next depth. See `Frame` for the arguments.
+(: (-> Reader Token Token int bool bool void))
+(defun (open! rd bracket from head dot-tuple lambda)
+  (def depth (+ (record-ref rd depth) 1))
+  (def old (record-ref rd frames))
+  (when (= depth (array-length old))
+    (def frames (array-resize old (* 2 depth)))
+    (loop (:for i (range depth (array-length frames)))
+          (:do (array-set! frames i (new-frame))))
+    (record-set! rd (frames frames)))
+  (record-set! rd (depth depth))
+  (def f (current rd))
+  (record-set! f (bracket bracket)
+                 (from from)
+                 (head head)
+                 (dot-tuple dot-tuple)
+                 (lambda lambda)
+                 (dotted #f)
+                 (quoted #f)
+                 (mark (record-ref rd top))))
+
+;; `collapseSynQuote`: `#'` and the item after it as `(syntax-quote item)`.
+;; `items` is what comes after the `#'` `q`.
+(: (-> Reader Syntax (List Syntax) (List Syntax)))
+(defun (quote-first rd q items)
+  (def r (.-Range q))
+  (def (Cons form rest) items
+    :leave (Nil
+            (fail rd
+                  (str "Unexpected #' at end of form at " (record-ref rd label) ":"
+                       (int->string (.-StartLine r)) ":" (int->string (+ (.-StartColumn r) 1))))))
+  (def head (sym-at (name-symbol syntax-quote-name) r SyntaxOrigin.CallSite))
+  (Cons (list-at (list head form) (joined rd q form) SyntaxOrigin.CallSite) rest))
+
+;; Whether `s` is the atom `#'`.
+(: (-> Syntax bool))
+(defun (syn-quote? s)
+  (match s
+    ((SPunct p) (= p "#'"))
+    (_ #f)))
+
+;; Takes the items of `f` off the stack, with each `#'` folded into the item
+;; after it.
+(: (-> Reader Frame (List Syntax)))
+(defun (take-items! rd f)
+  (def stack (record-ref rd stack))
+  (def mark (record-ref f mark))
+  (def top (record-ref rd top))
+  (def quoted (record-ref f quoted))
+  (record-set! rd (top mark))
+  (loop (:for i (down-from (- top 1) #:to mark))
+        (:let s (array-ref stack i))
+        (:acc out (folding Nil
+                           (if (and quoted (syn-quote? s))
+                               (quote-first rd s out)
+                               (Cons s out))))
+    => out))
+
+;; ---------------------------------------------------------------------------
+;; #(...)
+;; ---------------------------------------------------------------------------
+
+;; The value of the bytes from `from` of `b` when `Int32.TryParse` reads them
+;; as an integer above 0, or 0: an optional sign and ASCII digits.
+(: (-> (Array byte) int int))
+(defun (positive-int32 b from)
+  (def n (array-length b))
+  (def lead (if (< from n) (cast int (array-ref b from)) 0))
+  (def start (if (or (= lead 43) (= lead 45)) (+ from 1) from))
+  (def value
+    (loop (:for i (range start n))
+          (:let d (- (cast int (array-ref b i)) 48))
+          (:finish (or (< d 0) (> d 9)) -1L)
+          (:acc v (folding 0L (+ (* v 10L) (cast long d))))
+          (:finish (> v 2147483647L) -1L)
+      => v))
+  (if (or (= start n) (= lead 45) (<= value 0L))
+      0
+      (cast int value)))
+
+;; `collectPositionalArgs` after `expandBareArg`: the largest N of an `&N` in
+;; `s`, where `&` is `&1`, or 0. A `Resolved` symbol is not one.
+(: (-> Syntax int))
+(defun (max-positional s)
+  (match s
+    ((SSym x)
+     (def b (string->bytes (symbol->string x)))
+     (cond
+       ((= (.-Origin s) SyntaxOrigin.Resolved) 0)
+       ((= x (name-symbol amp-name)) 1)
+       ((and (> (array-length b) 1) (= (cast int (array-ref b 0)) 38)) (positive-int32 b 1))
+       (else 0)))
+    ((SList items) (fold (fun (item m) (max m (max-positional item))) 0 items))
+    (_ 0)))
+
+;; The names the file's tokens have of the shape of a fresh name.
+(: (-> Reader (List int)))
+(defun (written-names rd)
+  (match (record-ref rd written)
+    ((Some w) w)
+    (None
+     (def w
+       (loop (:for t (record-ref rd toks))
+             (:when-let (TSymbol n) (record-ref t tok))
+             (:when (name-fresh-shaped? n))
+             (:acc out (listing n))
+         => out))
+     (record-set! rd (written (Some w)))
+     w)))
+
+;; `Gensym.fresh`: `prefix__N`, with N one more than the last, and not a name
+;; the tokens have.
+(: (-> Reader string int))
+(defun (fresh! rd prefix)
+  (record-set! rd (counter (+ (record-ref rd counter) 1)))
+  (def name (intern-string (str prefix "__" (int->string (record-ref rd counter)))))
+  (if (list-contains? (written-names rd) name)
+      (fresh! rd prefix)
+      name))
+
+;; `renamePlaceholders` after `expandBareArg`: `s` with `&` as the name of
+;; `&1` in `fresh`, and each `&k` in `placeholders` as the name of `&k`.
+(: (-> (Array Symbol) (Array int) Syntax Syntax))
+(defun (renamed placeholders fresh s)
+  (match s
+    ((SSym x)
+     (def k
+       (cond
+         ((= (.-Origin s) SyntaxOrigin.Resolved) 0)
+         ((= x (name-symbol amp-name)) 1)
+         (else
+          (loop (:for k (range 1 (array-length placeholders)))
+                (:finish (= (array-ref placeholders k) x) k)
+            => 0))))
+     (if (= k 0)
+         s
+         (sym-at (name-symbol (array-ref fresh k)) (.-Range s) (.-Origin s))))
+    ((SList items)
+     (list-at (list-map #(renamed placeholders fresh &) items) (.-Range s) (.-Origin s)))
+    (_ s)))
+
+;; The `#(...)` whose items are `body` and whose `#` is `hash`, as
+;; `(fun (&1__M ...) body)`.
+(: (-> Reader Syntax Token Syntax))
+(defun (lambda-of rd body hash)
+  (def most (max-positional body))
+  (def placeholders (make-array (+ most 1)))
+  (def fresh (make-array (+ most 1)))
+  (loop (:for k (range 1 (+ most 1)))
+        (:let text (str "&" (int->string k)))
+        (:do (array-set! placeholders k (string->symbol text))
+             (array-set! fresh k (fresh! rd text))))
+  (def params {listing (symbol-at rd (array-ref fresh k) hash) (:for k (range 1 (+ most 1)))})
+  (list-at (list (symbol-at rd fun-name hash)
+                 (list-at params (span rd hash hash) SyntaxOrigin.CallSite)
+                 (if (= most 0) body (renamed placeholders fresh body)))
+           (.-Range body)
+           SyntaxOrigin.CallSite))
+
+;; ---------------------------------------------------------------------------
+;; Reading
+;; ---------------------------------------------------------------------------
+
+;; Closes the innermost form with `closer`, and puts the form on the stack.
+(: (-> Reader Token void))
+(defun (close! rd closer)
+  (def ct (record-ref closer tok))
+  (when (= (record-ref rd depth) 0)
+    (fail rd
+          (str "Syntax error at " (pos rd closer) ": this '" (bracket-text ct)
+               "' closes nothing. Every bracket before it is already closed.")))
+  (def f (current rd))
+  (def o (record-ref f bracket))
+  (def ot (record-ref o tok))
+  (def kind (bracket-kind ot))
+  (unless (= kind (bracket-kind ct))
+    (fail rd
+          (str "Syntax error at " (pos rd o) ": the '" (bracket-text ot)
+               "' opened here is closed by the '" (bracket-text ct) "' at " (pos rd closer)
+               ". A form opened with '" (bracket-text ot) "' is closed with '"
+               (bracket-text (closer-of kind)) "'.")))
+  (def items (take-items! rd f))
+  (def from (record-ref f from))
+  (def head (record-ref f head))
+  (def all
+    (cond
+      ((and (record-ref f dot-tuple) (record-ref f dotted) (any? dot? items))
+       (Cons (symbol-at rd tuple-name o) (list-filter #(not (dot? &)) items)))
+      ((> head 0) (Cons (symbol-at rd head from) items))
+      (else items)))
+  (def form (list-at all (span rd from closer) SyntaxOrigin.CallSite))
+  (record-set! rd (depth (- (record-ref rd depth) 1)))
+  (push! rd (if (record-ref f lambda) (lambda-of rd form from) form)))
+
+;; Puts the token `t` at `i` on the stack. Returns the index after it.
+(: (-> Reader Token int int))
+(defun (atom! rd t i)
+  (push! rd (atom-of rd t))
+  (+ i 1))
+
+;; Reads the token at `i`. Returns the index of the next token to read.
+(: (-> Reader (Array Token) int int))
+(defun (read-token! rd toks i)
+  (def t (array-ref toks i))
+  ;; The token after `t`, and the kind of bracket it opens, or 0.
+  (def last (- (array-length toks) 1))
+  (def after (array-ref toks (min (+ i 1) last)))
+  (def opens
+    (match (record-ref after tok)
+      (TLParen 1)
+      (TLBracket 2)
+      (_ 0)))
+  (def next (if (< i last) opens 0))
+  (match (record-ref t tok)
+    ((or TRParen TRBracket TRBrace)
+     (close! rd t)
+     (+ i 1))
+    ;; '(items...) → (quoted-list items...)
+    (TQuote
+     (cond
+       ((= next 1)
+        (open! rd after t quoted-list-name #t #f)
+        (+ i 2))
+       (else (atom! rd t i))))
+    (THash
+     (case next
+       ;; #(+ &1 &2 5) → (fun (&1__M &2__N) (+ &1__M &2__N 5))
+       (1
+        (open! rd after t 0 #t #t)
+        (+ i 2))
+       ;; #[items...] → (array-literal items...)
+       (2
+        (open! rd after t array-literal-name #f #f)
+        (+ i 2))
+       (else (atom! rd t i))))
+    ;; #name(args...) or #name[args...] → (#name args...)
+    ((TSymbol name)
+     (cond
+       ((and (> next 0) (hash-name? name))
+        (open! rd after t name #f #f)
+        (+ i 2))
+       (else (atom! rd t i))))
+    (TLParen
+     (open! rd t t 0 #t #f)
+     (+ i 1))
+    ;; {collector expr clause...} → (comprehension collector expr clause...)
+    (TLBrace
+     (open! rd t t comprehension-name #f #f)
+     (+ i 1))
+    ;; [items...] → (vec-literal items...)
+    (TLBracket
+     (open! rd t t vec-literal-name #f #f)
+     (+ i 1))
+    (TDot
+     (def f (current rd))
+     (record-set! f (dotted #t))
+     (atom! rd t i))
+    (TSynQuote
+     (def f (current rd))
+     (record-set! f (quoted #t))
+     (atom! rd t i))
+    (_ (atom! rd t i))))
+
+(: (-> Reader (List Syntax)))
+(defun (read-all! rd)
+  (def toks (record-ref rd toks))
+  (let go ((i 0))
+    (when (< i (array-length toks))
+      (go (read-token! rd toks i))))
+  (def f (current rd))
+  (def o (record-ref f bracket))
+  (if (> (record-ref rd depth) 0)
+      (fail rd
+            (str "Syntax error at " (pos rd o) ": the '" (bracket-text (record-ref o tok))
+                 "' opened here is never closed. The file ends first."))
+      (take-items! rd f)))
+
+;; The forms of `toks`, the tokens of the file at `path`, or the message of
+;; the reader's error. `module` is the key of the module the file is code of.
+(: (-> string string (Array Token) (Result string (List Syntax))))
+(defun (read-syntax path module toks)
+  (def frames (make-array 16))
+  (loop (:for i (range 0 16))
+        (:do (array-set! frames i (new-frame))))
+  (def rd
+    (Reader (toks toks)
+            (label (file-label path))
+            (file (clr-string path))
+            (module (clr-string module))
+            (stack (make-array 64))
+            (top 0)
+            (frames frames)
+            (depth 0)
+            (counter 0)
+            (written None)
+            (message "")))
+  (match (try (read-all! rd) #:catch (System.FormatException))
+    ((Ok forms) (Ok forms))
+    ((Err _) (Err (record-ref rd message)))))
