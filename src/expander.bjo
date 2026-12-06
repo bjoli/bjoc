@@ -1,0 +1,350 @@
+;; (bjoc expander) — macro expansion on the runtime's `Syntax`, as `Macro.fs`
+;; in the F# compiler, without converting to another tree and back.
+;;
+;; - A transformer is the method its macro was compiled to, bound once as a
+;;   typed delegate by `load-transformer`.
+;; - `expand-once` calls a transformer on a form and applies hygiene to what
+;;   it returns. `expand-head` expands a form until its head is not a macro.
+;; - Hygiene is what `Macro.toSExpr` does, applied to `Syntax`:
+;;   - A symbol the transformer built (origin `Template`) is renamed to a
+;;     fresh name, the same one for every occurrence of a spelling in one
+;;     expansion. `_`, `=>`, a name with `::` and a name starting with `#` or
+;;     `&` keep their spelling.
+;;   - A node without a range gets the call site's. A node the transformer
+;;     built gets it with the macro's module.
+;;   - Every node of the result has the origin `CallSite`, except a
+;;     `Resolved` symbol, which keeps it.
+;; - What hygiene does not visit or copy:
+;;   - A node with the origin `CallSite` or `Resolved` and a range is part of
+;;     the input, and is returned as it is, with everything under it. A
+;;     transformer that sets both on a node it built breaks this.
+;;   - A list is copied only when one of its items changed or it needs a
+;;     range or an origin.
+;; - The base of each fresh name is recorded, so that `head-name` strips the
+;;   mark of a name hygiene made with one lookup.
+
+(export
+  Transformer
+  Kind
+  Binding
+  Expander
+  Expansion
+  make-expander
+  load-transformer
+  add-macro!
+  head-name
+  binding-of
+  expand-once
+  expand-head)
+
+(import (std prelude))
+(import (std mutable map))
+
+(import/class
+  (ClrString (: System.String))
+  (SrcRange (: Bjolang.Runtime.SrcRange (-> ClrString int int int int ClrString int int SrcRange) #:no-raise))
+  (SyntaxOrigin (: Bjolang.Runtime.SyntaxOrigin))
+  (Assembly (: System.Reflection.Assembly))
+  (MethodInfo (: System.Reflection.MethodInfo))
+  (ClrType (: System.Type))
+  (ClrDelegate (: System.Delegate)))
+
+(import/extern
+  (sym-at (: Bjolang.Runtime.Syntax.SymAt (-> Symbol SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (datum-at (: Bjolang.Runtime.Syntax.DatumAt (-> Symbol SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (int-at (: Bjolang.Runtime.Syntax.IntAt (-> string SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (str-at (: Bjolang.Runtime.Syntax.StrAt (-> string SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (char-at (: Bjolang.Runtime.Syntax.CharAt (-> char SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (key-at (: Bjolang.Runtime.Syntax.KeyAt (-> Keyword SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (list-at (: Bjolang.Runtime.Syntax.ListAt (-> (List Syntax) SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (punct-at (: Bjolang.Runtime.Syntax.PunctAt (-> string SrcRange SyntaxOrigin Syntax) #:no-raise))
+  ;; Each raises when the assembly, the class or the method is not there.
+  (load-from (: System.Reflection.Assembly.LoadFrom (-> string Assembly)))
+  (type-in (: System.Reflection.Assembly.GetType (-> Assembly string bool ClrType)))
+  (method-of (: System.Type.GetMethod (-> ClrType string MethodInfo)))
+  (delegate-of (: System.Reflection.MethodInfo.CreateDelegate (-> MethodInfo ClrType ClrDelegate))))
+
+;; What a macro is compiled to: the form, `inject` and `compare`, to the
+;; expansion.
+(type (: Transformer (-> Syntax (-> Symbol Syntax) (-> Syntax Syntax bool) Syntax)))
+
+;; The five kinds of macro, each asked in its own position, as in `Macro.fs`:
+;; - `MacroKind`: the head of a form.
+;; - `PatternKind`: the head of a pattern, or a capitalized name alone.
+;; - `HashKind`: `#name(...)`, filed under `#name`.
+;; - `ClauseKind`: the sequence in a loop's `(:for pattern (head ...))`.
+;; - `AccKind`: the collector in a loop's `(:acc [name] (head ...))`.
+(type (: Kind (Union MacroKind PatternKind HashKind ClauseKind AccKind)))
+
+;; One macro the expander can call.
+;; - `module`: the module key the transformer was defined in. A node it
+;;   builds gets it in its range.
+(type (: Binding (Record (: name Symbol)
+                         (: module ClrString)
+                         (: transformer Transformer))))
+
+;; - One table per kind, from the name at the call site.
+;; - `bases`: each fresh name hygiene made, to the name it renamed.
+;; - `counter`: the number of the last fresh name.
+;; - `compare`: what a transformer is given as `compare`.
+(type (: Expander (Record (: macros (MutableMap Symbol Binding))
+                          (: patterns (MutableMap Symbol Binding))
+                          (: hashes (MutableMap Symbol Binding))
+                          (: clauses (MutableMap Symbol Binding))
+                          (: accs (MutableMap Symbol Binding))
+                          (: bases (MutableMap Symbol Symbol))
+                          (: counter int #:mutable)
+                          (: compare (Option (-> Syntax Syntax bool)) #:mutable))))
+
+;; An expansion: the form, and each name hygiene renamed in it, as
+;; `(Tuple fresh original)`.
+(type (: Expansion (Record (: form Syntax)
+                           (: renamed (List (Tuple Symbol Symbol))))))
+
+;; The hygiene of one expansion.
+;; - `call`: the call site's range. `built`: the same, in the macro's module.
+;; - `memo`: each spelling renamed so far, and its fresh name.
+(type (: Hygiene (Record (: expander Expander)
+                         (: call SrcRange)
+                         (: built SrcRange)
+                         (: memo (List (Tuple Symbol Symbol)) #:mutable))))
+
+;; How many times a form may expand at one call site before it is a
+;; transformer that does not terminate. `Macro.maxDepth`.
+(: int)
+(def max-depth 100)
+
+;; ---------------------------------------------------------------------------
+;; Tables
+;; ---------------------------------------------------------------------------
+
+(: (-> Expander))
+(defun (make-expander)
+  (def ex
+    (Expander (macros (mutablemap))
+              (patterns (mutablemap))
+              (hashes (mutablemap))
+              (clauses (mutablemap))
+              (accs (mutablemap))
+              (bases (mutablemap))
+              (counter 0)
+              (compare None)))
+  (record-set! ex (compare (Some (fun (a b) (same-identifier? ex a b)))))
+  ex)
+
+;; The transformer `method` of the class `class` in the assembly at `path`.
+;; Raises when one of them is not there.
+(: (-> string string string Transformer))
+(defun (load-transformer path class method)
+  (def m (method-of (type-in (load-from path) class #t) method))
+  (cast Transformer (delegate-of m (.GetType shape))))
+
+;; A function of a transformer's type, for its .NET type.
+(: Transformer)
+(defun (shape form inject compare)
+  form)
+
+(: (-> Expander Kind (MutableMap Symbol Binding)))
+(defun (table-of ex kind)
+  (match kind
+    (MacroKind (record-ref ex macros))
+    (PatternKind (record-ref ex patterns))
+    (HashKind (record-ref ex hashes))
+    (ClauseKind (record-ref ex clauses))
+    (AccKind (record-ref ex accs))))
+
+;; Files `b` under `name`, as a macro of `kind`. A hash macro's name is
+;; `#name`.
+(: (-> Expander Kind Symbol Binding void))
+(defun (add-macro! ex kind name b)
+  (mutablemap-set! (table-of ex kind) name b))
+
+;; `name` without the mark hygiene gave it, if it gave it one.
+(: (-> Expander Symbol Symbol))
+(defun (head-name ex name)
+  (mutablemap-ref-or (record-ref ex bases) name name))
+
+;; The macro of `kind` that `name` names: `name` itself, or the name hygiene
+;; renamed to it. A macro that writes a call to a macro writes it renamed.
+(: (-> Expander Kind Symbol (Option Binding)))
+(defun (lookup ex kind name)
+  (def table (table-of ex kind))
+  (match (mutablemap-try-ref table name)
+    ((Some b) (Some b))
+    (None
+     (match (mutablemap-try-ref (record-ref ex bases) name)
+       ((Some base) (mutablemap-try-ref table base))
+       (None None)))))
+
+;; The name a macro of `kind` would be called by in `form`, if it has one.
+(: (-> Kind Syntax (Option Symbol)))
+(defun (head-of kind form)
+  (match (Tuple kind form)
+    ((Tuple PatternKind (SSym s)) (Some s))
+    ((Tuple ClauseKind (SList (Cons (SKey _) (Cons _ (Cons (SList (Cons (SSym s) _)) _))))) (Some s))
+    ((Tuple AccKind (SList (Cons (SKey _) (Cons (SList (Cons (SSym s) _)) _)))) (Some s))
+    ((Tuple AccKind (SList (Cons (SKey _) (Cons (SSym _) (Cons (SList (Cons (SSym s) _)) _)))))
+     (Some s))
+    ((Tuple ClauseKind _) None)
+    ((Tuple AccKind _) None)
+    ((Tuple _ (SList (Cons (SSym s) _))) (Some s))
+    (_ None)))
+
+;; The macro of `kind` that `form` calls, if it calls one.
+(: (-> Expander Kind Syntax (Option Binding)))
+(defun (binding-of ex kind form)
+  (def (Some name) (head-of kind form)
+    :leave (None None))
+  (lookup ex kind name))
+
+;; ---------------------------------------------------------------------------
+;; What a transformer is given
+;; ---------------------------------------------------------------------------
+
+;; `inject`: the identifier, as the call site's.
+(: (-> Symbol Syntax))
+(defun (inject s)
+  (.WithOrigin (SSym s) SyntaxOrigin.CallSite))
+
+;; `compare`: whether two identifiers are the same name without the marks
+;; hygiene gave them. `Macro.compareIdent` strips anything spelled like a
+;; mark, `x__1` written by a program included.
+(: (-> Expander Syntax Syntax bool))
+(defun (same-identifier? ex a b)
+  (match (Tuple (identifier a) (identifier b))
+    ((Tuple (Some x) (Some y)) (eq? (head-name ex x) (head-name ex y)))
+    (_ #f)))
+
+(: (-> Syntax (Option Symbol)))
+(defun (identifier s)
+  (match s
+    ((SSym x) (Some x))
+    ((SDatum x) (Some x))
+    (_ None)))
+
+;; ---------------------------------------------------------------------------
+;; Hygiene
+;; ---------------------------------------------------------------------------
+
+;; Whether a name keeps its spelling. `Macro.neverRenamed`.
+(: (-> Symbol bool))
+(defun (never-renamed? s)
+  (def text (symbol->string s))
+  (or (= text "_")
+      (= text "=>")
+      (string-starts-with? text "#")
+      (string-starts-with? text "&")
+      (string-contains? text "::")))
+
+;; A new name for `base`, spelled as `Gensym.fresh` spells one.
+(: (-> Expander Symbol Symbol))
+(defun (fresh! ex base)
+  (def n (+ (record-ref ex counter) 1))
+  (record-set! ex (counter n))
+  (def s (string->symbol (str (symbol->string base) "__" (int->string n))))
+  (mutablemap-set! (record-ref ex bases) s base)
+  s)
+
+;; The fresh name of `s` in this expansion.
+(: (-> Hygiene Symbol Symbol))
+(defun (renamed! hy s)
+  (match (loop (:for (Tuple from to) (record-ref hy memo))
+               (:finish (eq? from s) (Some to))
+           => None)
+    ((Some to) to)
+    (None
+     (def to (fresh! (record-ref hy expander) s))
+     (record-set! hy (memo (Cons (Tuple s to) (record-ref hy memo))))
+     to)))
+
+;; Where a node of the result is: its own range, or the call site's.
+(: (-> Hygiene Syntax SrcRange))
+(defun (range-for hy node)
+  (def r (.-Range node))
+  (cond
+    ((not (.-IsUnset r)) r)
+    ((= (.-Origin node) SyntaxOrigin.Template) (record-ref hy built))
+    (else (record-ref hy call))))
+
+;; `node` with hygiene applied. See the top of the file.
+(: (-> Hygiene Syntax Syntax))
+(defun (clean hy node)
+  (def origin (.-Origin node))
+  (if (and (not (= origin SyntaxOrigin.Template)) (not (.-IsUnset (.-Range node))))
+      node
+      (let ((r (range-for hy node))
+            (at SyntaxOrigin.CallSite))
+        (match node
+          ((SSym s)
+           (cond
+             ((= origin SyntaxOrigin.Resolved) (sym-at s r SyntaxOrigin.Resolved))
+             ((and (= origin SyntaxOrigin.Template) (not (never-renamed? s)))
+              (sym-at (renamed! hy s) r at))
+             (else (sym-at s r at))))
+          ((SList items) (list-at (clean-items hy items) r at))
+          ((SDatum s) (datum-at s r at))
+          ((SInt text) (int-at text r at))
+          ((SStr text) (str-at text r at))
+          ((SChar c) (char-at c r at))
+          ((SKey k) (key-at k r at))
+          ((SPunct text) (punct-at text r at))))))
+
+;; `items` with hygiene applied, the same list if no item changed.
+(: (-> Hygiene (List Syntax) (List Syntax)))
+(defun (clean-items hy items)
+  (match items
+    (Nil items)
+    ((Cons x rest)
+     (def x2 (clean hy x))
+     (def rest2 (clean-items hy rest))
+     (if (and (eq? x2 x) (eq? rest2 rest)) items (Cons x2 rest2)))))
+
+;; ---------------------------------------------------------------------------
+;; Expansion
+;; ---------------------------------------------------------------------------
+
+;; `r` in the module `m`, without byte offsets, as `{ callSite with Module = m }`.
+(: (-> SrcRange ClrString SrcRange))
+(defun (with-module r m)
+  (SrcRange. (.-File r) (.-StartLine r) (.-StartColumn r) (.-EndLine r) (.-EndColumn r) m -1 -1))
+
+;; `form` expanded once by `b`, with hygiene applied. `Err` carries what the
+;; transformer raised.
+(: (-> Expander Binding Syntax (Result string Expansion)))
+(defun (expand-once ex b form)
+  (def (Some compare) (record-ref ex compare)
+    :leave (None (Err "the expander has no compare")))
+  (def call (.-Range form))
+  (match (try ((record-ref b transformer) form inject compare) #:catch (System.Exception))
+    ((Ok result)
+     (def hy
+       (Hygiene (expander ex)
+                (call call)
+                (built (with-module call (record-ref b module)))
+                (memo Nil)))
+     (def cleaned (clean hy result))
+     (Ok (Expansion (form cleaned)
+                    (renamed (loop (:for (Tuple from to) (record-ref hy memo))
+                                   (:acc out (listing (Tuple to from)))
+                               => out)))))
+    ((Err e)
+     (Err (str "The macro '" (symbol->string (record-ref b name)) "' failed: " (.-Message e))))))
+
+;; `form` expanded while its head names a macro of `kind`. Returns the form
+;; it ends as and every name hygiene renamed on the way, or why it stopped.
+;; A form that expands `max-depth` times is a transformer that does not
+;; terminate.
+(: (-> Expander Kind Syntax (Result string Expansion)))
+(defun (expand-head ex kind form)
+  (defun (go f n renamed)
+    (match (binding-of ex kind f)
+      (None (Ok (Expansion (form f) (renamed renamed))))
+      ((Some b)
+       (if (>= n max-depth)
+           (Err (str "'" (symbol->string (record-ref b name)) "' has expanded "
+                     (int->string max-depth)
+                     " times at one call site, which is as far as expansion goes."))
+           (match (expand-once ex b f)
+             ((Ok e) (go (record-ref e form) (+ n 1) (list-append (record-ref e renamed) renamed)))
+             ((Err message) (Err message)))))))
+  (go form 0 Nil))

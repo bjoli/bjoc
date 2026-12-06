@@ -5,6 +5,11 @@
 /// - `bench RUNS FILE...`: lexes every file once to warm up, then RUNS times,
 ///   and writes the time of each run and their median.
 /// - `read FILE...`, `bench-read RUNS FILE...`: the same for `Pipeline.read`.
+/// - `bench-cond RUNS STD FILE...`: times converting each `(cond ...)` form
+///   and calling its transformer, as `Macro.expand` does.
+/// - `expansions FILE...`: every macro expansion made while parsing each
+///   file, as ../src/replay.bjo reads them. `bench-expansions RUNS FILE...`
+///   times making them again.
 module Program
 
 open System
@@ -12,6 +17,7 @@ open System.Diagnostics
 open System.IO
 open System.Collections.Generic
 open System.Text
+open System.Reflection
 open System.Text.RegularExpressions
 open Bjolang
 open Bjolang.Ast
@@ -239,6 +245,177 @@ let private benchCond (runs: int) (stdDir: string) (paths: string list) =
     timeRuns runs "conversions" (fun () -> forms |> List.sumBy (fun f -> Macro.syntaxOfSExpr f |> ignore; 1))
     timeRuns runs "expansions" (fun () -> forms |> List.sumBy expand)
 
+/// The kind of macro that expanded `form`, as the five tables tell them
+/// apart: by the clause keyword, by a `#` head, by a bare capitalized name,
+/// and otherwise by which table holds the name. `"macro|pattern"` if both do.
+let private kindOf (name: Name) (form: SExpr) =
+    match form with
+    | SAtom _ -> "pattern"
+    | SList(SAtom { Token = Keyword(Name.Is "for") } :: _, _) -> "clause"
+    | SList(SAtom { Token = Keyword(Name.Is "acc") } :: _, _) -> "acc"
+    | SList(SAtom { Token = Symbol head } :: _, _) when (Name.text head).StartsWith "#" -> "hash"
+    | _ ->
+        match Macro.tryImported name, Macro.tryImportedPattern name with
+        | Some _, Some _ -> "macro|pattern"
+        | None, Some _ -> "pattern"
+        | _ -> "macro"
+
+/// The transformer behind `name` of `kind`.
+let private bindingOf (kind: string) (name: Name) =
+    match kind with
+    | "pattern" -> Macro.tryImportedPattern name
+    | "hash" -> Macro.tryImportedHash name
+    | "clause" -> Macro.tryImportedClause name
+    | "acc" -> Macro.tryImportedAcc name
+    | _ -> Macro.tryImported name
+
+/// Parses each file with its imports, as the compiler does, and writes every
+/// macro expansion made on the way, in the order the expander made them:
+///
+/// - `expand KIND NAME MODULE CLASS METHOD ASSEMBLY`, the transformer and
+///   the module its templates are written in;
+/// - the form it was given and, after `=>`, the form it returned with hygiene
+///   applied, a line per node as `read` writes them, each range followed by
+///   its module in brackets;
+/// - `renamed`, each name hygiene renamed, as `fresh=original`.
+///
+/// A fresh name is written `base__gK`, K by the order the fresh names of the
+/// file first appear in: hygiene's, and the reader's `&N__M`. A file whose
+/// imports are not built fails, since nothing is built, and is written
+/// `ERROR`. Set `BJOLANG_HOME` to the Bjolang tree, so that `(std ...)` is
+/// found.
+let private expansions (out: TextWriter) (paths: string list) =
+    for path in paths do
+        out.WriteLine("== " + path)
+        let normal = Dictionary<string, string>()
+        let fresh = HashSet<string>()
+
+        let rename (text: string) =
+            match normal.TryGetValue text with
+            | true, to' -> to'
+            | _ when fresh.Contains text || freshName.IsMatch text ->
+                let cut = text.LastIndexOf("__", StringComparison.Ordinal)
+                let to' = $"%s{text.Substring(0, cut)}__g%d{normal.Count + 1}"
+                normal[text] <- to'
+                to'
+            | _ -> text
+
+        let rec write (s: SExpr) (depth: int) =
+            out.Write(String(' ', depth * 2))
+            let r = getRange s
+
+            match s with
+            | SAtom t ->
+                let text =
+                    match t.Token with
+                    | Symbol n -> "Symbol " + rename (Name.text n)
+                    | tok -> tokText tok
+
+                out.WriteLine $"%s{range r} [%s{r.Module}] %s{text}"
+            | SList(items, _) ->
+                out.WriteLine $"%s{range r} [%s{r.Module}] List"
+
+                for item in items do
+                    write item (depth + 1)
+
+        let observe (name: Name) (_: Range) (form: SExpr) (expanded: SExpr) (renamed: Map<Name, Name>) =
+            let kind = kindOf name form
+
+            let where =
+                match bindingOf (if kind = "macro|pattern" then "macro" else kind) name with
+                | Some b ->
+                    $"%s{b.ModuleName} %s{b.Method.DeclaringType.FullName} %s{b.Method.Name} %s{b.Method.DeclaringType.Assembly.Location}"
+                | None -> "? ? ? ?"
+
+            out.WriteLine $"expand %s{kind} %s{Name.text name} %s{where}"
+            write form 1
+            out.WriteLine "=>"
+
+            for kv in renamed do
+                fresh.Add(Name.text kv.Key) |> ignore
+
+            write expanded 1
+
+            let pairs =
+                renamed
+                |> Seq.map (fun kv -> rename (Name.text kv.Key), Name.text kv.Value)
+                |> Seq.sort
+                |> Seq.map (fun (f, o) -> $"%s{f}=%s{o}")
+
+            out.WriteLine("renamed " + String.concat " " pairs)
+
+        try
+            Compilation.inNew (fun () ->
+                // The compiler that built the standard library, so that its
+                // `.dll`s are current. This one is a copy built with the harness.
+                Paths.compilerAssembly.Value <- Path.Combine(Paths.root, "bin", "compiler", "Bjolang.dll")
+                Macro.observe.Value <- Some observe
+                Pipeline.loadModuleGraph path |> ignore)
+        with e ->
+            let first = e.Message.Split('\n')[0]
+            out.WriteLine("ERROR " + first)
+
+/// Times what `Macro.expandIn` does for each expansion the F# compiler makes
+/// while parsing `paths`: `Macro.syntaxOfSExpr`, the transformer called
+/// through reflection, and `toSExpr`, which is private and is called through a
+/// delegate. Not its depth count or `Hygiene.noteIntroduced`. The expansions
+/// are collected as `expansions` does, and timed together `runs` times.
+let private benchExpansions (runs: int) (paths: string list) =
+    let macroType = typeof<Macro.MacroBinding>.DeclaringType
+
+    let toSExpr =
+        macroType.GetMethod("toSExpr", BindingFlags.NonPublic ||| BindingFlags.Static)
+            .CreateDelegate(typeof<Func<Dictionary<Name, Name>, string, Range, Bjolang.Runtime.Syntax, SExpr>>)
+        :?> Func<Dictionary<Name, Name>, string, Range, Bjolang.Runtime.Syntax, SExpr>
+
+    let inject =
+        Func<BjolangRuntime.Symbol, Bjolang.Runtime.Syntax>(fun sym ->
+            (Bjolang.Runtime.Syntax.SSym sym).WithOrigin(Bjolang.Runtime.SyntaxOrigin.CallSite))
+
+    let compare =
+        Func<Bjolang.Runtime.Syntax, Bjolang.Runtime.Syntax, bool>(fun a b ->
+            let an = a.IdentifierName
+            let bn = b.IdentifierName
+            not (isNull an) && not (isNull bn) && Gensym.baseName an = Gensym.baseName bn)
+
+    let collected = List<Macro.MacroBinding * SExpr>()
+
+    for path in paths do
+        try
+            Compilation.inNew (fun () ->
+                Paths.compilerAssembly.Value <- Path.Combine(Paths.root, "bin", "compiler", "Bjolang.dll")
+
+                let observe (name: Name) (_: Range) (form: SExpr) (_: SExpr) (_: Map<Name, Name>) =
+                    let kind = kindOf name form
+
+                    match bindingOf (if kind = "macro|pattern" then "macro" else kind) name with
+                    | Some b -> collected.Add((b, form))
+                    | None -> ()
+
+                Macro.observe.Value <- Some observe
+                Pipeline.loadModuleGraph path |> ignore)
+        with _ ->
+            ()
+
+    let expandAll () =
+        let mutable made = 0
+
+        for b, form in collected do
+            try
+                let result =
+                    b.Method.Invoke(null, [| box (Macro.syntaxOfSExpr form); box inject; box compare |])
+                    :?> Bjolang.Runtime.Syntax
+
+                toSExpr.Invoke(Dictionary<Name, Name>(), b.ModuleName, getRange form, result) |> ignore
+                made <- made + 1
+            with _ ->
+                ()
+
+        made
+
+    printfn $"expansions collected %d{collected.Count}"
+    timeRuns runs "expansions" expandAll
+
 [<EntryPoint>]
 let main args =
     let out = new StreamWriter(Console.OpenStandardOutput(), UTF8Encoding false)
@@ -258,6 +435,13 @@ let main args =
             for p in paths do
                 dumpForms out p
 
+            0
+        | "bench-expansions" :: runs :: paths ->
+            out.Flush()
+            benchExpansions (int runs) paths
+            0
+        | "expansions" :: paths ->
+            expansions out paths
             0
         | "bench-cond" :: runs :: stdDir :: paths ->
             out.Flush()
