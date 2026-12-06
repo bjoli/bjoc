@@ -4,13 +4,17 @@
 ///   ../src/main.bjo writes.
 /// - `bench RUNS FILE...`: lexes every file once to warm up, then RUNS times,
 ///   and writes the time of each run and their median.
+/// - `read FILE...`, `bench-read RUNS FILE...`: the same for `Pipeline.read`.
 module Program
 
 open System
 open System.Diagnostics
 open System.IO
+open System.Collections.Generic
 open System.Text
+open System.Text.RegularExpressions
 open Bjolang
+open Bjolang.Ast
 open Bjolang.Lexer
 
 let private hex (n: int) = n.ToString "X"
@@ -74,32 +78,74 @@ let private dump (out: TextWriter) (path: string) =
     with e ->
         out.WriteLine("ERROR " + e.Message)
 
-let private bench (runs: int) (paths: string list) =
-    let sources = paths |> List.map (fun p -> p, File.ReadAllText p)
-    let bytes = paths |> List.sumBy (fun p -> int (FileInfo(p).Length))
+let private range (r: Range) =
+    $"%d{r.Start.Line}:%d{r.Start.Column}-%d{r.End.Line}:%d{r.End.Column}"
 
-    let lexAll () =
-        let mutable total = 0
+let private freshName = Regex(@"^&\d+__\d+$")
 
-        for path, text in sources do
-            try
-                total <- total + List.length (tokenize path text)
-            with _ ->
-                ()
+/// The forms of the file at `path`, a line per node, as ../src/main.bjo
+/// writes them. A fresh name `&N__M` is written `&N__gK`, K by the order the
+/// fresh names of the file first appear in.
+let private dumpForms (out: TextWriter) (path: string) =
+    out.WriteLine("== " + path)
+    let renamed = Dictionary<string, string>()
 
-        total
+    let rename (text: string) =
+        if not (freshName.IsMatch text) then
+            text
+        else
+            match renamed.TryGetValue text with
+            | true, to' -> to'
+            | _ ->
+                let to' = $"%s{text.Substring(0, text.IndexOf '_')}__g%d{renamed.Count + 1}"
+                renamed[text] <- to'
+                to'
 
+    let rec write (s: SExpr) (depth: int) =
+        out.Write(String(' ', depth * 2))
+
+        match s with
+        | SAtom t ->
+            let text =
+                match t.Token with
+                | Symbol n -> "Symbol " + rename (Name.text n)
+                | tok -> tokText tok
+
+            out.WriteLine $"%s{range t.Range} %s{text}"
+        | SList(items, r) ->
+            out.WriteLine $"%s{range r} List"
+
+            for item in items do
+                write item (depth + 1)
+
+    try
+        let forms, _ = Pipeline.read (tokenize path (File.ReadAllText path))
+
+        for f in forms do
+            write f 0
+    with e ->
+        out.WriteLine("ERROR " + e.Message)
+
+let rec private nodeCount (s: SExpr) =
+    match s with
+    | SAtom _ -> 1
+    | SList(items, _) -> 1 + List.sumBy nodeCount items
+
+/// Runs `work` once to warm up, and then `runs` times. Writes how long the
+/// first run took, what a run allocates, how long each run took and the
+/// median. `work` returns the count `what` names.
+let private timeRuns (runs: int) (what: string) (work: unit -> int) =
     let sw = Stopwatch.StartNew()
-    let tokens = lexAll ()
+    let count = work ()
     sw.Stop()
-    printfn $"files %d{List.length paths}, bytes %d{bytes}, tokens %d{tokens}"
+    printfn $"%s{what} %d{count}"
     printfn $"first run %d{int sw.Elapsed.TotalMicroseconds} us"
 
     let times =
         [ for k in 0 .. runs - 1 do
               let before = GC.GetAllocatedBytesForCurrentThread()
               let sw = Stopwatch.StartNew()
-              lexAll () |> ignore
+              work () |> ignore
               sw.Stop()
               let after = GC.GetAllocatedBytesForCurrentThread()
 
@@ -110,6 +156,44 @@ let private bench (runs: int) (paths: string list) =
 
     printfn "runs (us) %s" (times |> List.map string |> String.concat " ")
     printfn $"median %d{(List.sort times)[List.length times / 2]} us"
+
+let private sourcesOf (paths: string list) =
+    let sources = paths |> List.map (fun p -> p, File.ReadAllText p)
+    let bytes = paths |> List.sumBy (fun p -> int (FileInfo(p).Length))
+    printfn $"files %d{List.length paths}, bytes %d{bytes}"
+    sources
+
+let private bench (runs: int) (paths: string list) =
+    let sources = sourcesOf paths
+
+    timeRuns runs "tokens" (fun () ->
+        let mutable total = 0
+
+        for path, text in sources do
+            try
+                total <- total + List.length (tokenize path text)
+            with _ ->
+                ()
+
+        total)
+
+let private benchRead (runs: int) (paths: string list) =
+    let files =
+        [ for path, text in sourcesOf paths do
+              match (try Some(tokenize path text) with _ -> None) with
+              | Some tokens -> tokens
+              | None -> () ]
+
+    timeRuns runs "nodes" (fun () ->
+        let mutable total = 0
+
+        for tokens in files do
+            try
+                total <- total + (fst (Pipeline.read tokens) |> List.sumBy nodeCount)
+            with _ ->
+                ()
+
+        total)
 
 [<EntryPoint>]
 let main args =
@@ -126,8 +210,17 @@ let main args =
             out.Flush()
             bench (int runs) paths
             0
+        | "read" :: paths ->
+            for p in paths do
+                dumpForms out p
+
+            0
+        | "bench-read" :: runs :: paths ->
+            out.Flush()
+            benchRead (int runs) paths
+            0
         | _ ->
-            out.WriteLine "usage: LexBench dump FILE... | LexBench bench RUNS FILE..."
+            out.WriteLine "usage: LexBench dump|read FILE... | LexBench bench|bench-read RUNS FILE..."
             1
 
     out.Flush()

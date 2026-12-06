@@ -5,12 +5,19 @@
 ;;   are the same text when the lexers agree.
 ;; - `bjoc bench RUNS FILE...`: lexes every file once to warm up, then RUNS
 ;;   times, and writes the time of each run and their median.
+;; - `bjoc read FILE...`: the forms of each file, a line per node, indented by
+;;   two spaces a level. A fresh name `&N__M` is written `&N__gK`, K by the
+;;   order the fresh names of the file first appear in.
+;; - `bjoc bench-read RUNS FILE...`: as `bench`, for reading the tokens, which
+;;   are lexed once before.
 
 (import (std prelude))
 (import (std stopwatch))
+(import (std rx))
 (import (only (std maths) quotient))
 (import (bjoc name))
 (import (bjoc lexer))
+(import (bjoc reader))
 
 (import/extern
   (allocated-bytes (: System.GC.GetAllocatedBytesForCurrentThread (-> long) #:no-raise)))
@@ -88,10 +95,14 @@
     ((TSymbol n) (str "Symbol " (name-text n)))
     ((TQuoted n) (str "Quoted " (name-text n)))))
 
+(: (-> int int int int string))
+(defun (range-text sl sc el ec)
+  (str (int->string sl) ":" (int->string sc) "-" (int->string el) ":" (int->string ec)))
+
 (: (-> Token string))
 (defun (token-line t)
-  (str (int->string (record-ref t sl)) ":" (int->string (record-ref t sc)) "-"
-       (int->string (record-ref t el)) ":" (int->string (record-ref t ec)) " "
+  (str (range-text (record-ref t sl) (record-ref t sc) (record-ref t el) (record-ref t ec))
+       " "
        (tok-text (record-ref t tok))))
 
 (: (-> string void))
@@ -108,57 +119,152 @@
        ((Err message) (println (str "ERROR " message)))))))
 
 ;; ---------------------------------------------------------------------------
+;; Dumping forms
+;; ---------------------------------------------------------------------------
+
+(: Rx)
+(def fresh-name
+  #rx(seq
+       :bos
+       "&"
+       (+ :digit)
+       "__"
+       (+ :digit)
+       :eos))
+
+;; - `renamed`: each fresh name of the file so far, and what it is written as.
+(type (: Dumper (Record (: renamed (List (Tuple string string)) #:mutable))))
+
+;; `text`, or what the fresh name `text` is written as.
+(: (-> Dumper string string))
+(defun (rename-fresh d text)
+  (if (not (rx-match? fresh-name text))
+      text
+      (match (find (fun (pair) (match pair ((Tuple from _) (= from text)))) (record-ref d renamed))
+        ((Some (Tuple _ to)) to)
+        (None
+         (def b (string->bytes text))
+         (def cut
+           (loop (:for i (range 0 (array-length b)))
+                 (:finish (= (cast int (array-ref b i)) 95) i)
+             => 0))
+         (def to
+           (str (bytes->string/lossy b #:start 0 #:end cut)
+                "__g" (int->string (+ (list-length (record-ref d renamed)) 1))))
+         (record-set! d (renamed (Cons (Tuple text to) (record-ref d renamed))))
+         to))))
+
+(: (-> Dumper SExpr int void))
+(defun (dump-node d s depth)
+  (def indent {stringing #\space (:for _ (range 0 (* 2 depth)))})
+  (match s
+    ((SAtom t)
+     (def text
+       (match (record-ref t tok)
+         ((TSymbol n) (str "Symbol " (rename-fresh d (name-text n))))
+         (tk (tok-text tk))))
+     (println
+      (str indent (range-text (record-ref t sl) (record-ref t sc) (record-ref t el) (record-ref t ec))
+           " " text)))
+    ((SList items sl sc el ec)
+     (println (str indent (range-text sl sc el ec) " List"))
+     (list-for-each #(dump-node d & (+ depth 1)) items))))
+
+(: (-> string void))
+(defun (dump-forms path)
+  (println (str "== " path))
+  (def (Tuple b start) (source-bytes path))
+  (def (Ok toks) (tokenize path b start (array-length b))
+    :leave ((Err message) (println (str "ERROR " message))))
+  (def (Ok forms) (read-forms (file-label path) toks)
+    :leave ((Err message) (println (str "ERROR " message))))
+  (def d (Dumper (renamed Nil)))
+  (list-for-each #(dump-node d & 0) forms))
+
+;; ---------------------------------------------------------------------------
 ;; Timing
 ;; ---------------------------------------------------------------------------
 
 ;; Lexes every source once. Returns how many tokens there were.
-(: (-> (List (Tuple string (Tuple (Array byte) int))) int))
+(: (-> (List (Tuple string (Array byte) int)) int))
 (defun (lex-all sources)
-  (fold (fun (source total)
-          (match source
-            ((Tuple path (Tuple b start))
-             (match (tokenize path b start (array-length b))
-               ((Ok tokens) (+ total (array-length tokens)))
-               ((Err _) total)))))
-        0
-        sources))
+  (loop (:for (Tuple path b start) sources)
+        (:when-let (Ok tokens) (tokenize path b start (array-length b)))
+        (:acc (summing (array-length tokens)))))
+
+(: (-> SExpr int))
+(defun (node-count s)
+  (match s
+    ((SAtom _) 1)
+    ((SList items _ _ _ _) (+ 1 {summing (node-count item) (:for item items)}))))
+
+;; Reads every file's tokens once. Returns how many nodes there were.
+(: (-> (List (Tuple string (Array Token))) int))
+(defun (read-all files)
+  (loop (:for (Tuple label toks) files)
+        (:when-let (Ok forms) (read-forms label toks))
+        (:acc (summing {summing (node-count form) (:for form forms)}))))
 
 (: (-> (List long) long))
 (defun (median xs)
   (def sorted (list->vec (list-sort xs)))
   (vec-ref sorted (quotient (vec-length sorted) 2)))
 
-(: (-> int (List string) void))
-(defun (bench runs paths)
-  (def sources (list-map (fun (p) (Tuple p (source-bytes p))) paths))
-  (def bytes
-    (fold (fun (s total) (match s ((Tuple _ (Tuple b _)) (+ total (array-length b))))) 0 sources))
+;; Runs `work` once to warm up, and then `runs` times. Writes how long the
+;; first run took, what a run allocates, how long each run took and the
+;; median. `work` returns the count `what` names.
+(: (-> int string (-> int) void))
+(defun (time-runs runs what work)
   (def sw (stopwatch))
   (stopwatch-start! sw)
-  (def tokens (lex-all sources))
+  (def count (work))
   (stopwatch-stop! sw)
-  (println (str "files " (int->string (list-length paths)) ", bytes " (int->string bytes)
-                ", tokens " (int->string tokens) ", names " (int->string (name-count))))
+  (println (str what " " (int->string count) ", names " (int->string (name-count))))
   (println (str "first run " (int->string (cast int (stopwatch-us sw))) " us"))
   (def times
-    (let go ((k 0) (acc Nil))
-      (if (< k runs)
-          (let ((sw (stopwatch))
-                (before (allocated-bytes)))
-            (stopwatch-start! sw)
-            (ignore (lex-all sources))
-            (stopwatch-stop! sw)
-            (def after (allocated-bytes))
-            (when (= k 0)
-              (println
-               (str "allocated per run " (int->string (cast int (quotient (- after before) 1024L)))
-                    " KB")))
-            (go (+ k 1) (Cons (stopwatch-us sw) acc)))
-          acc)))
-  (println (str "runs (us) " (string-join (list->vec (list-map (fun (t) (int->string (cast int t)))
-                                                               (list-reverse times)))
+    (loop (:for k (range 0 runs))
+          (:let before (allocated-bytes))
+          (:let sw (stopwatch))
+          (:do (stopwatch-start! sw)
+               (ignore (work))
+               (stopwatch-stop! sw))
+          (:let after (allocated-bytes))
+          (:do (when (= k 0)
+                 (println
+                  (str "allocated per run " (int->string (cast int (quotient (- after before) 1024L)))
+                       " KB"))))
+          (:acc out (listing (stopwatch-us sw)))
+      => out))
+  (println (str "runs (us) " (string-join (list->vec (list-map #(int->string (cast int &)) times))
                                           " ")))
   (println (str "median " (int->string (cast int (median times))) " us")))
+
+(: (-> (List string) (List (Tuple string (Array byte) int))))
+(defun (sources-of paths)
+  (def sources
+    (loop (:for p paths)
+          (:let (Tuple b start) (source-bytes p))
+          (:acc out (listing (Tuple p b start)))
+      => out))
+  (def bytes
+    (loop (:for (Tuple _ b _) sources)
+          (:acc (summing (array-length b)))))
+  (println (str "files " (int->string (list-length paths)) ", bytes " (int->string bytes)))
+  sources)
+
+(: (-> int (List string) void))
+(defun (bench runs paths)
+  (def sources (sources-of paths))
+  (time-runs runs "tokens" #(lex-all sources)))
+
+(: (-> int (List string) void))
+(defun (bench-read runs paths)
+  (def files
+    (loop (:for (Tuple path b start) (sources-of paths))
+          (:when-let (Ok toks) (tokenize path b start (array-length b)))
+          (:acc out (listing (Tuple (file-label path) toks)))
+      => out))
+  (time-runs runs "nodes" #(read-all files)))
 
 (defun (main args)
   (match (vec->list args)
@@ -168,6 +274,12 @@
     ((Cons "bench" (Cons runs paths))
      (bench (string->int/raise runs) paths)
      0)
+    ((Cons "read" paths)
+     (list-for-each dump-forms paths)
+     0)
+    ((Cons "bench-read" (Cons runs paths))
+     (bench-read (string->int/raise runs) paths)
+     0)
     (_
-     (println "usage: bjoc dump FILE... | bjoc bench RUNS FILE...")
+     (println "usage: bjoc dump|read FILE... | bjoc bench|bench-read RUNS FILE...")
      1)))
