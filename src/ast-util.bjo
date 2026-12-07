@@ -26,6 +26,7 @@
   map-pattern-steps
   map-children
   expr-children
+  check-escape-uses
   map-def-failure
   free-names-with
   free-names
@@ -1835,3 +1836,117 @@
     ((DInlineImpl tr m key origin params body qualification r)
      (DInlineImpl tr m key origin params (f body) qualification r))
     (d d)))
+
+;; ---------------------------------------------------------------------------
+;; Escapes
+;; ---------------------------------------------------------------------------
+
+;; What stands between an escape's application and the block it would leave.
+(type (: EscapeBarrier (Union BarrierLambda BarrierSeq BarrierSpawn BarrierFinally)))
+
+;; Rejects a use of the escape `name` that a `with-return` body cannot have
+;; (`Hygiene.checkEscapeUses`).
+;; - Raises for `name` used as a value, applied anywhere but in statement or
+;;   tail position, or applied across a lambda, a `seq`, a spawn or a cleanup
+;;   body.
+;; - A loop is not a lambda here: a letrec whose body calls one of its own
+;;   members is lowered to a `while`.
+;; - A binding of `name` shadows the escape, and the traversal stops there.
+(: (-> Symbol Expr void))
+(defun (check-escape-uses name body)
+  (def written (symbol->string name))
+  (: (-> SrcRange string void))
+  (defun (reject r message)
+    (fail (str "Syntax error at " (format-pos r) ": " message)))
+  (: (-> EscapeBarrier SrcRange void))
+  (defun (crossed barrier r)
+    (match barrier
+      (BarrierLambda
+       (reject r (str "`" written "` cannot leave the lambda here. Use a loop, or a function returning a Result.")))
+      (BarrierSeq
+       (reject r (str "`" written "` cannot leave a `seq` block: generated iterators may not be jumped out of.")))
+      (BarrierSpawn
+       (reject r (str "`" written "` cannot leave the fiber here: a spawned call runs on its own, and the block it would return from may already have finished.")))
+      (BarrierFinally (reject r (str "`" written "` cannot leave a cleanup body.")))))
+  (: (-> (List Symbol) bool))
+  (defun (shadowed names) (list-contains? names name))
+  (: (-> (Option EscapeBarrier) bool Expr void))
+  (defun (go barrier tail e)
+    (defun (stmt x) (go barrier #t x))
+    (defun (sub x) (go barrier #f x))
+    (match e
+      ((EIdent n r)
+       #:when (= n name)
+       (reject r (str "`" written "` is an escape, not a value: it can only be applied inside its own `with-return`.")))
+      ((EApp (EIdent n _) args r)
+       #:when (= n name)
+       (match barrier
+         ((Some b) (crossed b r))
+         (None unit))
+       (when (not tail)
+         (reject r (str "`" written "` may only appear as a statement or in tail position.")))
+       (loop (:for a args) (:do (sub a))))
+      ((EFun args b _ _) (when (not (shadowed args)) (go (Some BarrierLambda) #t b)))
+      ((ESeq b _) (go (Some BarrierSeq) #t b))
+      ((EBjo b _ _) (go (Some BarrierSpawn) #t b))
+      ((ETaskEvent b _) (go (Some BarrierSpawn) #t b))
+      ((ETryFinally b cleanup _)
+       (stmt b)
+       (go (Some BarrierFinally) #t cleanup))
+      ((ETryCatch b _ _) (stmt b))
+      ((EHoist b _) (go barrier #t b))
+      ((ELet n fun? args _ value b _)
+       (cond (fun? (when (not (shadowed (all-arg-names args))) (go (Some BarrierLambda) #t value)))
+             ((= (symbol->string n) "_") (stmt value))
+             (else (sub value)))
+       (when (not (= n name)) (go barrier tail b)))
+      ((ELetRec bindings b _)
+       (def names (loop (:for (Tuple n _ _ _ _) bindings) (:acc out (listing n)) => out))
+       (def loop-entry?
+         (match b
+           ((EApp (EIdent entry _) _ _) (list-contains? names entry))
+           (_ #f)))
+       (when (not (shadowed names))
+         (loop (:for (Tuple _ fun? args _ value) bindings)
+               (:do (cond ((and fun? (not loop-entry?))
+                           (when (not (shadowed (all-arg-names args))) (go (Some BarrierLambda) #t value)))
+                          (fun? (when (not (shadowed (all-arg-names args))) (go barrier #t value)))
+                          (else (sub value)))))
+         (go barrier tail b)))
+      ((ELetMono n value b _)
+       (sub value)
+       (when (not (= n name)) (go barrier tail b)))
+      ((ELetTuple names value b _)
+       (sub value)
+       (when (not (shadowed names)) (go barrier tail b)))
+      ((ELetMutable n _ value b _)
+       (sub value)
+       (when (not (= n name)) (go barrier tail b)))
+      ((EIf c t f _)
+       (sub c)
+       (go barrier tail t)
+       (go barrier tail f))
+      ((EWhen c b _ _)
+       (sub c)
+       (stmt b))
+      ((EMatch target clauses _)
+       (sub target)
+       (loop (:for (Tuple pat guard clause-body) clauses)
+             (:do (loop (:for step (pattern-steps pat)) (:do (sub step)))
+                  (match guard ((Some g) (sub g)) (None unit))
+                  (when (not (shadowed (pattern-binders pat))) (go barrier tail clause-body)))))
+      ((EWithReturn n b _) (when (not (= n name)) (go barrier tail b)))
+      ((EDefMatch binder scrutinee failure sequel _)
+       (loop (:for step (pattern-steps binder)) (:do (sub step)))
+       (sub scrutinee)
+       (when (not (shadowed (pattern-binders binder))) (go barrier tail sequel))
+       (match failure
+         ((or FailNone FailPropagate) unit)
+         ((FailLeaveWith value) (go barrier tail value))
+         ((FailDefault value) (go barrier tail value))
+         ((FailLeave arms)
+          (loop (:for (Tuple arm-pattern arm-body) arms)
+                (:do (loop (:for step (pattern-steps arm-pattern)) (:do (sub step)))
+                     (when (not (shadowed (pattern-binders arm-pattern))) (go barrier tail arm-body)))))))
+      (_ (loop (:for c (expr-children e)) (:do (sub c))))))
+  (go None #t body))
