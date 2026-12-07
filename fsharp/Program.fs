@@ -545,7 +545,7 @@ let private plainInts =
 
 /// The record fields that hold numbers, or lists of them.
 let private plainFields =
-    set [ "HoleArity"; "MandatoryCount"; "Positions"; "StringIns"; "ValueSlots"; "ElsewhereParams" ]
+    set [ "HoleArity"; "MandatoryCount"; "Positions"; "StringIns"; "ValueSlots"; "ElsewhereParams"; "Pi" ]
 
 /// `RunTimeTypeParams` pairs a number with a name, and a tuple's elements
 /// share one `plain` flag: the numbers are written as `int64`, which is
