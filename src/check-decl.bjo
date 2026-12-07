@@ -1,11 +1,15 @@
 ;; (bjoc check-decl) — a module's declarations checked: the F# compiler's
 ;; `CheckDecl`.
 ;;
-;; So far: signatures without a where clause, `def`, `defun` with only
-;; mandatory parameters, imports and exports, and a module's group of them.
+;; So far: signatures and their where clauses, `def`, `defun`, imports and
+;; exports, traits and their implementations, and a module's group of them.
 ;; Refused as not ported yet, where they are met: every other declaration, a
-;; `defbjo`, keyword and rest parameters, a where clause, units and traits
-;; declared in the module, `#:non-blocking` and `#:elsewhere`.
+;; pin in a where clause, a trait standing for a .NET interface, an impl
+;; method's own where clause, units declared in the module, `#:non-blocking`
+;; and `#:elsewhere`.
+;;
+;; An implementation's methods are not recorded as inline templates
+;; (`addInlineTemplate`): nothing before code generation reads them.
 ;;
 ;; Not here yet, and not refused:
 ;; - The copies `ColourTwins` makes of a function for each colour.
@@ -34,7 +38,8 @@
 (import (bjoc annotations))
 (import (bjoc obligations))
 (import (bjoc infer))
-(import (only (bjoc type-show) show-type))
+(import (only (bjoc type-show) show-type show-type-name))
+(import (bjoc trait-decl))
 
 ;; A declared type: resolved, as written, and its where clause.
 (type (: Signature (Record (: type HMType)
@@ -150,40 +155,6 @@
 (defun (list-sort-by cmp xs)
   (vec->list (vec-sort-by cmp (list->vec xs))))
 
-(: (-> TraitConstraint TraitConstraint bool))
-(defun (same-constraint? a b)
-  (and (= (record-ref a trait) (record-ref b trait))
-       (= (show-raw (record-ref a target)) (show-raw (record-ref b target)))))
-
-;; A type variable or constructor as text, to compare constraints by.
-(: (-> HMType string))
-(defun (show-raw t)
-  (match t
-    ((TVar v) (str "v:" (text v)))
-    ((TCon n args _) (str "(" (text n) " " (string-join (list->vec (list-map show-raw args)) " ") ")"))
-    ((TMeta i) (str "m:" (int->string i)))
-    (_ "?")))
-
-;; `constraints` with each one's superclasses after it, each once.
-(: (-> Registry (List TraitConstraint) (List TraitConstraint)))
-(defun (with-superclasses reg constraints)
-  (defun (add-once acc c)
-    (if (any? #(same-constraint? c &) acc) acc (list-append acc (list c))))
-  (def given (list-foldl (fun (c acc) (add-once acc c)) '() constraints))
-  (: (-> (List TraitConstraint) TraitConstraint (List TraitConstraint)))
-  (defun (add-supers acc c)
-    (match (map-try-ref (record-ref reg traits) (record-ref c trait))
-      ((Some info)
-       (def implementor (string->symbol (str "'" (text (record-ref info implementor-var)))))
-       (: (-> TraitConstraint (List TraitConstraint) (List TraitConstraint)))
-       (defun (add-super s acc)
-         (def s* (record-set s (target (subst-type-vars (list (Tuple implementor (record-ref c target)))
-                                                        (record-ref s target)))))
-         (if (any? #(same-constraint? s* &) acc) acc (add-supers (list-append acc (list s*)) s*)))
-       (list-foldl add-super acc (record-ref info superclasses)))
-      (None acc)))
-  (list-foldl (fun (c acc) (add-supers acc c)) given given))
-
 ;; A `(where ...)` as constraints, each trait named by its key, followed by
 ;; what they imply (`signatureConstraints`). `whose` says whose, for a
 ;; message: `'f'`.
@@ -255,6 +226,10 @@
          (DNoInline _ _) (DInline _ _) (DNonBlocking _ _) (DElsewhere _ _ _) (DDeprecated _ _ _))
      (unchanged))
     ((DExport names r) (Tuple env sigs (list (TExport names r))))
+    ((DTrait name implementor-var hole-arity assocs signatures defaults clr supers r)
+     (check-trait cx env sigs name implementor-var hole-arity assocs signatures defaults clr supers r))
+    ((DImpl trait target assocs where-clause method-wheres methods r)
+     (check-impl cx env sigs trait target assocs where-clause method-wheres methods r))
     (other (not-ported "this declaration" (decl-range other)))))
 
 (: (-> Ctx Env (Map Symbol Signature) Symbol Expr SrcRange (Tuple Env (Map Symbol Signature) (List TDecl))))
@@ -416,7 +391,14 @@
   (def fun-meta (FunMeta (mandatory-count (list-length mandatory-types))
                          (keyword-params keyword-types)
                          (rest-param rest-arg-type)))
-  (def rec-env (add-fun-meta name fun-meta (bind-mono env name fun-type)))
+  (def rec-env*  (add-fun-meta name fun-meta (bind-mono env name fun-type)))
+  ;; An implementation's method still dispatches when it calls its own name.
+  (def rec-env
+    (match (record-ref env impl-method)
+      ((Some m)
+       #:when (= m name)
+       (record-set rec-env* (trait-method-names (set-add (record-ref rec-env* trait-method-names) name))))
+      (_ rec-env*)))
   (defun (body-param-type t)
     (match t
       ((TFun ps ret EPoly _) (tfun ps ret ESync))
@@ -526,6 +508,599 @@
                        expected-ret effect typed-body r))))
 
 ;; ---------------------------------------------------------------------------
+;; Traits
+;; ---------------------------------------------------------------------------
+
+(: (-> string (List string) string))
+(defun (joined-with sep xs)
+  (string-join (list->vec xs) sep))
+
+;; Whether an arrow written in a trait takes a callback of either colour.
+(: (-> FType bool))
+(defun (poly-param-ftype? ft)
+  (match ft
+    ((TApp n _ _) (= (text n) "-?->"))
+    (_ #f)))
+
+(: (-> (List FType) (List (Tuple Symbol FType)) (Option FType) bool))
+(defun (takes-poly-param? mandatory keywords rest)
+  (any? poly-param-ftype? (list-append mandatory (list-append (list-map snd keywords) (match rest ((Some x) (list x)) (None '()))))))
+
+(: (-> HMType bool))
+(defun (type-var? t)
+  (match t ((TVar _) #t) (_ #f)))
+
+(: (-> HMType bool))
+(defun (generic-con? t)
+  (match t ((TCon _ args _) (any? type-var? args)) (_ #f)))
+
+;; Declares a trait: its signatures or templates, the twins of the methods
+;; that take a callback of either colour, its defaults, the where clauses of
+;; its members and of itself, and its methods bound and dispatched on
+;; (`checkTrait`).
+(: (-> Ctx Env (Map Symbol Signature) Symbol Symbol int (List Symbol) (List (Tuple Symbol FType (List MemberConstraint)))
+       (List Decl) (Option (Tuple string (List FType) (List (Tuple Symbol string)))) (List MemberConstraint) SrcRange
+       (Tuple Env (Map Symbol Signature) (List TDecl))))
+(defun (check-trait cx env sigs trait implementor-var hole-arity assoc-types signatures defaults clr-spec supers r)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (def trait-text (text trait))
+  (def member-where-clauses
+    (list-filter-map #(match & ((Tuple n _ cs) (if (list-empty? cs) None (Some (Tuple n cs))))) signatures))
+  (def sig-pairs (list-map #(match & ((Tuple n ft _) (Tuple n ft))) signatures))
+  (def kind (if (> hole-arity 0) InlineTrait InterfaceTrait))
+  (when (some? clr-spec) (not-ported "a trait that stands for a .NET interface" r))
+  (loop (:for (Tuple n ft) sig-pairs)
+        (:do (match ft
+               ((TArrow mandatory keywords rest _ Suspending ar)
+                #:when (takes-poly-param? mandatory keywords rest)
+                (fail! (str "Type Error at " (format-pos ar) ": trait '" trait-text "' declares '" (text n)
+                            "' -bjo-> and gives it a -?-> parameter. A -?-> already says calling it suspends whenever the callback does, so the two together leave the callback no say. Write the method's own arrow ->.")))
+               (_ unit))))
+  (def plain-signatures
+    (match kind
+      (InterfaceTrait (list-map #(match & ((Tuple n ft) (Tuple n (resolve-type-annotation reg ft)))) sig-pairs))
+      (InlineTrait '())))
+  (def plain-templates
+    (match kind
+      (InterfaceTrait '())
+      (InlineTrait (list-map #(match & ((Tuple n ft) (Tuple n (resolve-template (ctx-cells cx) reg implementor-var ft)))) sig-pairs))))
+  ;; A method taking a callback of either colour gets a suspending twin.
+  (def hm-signatures
+    (list->map (list-append plain-signatures
+                            (list-filter-map #(match & ((Tuple n t) (if (declares-poly-param? t) (Some (Tuple (suspending-copy n) (suspending-twin t))) None)))
+                                             plain-signatures))))
+  (def templates
+    (list->map (list-append plain-templates
+                            (list-filter-map #(match & ((Tuple n t) (if (template-declares-poly-param? t)
+                                                                        (Some (Tuple (suspending-copy n) (suspending-twin-template t)))
+                                                                        None)))
+                                             plain-templates))))
+  (when (and (match kind (InlineTrait #t) (_ #f)) (not (list-empty? assoc-types)))
+    (fail! (str "Type Error at " (format-pos r) ": trait '" trait-text
+                "' applies its implementor, so it is inline-only and cannot declare associated types. An inline trait's methods may be generic in their own right instead.")))
+  (def declared-methods (list-map fst sig-pairs))
+  (def default-bodies
+    (list-map (fun (d)
+                (match d
+                  ((DDefun n _ _ _ dr)
+                   (unless (list-contains? declared-methods n)
+                     (fail! (str "Type Error at " (format-pos dr) ": trait '" trait-text "' gives a default body for '" (text n)
+                                 "', which it does not declare. Add (: " (text n) " ...) to the trait, or remove the body.")))
+                   (Tuple n d))
+                  (_ (fail (str "Syntax error at " (format-pos r) ": only 'defun' declarations may appear in trait '" trait-text "'.")))))
+              defaults))
+  (loop (:for (Tuple n _) default-bodies)
+        (:do (when (> (list-length (list-filter #(= (fst &) n) default-bodies)) 1)
+               (fail! (str "Type Error at " (format-pos r) ": trait '" trait-text "' gives more than one default body for '" (text n) "'.")))))
+  (def implementor-tvar (string->symbol (str "'" (text implementor-var))))
+  ;; The where clause of each member, in the trait's own variables.
+  (: (-> Symbol (List MemberConstraint) (List TraitConstraint)))
+  (defun (member-constraints method cs)
+    (when (match kind (InterfaceTrait #f) (_ #t))
+      (fail! (str "Type Error at " (format-pos r) ": '" trait-text
+                  "' is an inline trait, and only an interface trait's member may carry a where clause — an inline method has no dictionary slot to receive the evidence.")))
+    (def sig-vars
+      (match (map-try-ref hm-signatures method)
+        ((Some t) (free-tvars ch reg t))
+        (None '())))
+    (: (-> MemberConstraint TraitConstraint))
+    (defun (one mc)
+      (def c-trait (original-trait-name reg (record-ref mc trait)))
+      (def cr (record-ref mc range))
+      (def var (record-ref mc var))
+      (def m (text method))
+      (when (= var implementor-tvar)
+        (fail! (str "Type Error at " (format-pos cr) ": the where clause of '" m "' constrains '%" (text implementor-var)
+                    "', the trait's own implementor. A member's where may only constrain the member's own type variables; what the implementor satisfies is written on each impl.")))
+      (unless (list-contains? sig-vars var)
+        (fail! (str "Type Error at " (format-pos cr) ": the where clause of '" m "' constrains '" (written-tvar var)
+                    "', which its signature does not mention. A member may only constrain its own type variables.")))
+      (def c-info
+        (match (map-try-ref (record-ref reg traits) c-trait)
+          ((Some i) i)
+          (None (fail (str "Unknown trait '" (text c-trait) "' in the where clause of '" m "' at " (format-pos cr))))))
+      (when (match (record-ref c-info kind) (InlineTrait #t) (_ #f))
+        (fail! (str "Type Error at " (format-pos cr) ": '" (text c-trait)
+                    "' is an inline-only trait, so it cannot appear in a member's where clause. There is no dictionary for the call site to pass.")))
+      (def coloured
+        (list-filter-map #(match &
+                            ((Tuple n (TFun _ _ EAsync _)) (if (suspending-copy? n) None (Some n)))
+                            (_ None))
+                         (list-sort-by (fun (a b) (compare (text (fst a)) (text (fst b)))) (map->list (record-ref c-info signatures)))))
+      (match coloured
+        ((Cons n _)
+         (fail! (str "Type Error at " (format-pos cr) ": '" (text c-trait) "' declares '" (text n)
+                     "' with -bjo->, so calling it through this constraint is a yield point — one '" m
+                     "''s own arrow does not declare. A member's where clause may only name traits whose methods are ordinary.")))
+        (Nil unit))
+      (def assocs (record-ref c-info associated-types))
+      (def pins (record-ref mc pins))
+      (loop (:for (Tuple pin _) pins)
+            (:do (unless (list-contains? assocs pin)
+                   (def listed (match assocs (Nil "it has none") (names (str "it has " (joined-with ", " (list-map #(str "#:" (text &)) names))))))
+                   (fail! (str "Type Error at " (format-pos cr) ": '" (text c-trait) "' has no associated type #:" (text pin) " — " listed ".")))
+                 (when (> (list-length (list-filter #(= (fst &) pin) pins)) 1)
+                   (fail! (str "Type Error at " (format-pos cr) ": #:" (text pin) " is pinned more than once in '" m "''s where clause.")))))
+      (loop (:for a assocs)
+            (:do (unless (any? #(= (fst &) a) pins)
+                   (fail! (str "Type Error at " (format-pos cr) ": the associated type #:" (text a) " of '" (text c-trait)
+                               "' is not pinned in '" m "''s where clause. A member's constraint pins every one of them, the way a dyn type does — pin it to a fresh variable, #:"
+                               (text a) " %some-var, to say it does not matter.")))))
+      (TraitConstraint (trait c-trait) (target (TVar var))
+                       (pins (list-map #(match & ((Tuple n t) (Tuple n (resolve-type-annotation reg t)))) pins))))
+    (with-superclasses reg (list-map one cs)))
+  (def resolved-member-wheres
+    (list->map
+     (loop (:for (Tuple n cs) member-where-clauses)
+           (:subloop)
+           (:for entry (let ((resolved (member-constraints n cs)))
+                         (if (map-has-key? hm-signatures (suspending-copy n))
+                             (list (Tuple n resolved) (Tuple (suspending-copy n) resolved))
+                             (list (Tuple n resolved)))))
+           (:acc out (listing entry))
+       => out)))
+  (def superclasses (trait-superclasses reg trait implementor-var hole-arity supers #t))
+  (def dyn-safe
+    (match (dyn-safety trait implementor-var kind None hm-signatures resolved-member-wheres)
+      ((Ok _) (superclasses-boxable reg trait superclasses))
+      (failed failed)))
+  (def info (TraitInfo (implementor-var implementor-var)
+                       (associated-types assoc-types)
+                       (signatures hm-signatures)
+                       (kind kind)
+                       (hole-arity hole-arity)
+                       (templates templates)
+                       (defaults (list->map default-bodies))
+                       (clr-constraint None)
+                       (member-wheres resolved-member-wheres)
+                       (superclasses superclasses)
+                       (dyn-safe dyn-safe)))
+  (def registered (register-dyn-impl trait info (add-trait trait info env)))
+  (defun (method-key m) (string->symbol (trait-method-key trait-text (text m))))
+  (def method-names
+    (list-map method-key (match kind
+                           (InterfaceTrait (->list (map-keys hm-signatures)))
+                           (InlineTrait (->list (map-keys templates))))))
+  (def known (record-ref (reg-of registered) trait-methods))
+  (def clashes
+    (list-sort-by (fun (a b) (compare (text a) (text b)))
+                  (list-filter #(match (map-try-ref known &) ((Some owner) (not (= owner trait))) (None #f)) method-names)))
+  (match clashes
+    ((Cons m _)
+     (def owner (match (map-try-ref known m) ((Some o) o) (None m)))
+     (fail! (str "Type Error at " (format-pos r) ": trait '" (bare-trait-name trait-text) "' declares a method '"
+                 (bare-trait-name (text m)) "', but '" (bare-trait-name (text owner))
+                 "' already does. A call site says nothing about which trait a method name belongs to, so the two are indistinguishable. Rename one of them.")))
+    (Nil unit))
+  (def reg* (reg-of registered))
+  (def with-methods
+    (record-set registered (registry (record-set reg* (trait-methods (list-foldl (fun (m acc) (map-set acc m trait)) known method-names))))))
+  (def bound
+    (match kind
+      (InterfaceTrait
+       (list-foldl (fun (entry acc)
+                     (match entry
+                       ((Tuple m t)
+                        (add-binding (method-key m)
+                                     (Binding (scheme (trait-method-scheme ch reg trait implementor-var assoc-types t)) (mutable #f))
+                                     acc))))
+                   with-methods
+                   (map->list hm-signatures)))
+      (InlineTrait with-methods)))
+  (def final-env
+    (record-set bound (trait-method-names (list-foldl (fun (m acc) (set-add acc m)) (record-ref bound trait-method-names) method-names))))
+  (Tuple final-env sigs (list (TTrait trait implementor-var kind hole-arity assoc-types hm-signatures r))))
+
+(: (-> Symbol string))
+(defun (written-tvar v)
+  (def t (text v))
+  (str "%" (if (string-starts-with? t "'") (string-drop t 1) t)))
+
+;; ---------------------------------------------------------------------------
+;; Implementations
+;; ---------------------------------------------------------------------------
+
+;; An implementation's target; `Procedure` stands for every function type.
+(: (-> Registry FType HMType))
+(defun (resolve-impl-target reg target)
+  (match target
+    ((TName n _) #:when (= n procedure-ctor) (tcon procedure-ctor (list (TVar (string->symbol "'f")))))
+    ((TApp n (Cons ft Nil) _) #:when (= n procedure-ctor) (tcon procedure-ctor (list (resolve-type-annotation reg ft))))
+    (_ (resolve-type-annotation reg target))))
+
+;; What an implementation's head registers: answered with the environment,
+;; the trait's key and info, the target, its pattern, its associated types
+;; and what it requires (`registerImplHead`).
+(type (: ImplHead (Record (: head-env Env)
+                          (: head-trait Symbol)
+                          (: head-info TraitInfo)
+                          (: head-target-type HMType)
+                          (: head-target ImplTarget)
+                          (: head-assocs (List (Tuple Symbol HMType)))
+                          (: head-constraints (List TraitConstraint)))))
+
+(: (-> Ctx Env Symbol FType (List (Tuple Symbol FType)) (List MemberConstraint) SrcRange ImplHead))
+(defun (register-impl-head cx env written-trait target-expr assoc-bindings where-clause r)
+  (def ch (ctx-checker cx))
+  (def c (ctx-cells cx))
+  (def reg (reg-of env))
+  (def trait (original-trait-name reg written-trait))
+  (def target-type (resolve-impl-target reg target-expr))
+  (def head
+    (match (impl-ctor-key target-type)
+      ((Some k) k)
+      (None (fail (str "Trait implementations require concrete target types at " (format-pos r))))))
+  (refuse-orphan env trait head r)
+  (refuse-overlap env trait head target-type r)
+  (def hm-assocs (list-map #(match & ((Tuple n ft) (Tuple n (resolve-type-annotation reg ft)))) assoc-bindings))
+  (def info
+    (match (map-try-ref (record-ref reg traits) trait)
+      ((Some i) i)
+      (None (fail (str "Unknown trait '" (text trait) "' at " (format-pos r))))))
+  (check-assoc-bindings trait info (list-map fst assoc-bindings) r)
+  (match (record-ref info clr-constraint)
+    ((Some clr)
+     (fail! (str "Type Error at " (format-pos r) ": '" (text trait) "' stands for the .NET interface '" (record-ref clr interface-name)
+                 "', so it has no implementations to write — a type satisfies it by implementing the interface, which '"
+                 (show-type-name (text head)) "' either does or does not. Remove the impl.")))
+    (None unit))
+  (def target-vars (free-tvars ch reg target-type))
+  (: (-> TraitConstraint TraitConstraint))
+  (defun (checked k)
+    (def k-trait (record-ref k trait))
+    (def var (match (record-ref k target) ((TVar v) v) (_ (string->symbol ""))))
+    (unless (list-contains? target-vars var)
+      (fail! (str "Type Error at " (format-pos r) ": the where clause of this implementation constrains '" (written-tvar var)
+                  "', which the implemented type does not mention. An impl may only constrain its own type variables.")))
+    (match (map-try-ref (record-ref reg traits) k-trait)
+      (None (fail! (str "Unknown trait '" (text k-trait) "' in the where clause at " (format-pos r))))
+      ((Some k-info)
+       (when (match (record-ref k-info kind) (InlineTrait #t) (_ #f))
+         (fail! (str "Type Error at " (format-pos r) ": '" (text k-trait)
+                     "' is an inline-only trait, so it cannot appear in an implementation's where clause. There is no dictionary for the impl to carry.")))
+       (loop (:for (Tuple pin pin-type) (record-ref k pins))
+             (:do (loop (:for v (free-tvars ch reg pin-type))
+                        (:do (unless (list-contains? target-vars v)
+                               (fail! (str "Type Error at " (format-pos r) ": the where clause of this implementation pins #:" (text pin)
+                                           " of '" (text k-trait) "' to a type that names '" (written-tvar v)
+                                           "', which the implemented type does not mention. A pin of an impl is written over the impl's own type variables.")))))))))
+    k)
+  (def written-constraints
+    (list-map checked (signature-constraints reg #(resolve-type-annotation reg &)
+                                             (str "the implementation of '" (text trait) "'") where-clause)))
+  ;; An `Eq` or `Ord` of a declared type is also its .NET equality or order.
+  (when (or (= (text trait) "Eq") (= (text trait) "Ord"))
+    (match target-type
+      ((TCon key args _)
+       (def params
+         (match (map-try-ref (record-ref reg records) key)
+           ((Some (Tuple ps _)) (Some ps))
+           (None (match (map-try-ref (record-ref reg unions) key)
+                   ((Some (Tuple ps _)) (Some ps))
+                   (None None)))))
+       (match params
+         ((Some ps)
+          (def net-member (if (= (text trait) "Eq") "Equals and GetHashCode" "CompareTo"))
+          (def shown-type (show-type-name (text key)))
+          (def generic
+            (if (list-empty? ps)
+                shown-type
+                (str "(" (joined-with " " (Cons shown-type (list-map written-tvar ps))) ")")))
+          (def vars (list-filter-map #(match & ((TVar v) (Some v)) (_ None)) args))
+          (when (or (not (= (list-length vars) (list-length args)))
+                    (not (= (list-length (distinct-syms vars)) (list-length args))))
+            (fail! (str "Type Error at " (format-pos r) ": an implementation of '" (text trait) "' has to cover every " shown-type
+                        ", and this one is for " (show-type c target-type) ". Write it for " generic ". The implementation is also the type's .NET "
+                        net-member ", which is one member for every " shown-type ", so one for some of them would give another answer than '"
+                        (text trait) "' where .NET code compares them. For the instances that compare differently, declare a type of their own.")))
+          (loop (:for k written-constraints)
+                (:do (unless (or (= (text (record-ref k trait)) "Eq") (= (text (record-ref k trait)) "Ord"))
+                       (def k-name (bare-trait-name (text (record-ref k trait))))
+                       (def written (match (record-ref k target) ((TVar v) (written-tvar v)) (t (show-type c t))))
+                       (fail! (str "Type Error at " (format-pos r) ": an implementation of '" (text trait) "' for " shown-type
+                                   " may require only Eq or Ord of its parameters, and this one requires " k-name " of " written
+                                   ". The implementation is also the type's .NET " net-member ", and .NET calls those with no " k-name
+                                   " to give them. Compare with a function of your own, or implement '" (text trait)
+                                   "' for a type whose fields need no " k-name "."))))))
+         (None unit)))
+      (_ unit)))
+  ;; A projection in an associated type names the impl of one of the impl's
+  ;; own variables, which the where clause constrains.
+  (loop (:for (Tuple assoc-name t) hm-assocs)
+        (:do (check-projections c written-constraints assoc-name r t)))
+  (def target* (impl-target-of c trait info target-type written-constraints r))
+  (def constraints
+    (if (= head blanket-ctor) (blanket-constraints reg info target-type) written-constraints))
+  (def target (record-set target* (constraints constraints)))
+  (def added (add-implementation trait target-type target (list->map hm-assocs) env))
+  (def registered
+    (record-set added (impl-sites (map-set (record-ref added impl-sites)
+                                           (Tuple (record-ref env current-module) trait (record-ref target key))
+                                           (Tuple target-type r)))))
+  (ImplHead (head-env registered) (head-trait trait) (head-info info) (head-target-type target-type) (head-target target)
+            (head-assocs hm-assocs) (head-constraints constraints)))
+
+;; Refuses a projection in the associated type `assoc-name` out of a type
+;; the impl's where clause does not constrain.
+(: (-> Cells (List TraitConstraint) Symbol SrcRange HMType void))
+(defun (check-projections c constraints assoc-name r t)
+  (match t
+    ((TAssoc p-trait p-item inner _)
+     (def held
+       (match inner
+         ((TVar v) (any? (fun (k) (constrains-var? k p-trait v)) constraints))
+         (_ #f)))
+     (unless held
+       (def shown (show-type c inner))
+       (fail! (str "Type Error at " (format-pos r) ": (type %" (text assoc-name) " ...) projects %" (text p-item) " of '"
+                   (text p-trait) "' out of '" shown "', and this implementation's where clause does not say (" (text p-trait)
+                   " " shown "). A projection names the impl of one of the impl's own type variables, which the where clause constrains: add (where ("
+                   (text p-trait) " " shown "))."))))
+    ((TCon _ args _) (loop (:for a args) (:do (check-projections c constraints assoc-name r a))))
+    ((TTuple args _) (loop (:for a args) (:do (check-projections c constraints assoc-name r a))))
+    ((TFun args ret _ _)
+     (loop (:for a args) (:do (check-projections c constraints assoc-name r a)))
+     (check-projections c constraints assoc-name r ret))
+    (_ unit)))
+
+(: (-> TraitConstraint Symbol Symbol bool))
+(defun (constrains-var? k trait v)
+  (and (= (record-ref k trait) trait)
+       (match (record-ref k target) ((TVar w) (= w v)) (_ #f))))
+
+;; Checks an implementation: its head, its defaults and twins, each method
+;; against the trait's signature at this implementation, and that it has
+;; them all (`checkImpl`).
+(: (-> Ctx Env (Map Symbol Signature) Symbol FType (List (Tuple Symbol FType)) (List MemberConstraint)
+       (List (Tuple Symbol (List MemberConstraint))) (List Decl) SrcRange (Tuple Env (Map Symbol Signature) (List TDecl))))
+(defun (check-impl cx env* sigs written-trait target-expr assoc-bindings where-clause method-wheres methods* r)
+  (def head (register-impl-head cx env* written-trait target-expr assoc-bindings where-clause r))
+  (def env (record-ref head head-env))
+  (def trait (record-ref head head-trait))
+  (def info (record-ref head head-info))
+  (def target-type (record-ref head head-target-type))
+  (def impl-constraints (record-ref head head-constraints))
+  (def reg (reg-of env))
+  (def defined (list-filter-map #(match & ((DDefun n _ _ _ _) (Some n)) (_ None)) methods*))
+  (def inherited
+    (list-map snd (list-sort-by (fun (a b) (compare (text (fst a)) (text (fst b))))
+                                (list-filter #(not (list-contains? defined (fst &))) (map->list (record-ref info defaults))))))
+  (def with-defaults (list-append methods* inherited))
+  ;; A hand-written body of a constrained member repeats its where clause.
+  (loop (:for n (list-sort-by (fun (a b) (compare (text a) (text b))) defined))
+        (:do
+         (def trait-wheres (match (map-try-ref (record-ref info member-wheres) n) ((Some cs) cs) (None '())))
+         (def written (match (find #(= (fst &) n) method-wheres) ((Some (Tuple _ ws)) (Some ws)) (None None)))
+         (match (Tuple trait-wheres written)
+           ((Tuple Nil None) unit)
+           ((Tuple Nil (Some _))
+            (fail! (str "Type Error at " (format-pos r) ": '" (text n) "' carries no where clause in trait '" (text trait)
+                        "', so this implementation may not add one. Remove the (: " (text n) " (where ...)) form.")))
+           ((Tuple cs None)
+            (fail! (str "Type Error at " (format-pos r) ": trait '" (text trait) "' declares '" (text n) "' with a where clause (over "
+                        (joined-with ", " (list-map #(text (record-ref & trait)) cs))
+                        "), and an implementation writing it by hand repeats the clause: add (: " (text n)
+                        " (where ...)) beside the defun, spelled as the trait spells it.")))
+           ((Tuple cs (Some ws))
+            (def want (joined-with ", " (list-sort-by compare (list-map #(text (record-ref & trait)) cs))))
+            (def got (joined-with ", " (list-sort-by compare (list-map (fun (w) (text (original-trait-name reg (record-ref w trait)))) ws))))
+            (unless (= want got)
+              (fail! (str "Type Error at " (format-pos r) ": the where clause written for '" (text n)
+                          "' does not match the trait's. The trait constrains " want "; this one names " got ".")))))))
+  (loop (:for (Tuple n _) method-wheres)
+        (:do (unless (list-contains? defined n)
+               (fail! (str "Type Error at " (format-pos r) ": (: " (text n) " (where ...)) has no hand-written '" (text n)
+                           "' beside it in this implementation. The clause rides the method; remove it, or write the method.")))))
+  (defun (takes-either-colour? n)
+    (match (record-ref info kind)
+      (InlineTrait (match (map-try-ref (record-ref info templates) n) ((Some t) (template-declares-poly-param? t)) (None #f)))
+      (InterfaceTrait (match (map-try-ref (record-ref info signatures) n) ((Some t) (declares-poly-param? t)) (None #f)))))
+  (def methods
+    (list-append with-defaults
+                 (list-filter-map #(match &
+                                     ((DDefun n args body _ mr)
+                                      (if (takes-either-colour? n) (Some (DDefun (suspending-copy n) args body Suspending mr)) None))
+                                     (_ None))
+                                  with-defaults)))
+  (def reg-env
+    (record-set env (registry (record-set reg (generated-copies
+                                               (list-foldl (fun (m acc)
+                                                             (match m
+                                                               ((DDefun n _ _ _ _) (if (suspending-copy? n) (set-add acc n) acc))
+                                                               (_ acc)))
+                                                           (record-ref reg generated-copies)
+                                                           methods))))))
+  (def substitutions
+    (Cons (Tuple (string->symbol (str "'" (text (record-ref info implementor-var)))) target-type)
+          (list-map #(match & ((Tuple k v) (Tuple (string->symbol (str "'" (text k))) v))) (record-ref head head-assocs))))
+  (def method-env (record-set reg-env (registry (with-pins-of impl-constraints (reg-of reg-env)))))
+  (def typed-methods
+    (list-map #(check-impl-method cx method-env info (record-ref head head-target) impl-constraints target-type trait substitutions r &)
+              methods))
+  (def required
+    (match (record-ref info kind)
+      (InlineTrait (->list (map-keys (record-ref info templates))))
+      (InterfaceTrait (->list (map-keys (record-ref info signatures))))))
+  (def method-names (list-filter-map #(match & ((DDefun n _ _ _ _) (Some n)) (_ None)) methods))
+  (match (list-sort-by (fun (a b) (compare (text a) (text b))) (list-filter #(not (list-contains? method-names &)) required))
+    ((Cons missing _)
+     (fail! (str "Implementation of trait '" (text trait) "' is missing required method '" (text missing) "' at " (format-pos r))))
+    (Nil unit))
+  (def dict-fields
+    (list-filter-map
+     (fun (k)
+       (match (map-try-ref (record-ref reg traits) (record-ref k trait))
+         ((Some k-info)
+          #:when (not (some? (record-ref k-info clr-constraint)))
+          (def var (match (record-ref k target) ((TVar v) v) (_ (string->symbol "?"))))
+          (def assoc-args
+            (list-map (fun (a)
+                        (match (find #(= (fst &) a) (record-ref k pins))
+                          ((Some (Tuple _ pinned)) pinned)
+                          (None (tassoc (record-ref k trait) a (record-ref k target)))))
+                      (record-ref k-info associated-types)))
+          (Some (Tuple (string->symbol (str "_dict_" (text (record-ref k trait)) "_" (text var)))
+                       (tcon (record-ref k trait) (Cons (record-ref k target) assoc-args)))))
+         (_ None)))
+     impl-constraints))
+  (Tuple reg-env sigs (list (TImpl trait (record-ref info kind) (record-ref info hole-arity) target-type (record-ref head head-assocs)
+                                   dict-fields typed-methods r))))
+
+(: (-> Effect Effect bool))
+(defun (same-effect? a b)
+  (match (Tuple a b)
+    ((Tuple ESync ESync) #t)
+    ((Tuple EAsync EAsync) #t)
+    ((Tuple EPoly EPoly) #t)
+    ((Tuple (EEffVar i) (EEffVar j)) (= i j))
+    ((Tuple (EMeta i) (EMeta j)) (= i j))
+    (_ #f)))
+
+;; One method of an implementation, checked against the trait's signature
+;; at this implementation (`checkImplMethod`).
+(: (-> Ctx Env TraitInfo ImplTarget (List TraitConstraint) HMType Symbol (List (Tuple Symbol HMType)) SrcRange Decl TDecl))
+(defun (check-impl-method cx reg-env info target impl-constraints target-type trait substitutions r method)
+  (def ch (ctx-checker cx))
+  (def c (ctx-cells cx))
+  (def reg (reg-of reg-env))
+  (match method
+    ((DDefun name args body colour method-range)
+     (defun (not-member)
+       (fail (str "Method '" (text name) "' is not a member of trait '" (text trait) "' at " (format-pos method-range))))
+     (def expected*
+       (match (record-ref info kind)
+         (InlineTrait
+          (match (map-try-ref (record-ref info templates) name)
+            ((Some tpl) (instantiate-template target tpl))
+            (None (not-member))))
+         (InterfaceTrait
+          (match (map-try-ref (record-ref info signatures) name)
+            ((Some sig-type)
+             ;; A method variable the target also uses is renamed first.
+             (def class-vars (free-tvars ch reg target-type))
+             (def trait-vars (Cons (string->symbol (str "'" (text (record-ref info implementor-var))))
+                                   (list-map #(string->symbol (str "'" (text &))) (record-ref info associated-types))))
+             (def sig-vars (distinct-syms (type-vars-in sig-type)))
+             (def clashing (list-filter #(and (list-contains? class-vars &) (not (list-contains? trait-vars &))) sig-vars))
+             (def taken (list-append class-vars sig-vars))
+             (def renamed
+               (if (list-empty? clashing)
+                   sig-type
+                   (subst-type-vars (list-map #(Tuple & (TVar (unclashing taken & 0))) clashing) sig-type)))
+             (apply-impl-subst ch reg substitutions renamed))
+            (None (not-member))))))
+     (def expected (ordinary-half expected*))
+     (def class-level-vars
+       (match (record-ref info kind)
+         (InlineTrait (list-concat (list-map type-vars-in (record-ref target fixed-prefix))))
+         (InterfaceTrait (free-tvars ch reg target-type))))
+     (def remaining-vars (distinct-syms (free-tvars ch reg expected)))
+     (unless (list-empty? (match (map-try-ref (record-ref info member-wheres) name) ((Some cs) cs) (None '())))
+       (not-ported "the implementation of a member with a where clause" method-range))
+     (def substituted (list-map fst substitutions))
+     (def inner-level (+ (cells-level c) 1))
+     (def fresh-subst
+       (list-map #(Tuple & (fresh-meta-at! c inner-level))
+                 (list-filter #(and (not (list-contains? class-level-vars &)) (not (list-contains? substituted &))) remaining-vars)))
+     (def instantiated (subst-type-vars fresh-subst expected))
+     (match instantiated
+       ((TFun _ _ declared _)
+        #:when (not (same-effect? declared (colour-effect colour)))
+        (match declared
+          (EAsync
+           (fail! (str "Type Error at " (format-pos method-range) ": trait '" (text trait) "' declares '" (text name)
+                       "' with -bjo->, so calling it is a yield point wherever it is dispatched, and every implementation of it has to be able to suspend. Define this one with defbjo.")))
+          (_
+           (fail! (str "Type Error at " (format-pos method-range) ": trait '" (text trait) "' declares '" (text name)
+                       "' with ->, so a call to it is not a yield point and this implementation may not suspend. Define it with defun.\n  Declaring the method -bjo-> in the trait is the alternative, and it is a claim about all of them: a dispatched call cannot know which implementation it reached before deciding whether to await.")))))
+       (_ unit))
+     (def method-sigs
+       (map-set (map-empty) name
+                (Signature (type instantiated)
+                           (written None)
+                           (constraints (list-map #(record-set & (pins '()))
+                                                  (list-filter #(and (clr-trait-in? reg (record-ref & trait))
+                                                                     (match (record-ref & target) ((TVar _) #t) (_ #f)))
+                                                               impl-constraints))))))
+     (def method-reg (record-set reg (trait-methods (map-set (record-ref reg trait-methods) name trait))))
+     (def method-env (record-set reg-env (impl-method (Some name)) (registry method-reg)))
+     (def (Tuple _ _ tdecls) (check-decl cx method-env method-sigs method))
+     (def tdecl (list-head tdecls))
+     (match tdecl
+       ((TDefun _ _ _ _ _ _ _ typed-body _)
+        (loop (:for k (collect-trait-constraints cx method-env typed-body))
+              (:do
+               (def var (match (prune ch reg (record-ref k target)) ((TVar v) v) (other (string->symbol (show-type c other)))))
+               (unless (any? (fun (d) (constrains-var? d (record-ref k trait) var)) impl-constraints)
+                 (def written (written-tvar var))
+                 (fail! (str "Type Error at " (format-pos method-range) ": '" (text name) "' uses '" (text (record-ref k trait))
+                             "' at '" written "', which this implementation does not require. Add (where (" (text (record-ref k trait))
+                             " " written ")) to the implementation, and every use of it will have to supply one."))))))
+       (_ unit))
+     tdecl)
+    (_ (fail (str "Only 'defun' declarations are allowed inside 'impl' at " (format-pos r))))))
+
+;; `v` renamed `v_m<i>` for the first `i` not in `taken`.
+(: (-> (List Symbol) Symbol int Symbol))
+(defun (unclashing taken v i)
+  (def candidate (string->symbol (str (text v) "_m" (int->string i))))
+  (if (list-contains? taken candidate) (unclashing taken v (+ i 1)) candidate))
+
+;; The trait's variables replaced by the implementation's types, through
+;; functions, tuples and constructors (`applySubst`).
+(: (-> Checker Registry (List (Tuple Symbol HMType)) HMType HMType))
+(defun (apply-impl-subst ch reg substitutions t)
+  (match (prune ch reg t)
+    ((TVar n) (match (find #(= (fst &) n) substitutions) ((Some (Tuple _ concrete)) concrete) (None t)))
+    ((TCon n args _) (tcon n (list-map #(apply-impl-subst ch reg substitutions &) args)))
+    ((TFun args ret eff _) (tfun (list-map #(apply-impl-subst ch reg substitutions &) args) (apply-impl-subst ch reg substitutions ret) eff))
+    ((TTuple args _) (ttuple (list-map #(apply-impl-subst ch reg substitutions &) args)))
+    (_ t)))
+
+(: (-> Registry Symbol bool))
+(defun (clr-trait-in? reg trait)
+  (match (map-try-ref (record-ref reg traits) trait)
+    ((Some info) (some? (record-ref info clr-constraint)))
+    (None #f)))
+
+;; The type variables `t` names, in order, repeats kept.
+(: (-> HMType (List Symbol)))
+(defun (type-vars-in t)
+  (match t
+    ((TVar v) (list v))
+    ((TCon _ args _) (list-concat (list-map type-vars-in args)))
+    ((TTuple args _) (list-concat (list-map type-vars-in args)))
+    ((TFun args ret _ _) (list-concat (list-map type-vars-in (Cons ret args))))
+    ((TAssoc _ _ impl _) (type-vars-in impl))
+    ((TNum carrier _ _) (type-vars-in carrier))
+    (_ '())))
+
+(: (-> (List Symbol) (List Symbol)))
+(defun (distinct-syms xs)
+  (list-reverse (list-foldl (fun (x acc) (if (list-contains? acc x) acc (Cons x acc))) '() xs)))
+
+;; ---------------------------------------------------------------------------
 ;; A group of declarations
 ;; ---------------------------------------------------------------------------
 
@@ -578,7 +1153,6 @@
                ((DImportClass _ r) (not-ported "import/class" r))
                ((DImportAlias _ _ _ r) (not-ported "an import alias declaration" r))
                ((DUnitDecl _ r) (not-ported "a unit declaration" r))
-               ((DImpl _ _ _ _ _ _ r) (not-ported "an impl" r))
                ((DImplVia _ _ _ _ r) (not-ported "an impl via" r))
                ((DDerived _) (not-ported "a derived impl" (decl-range d)))
                ((DDefDouble _ _ _ _ r) (not-ported "a defbjouble" r))
@@ -590,23 +1164,43 @@
         (:do (when (> (list-length (list-filter #(match & ((Tuple m _) (= m n))) signature-names)) 1)
                (fail! (str "Type Error at " (format-pos r) ": '" (text n) "' has more than one type signature. A (: "
                            (text n) " ...) and a `defun` that writes its own types both declare one, so write whichever of the two you meant and not both.")))))
+  ;; The group's traits, registered from their signatures alone so that a
+  ;; signature's where clause can name one above it.
+  (def sig-reg
+    (reg-of (list-foldl (fun (d acc)
+                          (match d
+                            ((DTrait name implementor-var hole-arity assocs signatures _ _ supers _)
+                             (match (attempt (ctx-diags cx) #(pre-register-trait ch acc name implementor-var hole-arity assocs signatures supers))
+                               ((Some e) e)
+                               (None acc)))
+                            (_ acc)))
+                        env
+                        decls)))
   (defun (resolve-sig-at r ftype)
-    (located-at r #(resolve-type-annotation reg ftype)))
+    (located-at r #(resolve-type-annotation sig-reg ftype)))
   (def explicit-sigs
     (list->map
      (list-filter-map
       #(match &
          ((DSignature n ftype constraints r)
           (Some (Tuple n (Signature (type (resolve-sig-at r ftype)) (written (Some ftype))
-                                    (constraints (signature-constraints reg #(resolve-sig-at r &) (str "'" (text n) "'") constraints))))))
+                                    (constraints (signature-constraints sig-reg #(resolve-sig-at r &) (str "'" (text n) "'") constraints))))))
          (_ None))
       decls)))
   (def aliased-names (list-filter-map #(match & ((DAlias n _ _) (Some n)) (_ None)) decls))
+  (def extern-aliases
+    (list-concat (list-map #(match & ((DImportExtern specs _) (list-map extern-alias specs)) (_ '())) decls)))
+  (def trait-method-names*
+    (list-concat (list-map #(match & ((DTrait n _ _ _ signatures _ _ _ _) (Cons n (list-map (fun (x) (match x ((Tuple m _ _) m))) signatures)))
+                                     (_ '()))
+                           decls)))
   (loop (:for d decls)
         (:do (match d
                ((DExport names er)
                 (loop (:for n names)
                       (:do (unless (or (map-has-key? explicit-sigs n)
+                                       (list-contains? trait-method-names* n)
+                                       (list-contains? extern-aliases n)
                                        (list-contains? aliased-names n)
                                        (map-has-key? (record-ref reg import-aliases) n)
                                        (map-has-key? (record-ref reg type-spellings) n)
@@ -704,11 +1298,37 @@
                        #(Tuple (poison-failed cx curr-env d) curr-sigs '())
                        (fun ()
                          (refuse-uses-above-definitions curr-env index d)
-                         (check-decl cx curr-env curr-sigs d))))
+                         (match d
+                           ((DImpl trait target _ _ _ _ ir)
+                            (amending #(check-decl cx curr-env curr-sigs d)
+                                      (fun (message)
+                                        (def target-name
+                                          (match target
+                                            ((TName n _) (text n))
+                                            ((TApp n _ _) (text n))
+                                            (_ "this type")))
+                                        (str message "\n  in the implementation of '" (text trait) "' for '" target-name "' at " (format-pos ir)))))
+                           (_ (check-decl cx curr-env curr-sigs d))))))
        (Tuple next-env next-sigs (Cons (Tuple index tdecls) acc)))))
   (def indexed (zip-two (->list (range 0 count)) decls))
+  ;; What only declares comes first, then the head of every implementation,
+  ;; so that a body anywhere in the group sees each of them.
+  (defun (declares-only? x) (match (snd x) ((DTrait _ _ _ _ _ _ _ _ _) #t) (_ #f)))
+  (def (Tuple after-env after-sigs after-acc)
+    (list-foldl (fun (x st) (check-one st x)) (Tuple forward-env combined-sigs '()) (list-filter declares-only? indexed)))
+  (def rest (list-filter #(not (declares-only? &)) indexed))
+  (def with-impl-heads
+    (list-foldl (fun (x acc)
+                  (match (snd x)
+                    ((DImpl trait target assocs where-clause _ _ ir)
+                     (match (attempt (ctx-diags cx) #(record-ref (register-impl-head cx acc trait target assocs where-clause ir) head-env))
+                       ((Some e) e)
+                       (None acc)))
+                    (_ acc)))
+                after-env
+                rest))
   (def (Tuple final-env final-sigs by-index)
-    (list-foldl (fun (x st) (check-one st x)) (Tuple forward-env combined-sigs '()) indexed))
+    (list-foldl (fun (x st) (check-one st x)) (Tuple with-impl-heads after-sigs after-acc) rest))
   (def typed-decls
     (list-concat (list-map snd (list-sort-by (fun (a b) (compare (fst a) (fst b))) by-index))))
   (def with-deprecated
@@ -721,7 +1341,101 @@
                     (_ acc)))
                 final-env
                 decls))
+  (check-superclasses-hold cx with-deprecated)
   (Tuple with-deprecated final-sigs typed-decls))
+
+(: (-> ExternImportSpec Symbol))
+(defun (extern-alias spec)
+  (record-ref spec alias))
+
+;; A trait registered from its signatures alone, before the group is
+;; checked: its member wheres wait for `check-trait`.
+(: (-> Checker Env Symbol Symbol int (List Symbol) (List (Tuple Symbol FType (List MemberConstraint))) (List MemberConstraint) Env))
+(defun (pre-register-trait ch env name implementor-var hole-arity assocs signatures supers)
+  (def reg (reg-of env))
+  (def kind (if (> hole-arity 0) InlineTrait InterfaceTrait))
+  (def hm-signatures
+    (match kind
+      (InterfaceTrait (list->map (list-map #(match & ((Tuple n ft _) (Tuple n (resolve-type-annotation reg ft)))) signatures)))
+      (InlineTrait (map-empty))))
+  (def superclasses (trait-superclasses reg name implementor-var hole-arity supers #f))
+  (add-trait name
+             (TraitInfo (implementor-var implementor-var)
+                        (associated-types assocs)
+                        (signatures hm-signatures)
+                        (kind kind)
+                        (hole-arity hole-arity)
+                        (templates (map-empty))
+                        (defaults (map-empty))
+                        (clr-constraint None)
+                        (member-wheres (map-empty))
+                        (superclasses superclasses)
+                        (dyn-safe (match (dyn-safety name implementor-var kind None hm-signatures (map-empty))
+                                    ((Ok _) (superclasses-boxable reg name superclasses))
+                                    (failed failed))))
+             env))
+
+;; Whether `trait` holds for `t`, given what an implementation's where clause
+;; gives (`holds`).
+(: (-> Checker Registry (List TraitConstraint) Symbol HMType bool))
+(defun (superclass-holds? ch reg givens trait t)
+  (match (prune ch reg t)
+    ((TVar v) (or (some? (blanket-impl reg trait)) (any? (fun (g) (constrains-var? g trait v)) givens)))
+    (ground
+     #:when (clr-trait-in? reg trait)
+     #t)
+    ((or (TCon _ _ _) (TTuple _ _) (TFun _ _ _ _))
+     (match (impl-for ch reg trait (prune ch reg t))
+       ((Some (Tuple target subst))
+        (all? (fun (k) (constraint-holds? ch reg givens subst k)) (record-ref target constraints)))
+       (None #f)))
+    (_ #f)))
+
+(: (-> Checker Registry (List TraitConstraint) (List (Tuple Symbol HMType)) TraitConstraint bool))
+(defun (constraint-holds? ch reg givens subst k)
+  (superclass-holds? ch reg givens (record-ref k trait) (subst-type-vars subst (record-ref k target))))
+
+;; Each implementation of the module's own requires what its trait's
+;; superclasses ask of every implementor.
+(: (-> Ctx Env void))
+(defun (check-superclasses-hold cx env)
+  (def ch (ctx-checker cx))
+  (def c (ctx-cells cx))
+  (def reg (reg-of env))
+  (def module (record-ref env current-module))
+  (def sites
+    (list-sort-by (fun (a b)
+                    (match (Tuple a b)
+                      ((Tuple (Tuple (Tuple _ t1 k1) _) (Tuple (Tuple _ t2 k2) _))
+                       (def by-trait (compare (text t1) (text t2)))
+                       (if (= by-trait 0) (compare k1 k2) by-trait))))
+                  (list-filter #(match & ((Tuple (Tuple m _ _) _) (= m module))) (map->list (record-ref env impl-sites)))))
+  (loop (:for site sites)
+        (:do
+         (def (Tuple site-key (Tuple target-type r)) site)
+         (def trait (match site-key ((Tuple _ t _) t)))
+         (match (map-try-ref (record-ref reg traits) trait)
+           ((Some info)
+            #:when (not (list-empty? (record-ref info superclasses)))
+            (def givens
+              (match (impl-key c target-type)
+                ((Some k) (match (map-try-ref (record-ref reg impl-targets) (Tuple trait k))
+                            ((Some target) (record-ref target constraints))
+                            (None '())))
+                (None '())))
+            (def implementor (list (Tuple (string->symbol (str "'" (text (record-ref info implementor-var)))) target-type)))
+            (loop (:for s (record-ref info superclasses))
+                  (:do
+                   (def shown (show-type c target-type))
+                   (def s-name (bare-trait-name (text (record-ref s trait))))
+                   (unless (superclass-holds? ch reg givens (record-ref s trait) (subst-type-vars implementor (record-ref s target)))
+                     (def fix
+                       (if (generic-con? target-type)
+                          (str "Write an implementation of '" s-name "' for " shown ", and give this implementation's where clause what that one needs.")
+                          (str "Write an implementation of '" s-name "' for " shown ".")))
+                     (fail! (str "Type Error at " (format-pos r) ": '" (bare-trait-name (text trait)) "' requires '" s-name
+                                 "' of every implementor, and '" s-name "' does not hold for " shown " here. " fix))))))
+           (_ unit)))))
 
 (: (-> (List (List %a)) (List %a)))
 (defun (list-concat xss)
@@ -756,7 +1470,6 @@
      (loop (:for x decls)
            (:do (match x
                   ((DAlias _ _ ar) (not-ported "an alias" ar))
-                  ((DTrait _ _ _ _ _ _ _ _ tr) (not-ported "a trait declared in the module" tr))
                   ((DNonBlocking _ nr) (not-ported "#:non-blocking" nr))
                   ((DElsewhere _ _ er) (not-ported "#:elsewhere" er))
                   (_ unit))))
@@ -778,8 +1491,35 @@
                        (blocking-names (map-filter-keys #(not (list-contains? own &)) (record-ref reg blocking-names)))
                        (waiting-names (map-filter-keys #(not (list-contains? own &)) (record-ref reg waiting-names)))
                        (raising-names (map-filter-keys #(not (list-contains? own &)) (record-ref reg raising-names))))))
-     (def module-env (record-set env (current-module name) (registry (record-set filtered (unit-module name)))))
-     (def (Tuple final-env _ typed-decls) (check-decl-group cx module-env (map-empty) decls))
+     ;; Each trait the module declares is named by its key, and its bare name
+     ;; and its methods' are spellings of their keys (`keyTraits`).
+     (def keyed-decls
+       (list-map #(match &
+                    ((DTrait n iv ha assocs signatures defaults clr supers tr)
+                     (DTrait (string->symbol (trait-key name (text n))) iv ha assocs signatures defaults clr supers tr))
+                    (other other))
+                 decls))
+     (def spellings
+       (list-concat
+        (list-map #(match &
+                     ((DTrait n _ _ _ signatures _ _ _ _)
+                      (def key (trait-key name (text n)))
+                      (if (= key (text n))
+                          '()
+                          (Cons (Tuple n (string->symbol key) AliasTrait)
+                                (list-map (fun (x) (match x ((Tuple m _ _) (Tuple m (string->symbol (trait-method-key key (text m))) AliasMethod))))
+                                          signatures))))
+                     (_ '()))
+                  decls)))
+     (def spelled
+       (list-foldl (fun (sp acc)
+                     (match sp
+                       ((Tuple bare key kind)
+                        (add-spelling bare (ImportAlias (origin-module name) (original-name key) (kind kind) (method #f) (mutable #f)) acc))))
+                   filtered
+                   spellings))
+     (def module-env (record-set env (current-module name) (registry (record-set spelled (unit-module name)))))
+     (def (Tuple final-env _ typed-decls) (check-decl-group cx module-env (map-empty) keyed-decls))
      (Tuple (record-set final-env (current-module (record-ref env current-module)))
             (list (TModule module-name typed-decls r))))
     (other (fail "bjoc: the own module is not a module"))))
@@ -791,3 +1531,12 @@
 (: (-> (-> %k %v bool) (Map %k %v) (Map %k %v)))
 (defun (map-filter-entries keep m)
   (list-foldl (fun (kv acc) (match kv ((Tuple k v) (if (keep k v) acc (map-remove acc k))))) m (map->list m)))
+
+;; `visible` filed as a spelling of what `alias` names (`addSpelling`): a
+;; trait's among the trait spellings, a method's among the import aliases.
+(: (-> Symbol ImportAlias Registry Registry))
+(defun (add-spelling visible alias reg)
+  (match (record-ref alias kind)
+    (AliasTrait (record-set reg (trait-spellings (map-set (record-ref reg trait-spellings) visible alias))))
+    (AliasType (record-set reg (type-spellings (map-set (record-ref reg type-spellings) visible alias))))
+    (_ (record-set reg (import-aliases (map-set (record-ref reg import-aliases) visible alias))))))

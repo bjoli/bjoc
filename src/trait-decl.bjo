@@ -1,0 +1,821 @@
+;; (bjoc trait-decl) — what declaring a trait or an implementation puts in
+;; the registry, and the rules each is checked against: the F# compiler's
+;; `Naming.traitKey` and its siblings, `TypedAST.addTrait`,
+;; `addImplementation`, `implKey`, `dynSafety`, `Traits.implTargetOf`,
+;; `registerDynImpl`, `checkAssocBindings`, `TypeEnv.traitMethodScheme`,
+;; `Annotations.resolveTemplate`, `Unification.patternsOverlap`, and
+;; `CheckDecl`'s `refuseOrphan`, `refuseOverlap`, `traitSuperclasses` and
+;; `blanketConstraints`.
+;;
+;; Not here: the REPL's session-wide orphan rule, and a C# spelling's
+;; reserved words and escaped characters, which no module name in a key
+;; holds by the time it gets here.
+
+(export trait-key
+        trait-method-key
+        type-key
+        std-module-key?
+        suspending-copy
+        suspending-copy?
+        same-constraint?
+        with-superclasses
+        declares-poly-param?
+        suspending-twin
+        ordinary-half
+        template-declares-poly-param?
+        suspending-twin-template
+        instantiate-template
+        resolve-template
+        impl-ctor-key
+        impl-key
+        dyn-safety
+        superclasses-boxable
+        dyn-superclasses
+        register-dyn-impl
+        add-trait
+        add-implementation
+        impl-target-of
+        check-assoc-bindings
+        trait-method-scheme
+        trait-superclasses
+        blanket-constraints
+        refuse-orphan
+        refuse-overlap
+        patterns-overlap)
+
+(import (std prelude))
+(import (bjoc ast))
+(import (bjoc fail))
+(import (only (bjoc diagnostics) note-trait-key!))
+(import (bjoc types))
+(import (bjoc registry))
+(import (bjoc unify))
+(import (bjoc env))
+(import (bjoc annotations))
+(import (bjoc type-show))
+(import (only (bjoc check-env) original-trait-name))
+(import (only (bjoc obligations) bare-trait-name))
+
+(: (-> Symbol string))
+(defun (text n)
+  (symbol->string n))
+
+(: (-> string string))
+(defun (written-var v)
+  (str "%" (if (string-starts-with? v "'") (string-drop v 1) v)))
+
+(: (-> (List Symbol) (List Symbol)))
+(defun (distinct-syms xs)
+  (list-reverse (list-foldl (fun (x acc) (if (list-contains? acc x) acc (Cons x acc))) '() xs)))
+
+(: (-> (List string) string))
+(defun (joined xs)
+  (string-join (list->vec xs) " "))
+
+(: (-> (-> %a %a int) (List %a) (List %a)))
+(defun (list-sort-by cmp xs)
+  (vec->list (vec-sort-by cmp (list->vec xs))))
+
+;; The first `n` of `xs`.
+(: (-> (List %a) int (List %a)))
+(defun (list-take xs n)
+  (match xs
+    ((Cons x rest) #:when (> n 0) (Cons x (list-take rest (- n 1))))
+    (_ '())))
+
+(: (-> (List %a) %a))
+(defun (list-last xs)
+  (match xs
+    ((Cons x Nil) x)
+    ((Cons _ rest) (list-last rest))
+    (Nil (fail "list-last of an empty list"))))
+
+;; ---------------------------------------------------------------------------
+;; Keys
+;; ---------------------------------------------------------------------------
+
+;; Whether a module key is one of the standard library's.
+(: (-> string bool))
+(defun (std-module-key? key)
+  (string-starts-with? key "BjoMod.std."))
+
+;; The name a module key is known by: its last segment (`moduleNameOfPath`).
+(: (-> string string))
+(defun (module-name-of-key key)
+  (emitted-type-name key))
+
+;; A name as C# spells it (`sanitizeIdent`), for the names a key is made of.
+(: (-> string string))
+(defun (sanitize s)
+  (def replaced
+    (list-foldl (fun (pair acc) (match pair ((Tuple from to) (string-replace acc from to))))
+                s
+                (list (Tuple "::" ".") (Tuple "-" "sub") (Tuple "?" "_QMARK") (Tuple "!" "_BANG") (Tuple "+" "add")
+                      (Tuple "*" "mul") (Tuple "/" "div") (Tuple "<" "lt") (Tuple ">" "gt") (Tuple "=" "eq")
+                      (Tuple "'" "") (Tuple "&" "arg_") (Tuple "#" "hash__"))))
+  (defun (segment part)
+    (if (match (string->list part) ((Cons ch _) (char-numeric? ch)) (Nil #f)) (str "_" part) part))
+  (if (string-contains? replaced ".")
+      (string-join (list->vec (list-map segment (vec->list (string-split replaced ".")))) ".")
+      (segment replaced)))
+
+(: (-> string string))
+(defun (trim-at s)
+  (if (string-starts-with? s "@") (trim-at (string-drop s 1)) s))
+
+;; The module's flat name and `__`, which its type names are prefixed with.
+(: (-> string string))
+(defun (flat-prefix module)
+  (str (trim-at (sanitize (module-name-of-key module))) "__"))
+
+;; The key a type `name` declared in `module` is known by (`Naming.typeKey`).
+(: (-> string string string))
+(defun (type-key module name)
+  (if (= module "")
+      name
+      (let ()
+        (def prefix (if (module-key? module)
+                        (str (namespace-of-key module) "." (flat-prefix module))
+                        (flat-prefix module)))
+        (if (string-starts-with? name prefix) name (str prefix name)))))
+
+;; How many characters a trait key's module part takes, as `bare-trait-name`
+;; reads it.
+(: (-> string int))
+(defun (trait-key-prefix-length key)
+  (def bare (bare-trait-name key))
+  (- (string-length key) (string-length bare)))
+
+;; The key a trait `name` declared in `module` is known by: a standard one
+;; keeps its name (`Naming.traitKey`).
+(: (-> string string string))
+(defun (trait-key module name)
+  (cond
+    ((or (= module "") (std-module-key? module)) name)
+    ((> (trait-key-prefix-length name) 0) (note-trait-key! name) name)
+    (else
+     (: (-> string string))
+     (defun (single s)
+       (if (string-contains? s "__") (single (string-replace s "__" "_")) s))
+     (def key (str (single (trim-at (sanitize (module-name-of-key module)))) "__" name))
+     (note-trait-key! key)
+     key)))
+
+;; The key of the method `method` of the trait with key `trait`.
+(: (-> string string string))
+(defun (trait-method-key trait method)
+  (match (trait-key-prefix-length trait)
+    (0 method)
+    (n (def key (str (string-take trait n) method))
+       (note-trait-key! key)
+       key)))
+
+;; The name of a function's suspending copy, and whether a name is one.
+(: (-> Symbol Symbol))
+(defun (suspending-copy name)
+  (string->symbol (str (text name) "__bjo")))
+
+(: (-> Symbol bool))
+(defun (suspending-copy? name)
+  (string-ends-with? (text name) "__bjo"))
+
+;; ---------------------------------------------------------------------------
+;; Constraints
+;; ---------------------------------------------------------------------------
+
+;; A type variable or constructor as text, to compare constraints by.
+(: (-> HMType string))
+(defun (show-raw t)
+  (match t
+    ((TVar v) (str "v:" (text v)))
+    ((TCon n args _) (str "(" (text n) " " (joined (list-map show-raw args)) ")"))
+    ((TMeta i) (str "m:" (int->string i)))
+    (_ "?")))
+
+(: (-> TraitConstraint TraitConstraint bool))
+(defun (same-constraint? a b)
+  (and (= (record-ref a trait) (record-ref b trait))
+       (= (show-raw (record-ref a target)) (show-raw (record-ref b target)))))
+
+;; `constraints` with each one's superclasses after it, each once.
+(: (-> Registry (List TraitConstraint) (List TraitConstraint)))
+(defun (with-superclasses reg constraints)
+  (defun (add-once acc c)
+    (if (any? #(same-constraint? c &) acc) acc (list-append acc (list c))))
+  (def given (list-foldl (fun (c acc) (add-once acc c)) '() constraints))
+  (: (-> (List TraitConstraint) TraitConstraint (List TraitConstraint)))
+  (defun (add-supers acc c)
+    (match (map-try-ref (record-ref reg traits) (record-ref c trait))
+      ((Some info)
+       (def implementor (string->symbol (str "'" (text (record-ref info implementor-var)))))
+       (: (-> TraitConstraint (List TraitConstraint) (List TraitConstraint)))
+       (defun (add-super s acc)
+         (def s* (record-set s (target (subst-type-vars (list (Tuple implementor (record-ref c target)))
+                                                        (record-ref s target)))))
+         (if (any? #(same-constraint? s* &) acc) acc (add-supers (list-append acc (list s*)) s*)))
+       (list-foldl add-super acc (record-ref info superclasses)))
+      (None acc)))
+  (list-foldl (fun (c acc) (add-supers acc c)) given given))
+
+;; ---------------------------------------------------------------------------
+;; Callbacks of either colour
+;; ---------------------------------------------------------------------------
+
+;; Whether a signature takes a callback of either colour.
+(: (-> HMType bool))
+(defun (declares-poly-param? t)
+  (match t
+    ((TFun args _ _ _) (any? #(match & ((TFun _ _ EPoly _) #t) (_ #f)) args))
+    (_ #f)))
+
+(: (-> Effect HMType HMType))
+(defun (fix-poly eff p)
+  (match p
+    ((TFun args ret EPoly _) (tfun args ret eff))
+    (other other)))
+
+;; The suspending twin of such a signature: the callback and the method's
+;; own arrow suspending.
+(: (-> HMType HMType))
+(defun (suspending-twin t)
+  (match t
+    ((TFun args ret _ _) (tfun (list-map #(fix-poly EAsync &) args) ret EAsync))
+    (other other)))
+
+;; The half that takes the plain callback.
+(: (-> HMType HMType))
+(defun (ordinary-half t)
+  (match t
+    ((TFun args ret own _) (tfun (list-map #(fix-poly ESync &) args) ret own))
+    (other other)))
+
+(: (-> TplType bool))
+(defun (template-declares-poly-param? tpl)
+  (match tpl
+    ((TplFun args _ _) (any? #(match & ((TplFun _ _ EPoly) #t) (_ #f)) args))
+    (_ #f)))
+
+(: (-> TplType TplType))
+(defun (suspending-twin-template tpl)
+  (defun (param p)
+    (match p
+      ((TplFun args ret EPoly) (TplFun args ret EAsync))
+      (other other)))
+  (match tpl
+    ((TplFun args ret _) (TplFun (list-map param args) ret EAsync))
+    (other other)))
+
+;; ---------------------------------------------------------------------------
+;; Templates
+;; ---------------------------------------------------------------------------
+
+;; A template at one implementation: the hole its constructor applied to its
+;; fixed prefix and the hole's arguments (`instantiateTemplate`).
+(: (-> ImplTarget TplType HMType))
+(defun (instantiate-template target tpl)
+  (: (-> TplType HMType))
+  (defun (go t)
+    (match t
+      ((TplCon n args) (tcon n (list-map go args)))
+      ((TplVar n) (TVar n))
+      ((TplFun args ret eff) (tfun (list-map go args) (go ret) eff))
+      ((TplTuple args) (ttuple (list-map go args)))
+      ((TplHole args) (tcon (record-ref target ctor) (list-append (record-ref target fixed-prefix) (list-map go args))))))
+  (go tpl))
+
+(: (-> Cells HMType TplType))
+(defun (hm->tpl c t)
+  (match t
+    ((TCon n args _) (TplCon n (list-map #(hm->tpl c &) args)))
+    ((TVar n) (TplVar n))
+    ((TFun args ret eff _) (TplFun (list-map #(hm->tpl c &) args) (hm->tpl c ret) eff))
+    ((TTuple ts _) (TplTuple (list-map #(hm->tpl c &) ts)))
+    (other (fail (str "Type error: " (show-type c other) " may not appear in an inline trait's signature")))))
+
+(: (-> (List %a) (List %a)))
+(defun (all-but-last xs)
+  (list-take xs (- (list-length xs) 1)))
+
+;; A signature of an inline trait, which writes its implementor applied
+;; (`resolveTemplate`).
+(: (-> Cells Registry Symbol FType TplType))
+(defun (resolve-template c reg hole-var ftype)
+  (def hole-name (string->symbol (str "'" (text hole-var))))
+  (: (-> FType TplType))
+  (defun (go ft)
+    (resolve-template c reg hole-var ft))
+  (defun (arrow args eff)
+    (def resolved (list-map go args))
+    (TplFun (all-but-last resolved) (list-last resolved) eff))
+  (match ftype
+    ((TName name r)
+     #:when (= name hole-name)
+     (fail (str "Type Error at " (format-pos r) ": the constructor variable %" (text hole-var)
+                " must be written applied, as (%" (text hole-var) " ...).")))
+    ((TName _ _) (hm->tpl c (resolve-type-annotation reg ftype)))
+    ((TApp name args _) #:when (= (text name) "->") (arrow args ESync))
+    ((TApp name args _) #:when (= (text name) "-?->") (arrow args EPoly))
+    ((TApp name args _) #:when (= (text name) "-bjo->") (arrow args EAsync))
+    ((TArrow mandatory keywords rest ret colour r)
+     (match colour
+       (Ordinary unit)
+       (_ (fail! (str "Type Error at " (format-pos r)
+                      ": an inline trait's methods cannot be bjoroutines. An inline trait is spliced rather than dispatched, so it has no interface for the colour to be declared in. A trait over a plain implementor — one that does not apply it, like (Iterable %s) — may declare a method -bjo->."))))
+     (when (or (not (list-empty? keywords)) (some? rest))
+       (fail! (str "Type Error at " (format-pos r) ": an inline trait's methods may not take keyword or rest parameters.")))
+     (TplFun (list-map go mandatory) (go ret) ESync))
+    ((TApp name args _) #:when (= (text name) "Tuple") (TplTuple (list-map go args)))
+    ((TApp name args _) #:when (= name hole-name) (TplHole (list-map go args)))
+    ((TApp name _ r)
+     #:when (string-starts-with? (text name) "'")
+     (fail (str "Type Error at " (format-pos r) ": only the trait's own constructor variable may be applied in a signature; "
+                (text name) " is an ordinary type variable.")))
+    ((TApp name args _)
+     (if (map-has-key? (record-ref reg aliases) name)
+         (hm->tpl c (resolve-type-annotation reg ftype))
+         (TplCon name (list-map go args))))))
+
+;; ---------------------------------------------------------------------------
+;; Implementation keys
+;; ---------------------------------------------------------------------------
+
+;; The head an implementation target is filed under, if it may be one.
+(: (-> HMType (Option Symbol)))
+(defun (impl-ctor-key t)
+  (match t
+    ((TCon name _ _) (Some name))
+    ((TVar _) (Some blanket-ctor))
+    ((TTuple args _) (Some (tuple-ctor (list-length args))))
+    (_ None)))
+
+;; The key an implementation is filed under: its head, or for a target that
+;; is not its head over distinct variables, the head and its arguments with
+;; the variables numbered (`implKey`).
+(: (-> Cells HMType (Option string)))
+(defun (impl-key c t)
+  (match (impl-ctor-key t)
+    (None None)
+    ((Some ctor)
+     (def args (match t ((TCon _ xs _) xs) ((TTuple xs _) xs) (_ '())))
+     (def vars (list-filter-map #(match & ((TVar v) (Some v)) (_ None)) args))
+     (if (and (= (list-length vars) (list-length args)) (= (list-length (distinct-syms vars)) (list-length vars)))
+         (Some (text ctor))
+         (let ()
+           (def/mutable numbering '())
+           (: (-> HMType string))
+           (defun (spelled t)
+             (match (resolve-head c t)
+               ((TVar v)
+                (match (list-find-index #(= & v) numbering)
+                  ((Some n) (str "%" (int->string n)))
+                  (None
+                   (def n (list-length numbering))
+                   (set! numbering (list-append numbering (list v)))
+                   (str "%" (int->string n)))))
+               ((TCon name Nil _) (text name))
+               ((TCon name xs _) (str "(" (joined (Cons (text name) (list-map spelled xs))) ")"))
+               ((TTuple xs _) (str "(" (joined (Cons (text (tuple-ctor (list-length xs))) (list-map spelled xs))) ")"))
+               ((TFun xs ret _ _) (str "(-> " (joined (list-map spelled (list-append xs (list ret)))) ")"))
+               ((TAssoc tr a inner _) (str "(assoc " (text tr) " " (text a) " " (spelled inner) ")"))
+               (other (show-type c other))))
+           (def inside (joined (list-map spelled args)))
+           (Some (str (text ctor) "(" inside ")")))))))
+
+(: (-> (-> %a (Option %b)) (List %a) (List %b)))
+(defun (list-filter-map f xs)
+  (loop (:for x xs) (:when-let (Some y) (f x)) (:acc out (listing y)) => out))
+
+(: (-> (-> %a bool) (List %a) (Option int)))
+(defun (list-find-index p xs)
+  (let go ((rest xs) (i 0))
+    (match rest
+      (Nil None)
+      ((Cons x more) (if (p x) (Some i) (go more (+ i 1)))))))
+
+;; ---------------------------------------------------------------------------
+;; Registering
+;; ---------------------------------------------------------------------------
+
+;; Declares a trait in the module being checked.
+(: (-> Symbol TraitInfo Env Env))
+(defun (add-trait name info env)
+  (def reg (record-ref env registry))
+  (record-set env (registry (record-set reg
+                                        (traits (map-set (record-ref reg traits) name info))
+                                        (trait-origins (map-set (record-ref reg trait-origins) name (record-ref env current-module)))
+                                        (linked-traits (map-remove (record-ref reg linked-traits) name))))))
+
+;; Files an implementation: its target and associated types, its pattern,
+;; and its head, or the blanket.
+(: (-> Symbol HMType ImplTarget (Map Symbol HMType) Env Env))
+(defun (add-implementation trait target-type target assocs env)
+  (def reg (record-ref env registry))
+  (def key (record-ref target key))
+  (def head (record-ref target ctor))
+  (def blanket? (= head blanket-ctor))
+  (def at-head
+    (match (map-try-ref (record-ref reg impls-by-head) (Tuple trait head))
+      ((Some keys) (if (list-contains? keys key) keys (list-append keys (list key))))
+      (None (list key))))
+  (record-set env (registry (record-set reg
+                                        (implementations (map-set (record-ref reg implementations) (Tuple trait key) (Tuple target-type assocs)))
+                                        (impl-targets (map-set (record-ref reg impl-targets) (Tuple trait key) target))
+                                        (impls-by-head (if blanket?
+                                                           (record-ref reg impls-by-head)
+                                                           (map-set (record-ref reg impls-by-head) (Tuple trait head) at-head)))
+                                        (blanket-impls (if blanket?
+                                                           (map-set (record-ref reg blanket-impls) trait target)
+                                                           (record-ref reg blanket-impls)))))))
+
+;; The traits a box of a trait implements besides it.
+(: (-> Registry TraitInfo (List Symbol)))
+(defun (dyn-superclasses reg info)
+  (distinct-syms (list-map #(record-ref & trait) (with-superclasses reg (record-ref info superclasses)))))
+
+;; The implementation of a trait for its own box, `(dyn T ...)`, and of each
+;; superclass the box forwards (`registerDynImpl`).
+(: (-> Symbol TraitInfo Env Env))
+(defun (register-dyn-impl trait info env)
+  (match (record-ref info dyn-safe)
+    ((Err _) env)
+    ((Ok _)
+     (def assocs (record-ref info associated-types))
+     (def key (string->symbol (joined (Cons "dyn" (Cons (text trait) (list-map text assocs))))))
+     (def vars (list-map #(TVar (string->symbol (str "'" (text &)))) assocs))
+     (def dyn-type (tcon key vars))
+     (def target (ImplTarget (ctor key)
+                             (key (match (impl-key (make-cells) dyn-type) ((Some k) k) (None (text key))))
+                             (via None)
+                             (fixed-prefix vars)
+                             (hole-arity 0)
+                             (constraints '())))
+     (def with-own (add-implementation trait dyn-type target (list->map (zip-two assocs vars)) env))
+     (list-foldl (fun (super acc) (add-implementation super dyn-type target (map-empty) acc))
+                 with-own
+                 (dyn-superclasses (record-ref with-own registry) info)))))
+
+(: (-> (List %a) (List %b) (List (Tuple %a %b))))
+(defun (zip-two xs ys)
+  (match (Tuple xs ys)
+    ((Tuple (Cons x xr) (Cons y yr)) (Cons (Tuple x y) (zip-two xr yr)))
+    (_ '())))
+
+;; ---------------------------------------------------------------------------
+;; Boxes
+;; ---------------------------------------------------------------------------
+
+;; How many times `t` mentions `v`.
+(: (-> Symbol HMType int))
+(defun (mentions v t)
+  (match t
+    ((TVar w) (if (= w v) 1 0))
+    ((TCon _ args _) (list-foldl (fun (a n) (+ n (mentions v a))) 0 args))
+    ((TTuple args _) (list-foldl (fun (a n) (+ n (mentions v a))) 0 args))
+    ((TFun args ret _ _) (list-foldl (fun (a n) (+ n (mentions v a))) (mentions v ret) args))
+    ((TAssoc _ _ impl _) (mentions v impl))
+    ((TNum carrier _ _) (mentions v carrier))
+    (_ 0)))
+
+;; Whether `(dyn T ...)` can box the trait, or why not (`dynSafety`).
+(: (-> Symbol Symbol TraitKind (Option ClrConstraintInfo) (Map Symbol HMType) (Map Symbol (List TraitConstraint))
+       (Result string Unit)))
+(defun (dyn-safety trait implementor-var kind clr signatures member-wheres)
+  (def name (text trait))
+  (cond
+    ((not (map-empty? member-wheres))
+     (def named (string-join (list->vec (list-sort-by compare (list-map text (->list (map-keys member-wheres))))) ", "))
+     (Err (str "'" name "' gives " named
+               " a where clause of its own, and a box does not yet forward the dictionary such a member takes. Dispatch through the trait unboxed instead.")))
+    (else
+     (match (Tuple kind clr)
+       ((Tuple InlineTrait _)
+        (Err (str "'" name "' applies its implementor, so it has no interface and no dictionary — there is nothing for a box to hold or to dispatch through.")))
+       ((Tuple _ (Some info))
+        (def iface (record-ref info interface-name))
+        (Err (str "'" name "' stands for the .NET interface '" iface
+                  "', so there is nothing to box: that interface is already the erased type. Write (cast " iface " x) to erase a .NET type.")))
+       (_
+        (def impl-var (string->symbol (str "'" (text implementor-var))))
+        (def written (str "%" (text implementor-var)))
+        (defun (unboxable m t)
+          (match t
+            ((TFun args _ _ _)
+             (def total (mentions impl-var t))
+             (def receivers (list-length (list-filter #(match & ((TVar w) (= w impl-var)) (_ #f)) args)))
+             (cond
+               ((and (= total 1) (= receivers 1)) None)
+               ((= total 0)
+                (Some (str "'" m "' never mentions " written ", so it has no receiver to dispatch on and a boxed value could not answer it")))
+               ((= receivers 0)
+                (Some (str "'" m "' mentions " written " only inside another type or in its result, and a box hands back no concrete type to put there")))
+               (else
+                (Some (str "'" m "' mentions " written " " (int->string total)
+                           " times, and one box says nothing about another: two of them could hide two different types")))))
+            (_ (Some (str "'" m "' is not a function, so it has no parameter for the receiver")))))
+        (def offending
+          (list-filter-map (fun (entry)
+                             (match entry
+                               ((Tuple m t)
+                                (if (suspending-copy? m)
+                                    None
+                                    (match (unboxable (text m) t)
+                                      ((Some why) (Some (Tuple (text m) why)))
+                                      (None None))))))
+                           (map->list signatures)))
+        (match (list-sort-by (fun (a b) (compare (fst a) (fst b))) offending)
+          ((Cons (Tuple _ why) _)
+           (Err (str "'" name "' cannot be boxed: " why
+                     ". A boxable method mentions the implementor exactly once, as one of its own parameters — which is why (-> "
+                     written " " written " bool) and (-> " written " " written ") are not.")))
+          (Nil (Ok unit))))))))
+
+;; Whether a box of `trait` can carry each of its superclasses
+;; (`superclassesBoxable`).
+(: (-> Registry Symbol (List TraitConstraint) (Result string Unit)))
+(defun (superclasses-boxable reg trait superclasses)
+  (def shown (bare-trait-name (text trait)))
+  (def why
+    (list-pick
+     (fun (k)
+       (def super-name (bare-trait-name (text (record-ref k trait))))
+       (match (map-try-ref (record-ref reg traits) (record-ref k trait))
+         ((Some info)
+          (match (record-ref info dyn-safe)
+            ((Err reason)
+             (Some (str "'" shown "' cannot be boxed: it requires '" super-name "', and a box of it holds the boxed value's '"
+                        super-name "' too, which cannot be boxed. " reason)))
+            ((Ok _)
+             (match (record-ref info associated-types)
+               (Nil None)
+               (assocs
+                (Some (str "'" shown "' cannot be boxed: it requires '" super-name "', and a box of it holds the boxed value's '"
+                           super-name "' too, whose associated types (" (joined (list-map #(str "#:" (text &)) assocs))
+                           ") a (dyn " shown " ...) does not pin.")))))))
+         (None None)))
+     (with-superclasses reg superclasses)))
+  (match why
+    ((Some reason) (Err reason))
+    (None (Ok unit))))
+
+(: (-> (-> %a (Option %b)) (List %a) (Option %b)))
+(defun (list-pick f xs)
+  (match xs
+    (Nil None)
+    ((Cons x rest)
+     (match (f x)
+       ((Some y) (Some y))
+       (None (list-pick f rest))))))
+
+;; ---------------------------------------------------------------------------
+;; Implementations
+;; ---------------------------------------------------------------------------
+
+;; An implementation's target as a pattern: its head, its key, the arguments
+;; it fixes and what it requires (`implTargetOf`).
+(: (-> Cells Symbol TraitInfo HMType (List TraitConstraint) SrcRange ImplTarget))
+(defun (impl-target-of c trait info target-type constraints r)
+  (def arity (record-ref info hole-arity))
+  (def key (match (impl-key c target-type) ((Some k) k) (None "")))
+  (match target-type
+    ((TCon ctor args _)
+     (when (< (list-length args) arity)
+       (fail! (str "Kind Error at " (format-pos r) ": trait '" (text trait) "' abstracts over the last " (int->string arity)
+                   " argument(s) of its implementor, but '" (text ctor) "' is applied to only " (int->string (list-length args))
+                   ". A constructor whose abstracted argument is not last — `Either e` in the first position — needs a newtype that flips them.")))
+     (ImplTarget (ctor ctor) (key key) (via None)
+                 (fixed-prefix (list-take args (- (list-length args) arity)))
+                 (hole-arity arity)
+                 (constraints constraints)))
+    ((TVar _)
+     (when (> arity 0)
+       (fail! (str "Kind Error at " (format-pos r) ": trait '" (text trait) "' abstracts over the last " (int->string arity)
+                   " argument(s) of its implementor, so it cannot have a blanket implementation. A blanket names a bare type variable, and there is nothing to apply it to.")))
+     (unless (list-empty? constraints)
+       (fail! (str "Type Error at " (format-pos r) ": a blanket implementation of '" (text trait)
+                   "' cannot have a where clause. Its target is the implementor itself, so the constraint would be discharged at the very type it is being proved for.")))
+     (ImplTarget (ctor blanket-ctor) (key key) (via None) (fixed-prefix (list target-type)) (hole-arity 0) (constraints '())))
+    ((TTuple args _)
+     (when (> arity 0)
+       (fail! (str "Kind Error at " (format-pos r) ": trait '" (text trait) "' abstracts over the last " (int->string arity)
+                   " argument(s) of its implementor, and a tuple has no constructor for it to abstract over.")))
+     (ImplTarget (ctor (tuple-ctor (list-length args))) (key key) (via None) (fixed-prefix args) (hole-arity 0)
+                 (constraints constraints)))
+    (_ (fail (str "Trait implementations require concrete target types at " (format-pos r))))))
+
+;; That an implementation binds each associated type of its trait, once.
+(: (-> Symbol TraitInfo (List Symbol) SrcRange void))
+(defun (check-assoc-bindings trait info bound r)
+  (def assocs (record-ref info associated-types))
+  (def listed
+    (if (list-empty? assocs)
+        "it declares none"
+        (str "it declares " (joined (list-map #(str "%" (text &)) assocs)))))
+  (loop (:for n bound)
+        (:do (unless (list-contains? assocs n)
+               (fail! (str "Type Error at " (format-pos r) ": this implementation of '" (text trait) "' binds (type %" (text n)
+                           " ...), which the trait does not declare — " listed ".")))))
+  (loop (:for n (distinct-syms bound))
+        (:do (def count (list-length (list-filter #(= & n) bound)))
+             (when (> count 1)
+               (fail! (str "Type Error at " (format-pos r) ": this implementation of '" (text trait) "' binds %" (text n) " "
+                           (int->string count) " times, and an associated type has one binding.")))))
+  (loop (:for a assocs)
+        (:do (unless (list-contains? bound a)
+               (fail! (str "Type Error at " (format-pos r) ": this implementation of '" (text trait)
+                           "' does not bind its associated type %" (text a) ". Write (type %" (text a) " <type>) in it — " listed "."))))))
+
+;; The scheme a method of an interface trait is bound under: its associated
+;; types projections out of the implementor, which is quantified first.
+(: (-> Checker Registry Symbol Symbol (List Symbol) HMType Scheme))
+(defun (trait-method-scheme ch reg trait implementor-var assocs sig-type)
+  (def impl-var (string->symbol (str "'" (text implementor-var))))
+  (def assoc-subst
+    (list-map #(Tuple (string->symbol (str "'" (text &))) (tassoc trait & (TVar impl-var))) assocs))
+  (def method-type (subst-type-vars assoc-subst sig-type))
+  (def method-vars (distinct-syms (free-tvars ch reg method-type)))
+  (make-scheme (Cons impl-var (list-filter #(not (= & impl-var)) method-vars)) '() method-type))
+
+(: (-> TraitConstraint Symbol))
+(defun (constraint-trait k)
+  (record-ref k trait))
+
+;; A trait's own `(where ...)`, as constraints at its implementor; with
+;; `strict`, checked (`traitSuperclasses`).
+(: (-> Registry Symbol Symbol int (List MemberConstraint) bool (List TraitConstraint)))
+(defun (trait-superclasses reg trait implementor-var hole-arity supers strict)
+  (: (-> MemberConstraint TraitConstraint))
+  (defun (read-one mc)
+     (def super-name (original-trait-name reg (record-ref mc trait)))
+     (def var (record-ref mc var))
+     (def constraint-on (TraitConstraint (trait super-name) (target (TVar var)) (pins '())))
+     (when strict
+       (defun (refuse why)
+         (fail! (str "Type Error at " (format-pos (record-ref mc range)) ": '" (bare-trait-name (text trait)) "' cannot require '"
+                     (text (record-ref mc trait)) "': " why)))
+       (cond
+         ((> hole-arity 0)
+          (refuse "it applies its implementor, so it is inline-only, and an inline-only trait cannot require other traits."))
+         ((not (= var (string->symbol (str "'" (text implementor-var)))))
+          (refuse (str "a trait's where clause is about its implementor, %" (text implementor-var) ", and this names "
+                       (written-var (text var)) ".")))
+         ((not (list-empty? (record-ref mc pins)))
+          (refuse "a trait's where clause cannot pin associated types."))
+         ((= super-name trait) (refuse "a trait cannot require itself."))
+         (else
+          (match (map-try-ref (record-ref reg traits) super-name)
+            (None
+             (refuse "no trait of that name is declared before it. A trait can require only one declared earlier, or imported."))
+            ((Some info)
+             (cond
+               ((> (record-ref info hole-arity) 0)
+                (refuse "it is inline-only, and only a first-order trait can be required."))
+               ((any? #(= (constraint-trait &) trait) (with-superclasses reg (list constraint-on)))
+                (refuse (str "it requires '" (bare-trait-name (text trait)) "' in turn, so neither could be implemented first.")))
+               (else unit)))))))
+     constraint-on)
+  (list-map read-one supers))
+
+;; What a blanket implementation stands on: its trait's superclasses at the
+;; implementor (`blanketConstraints`).
+(: (-> Registry TraitInfo HMType (List TraitConstraint)))
+(defun (blanket-constraints reg info target-type)
+  (def implementor (list (Tuple (string->symbol (str "'" (text (record-ref info implementor-var)))) target-type)))
+  (with-superclasses reg (list-map #(record-set & (target (subst-type-vars implementor (record-ref & target))))
+                                   (record-ref info superclasses))))
+
+;; Refuses an implementation written neither where its trait nor where its
+;; type is declared (`refuseOrphan`).
+(: (-> Env Symbol Symbol SrcRange void))
+(defun (refuse-orphan env trait type-head r)
+  (def module (record-ref env current-module))
+  (def reg (record-ref env registry))
+  (def trait-here
+    (match (map-try-ref (record-ref reg trait-origins) trait)
+      ((Some m) (= m module))
+      (None #f)))
+  (def head (text type-head))
+  (def type-here (and (module-key? head) (= (type-key module head) head)))
+  (unless (or trait-here type-here (std-module-key? module))
+    (def shown-trait (bare-trait-name (text trait)))
+    (when (= type-head blanket-ctor)
+      (fail! (str "Orphan Rule Violation at " (format-pos r) ": a blanket implementation of '" shown-trait
+                  "' may only be written in the module that defines the trait. A blanket applies at every type that has no implementation of its own, so declaring one here would change what '"
+                  shown-trait "' means for modules that do not import this one.")))
+    (def why
+      (cond
+        ((module-key? head)
+         (str "'" (show-type-name head) "' is declared in another module, so '" shown-trait "' cannot be implemented for it here"))
+        ((tuple-ctor? type-head)
+         (str "a tuple is declared by no module, so '" shown-trait "' cannot be implemented for it here"))
+        ((= type-head procedure-ctor)
+         (str "a function type is declared by no module, so '" shown-trait "' cannot be implemented for it here"))
+        (else (str "'" (show-type-name head) "' is a .NET type, so '" shown-trait "' cannot be implemented for it here"))))
+    (fail! (str "Orphan Rule Violation at " (format-pos r) ": " why
+                ". An implementation is written in the module that declares its trait or the one that declares its type — in the REPL, in the same entry as the type — so that every module that can name both sees it. Otherwise declare a wrapper type, a newtype of your own, and implement '"
+                shown-trait "' for that; #:via gives it what the type it wraps implements."))))
+
+;; Whether two implementation targets have an instance in common, and the
+;; one they share (`patternsOverlap`).
+(: (-> Cells HMType HMType (Option HMType)))
+(defun (patterns-overlap c a b)
+  (: (-> string HMType HMType))
+  (defun (rename side t)
+    (match (resolve-head c t)
+      ((TVar v) (TVar (string->symbol (str side (text v)))))
+      ((TCon n xs _) (tcon n (list-map #(rename side &) xs)))
+      ((TTuple xs _) (ttuple (list-map #(rename side &) xs)))
+      ((TFun xs ret e _) (tfun (list-map #(rename side &) xs) (rename side ret) e))
+      (other other)))
+  (: (-> (List (Tuple Symbol HMType)) HMType HMType))
+  (defun (resolve s t)
+    (match t
+      ((TVar v)
+       (match (find #(= (fst &) v) s)
+         ((Some (Tuple _ bound)) (resolve s bound))
+         (None t)))
+      ((TCon n xs _) (tcon n (list-map #(resolve s &) xs)))
+      ((TTuple xs _) (ttuple (list-map #(resolve s &) xs)))
+      ((TFun xs ret e _) (tfun (list-map #(resolve s &) xs) (resolve s ret) e))
+      ((TNum carrier u _) (tnum c (resolve s carrier) u))
+      (other other)))
+  (: (-> Symbol HMType bool))
+  (defun (occurs v t)
+    (match t
+      ((TVar w) (= v w))
+      ((TCon _ xs _) (any? #(occurs v &) xs))
+      ((TTuple xs _) (any? #(occurs v &) xs))
+      ((TFun xs ret _ _) (or (any? #(occurs v &) xs) (occurs v ret)))
+      (_ #f)))
+  (: (-> (Option (List (Tuple Symbol HMType))) HMType HMType (Option (List (Tuple Symbol HMType)))))
+  (defun (unify-into s x y)
+    (match s
+      (None None)
+      ((Some subst)
+       (match (Tuple (resolve subst x) (resolve subst y))
+         ((Tuple (TVar v) (TVar w)) #:when (= v w) s)
+         ((Tuple (TVar v) t) (if (occurs v t) None (Some (Cons (Tuple v t) subst))))
+         ((Tuple t (TVar v)) (if (occurs v t) None (Some (Cons (Tuple v t) subst))))
+         ((Tuple (TCon n xs _) (TCon m ys _))
+          (if (and (= n m) (= (list-length xs) (list-length ys))) (unify-all s xs ys) None))
+         ((Tuple (TTuple xs _) (TTuple ys _))
+          (if (= (list-length xs) (list-length ys)) (unify-all s xs ys) None))
+         ((Tuple (TFun xs p _ _) (TFun ys q _ _))
+          (if (= (list-length xs) (list-length ys)) (unify-into (unify-all s xs ys) p q) None))
+         ((Tuple (TNum cx u _) (TNum dx v _))
+          (if (= (unit-prune c u) (unit-prune c v)) (unify-into s cx dx) None))
+         ((Tuple p q) (if (= (show-type c p) (show-type c q)) s None))))))
+  (: (-> (Option (List (Tuple Symbol HMType))) (List HMType) (List HMType) (Option (List (Tuple Symbol HMType)))))
+  (defun (unify-all s xs ys)
+    (match (Tuple xs ys)
+      ((Tuple (Cons x xr) (Cons y yr)) (unify-all (unify-into s x y) xr yr))
+      (_ s)))
+  (def left (rename "l" a))
+  (def right (rename "r" b))
+  (match (unify-into (Some '()) left right)
+    ((Some s) (Some (resolve s left)))
+    (None None)))
+
+;; Refuses an implementation that overlaps one in scope (`refuseOverlap`).
+(: (-> Env Symbol Symbol HMType SrcRange void))
+(defun (refuse-overlap env trait type-head target-type r)
+  (def c (make-cells))
+  (def reg (record-ref env registry))
+  (def module (record-ref env current-module))
+  (def own-key (match (impl-key c target-type) ((Some k) k) (None "")))
+  (def sites (record-ref env impl-sites))
+  (defun (refuse other-type other-key why)
+    (def where
+      (match (map-try-ref sites (Tuple module trait other-key))
+        ((Some (Tuple _ other-range)) (str "at " (format-pos other-range)))
+        (None "imported")))
+    (def what
+      (if (= type-head blanket-ctor)
+          "a blanket implementation"
+          (str "an implementation for " (list-head (show-types-together c (list other-type target-type))))))
+    (fail! (str "Type Error at " (format-pos r) ": '" (bare-trait-name (text trait)) "' already has " what ", " where ". " why)))
+  (defun (this-one? other-key)
+    (match (map-try-ref sites (Tuple module trait other-key))
+      ((Some (Tuple _ other-range)) (= (format-pos other-range) (format-pos r)))
+      (None #f)))
+  (if (= type-head blanket-ctor)
+      (match (map-try-ref sites (Tuple module trait own-key))
+        ((Some (Tuple other-type _))
+         (unless (this-one? own-key) (refuse other-type own-key "A trait has one blanket implementation.")))
+        (None unit))
+      (loop (:for other (impls-at-head reg trait type-head))
+            (:do
+             (def other-key (record-ref other key))
+             (unless (this-one? other-key)
+               (match (implementation-of reg trait other-key)
+                 ((Some (Tuple other-type _))
+                  (match (patterns-overlap c other-type target-type)
+                    ((Some common)
+                     (if (= other-key own-key)
+                         (refuse other-type other-key "Remove one of them.")
+                         (let ()
+                           (def shown (show-types-together c (list other-type target-type common)))
+                           (refuse other-type other-key
+                                   (str "This one, for " (list-ref shown 1) ", overlaps it: " (list-ref shown 2)
+                                        " is an instance of both, so a call at it would have two implementations to choose from. Implementations of one trait may not overlap. Make the two targets distinct, or wrap one of the types in a type of its own.")))))
+                    (None unit)))
+                 (None unit)))))))
