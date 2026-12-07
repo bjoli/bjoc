@@ -9,7 +9,7 @@
 ;;   `std/eq`'s private bindings;
 ;; - the notes a mismatch at an unsigned function's parameter, or at a
 ;;   literal given to one, carries on its second line;
-;; - a value a grammar reads, and a splice in a literal.
+;; - a literal a grammar's `#:check` reads.
 
 (export infer
         infer-checked
@@ -38,6 +38,7 @@
 (import (only (bjoc clr-reflect) try-resolve-type try-clr-type-of))
 (import (only (bjoc trait-decl) type-key module-name-of-key bare-type-name))
 (import (only (bjoc type-show) show-type-name type-key-parts module-key?))
+(import (bjoc grammar-rules))
 (import (bjoc dotnet-interop))
 (import (bjoc foreign-typing))
 
@@ -1822,8 +1823,13 @@
 (: (-> Ctx Env HMType bool))
 (defun (grammar-type? cx env t)
   (match (prune (ctx-checker cx) (reg-of env) t)
-    ((TCon key _ _) (in-set? (record-ref (reg-of env) grammars) key))
+    ((TCon key _ _) (map-has-key? (record-ref (reg-of env) grammars) key))
     (_ #f)))
+
+;; Whether `e` is a written literal where a production is expected.
+(: (-> Ctx Env HMType Expr bool))
+(defun (grammar-literal? cx env expected e)
+  (and (written-literal? e) (grammar-type? cx env expected)))
 
 ;; The element type of `t`, when it is the collection `ctor`.
 (: (-> Checker Registry string HMType (Option HMType)))
@@ -1855,33 +1861,644 @@
                        "\nA literal with a nested list among its elements is read by a grammar, and which grammar reads it comes from the type expected where it is written. A generic parameter expects nothing in particular, so there is none: annotate the value and pass that, as in (def (: procs (List ProcList)) (list '(...))).")))
          (raise e)))))
 
-(: (-> Ctx Env string string (-> (List TypedExpr) TExprNode) (List Expr) SrcRange (Tuple HMType TypedExpr)))
-(defun (infer-collection cx env ctor kind make exprs r)
-  (when (has-splice? exprs) (not-ported "a splice in a literal" r))
-  (def element-type (fresh-meta! (ctx-cells cx)))
-  (def collection-type (tcon (string->symbol ctor) (list element-type)))
-  (def typed-exprs
-    (loop (:for e exprs)
-          (:let (Tuple t te) (infer cx env e))
-          (:do (join-literal-element cx env r kind exprs element-type t))
-          (:acc out (listing te))
-      => out))
-  (typed-as collection-type r (make typed-exprs)))
+;; A literal's elements grouped into the pieces it is appended from: maximal
+;; runs of ordinary elements, and one piece per splice (its expression and the
+;; `,@`'s range).
+(type (: LiteralPiece (Union (: PieceRun (List Expr))
+                             (: PieceSplice Expr SrcRange))))
 
-(: (-> Ctx Env string (-> (List TypedExpr) TExprNode) HMType (List Expr) SrcRange (Tuple HMType TypedExpr)))
-(defun (infer-checked-literal cx env ctor make elem-ty exprs r)
-  (when (has-splice? exprs) (not-ported "a splice in a literal" r))
+(: (-> (List Expr) (List LiteralPiece)))
+(defun (splice-pieces elements)
+  (defun (flush acc pending)
+    (if (list-empty? pending) acc (Cons (PieceRun (list-reverse pending)) acc)))
+  (loop (:for e elements)
+        (:acc state (folding (Tuple '() '())
+                             (match (Tuple state e)
+                               ((Tuple (Tuple acc pending) (ESplice inner sr))
+                                (Tuple (Cons (PieceSplice inner sr) (flush acc pending)) '()))
+                               ((Tuple (Tuple acc pending) item) (Tuple acc (Cons item pending))))))
+    => (match state ((Tuple acc pending) (list-reverse (flush acc pending))))))
+
+;; The functions a spliced literal of `ctor` goes through a seq with.
+(: (-> string (Tuple Symbol Symbol)))
+(defun (splice-conversions ctor)
+  (match ctor
+    ("List" (Tuple (string->symbol "list->seq") (string->symbol "seq->list")))
+    ("Vec" (Tuple (string->symbol "vec->seq") (string->symbol "seq->vec")))
+    (other (fail (str "internal: " other " literals have no splice lowering")))))
+
+;; A spliced literal assembled from its typed pieces, each a whole
+;; `(ctor elem-ty)`: `'(a ,@xs b)` is
+;; `(seq->list (seq-append (list->seq (list a)) (seq-append (list->seq xs) (list->seq (list b)))))`.
+;; One piece is the value itself.
+(: (-> string HMType (List TypedExpr) SrcRange (Tuple HMType TypedExpr)))
+(defun (assemble-spliced-literal ctor elem-ty pieces r)
+  (def coll-ty (tcon (string->symbol ctor) (list elem-ty)))
+  (match pieces
+    ((Cons single Nil) (Tuple coll-ty (record-set single (range r))))
+    (_
+     (def (Tuple to-seq from-seq) (splice-conversions ctor))
+     (def seq-ty (tcon (string->symbol "Seq") (list elem-ty)))
+     (def seqs (loop (:for p pieces) (:acc out (listing (seq-call to-seq coll-ty seq-ty p))) => out))
+     (def appended
+       (loop (:for right (list-reverse seqs))
+             (:acc acc (folding None
+                                (match acc
+                                  (None (Some right))
+                                  ((Some later)
+                                   (Some (typed seq-ty r
+                                                (TApply (typed (tfun-sync (list seq-ty seq-ty) seq-ty) r
+                                                               (TIdent (string->symbol "seq-append") '()))
+                                                        (list right later)
+                                                        '())))))))
+         => (option-get acc)))
+     (def whole (seq-call from-seq seq-ty coll-ty appended))
+     (Tuple coll-ty (record-set whole (range r))))))
+
+;; `(f arg)`, typed, for the conversions of a spliced literal.
+(: (-> Symbol HMType HMType TypedExpr TypedExpr))
+(defun (seq-call f arg-ty ret-ty arg)
+  (def ar (record-ref arg range))
+  (typed ret-ty ar (TApply (typed (tfun-sync (list arg-ty) ret-ty) ar (TIdent f '())) (list arg) '())))
+
+;; The expression of a `,@`, checked against the literal it is in: it has to
+;; be the literal's own collection type. A mismatch is reported at the `,@`.
+(: (-> Ctx Env string HMType Expr SrcRange TypedExpr))
+(defun (check-splice cx env literal-name coll-ty inner sr)
   (def ch (ctx-checker cx))
   (def reg (reg-of env))
+  (def (Tuple inner-type typed-inner) (infer-checked cx coll-ty env inner))
+  (match (try (unify ch reg inner-type coll-ty) #:catch (System.Exception))
+    ((Ok _) unit)
+    ((Err e)
+     (if (diagnostic-exception? e)
+         (let ((shown (show-types-together (ctx-cells cx) (list (prune ch reg coll-ty) (prune ch reg inner-type)))))
+           (fail! (str "Type Error at " (format-pos sr) ": ,@ puts the elements of a collection into the " literal-name
+                       " literal around it, so it has to be handed that same kind of collection:\n  expected "
+                       (list-ref shown 0) "\n  got      " (list-ref shown 1) "\nWrite ,x instead to place a single element.")))
+         (raise e))))
+  typed-inner)
+
+(: (-> Ctx Env string string (-> (List TypedExpr) TExprNode) (List Expr) SrcRange (Tuple HMType TypedExpr)))
+(defun (infer-collection cx env ctor kind make exprs r)
+  (def element-type (fresh-meta! (ctx-cells cx)))
+  (def collection-type (tcon (string->symbol ctor) (list element-type)))
+  (defun (run elements)
+    (typed collection-type r
+           (make (loop (:for e elements)
+                       (:let (Tuple t te) (infer cx env e))
+                       (:do (join-literal-element cx env r kind exprs element-type t))
+                       (:acc out (listing te))
+                   => out))))
+  (if (not (has-splice? exprs))
+      (Tuple collection-type (run exprs))
+      (assemble-spliced-literal
+       ctor element-type
+       (loop (:for piece (splice-pieces exprs))
+             (:acc out (listing (match piece
+                                  ((PieceRun elements) (run elements))
+                                  ((PieceSplice inner sr) (check-splice cx env kind collection-type inner sr)))))
+         => out)
+       r)))
+
+;; A collection literal whose element type the context names. Each ordinary
+;; element goes through `infer-and-maybe-inject`; a splice is checked as the
+;; collection itself.
+(: (-> Ctx Env string (-> (List TypedExpr) TExprNode) HMType (List Expr) SrcRange (Tuple HMType TypedExpr)))
+(defun (infer-checked-literal cx env ctor make elem-ty exprs r)
   (def collection-type (tcon (string->symbol ctor) (list elem-ty)))
-  (def typed-exprs
-    (loop (:for e exprs)
-          (:do (when (grammar-type? cx env elem-ty) (not-ported "a value a grammar reads" (expr-range e))))
-          (:let (Tuple t te) (infer-checked cx elem-ty env e))
-          (:do (located-at (expr-range e) #(unify-expecting ch reg elem-ty t "this element")))
-          (:acc out (listing (bridge-to-suspending cx env elem-ty te)))
+  (def kind (match ctor ("List" "list") ("Vec" "vec") (_ "array")))
+  (defun (run elements)
+    (typed collection-type r
+           (make (loop (:for e elements) (:acc out (listing (infer-and-maybe-inject cx env elem-ty e))) => out))))
+  (if (not (has-splice? exprs))
+      (Tuple collection-type (run exprs))
+      (assemble-spliced-literal
+       ctor elem-ty
+       (loop (:for piece (splice-pieces exprs))
+             (:acc out (listing (match piece
+                                  ((PieceRun elements) (run elements))
+                                  ((PieceSplice inner sr) (check-splice cx env kind collection-type inner sr)))))
+         => out)
+       r)))
+
+;; One element of a literal against the type its position expects. Where a
+;; production of a grammar is expected the grammar reads the element; anything
+;; else is checked as the value it is.
+(: (-> Ctx Env HMType Expr TypedExpr))
+(defun (infer-and-maybe-inject cx env expected-elem expr)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (match (grammar-of ch reg expected-elem)
+    ((Some _) (match-grammar cx env expected-elem expr))
+    (None
+     (def (Tuple elem-ty te) (infer-checked cx expected-elem env expr))
+     (located-at (expr-range expr) #(unify-expecting ch reg expected-elem elem-ty "this element"))
+     (bridge-to-suspending cx env expected-elem te))))
+
+;; ---------------------------------------------------------------------------
+;; Grammars: reading a literal by its grammar
+;; ---------------------------------------------------------------------------
+
+;; A quoted literal, or a value spliced into one, where a production of a
+;; grammar is expected (`matchGrammar`).
+;; - A written literal is read by the production: an `:or` picks its
+;;   alternative by keyword first and shape second, a record reads its fields
+;;   from the list, an alias reads the literal as its item.
+;; - Each tail position of an `if`, a `match` or a `let` is read as the form
+;;   itself would be.
+;; - Any other value is put where its type fits.
+;; Returns the typed constructor calls the literal stands for.
+(: (-> Ctx Env HMType Expr TypedExpr))
+(defun (match-grammar cx env expected expr)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (match (grammar-of ch reg expected)
+    (None (infer-and-maybe-inject cx env expected expr))
+    ((Some (Tuple key args p))
+     (if (written-literal? expr)
+         (match-production cx env key args p expr)
+         (match (infer-tail-form cx
+                                 (fun (e x)
+                                   (def read (match-grammar cx e expected x))
+                                   (Tuple (record-ref read type) read))
+                                 env
+                                 expr)
+           ((Some (Tuple _ read)) read)
+           (None
+            (def (Tuple ty typed-value) (infer-checked cx (tcon key args) env expr))
+            (splice-into-grammar cx env key args p ty typed-value)))))))
+
+;; A spliced value where a production is expected (`spliceIntoGrammar`).
+;; - A value of the production's own type is the production.
+;; - An open number goes where the same number written out would go.
+;; - Otherwise, for an `:or`, the alternative whose type the value has; an
+;;   alternative that is itself a production is looked into.
+(: (-> Ctx Env Symbol (List HMType) GrammarProduction HMType TypedExpr TypedExpr))
+(defun (splice-into-grammar cx env key args p ty typed-value)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (def pe (tcon key args))
+  (def r (record-ref typed-value range))
+  (def inst (grammar-instance p args))
+  (defun (put-in case-name t)
+    (def payload-ty (inst t))
+    (def value
+      (match (grammar-of ch reg payload-ty)
+        ((Some (Tuple k2 a2 p2)) (splice-into-grammar cx env k2 a2 p2 ty typed-value))
+        (None
+         (unify-expecting ch reg payload-ty ty "this value")
+         typed-value)))
+    (def built (apply-constructor cx env case-name (list value) r))
+    (unify ch reg (record-ref built type) pe)
+    built)
+  (def pname (record-ref p name))
+  (def found (prune ch reg ty))
+  (cond
+    ((match found ((TCon k _ _) (= k key)) (_ #f))
+     (unify ch reg ty pe)
+     typed-value)
+    ((open-literal? cx found)
+     (def real? (open-real-literal? cx found))
+     (def written (EInt (if real? "0.0" "0") r))
+     (def takes-number
+       (match (record-ref p shape)
+         ((GsUnion alternatives)
+          (loop (:for alternative alternatives)
+                (:let (Tuple _ item) alternative)
+                (:when (grammar-fits? ch reg inst (map-empty) item written))
+                (:acc out (listing alternative))
+            => out))
+         (_ '())))
+     (match takes-number
+       ((Cons (Tuple case-name (GrType t)) Nil) (put-in case-name t))
+       (_
+        (def number (if real? "a number with a fraction" "a number"))
+        (def found-text
+          (match (record-ref typed-value node)
+            ((TIdent n _) (str "'" (symbol->string n) "', " number))
+            (_ number)))
+        (def expected-text
+          (match (record-ref p shape)
+            ((GsUnion alternatives) (describe-grammar-item ch reg inst (GrOr alternatives)))
+            (_ (symbol->string pname))))
+        (grammar-error r pname (str "expected " expected-text "; found " found-text ".")))))
+    (else
+     (match (Tuple (record-ref p shape) (accepts-splice? found))
+       ((Tuple (GsUnion alternatives) #t)
+        (def fits
+          (loop (:for alternative alternatives)
+                (:let (Tuple _ item) alternative)
+                (:when-let (Some t) (grammar-item-type item))
+                (:when (splice-fits-type? ch reg (map-empty) (inst t) found))
+                (:acc out (listing (Tuple (fst alternative) t)))
+            => out))
+        (match fits
+          ((Cons (Tuple case-name t) Nil) (put-in case-name t))
+          (Nil
+           (grammar-error r pname
+                          (str "expected " (describe-grammar-item ch reg inst (GrOr alternatives)) "; found "
+                               (with-article (show-type (ctx-cells cx) found)) ".")))
+          (many
+           (def names (or-list (loop (:for (Tuple c _) many) (:acc out (listing (show-type-name (symbol->string c)))) => out)))
+           (grammar-error r pname
+                          (str (with-article (show-type (ctx-cells cx) found)) " fits " names ", and nothing here says which.")))))
+       (_
+        (unify-expecting ch reg pe ty "this value")
+        typed-value)))))
+
+;; Whether a spliced value of type `t` is looked for among an `:or`'s
+;; alternatives: a constructed type, a function or a tuple.
+(: (-> HMType bool))
+(defun (accepts-splice? t)
+  (match t
+    ((TCon _ _ _) #t)
+    ((TFun _ _ _ _) #t)
+    ((TTuple _ _) #t)
+    (_ #f)))
+
+;; The type of a `GrType` or `GrSpliceOnly` item.
+(: (-> GrammarItem (Option HMType)))
+(defun (grammar-item-type item)
+  (match item
+    ((GrType t) (Some t))
+    ((GrSpliceOnly t) (Some t))
+    (_ None)))
+
+;; A constructor applied to its typed arguments, or alone when it takes none.
+(: (-> Ctx Env Symbol (List TypedExpr) SrcRange TypedExpr))
+(defun (apply-constructor cx env name args r)
+  (def (Tuple fn-ty fn-expr) (infer-ident cx env name r))
+  (match args
+    (Nil (record-set fn-expr (range r)))
+    (_
+     (def result (fresh-meta! (ctx-cells cx)))
+     (unify (ctx-checker cx) (reg-of env) fn-ty
+            (tfun-sync (loop (:for a args) (:acc out (listing (record-ref a type))) => out) result))
+     (typed result r (TApply fn-expr args '())))))
+
+;; `#t` or `#f`, for an optional keyword: whether it was there.
+(: (-> Ctx Env bool SrcRange TypedExpr))
+(defun (grammar-bool cx env value r)
+  (snd (infer cx env (EBool value r))))
+
+;; A written literal where the production `p` is expected.
+(: (-> Ctx Env Symbol (List HMType) GrammarProduction Expr TypedExpr))
+(defun (match-production cx env key args p expr)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (def pe (tcon key args))
+  (def inst (grammar-instance p args))
+  (def r (expr-range expr))
+  (def pname (record-ref p name))
+  (match (record-ref p shape)
+    ((GsUnion alternatives)
+     (def (Tuple case-name item) (choose-alternative cx env inst p alternatives expr))
+     (def values
+       (match item
+         ((or (GrList _ _) (GrVec _))
+          (loop (:for (Tuple _ v) (match-list-item cx env inst pname item expr)) (:acc out (listing v)) => out))
+         ((GrKeyword _)
+          (ignore (match-item cx env inst pname item expr))
+          '())
+         (_ (match (match-item cx env inst pname item expr) ((Some v) (list v)) (None '())))))
+     (def built (apply-constructor cx env case-name values r))
+     (unify ch reg (record-ref built type) pe)
+     built)
+    ((GsAlias item)
+     (match (match-item cx env inst pname item expr)
+       ((Some value) value)
+       (None (fail (str "internal: the alias production " (symbol->string pname) " keeps nothing")))))
+    ((GsNested item) (build-grammar-record cx env key args (match-list-item cx env inst pname item expr) r))
+    ((GsSequence elements)
+     (match expr
+       ((EList items lr) (build-grammar-record cx env key args (match-whole-sequence cx env inst pname elements items lr) r))
+       (_ (grammar-error r pname (str "expected a list; found " (describe-found expr) ".")))))
+    ((GsChecked atom check home)
+     ;; The atom is checked as its type first, so a wrong kind of literal is
+     ;; reported as that.
+     (ignore (infer-checked cx atom env expr))
+     (when (= home (record-ref env current-module))
+       (grammar-error r pname
+                      (str "a literal of " (symbol->string pname) " is checked by " (symbol->string check)
+                           ", which this module declares. The compiler runs a check from a compiled module, so write the literal in a module that imports this one, or call "
+                           (symbol->string check) " here.")))
+     (not-ported "a literal a grammar's check reads" r))))
+
+;; Which alternative of an `:or` a written literal is: a keyword decides
+;; first, the literal's shape second.
+(: (-> Ctx Env (-> HMType HMType) GrammarProduction (List (Tuple Symbol GrammarItem)) Expr (Tuple Symbol GrammarItem)))
+(defun (choose-alternative cx env inst p alternatives expr)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (def r (expr-range expr))
+  (defun (ambiguous many)
+    (def names (or-list (loop (:for (Tuple c _) many) (:acc out (listing (show-type-name (symbol->string c)))) => out)))
+    (grammar-error r (record-ref p name) (str (describe-found expr) " can be " names ", and nothing here says which.")))
+  (def claimed
+    (loop (:for alternative alternatives)
+          (:when (grammar-claims? ch reg inst (snd alternative) expr))
+          (:acc out (listing alternative))
       => out))
-  (typed-as collection-type r (make typed-exprs)))
+  (match claimed
+    ((Cons one Nil) one)
+    ((Cons _ (Cons _ _)) (ambiguous claimed))
+    (Nil
+     (def fitting
+       (loop (:for alternative alternatives)
+             (:when (grammar-fits? ch reg inst (map-empty) (snd alternative) expr))
+             (:acc out (listing alternative))
+         => out))
+     (match fitting
+       ((Cons one Nil) one)
+       (Nil
+        (def expected
+          (distinct-texts (loop (:for (Tuple _ i) alternatives) (:acc out (listing (describe-grammar-item ch reg inst i))) => out)))
+        (grammar-error r (record-ref p name) (str "expected " (or-list expected) "; found " (describe-found expr) ".")))
+       (_ (ambiguous fitting))))))
+
+;; `xs` without repeats, each where it first occurs.
+(: (-> (List string) (List string)))
+(defun (distinct-texts xs)
+  (loop (:for x xs)
+        (:acc out (folding '() (if (list-contains? out x) out (list-append out (list x)))))
+    => out))
+
+;; One written literal or spliced value against one item. The value the item
+;; keeps, or `None` for an item that keeps nothing.
+(: (-> Ctx Env (-> HMType HMType) Symbol GrammarItem Expr (Option TypedExpr)))
+(defun (match-item cx env inst context item expr)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (def r (expr-range expr))
+  (defun (expected-here)
+    (grammar-error r context (str "expected " (describe-grammar-item ch reg inst item) "; found " (describe-found expr) ".")))
+  (match item
+    ((GrType t)
+     (def ti (inst t))
+     (match (grammar-of ch reg ti)
+       ((Some _) (Some (match-grammar cx env ti expr)))
+       (None (Some (infer-and-maybe-inject cx env ti expr)))))
+    ((GrSpliceOnly t)
+     (when (written-literal? expr) (ignore (expected-here)))
+     (Some (infer-and-maybe-inject cx env (inst t) expr)))
+    ((GrKeyword kw)
+     (match expr
+       ((EQuotedSymbol sym _) (if (= sym kw) None (expected-here)))
+       (_ (expected-here))))
+    ((or (GrList _ _) (GrVec _))
+     (match (match-list-item cx env inst context item expr)
+       (Nil None)
+       ((Cons (Tuple _ value) Nil) (Some value))
+       (_ (fail "internal: a list item of a grammar keeps more than one value"))))
+    ((GrOpt inner)
+     (match (match-item cx env inst context inner expr)
+       ((Some value) (Some (apply-constructor cx env (string->symbol "Some") (list value) r)))
+       (None (Some (grammar-bool cx env #t r)))))
+    (_ (fail "internal: an :or or :each item outside its own production"))))
+
+;; A nested list or vec item: the values it keeps, by label.
+(: (-> Ctx Env (-> HMType HMType) Symbol GrammarItem Expr (List (Tuple (Option Symbol) TypedExpr))))
+(defun (match-list-item cx env inst context item expr)
+  (defun (expected-here)
+    (grammar-error (expr-range expr) context
+                   (str "expected " (describe-grammar-item (ctx-checker cx) (reg-of env) inst item) "; found " (describe-found expr) ".")))
+  (match (Tuple item expr)
+    ((Tuple (GrList (Some kw) elements) (EList (Cons (EQuotedSymbol sym _) rest) lr))
+     (if (= sym kw)
+         (match-whole-sequence cx env inst (string->symbol (str "(" (symbol->string kw) " ...)")) elements rest lr)
+         (expected-here)))
+    ((Tuple (GrList None elements) (EList items lr)) (match-whole-sequence cx env inst context elements items lr))
+    ((Tuple (GrVec elements) (EVec items vr)) (match-whole-sequence cx env inst context elements items vr))
+    (_ (expected-here))))
+
+;; A sequence that has to use up the whole list it is read from.
+(: (-> Ctx Env (-> HMType HMType) Symbol (List GrammarElement) (List Expr) SrcRange (List (Tuple (Option Symbol) TypedExpr))))
+(defun (match-whole-sequence cx env inst context elements items r)
+  (def (Tuple kept left could) (match-sequence cx env inst context elements items r))
+  (match left
+    (Nil kept)
+    ((Cons extra _)
+     (def expected
+       (match could
+         (Nil "the end of the list")
+         (_ (or-list (list-append (distinct-texts could) (list "the end of the list"))))))
+     (grammar-error (expr-range extra) context (str "expected " expected "; found " (describe-found extra) ".")))))
+
+;; A value read for a repeated item, or a `,@` among them.
+(type (: Taken (Union (: TakenValue TypedExpr)
+                      (: TakenSplice Expr SrcRange))))
+
+;; The elements of a sequence, read from the front of `items` (`matchSequence`).
+;; - Returns the values kept, by label and in order; the items not used; and
+;;   what else could have come where the reading stopped.
+;; - Each choice is made by the next item alone.
+(: (-> Ctx Env (-> HMType HMType) Symbol (List GrammarElement) (List Expr) SrcRange
+       (Tuple (List (Tuple (Option Symbol) TypedExpr)) (List Expr) (List string))))
+(defun (match-sequence cx env inst context elements items r)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (defun (describe item) (describe-grammar-item ch reg inst item))
+  (defun (fits? item expr) (grammar-fits? ch reg inst (map-empty) item expr))
+  (defun (not-splice? expr) (match expr ((ESplice _ _) #f) (_ #t)))
+  (defun (at-next left) (match left ((Cons next _) (expr-range next)) (Nil r)))
+  (defun (in-place item)
+    (match item
+      ((GrType t)
+       (match (grammar-of ch reg (inst t))
+         ((Some (Tuple key args p))
+          (match (record-ref p shape)
+            ((GsSequence inner) (Some (Tuple key args p inner)))
+            (_ None)))
+         (None None)))
+      (_ None)))
+  (defun (present item expr)
+    (match item
+      ((GrOpt inner)
+       (match (match-item cx env inst context inner expr)
+         ((Some value) (apply-constructor cx env (string->symbol "Some") (list value) (expr-range expr)))
+         (None (grammar-bool cx env #t (expr-range expr)))))
+      (_
+       (match (match-item cx env inst context item expr)
+         ((Some value) value)
+         (None (fail "internal: a field of a grammar keeps nothing"))))))
+  (defun (absent inner)
+    (if (grammar-keeps? inner)
+        (apply-constructor cx env (string->symbol "None") '() r)
+        (grammar-bool cx env #f r)))
+  ;; The items of an `:each`, in any order, from the front of `left`.
+  (defun (read-each fields left given)
+    (match left
+      ((Cons next more)
+       #:when (not-splice? next)
+       (def claimed
+         (loop (:for field fields)
+               (:when (grammar-claims? ch reg inst (snd field) next))
+               (:acc out (listing field))
+           => out))
+       (def picked
+         (if (list-empty? claimed)
+             (loop (:for field fields) (:when (fits? (snd field) next)) (:acc out (listing field)) => out)
+             claimed))
+       (match picked
+         ((Cons (Tuple name i) Nil)
+          (when (map-has-key? given name)
+            (grammar-error (expr-range next) context (str (describe i) " is given twice.")))
+          (read-each fields more (map-set given name (present i next))))
+         (Nil (Tuple left given))
+         (many
+          (grammar-error (expr-range next) context
+                         (str (describe-found next) " can be "
+                              (or-list (loop (:for (Tuple _ i) many) (:acc out (listing (describe i))) => out)) ".")))))
+      (_ (Tuple left given))))
+  (defun (go elements items kept could)
+    (match elements
+      (Nil (Tuple (list-reverse kept) items could))
+      ((Cons e rest)
+       (def item (record-ref e item))
+       (def label (record-ref e label))
+       (def rep (record-ref e rep))
+       (def one? (match rep (GOne #t) (_ #f)))
+       (cond
+         ((and one? (match item ((GrEach _) #t) (_ #f)))
+          (def fields (match item ((GrEach fs) fs) (_ '())))
+          (def (Tuple left given) (read-each fields items (map-empty)))
+          (def values
+            (loop (:for (Tuple name i) fields)
+                  (:acc out (listing
+                             (match (map-try-ref given name)
+                               ((Some value) (Tuple (Some name) value))
+                               (None
+                                (match i
+                                  ((GrOpt inner) (Tuple (Some name) (absent inner)))
+                                  (_ (grammar-error (at-next left) context (str (describe i) " is missing."))))))))
+              => out))
+          (def open
+            (loop (:for (Tuple name i) fields) (:when (not (map-has-key? given name))) (:acc out (listing (describe i))) => out))
+          (go rest left (list-append (list-reverse values) kept)
+              (if (map-empty? given) (list-append could open) open)))
+         ((and one? (some? (in-place item)))
+          (def (Some (Tuple key args p inner)) (in-place item) :panic)
+          (def inner-inst (grammar-instance p args))
+          (def (Tuple inner-kept left inner-could) (match-sequence cx env inner-inst (record-ref p name) inner items r))
+          (def record (build-grammar-record cx env key args inner-kept r))
+          (def used (- (list-length items) (list-length left)))
+          (go rest left (Cons (Tuple label record) kept) (if (= used 0) (list-append could inner-could) inner-could)))
+         ((and one? (match item ((GrOpt _) #t) (_ #f)))
+          (def inner (match item ((GrOpt i) i) (_ item)))
+          (match items
+            ((Cons next more)
+             #:when (and (not-splice? next) (fits? inner next))
+             (go rest more (Cons (Tuple label (present item next)) kept) '()))
+            (_ (go rest items (Cons (Tuple label (absent inner)) kept) (list-append could (list (describe inner)))))))
+         (one?
+          (defun (expected) (or-list (distinct-texts (list-append could (list (describe item))))))
+          (match items
+            (Nil (grammar-error r context (str "expected " (expected) "; found the end of the list.")))
+            ((Cons (ESplice _ sr) _)
+             (grammar-error sr context
+                            (str ",@ puts several values where one is expected: " (describe item)
+                                 ". Use ,@ where the grammar repeats an item, with ... or ...+.")))
+            ((Cons next more)
+             (unless (fits? item next)
+               (grammar-error (expr-range next) context (str "expected " (expected) "; found " (describe-found next) ".")))
+             (def kept*
+               (match (match-item cx env inst context item next)
+                 ((Some value) (Cons (Tuple label value) kept))
+                 (None kept)))
+             (go rest more kept* '()))))
+         (else
+          (def elem-ty (fresh-meta! (ctx-cells cx)))
+          (defun (take items acc)
+            (match items
+              ((Cons (ESplice inner sr) more) (take more (Cons (TakenSplice inner sr) acc)))
+              ((Cons next more)
+               #:when (fits? item next)
+               (match (match-item cx env inst context item next)
+                 ((Some value)
+                  (unify ch reg (record-ref value type) elem-ty)
+                  (take more (Cons (TakenValue value) acc)))
+                 (None (fail "internal: a repeat of an item that keeps nothing"))))
+              (_ (Tuple (list-reverse acc) items))))
+          (def (Tuple taken left) (take items '()))
+          (when (and (match rep (GPlus #t) (_ #f)) (list-empty? taken))
+            (grammar-error (at-next left) context (str "expected at least one " (describe item) ".")))
+          (def list-ty (tcon (string->symbol "List") (list elem-ty)))
+          (defun (run values) (typed list-ty r (TListMake values)))
+          (def pieces
+            (loop (:for t taken)
+                  (:acc state (folding (Tuple '() '())
+                                       (match (Tuple state t)
+                                         ((Tuple (Tuple acc pending) (TakenValue v)) (Tuple acc (Cons v pending)))
+                                         ((Tuple (Tuple acc pending) (TakenSplice inner sr))
+                                          (Tuple (Cons (splice-into-repeat cx env list-ty inner sr)
+                                                       (if (list-empty? pending) acc (Cons (run (list-reverse pending)) acc)))
+                                                 '())))))
+              => (match state
+                   ((Tuple acc pending)
+                    (list-reverse (if (list-empty? pending) acc (Cons (run (list-reverse pending)) acc)))))))
+          (def value
+            (match pieces
+              (Nil (run '()))
+              ((Cons one Nil) one)
+              (several (snd (assemble-spliced-literal "List" elem-ty several r)))))
+          (go rest left (Cons (Tuple label value) kept) (list (describe item))))))))
+  (go elements items '() '()))
+
+;; A `,@xs` where a grammar repeats an item. The values of a list or of a vec
+;; go in; a vec is made a list first.
+(: (-> Ctx Env HMType Expr SrcRange TypedExpr))
+(defun (splice-into-repeat cx env list-ty inner sr)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (def (Tuple inner-type typed-inner) (infer cx env inner))
+  (match (Tuple (prune ch reg inner-type) (prune ch reg list-ty))
+    ((Tuple (TCon vec-name (Cons elem Nil) _) (TCon list-name (Cons wanted Nil) _))
+     #:when (and (= (symbol->string vec-name) "Vec") (= (symbol->string list-name) "List"))
+     (unify-expecting ch reg wanted elem "an element of this ,@")
+     (def (Tuple fn-ty fn-expr) (infer cx env (EResolved (string->symbol "vec->list") sr)))
+     (unify ch reg fn-ty (tfun-sync (list inner-type) list-ty))
+     (typed list-ty sr (TApply fn-expr (list typed-inner) '())))
+    (_
+     (match (try (unify ch reg inner-type list-ty) #:catch (System.Exception))
+       ((Ok _) unit)
+       ((Err e)
+        (if (diagnostic-exception? e)
+            (let ((shown (show-types-together (ctx-cells cx) (list (prune ch reg list-ty) (prune ch reg inner-type)))))
+              (fail! (str "Type Error at " (format-pos sr)
+                          ": ,@ puts the values of a list or a vec where the grammar repeats an item:\n  expected "
+                          (list-ref shown 0) " or a vec of the same\n  got      " (list-ref shown 1)
+                          "\nWrite ,x instead to place one value.")))
+            (raise e))))
+     typed-inner)))
+
+;; The record a production declares, from the values read for its fields.
+(: (-> Ctx Env Symbol (List HMType) (List (Tuple (Option Symbol) TypedExpr)) SrcRange TypedExpr))
+(defun (build-grammar-record cx env key args kept r)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (match (map-try-ref (record-ref reg records) key)
+    (None (fail (str "internal: the grammar record " (symbol->string key) " is not registered")))
+    ((Some (Tuple type-params fields))
+     (def subst
+       (if (= (list-length type-params) (list-length args))
+           (loop (:for v type-params) (:for a args) (:acc out (listing (Tuple v a))) => out)
+           '()))
+     (def values
+       (loop (:for (Tuple name field-ty) fields)
+             (:let value
+                   (loop (:for (Tuple label v) kept)
+                         (:finish (match label ((Some l) (= l name)) (None #f)) (Some v))
+                     => None))
+             (:acc out (listing
+                        (match value
+                          ((Some v)
+                           (unify ch reg (subst-type-vars subst field-ty) (record-ref v type))
+                           (Tuple name v))
+                          (None (fail (str "internal: no value was read for the field " (symbol->string name)
+                                           " of " (symbol->string key)))))))
+         => out))
+     (typed (tcon key args) r (TRecordMake values)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Exceptions
@@ -2045,12 +2662,13 @@
       ((EIdent name _) (str "'" (text name) "'"))
       (_ "the function")))
   (defun (infer-arg arg expected)
-    (match expected
-      ((Some param)
-       #:when (grammar-type? cx env param)
-       (not-ported "a value a grammar reads" (expr-range arg)))
-      (_ unit))
     (match (Tuple arg expected)
+      ;; At a parameter whose type is a production of a grammar, the argument
+      ;; is read as an element of a literal of it is.
+      ((Tuple _ (Some param))
+       #:when (grammar-type? cx env param)
+       (def read (match-grammar cx env param arg))
+       (Tuple (record-ref read type) read))
       ((Tuple _ (Some param)) #:when (checked-literal? arg) (infer-checked cx param env arg))
       ((Tuple _ (Some param))
        #:when (and (tail-form? arg) (not (awaits-implementor? ch reg param)))
@@ -2202,8 +2820,6 @@
   (def ch (ctx-checker cx))
   (def reg (reg-of env))
   (def tail (fun (e x) (infer-checked cx expected e x)))
-  (when (grammar-type? cx env expected)
-    (not-ported "a value a grammar reads" (expr-range expr)))
   (match expr
     ((EList exprs r)
      #:when (some? (collection-element ch reg "List" expected))
@@ -2219,6 +2835,12 @@
     ((EIdent name r) #:when (hole-name? env name) (not-ported "a hole" r))
     ((EIdent name r) #:when (not (list-empty? (case-candidates env name))) (not-ported "an open case" r))
     ((EApp (EIdent name _) _ r) #:when (not (list-empty? (case-candidates env name))) (not-ported "an open case" r))
+    ;; A literal where a production of a grammar is expected is read by the
+    ;; grammar, before a union could elaborate it.
+    (literal
+     #:when (grammar-literal? cx env expected literal)
+     (def read (match-grammar cx env expected literal))
+     (Tuple (record-ref read type) read))
     ((EFun args body colour r)
      (def expected-fun (prune ch reg expected))
      (match expected-fun
@@ -2232,6 +2854,16 @@
      (match (infer-tail-form cx tail env form)
        ((Some answer) answer)
        (None (not-ported "this form" (expr-range form)))))
+    ;; Any other value where a production is expected is read by its type, as
+    ;; in an element of a literal.
+    (value
+     #:when (grammar-type? cx env expected)
+     (def (Tuple ty typed-value) (infer cx env value))
+     (match (grammar-of ch reg expected)
+       ((Some (Tuple k a p))
+        (def read (splice-into-grammar cx env k a p ty typed-value))
+        (Tuple (record-ref read type) read))
+       (None (Tuple ty typed-value))))
     ((EIdent name r)
      (match (prune ch reg expected)
        ((TFun _ _ _ _)

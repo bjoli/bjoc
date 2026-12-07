@@ -1,0 +1,534 @@
+;; (bjoc grammar-rules) — what a grammar's productions say without inferring
+;; anything, as the grammar helpers of the F# compiler's `InferExpr.fs`:
+;; - which production a type is, and the item types of one instance;
+;; - what a literal of an item can start with, and whether a literal fits;
+;; - how a diagnostic names an item and a literal;
+;; - `check-grammar`, the check of a grammar where it is declared.
+
+(export grammar-of
+        grammar-instance
+        grammar-keeps?
+        grammar-fits?
+        grammar-claims?
+        describe-grammar-item
+        describe-found
+        grammar-error
+        with-article
+        or-list
+        written-literal?
+        literal-payload-heads
+        splice-fits-type?
+        check-grammar)
+
+(import (std prelude))
+(import (bjoc ast))
+(import (bjoc fail))
+(import (bjoc types))
+(import (bjoc registry))
+(import (bjoc unify))
+(import (bjoc literals))
+(import (only (bjoc type-show) show-type))
+(import (only (bjoc trait-decl) type-key bare-type-name))
+
+(: (-> Symbol string))
+(defun (text n)
+  (symbol->string n))
+
+(: (-> Checker HMType string))
+(defun (shown ch t)
+  (show-type (checker-cells ch) t))
+
+;; Whether `t` is the type `named`, a constant of `(bjoc literals)`.
+(: (-> Symbol HMType bool))
+(defun (con-named? name named)
+  (match named
+    ((TCon n _ _) (= n name))
+    (_ #f)))
+
+;; ---------------------------------------------------------------------------
+;; Productions
+;; ---------------------------------------------------------------------------
+
+;; The production `t` is, with its type arguments, when it is one.
+(: (-> Checker Registry HMType (Option (Tuple Symbol (List HMType) GrammarProduction))))
+(defun (grammar-of ch reg t)
+  (match (prune ch reg t)
+    ((TCon key args _)
+     (match (map-try-ref (record-ref reg grammars) key)
+       ((Some p) (Some (Tuple key args p)))
+       (None None)))
+    (_ None)))
+
+;; A production's item types with the expected type's arguments put in for
+;; the grammar's parameters.
+(: (-> GrammarProduction (List HMType) (-> HMType HMType)))
+(defun (grammar-instance p args)
+  (def params (record-ref p type-params))
+  (if (and (= (list-length params) (list-length args)) (not (list-empty? args)))
+      (let ((subst (loop (:for v params) (:for a args) (:acc m (listing (Tuple v a))) => m)))
+        (fun (t) (subst-type-vars subst t)))
+      (fun (t) t)))
+
+;; Whether an item keeps a value (`Grammar.itemValueType`'s rules).
+(: (-> GrammarItem bool))
+(defun (grammar-keeps? item)
+  (match item
+    ((GrKeyword _) #f)
+    ((GrList _ elements) (elements-keep? elements))
+    ((GrVec elements) (elements-keep? elements))
+    (_ #t)))
+
+(: (-> (List GrammarElement) bool))
+(defun (elements-keep? elements)
+  (loop (:for e elements)
+        (:finish (or (not (one-rep? e)) (grammar-keeps? (record-ref e item))) #t)
+    => #f))
+
+(: (-> GrammarElement bool))
+(defun (one-rep? e)
+  (match (record-ref e rep) (GOne #t) (_ #f)))
+
+;; Whether an element can match nothing, so that what follows it can come
+;; first.
+(: (-> GrammarElement bool))
+(defun (grammar-can-be-empty? e)
+  (or (match (record-ref e rep) (GStar #t) (_ #f))
+      (match (record-ref e item)
+        ((GrOpt _) #t)
+        ((GrEach fields)
+         (loop (:for (Tuple _ i) fields)
+               (:finish (not (opt-item? i)) #f)
+           => #t))
+        (_ #f))))
+
+(: (-> GrammarItem bool))
+(defun (opt-item? i)
+  (match i ((GrOpt _) #t) (_ #f)))
+
+;; ---------------------------------------------------------------------------
+;; Starts
+;; ---------------------------------------------------------------------------
+
+;; What a literal can start with, as far as a grammar decides by it.
+;; - `StartKeyword`: the symbol alone; `StartKeywordList`: `(kw ...)`.
+;; - `StartAny`: a type the grammar does not decide by, a parameter or a type
+;;   outside any grammar that a literal is elaborated into by its own rules.
+(type (: GrammarStart (Union (: StartKeyword Symbol)
+                             (: StartKeywordList Symbol)
+                             StartList
+                             StartVec
+                             StartArray
+                             (: StartAtom Symbol)
+                             (: StartSplice string)
+                             StartAny)))
+
+;; The position of a start in the F# compiler's set order, and its text.
+(: (-> GrammarStart (Tuple int string)))
+(defun (start-order s)
+  (match s
+    ((StartKeyword kw) (Tuple 0 (text kw)))
+    ((StartKeywordList kw) (Tuple 1 (text kw)))
+    (StartList (Tuple 2 ""))
+    (StartVec (Tuple 3 ""))
+    (StartArray (Tuple 4 ""))
+    ((StartAtom n) (Tuple 5 (text n)))
+    ((StartSplice t) (Tuple 6 t))
+    (StartAny (Tuple 7 ""))))
+
+(: (-> GrammarStart GrammarStart bool))
+(defun (start-before? a b)
+  (match (Tuple (start-order a) (start-order b))
+    ((Tuple (Tuple i x) (Tuple j y)) (or (< i j) (and (= i j) (< (compare x y) 0))))))
+
+(: (-> GrammarStart (List GrammarStart) bool))
+(defun (has-start? s starts)
+  (loop (:for x starts) (:finish (= x s) #t) => #f))
+
+(: (-> (List GrammarStart) (List GrammarStart) (List GrammarStart)))
+(defun (start-union a b)
+  (loop (:for s b)
+        (:acc out (folding a (if (has-start? s out) out (list-append out (list s)))))
+    => out))
+
+;; The starts of an item. `visited` holds the productions already looked
+;; into, which start with nothing more.
+(: (-> Checker Registry (-> HMType HMType) NameSet GrammarItem (List GrammarStart)))
+(defun (grammar-starts ch reg inst visited item)
+  (match item
+    ((GrKeyword kw) (list (StartKeyword kw)))
+    ((GrList (Some kw) _) (list (StartKeywordList kw)))
+    ((GrList None _) (list StartList))
+    ((GrVec _) (list StartVec))
+    ((GrOpt inner) (grammar-starts ch reg inst visited inner))
+    ((GrSpliceOnly t) (list (StartSplice (shown ch (inst t)))))
+    ((GrOr alternatives) (choice-starts ch reg inst visited alternatives))
+    ((GrEach fields) (choice-starts ch reg inst visited fields))
+    ((GrType t0)
+     (def t (inst t0))
+     (match (grammar-of ch reg t)
+       ((Some (Tuple key args p))
+        (if (in-set? visited key)
+            '()
+            (production-starts ch reg (set-add visited key) args p)))
+       (None
+        (match (prune ch reg t)
+          ((or (TVar _) (TMeta _)) (list StartAny))
+          ((TCon name args _)
+           (cond
+             ((map-has-key? (record-ref reg unions) name) (list StartAny))
+             ((= (text name) "List") (list StartList))
+             ((= (text name) "Vec") (list StartVec))
+             ((= (text name) "Array") (list StartArray))
+             ((list-empty? args) (list (StartAtom name)))
+             (else (list (StartSplice (shown ch (prune ch reg t)))))))
+          (other (list (StartSplice (shown ch other))))))))))
+
+(: (-> Checker Registry (-> HMType HMType) NameSet (List (Tuple Symbol GrammarItem)) (List GrammarStart)))
+(defun (choice-starts ch reg inst visited choices)
+  (loop (:for (Tuple _ i) choices)
+        (:acc out (folding '() (start-union out (grammar-starts ch reg inst visited i))))
+    => out))
+
+(: (-> Checker Registry NameSet (List HMType) GrammarProduction (List GrammarStart)))
+(defun (production-starts ch reg visited args p)
+  (def inst (grammar-instance p args))
+  (match (record-ref p shape)
+    ((GsUnion alternatives) (choice-starts ch reg inst visited alternatives))
+    ((GsAlias item) (grammar-starts ch reg inst visited item))
+    ((GsNested item) (grammar-starts ch reg inst visited item))
+    ((GsSequence elements) (sequence-starts ch reg inst visited elements))
+    ((GsChecked atom _ _) (grammar-starts ch reg inst visited (GrType atom)))))
+
+(: (-> Checker Registry (-> HMType HMType) NameSet (List GrammarElement) (List GrammarStart)))
+(defun (sequence-starts ch reg inst visited elements)
+  (loop (:for e elements)
+        (:let own (grammar-starts ch reg inst visited (record-ref e item)))
+        (:acc out (folding '() (start-union out own)))
+        (:finish (not (grammar-can-be-empty? e)))
+    => out))
+
+;; ---------------------------------------------------------------------------
+;; Literals
+;; ---------------------------------------------------------------------------
+
+;; Whether an element of a quoted literal is written data. Anything else is a
+;; value spliced in with `,`.
+(: (-> Expr bool))
+(defun (written-literal? expr)
+  (match expr
+    ((or (EList _ _) (EVec _ _) (EArray _ _) (EString _ _) (EQuotedSymbol _ _) (EInt _ _) (EChar _ _)
+         (EBool _ _) (EKeyword _ _))
+     #t)
+    (_ #f)))
+
+;; The payload head constructors a literal of this shape could be injected
+;; into, or `None` for an expression with no literal shape. A number has its
+;; own spelled or default type.
+(: (-> Expr (Option (List Symbol))))
+(defun (literal-payload-heads expr)
+  (match expr
+    ((EList _ _) (Some (list (string->symbol "List"))))
+    ((EVec _ _) (Some (list (string->symbol "Vec"))))
+    ((EArray _ _) (Some (list (string->symbol "Array"))))
+    ((EString _ _) (match string-type ((TCon n _ _) (Some (list n))) (_ None)))
+    ((EQuotedSymbol _ _) (match symbol-type ((TCon n _ _) (Some (list n))) (_ None)))
+    ((EInt value _)
+     (match (match (spelled-type value) ((Some t) t) (None (default-literal-type value)))
+       ((TCon n _ _) (Some (list n)))
+       (_ None)))
+    (_ None)))
+
+;; Whether `expr` can start `item`, decided without inferring anything. A
+;; spliced value fits every item that can hold a value: its type says where
+;; it goes.
+(: (-> Checker Registry (-> HMType HMType) NameSet GrammarItem Expr bool))
+(defun (grammar-fits? ch reg inst visited item expr)
+  (if (not (written-literal? expr))
+      (takes-splice? item)
+      (loop (:for s (grammar-starts ch reg inst visited item))
+            (:finish (fits-start? s expr) #t)
+        => #f)))
+
+(: (-> GrammarItem bool))
+(defun (takes-splice? item)
+  (match item
+    ((or (GrType _) (GrSpliceOnly _)) #t)
+    ((GrOpt inner) (takes-splice? inner))
+    ((GrOr alternatives) (loop (:for (Tuple _ i) alternatives) (:finish (takes-splice? i) #t) => #f))
+    ((GrEach fields) (loop (:for (Tuple _ i) fields) (:finish (takes-splice? i) #t) => #f))
+    (_ #f)))
+
+(: (-> GrammarStart Expr bool))
+(defun (fits-start? s expr)
+  (match (Tuple s expr)
+    ((Tuple StartAny _) #t)
+    ((Tuple (StartKeyword kw) (EQuotedSymbol sym _)) (= sym kw))
+    ((Tuple (StartKeywordList kw) (EList (Cons (EQuotedSymbol sym _) _) _)) (= sym kw))
+    ((Tuple StartList (EList _ _)) #t)
+    ((Tuple StartVec (EVec _ _)) #t)
+    ((Tuple StartArray (EArray _ _)) #t)
+    ((Tuple (StartAtom name) _)
+     (match (literal-payload-heads expr)
+       ((Some heads) (loop (:for h heads) (:finish (= h name) #t) => #f))
+       (None
+        (match expr
+          ((EChar _ _) (con-named? name char-type))
+          ((EBool _ _) (con-named? name bool-type))
+          ((EKeyword _ _) (con-named? name keyword-type))
+          (_ #f)))))
+    ((Tuple (StartSplice _) _) (not (written-literal? expr)))
+    (_ #f)))
+
+;; The start a literal has as a keyword: the head of a list, or a symbol alone.
+(: (-> Expr (Option GrammarStart)))
+(defun (literal-keyword-start expr)
+  (match expr
+    ((EList (Cons (EQuotedSymbol kw _) _) _) (Some (StartKeywordList kw)))
+    ((EQuotedSymbol kw _) (Some (StartKeyword kw)))
+    (_ None)))
+
+;; Whether an item starts with the keyword the literal starts with. A keyword
+;; has priority over any other item at the same place.
+(: (-> Checker Registry (-> HMType HMType) GrammarItem Expr bool))
+(defun (grammar-claims? ch reg inst item expr)
+  (match (literal-keyword-start expr)
+    ((Some start) (has-start? start (grammar-starts ch reg inst (map-empty) item)))
+    (None #f)))
+
+;; Whether a spliced value of type `found` fits where `t` is expected,
+;; decided without binding anything. A production takes the values its
+;; alternatives take.
+(: (-> Checker Registry NameSet HMType HMType bool))
+(defun (splice-fits-type? ch reg visited t found)
+  (defun (matches pat conc)
+    (match (Tuple (prune ch reg pat) (prune ch reg conc))
+      ((or (Tuple (TMeta _) _) (Tuple _ (TMeta _)) (Tuple (TVar _) _) (Tuple _ (TVar _))) #t)
+      ((Tuple (TCon n1 a1 _) (TCon n2 a2 _)) (and (= n1 n2) (all-match? a1 a2)))
+      ((Tuple (TFun a1 r1 _ _) (TFun a2 r2 _ _)) (and (all-match? a1 a2) (matches r1 r2)))
+      ((Tuple (TTuple a1 _) (TTuple a2 _)) (all-match? a1 a2))
+      ((Tuple a b) (= a b))))
+  (defun (all-match? xs ys)
+    (and (= (list-length xs) (list-length ys))
+         (loop (:for x xs) (:for y ys) (:finish (not (matches x y)) #f) => #t)))
+  (def pruned (prune ch reg found))
+  (match (grammar-of ch reg t)
+    ((Some (Tuple key args p))
+     (cond
+       ((match pruned ((TCon k _ _) (= k key)) (_ #f)) #t)
+       ((in-set? visited key) #f)
+       (else
+        (def inst (grammar-instance p args))
+        (match (record-ref p shape)
+          ((GsUnion alternatives)
+           (loop (:for (Tuple _ item) alternatives)
+                 (:finish (match (item-type item)
+                            ((Some at) (splice-fits-type? ch reg (set-add visited key) (inst at) found))
+                            (None #f))
+                          #t)
+             => #f))
+          (_ #f)))))
+    (None (matches t found))))
+
+;; ---------------------------------------------------------------------------
+;; Messages
+;; ---------------------------------------------------------------------------
+
+;; A type's name with its indefinite article: "an int", "a string". A name
+;; that starts with u takes "a", as in "a uint".
+(: (-> string string))
+(defun (with-article name)
+  (if (and (> (string-length name) 0) (string-contains? "aeioAEIO" (string-take name 1)))
+      (str "an " name)
+      (str "a " name)))
+
+;; `a, b or c`.
+(: (-> (List string) string))
+(defun (or-list names)
+  (match (list-reverse names)
+    (Nil "")
+    ((Cons one Nil) one)
+    ((Cons last earlier) (str (string-join (list->vec (list-reverse earlier)) ", ") " or " last))))
+
+;; How a diagnostic names what an item expects.
+(: (-> Checker Registry (-> HMType HMType) GrammarItem string))
+(defun (describe-grammar-item ch reg inst item)
+  (match item
+    ((GrKeyword kw) (str "`" (text kw) "`"))
+    ((GrList (Some kw) _) (str "(" (text kw) " ...)"))
+    ((GrList None _) "a list")
+    ((GrVec _) "a vec")
+    ((GrOpt inner) (describe-grammar-item ch reg inst inner))
+    ((GrSpliceOnly t) (str (with-article (shown ch (inst t))) " spliced in with ,"))
+    ((GrOr alternatives)
+     (or-list (loop (:for (Tuple _ i) alternatives) (:acc out (listing (describe-grammar-item ch reg inst i))) => out)))
+    ((GrEach fields)
+     (or-list (loop (:for (Tuple _ i) fields) (:acc out (listing (describe-grammar-item ch reg inst i))) => out)))
+    ((GrType t)
+     (match (grammar-of ch reg (inst t))
+       ((Some (Tuple _ _ p)) (text (record-ref p name)))
+       (None
+        (def other (prune ch reg (inst t)))
+        (cond
+          ((and (con-named? (con-name other) symbol-type) (con-without-args? other)) "a symbol")
+          ((and (con-named? (con-name other) string-type) (con-without-args? other)) "a string")
+          (else (with-article (shown ch other)))))))))
+
+(: (-> HMType Symbol))
+(defun (con-name t)
+  (match t ((TCon n _ _) n) (_ (string->symbol ""))))
+
+(: (-> HMType bool))
+(defun (con-without-args? t)
+  (match t ((TCon _ Nil _) #t) (_ #f)))
+
+;; How a diagnostic names what a literal holds where it went wrong.
+(: (-> Expr string))
+(defun (describe-found expr)
+  (match expr
+    ((EList (Cons (EQuotedSymbol kw _) _) _) (str "(" (text kw) " ...)"))
+    ((EList Nil _) "an empty list")
+    ((EList _ _) "a list")
+    ((EVec _ _) "a vec")
+    ((EArray _ _) "an array")
+    ((EQuotedSymbol s _) (str "the symbol `" (text s) "`"))
+    ((EString s _) (str "the string \"" s "\""))
+    ((EInt n _) (str "the number " n))
+    ((EChar _ _) "a character")
+    ((EBool _ _) "a boolean")
+    ((EKeyword k _) (str "the keyword #:" (text k)))
+    ((ESplice _ _) "a splice ,@")
+    (_ "a value spliced in with ,")))
+
+(: (-> SrcRange Symbol string %a))
+(defun (grammar-error r context message)
+  (fail (str "Type Error at " (format-pos r) ": " (text context) ": " message)))
+
+;; The type of a `GrType` or `GrSpliceOnly` item.
+(: (-> GrammarItem (Option HMType)))
+(defun (item-type item)
+  (match item
+    ((GrType t) (Some t))
+    ((GrSpliceOnly t) (Some t))
+    (_ None)))
+
+;; ---------------------------------------------------------------------------
+;; The check where a grammar is declared
+;; ---------------------------------------------------------------------------
+
+;; Checks a grammar where it is declared: at each choice the next item
+;; decides.
+;; - Two alternatives of an `:or`, two items of an `:each`, or an optional
+;;   or repeated element and what can follow it, may not start with the same
+;;   thing. A grammar parameter starts with anything and is not checked.
+;; - No alternative may be the production itself, and no two alternatives may
+;;   take a spliced value of one type.
+;; - Raises a `Grammar Error` for the first conflict.
+(: (-> Checker Registry string Grammar void))
+(defun (check-grammar ch reg module g)
+  (defun (show s)
+    (match s
+      ((StartKeyword kw) (str "the symbol " (text kw)))
+      ((StartKeywordList kw) (str "(" (text kw) " ...)"))
+      (StartList "a list")
+      (StartVec "a vec")
+      (StartArray "an array")
+      ((StartAtom name) (with-article (shown ch (tcon name '()))))
+      ((StartSplice t) (str "a spliced " t))
+      (StartAny "anything")))
+  (defun (conflict a b)
+    (loop (:for s a)
+          (:when (and (not (= s StartAny)) (has-start? s b)))
+          (:acc first (folding None (match first
+                                      ((Some f) (if (start-before? s f) (Some s) first))
+                                      (None (Some s)))))
+      => first))
+  (defun (bare n) (bare-type-name module (text n)))
+  (loop (:for production (record-ref g productions))
+        (:do (check-production ch reg module production show conflict bare))))
+
+(: (-> Checker Registry string GProduction (-> GrammarStart string)
+       (-> (List GrammarStart) (List GrammarStart) (Option GrammarStart)) (-> Symbol string) void))
+(defun (check-production ch reg module production show conflict bare)
+  (def key (string->symbol (type-key module (text (record-ref production name)))))
+  (def p (map-ref (record-ref reg grammars) key))
+  (def inst (fun (t) t))
+  (def visited (set-add (map-empty) key))
+  (defun (starts item) (grammar-starts ch reg inst visited item))
+  (defun (fail-here message)
+    (fail! (str "Grammar Error at " (format-pos (record-ref p range)) ": in " (text (record-ref p name)) ", " message)))
+  (defun (describe item) (describe-grammar-item ch reg inst item))
+  (defun (check-pairs what named)
+    (loop (:for (Tuple named-item rest) (with-rests named))
+          (:let (Tuple a ai) named-item)
+          (:subloop)
+          (:for (Tuple b bi) rest)
+          (:do (match (conflict (starts ai) (starts bi))
+                 ((Some s)
+                  (fail-here (str "the " what " " (bare a) " and " (bare b) " can both start with " (show s)
+                                  ", so a literal can not say which it is. Make them start differently, for example with a keyword.")))
+                 (None unit)))))
+  (defun (check-item item)
+    (match item
+      ((GrList _ elements) (check-sequence elements))
+      ((GrVec elements) (check-sequence elements))
+      ((GrOpt inner) (check-item inner))
+      ((GrOr alternatives)
+       (check-pairs "alternatives" alternatives)
+       (loop (:for (Tuple _ i) alternatives) (:do (check-item i))))
+      ((GrEach fields)
+       (check-pairs "items" fields)
+       (loop (:for (Tuple _ i) fields) (:do (check-item i))))
+      (_ unit)))
+  (defun (check-sequence elements)
+    (loop (:for (Tuple e rest) (with-rests elements))
+          (:do (check-item (record-ref e item))
+               (when (or (not (one-rep? e)) (grammar-can-be-empty? e))
+                 (match (conflict (starts (record-ref e item)) (sequence-starts ch reg inst visited rest))
+                   ((Some s)
+                    (fail-here (str (describe (record-ref e item)) " can be left out or repeated, and what comes after it can also start with "
+                                    (show s) ". A literal can not say where the one ends. Make them start differently, for example with a keyword.")))
+                   (None unit))))))
+  (defun (splice-type item)
+    (match (item-type item)
+      ((Some t)
+       (match (grammar-of ch reg t)
+         ((Some _) None)
+         (None
+          (match (prune ch reg t)
+            ((or (TVar _) (TMeta _)) None)
+            (pt (Some pt))))))
+      (None None)))
+  (match (record-ref p shape)
+    ((GsUnion alternatives)
+     (loop (:for (Tuple case-key item) alternatives)
+           (:do (match item
+                  ((GrType t)
+                   (match (grammar-of ch reg t)
+                     ((Some (Tuple k _ _))
+                      (when (= k key)
+                        (fail-here (str "the alternative " (bare case-key) " is " (text (record-ref p name))
+                                        " itself, so reading it never ends."))))
+                     (None unit)))
+                  (_ unit))))
+     (loop (:for (Tuple alternative rest) (with-rests alternatives))
+           (:let (Tuple a ai) alternative)
+           (:when-let (Some ta) (splice-type ai))
+           (:subloop)
+           (:for (Tuple b bi) rest)
+           (:when-let (Some tb) (splice-type bi))
+           (:do (when (splice-fits-type? ch reg (map-empty) ta tb)
+                  (fail-here (str "the alternatives " (bare a) " and " (bare b) " can both take a spliced "
+                                  (shown ch ta) ", so a value spliced in with , can not say which it is.")))))
+     (check-item (GrOr alternatives)))
+    ((GsAlias item) (check-item item))
+    ((GsNested item) (check-item item))
+    ((GsSequence elements) (check-sequence elements))
+    ((GsChecked _ _ _) unit)))
+
+;; Each item of `xs` with the items after it.
+(: (-> (List %a) (List (Tuple %a (List %a)))))
+(defun (with-rests xs)
+  (loop (:with t xs (match t ((Cons _ r) r) (Nil Nil)))
+        (:finish-let (Cons x rest) t)
+        (:acc out (listing (Tuple x rest)))
+    => out))
