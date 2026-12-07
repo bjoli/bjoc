@@ -649,8 +649,10 @@ let main args =
             out.Flush()
             benchExpansions (int runs) paths
             0
+        // With BJOLANG_TIMING set, the compiler's phase totals go to stderr.
         | "parse" :: paths ->
             parsed out paths
+            Timing.report ()
             0
         // Each file's module key, `path key` on a line: what `bjoc parse` reads
         // until bjoc computes keys itself.
