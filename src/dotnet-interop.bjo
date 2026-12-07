@@ -2,8 +2,8 @@
 ;; compiler's `DotNetInterop` that map .NET types into the language and choose
 ;; an overload.
 ;;
-;; Not here yet: the byref note on a failed choice, a writable `ref` indexer's
-;; `set_Item`, and the cache `mapClrType` keeps.
+;; Not here yet: a writable `ref` indexer's `set_Item`, and the cache
+;; `mapClrType` keeps.
 
 (export Conversion
         ResolvedCall
@@ -32,7 +32,12 @@
         resolve-member-write-clr
         clr-string-view-of
         span-array-view-of
-        unresolved?)
+        unresolved?
+        ResolvedGenericMethod
+        resolve-generic-method
+        try-resolve-mixed-generic-method
+        resolve-generic-type-member
+        csharp-type-name)
 
 (import (std prelude))
 (import (only (std interop) clr-default))
@@ -42,6 +47,7 @@
 (import (bjoc clr-reflect))
 (import (bjoc typed-ast))
 (import (only (bjoc type-show) show-type))
+(import (only (bjoc registry) subst-type-vars))
 
 (import/class
   (MethodInfo (: System.Reflection.MethodInfo))
@@ -514,16 +520,17 @@
          (Nil all)
          (narrowed narrowed)))
       (_ all)))
-  (def byref? (any? has-byref-param? (named-methods t name static?)))
+  (def note (method-byref-note (named-methods t name static?)))
+  (def kind (if static? "static" "instance"))
   (when (list-empty? candidates)
-    (if byref?
-        (fail! "bjoc: the note on byref overloads is not ported yet")
-        (fail! (str "Type Error at " where ": '" (show-clr-type c t) "' has no public " (if static? "static" "instance")
-                    " method named '" name "'."))))
+    (if (= note "")
+        (fail! (str "Type Error at " where ": '" (show-clr-type c t) "' has no public " kind " method named '" name "'."))
+        (fail! (str "Type Error at " where ": every public " kind " method named '" name "' on '" (show-clr-type c t)
+                    "' has an out or ref parameter, so none can be called from its arguments alone." note))))
   (def m
     (match (select-overload c newtype? params-of (describe-method c t name) where candidates arg-types)
       ((Ok m) m)
-      ((Err message) (if byref? (fail "bjoc: the note on byref overloads is not ported yet") (fail message)))))
+      ((Err message) (if (= note "") (fail message) (fail (str (string-trim-right message) note))))))
   (ResolvedCall (rc-params (list-map #(map-clr-type (param-type &)) (params-of m)))
                 (rc-clr-params (list-map #(Some (param-type &)) (params-of m)))
                 (rc-return (map-clr-result-type (.-ReturnType m)))
@@ -796,9 +803,10 @@
         (match (select-overload c newtype? ctor-params (str "the constructor of '" full "'") where candidates arg-types)
           ((Ok k) (ctor-params k))
           ((Err message)
-           (if (any? ctor-byref? all)
-               (fail "bjoc: the note on byref constructors is not ported yet")
-               (fail message))))))
+           (def note (byref-note (list-map #(Tuple (ctor-params &) (csharp-ctor-signature &)) all)))
+           (if (= note "")
+               (fail message)
+               (fail (str (string-trim-right message) note "\n  Constructors with out parameters are not supported.")))))))
   (ResolvedCall (rc-params (list-map #(map-clr-type (param-type &)) ps))
                 (rc-clr-params (list-map #(Some (param-type &)) ps))
                 (rc-return (map-clr-type t))
@@ -829,3 +837,397 @@
          (None (resolve-type-or-fail where clr-class))))))
   (check-nameable where (.-FullName t))
   t)
+
+;; ---------------------------------------------------------------------------
+;; C# spellings and the byref note
+;; ---------------------------------------------------------------------------
+
+(: (-> ClrType string))
+(defun (type-short-name t) (.-Name t))
+
+(: (-> ParamInfo string))
+(defun (param-name p) (.-Name p))
+
+;; A type as C# source spells it, short: `int`, `Dictionary<TKey, TValue>`
+;; (`csharpTypeName`).
+(: (-> ClrType string))
+(defun (csharp-type-name t)
+  (cond
+    ((or (.-IsByRef t) (.-IsPointer t))
+     (str (csharp-type-name (.GetElementType t)) (if (.-IsPointer t) "*" "")))
+    ((.-IsArray t) (str (csharp-type-name (.GetElementType t)) "[]"))
+    ((.-IsGenericParameter t) (type-short-name t))
+    ((.-IsGenericType t)
+     (def n (type-short-name t))
+     (def base (match (string-search n "`") ((Some at) (substring n (string-cursor-start n) at)) (None n)))
+     (str base "<" (string-join (list->vec (list-map csharp-type-name (clr-list (.GetGenericArguments t)))) ", ") ">"))
+    (else
+     (case (.-FullName t)
+       ("System.Void" "void")
+       ("System.Boolean" "bool")
+       ("System.Int32" "int")
+       ("System.Int64" "long")
+       ("System.Int16" "short")
+       ("System.UInt16" "ushort")
+       ("System.UInt32" "uint")
+       ("System.UInt64" "ulong")
+       ("System.Byte" "byte")
+       ("System.SByte" "sbyte")
+       ("System.Double" "double")
+       ("System.Single" "float")
+       ("System.Char" "char")
+       ("System.String" "string")
+       ("System.Object" "object")
+       (else (type-short-name t))))))
+
+;; `out `, `ref `, `in ` or nothing, as C# writes a parameter's passing mode.
+(: (-> ParamInfo string))
+(defun (parameter-mode p)
+  (cond
+    ((not (.-IsByRef (param-type p))) "")
+    ((.-IsOut p) "out ")
+    ((.-IsIn p) "in ")
+    (else "ref ")))
+
+(: (-> (List ParamInfo) string))
+(defun (csharp-params ps)
+  (string-join (list->vec (list-map #(str (parameter-mode &) (csharp-type-name (param-type &)) " " (param-name &)) ps)) ", "))
+
+;; A method's C# signature, e.g. `bool Int32.TryParse(string s, out int result)`.
+(: (-> MethodInfo string))
+(defun (csharp-signature m)
+  (def type-args
+    (if (method-generic? m)
+        (str "<" (string-join (list->vec (list-map type-short-name (clr-list (.GetGenericArguments m)))) ", ") ">")
+        ""))
+  (str (csharp-type-name (method-return m)) " " (csharp-type-name (.-DeclaringType m)) "." (method-name m)
+       type-args "(" (csharp-params (params-of m)) ")"))
+
+(: (-> CtorInfo string))
+(defun (csharp-ctor-signature k)
+  (str (csharp-type-name (.-DeclaringType k)) "(" (csharp-params (ctor-params k)) ")"))
+
+(: (-> ParamInfo bool))
+(defun (byref-or-pointer? p)
+  (or (.-IsByRef (param-type p)) (.-IsPointer (param-type p))))
+
+;; Why some overloads are missing from the callable ones, if they are: a byref
+;; parameter excludes a method from resolution by argument types (`byrefNote`).
+;; Each entry is an overload's parameters and its C# signature.
+(: (-> (List (Tuple (List ParamInfo) string)) string))
+(defun (byref-note entries)
+  (def excluded (list-filter #(any? byref-or-pointer? (fst &)) entries))
+  (if (list-empty? excluded)
+      ""
+      (let ()
+        (def has-ref
+          (any? (fun (e)
+                  (any? (fun (p) (or (and (.-IsByRef (param-type p)) (not (.-IsOut p))) (.-IsPointer (param-type p))))
+                        (fst e)))
+                excluded))
+        (def shown (string-join (list->vec (list-map #(str "    " (snd &)) excluded)) "\n"))
+        (def advice
+          (if has-ref
+              "An out parameter is imported by declaring it (out T) in the signature. ref, in and pointer parameters are not supported: a method with one needs a C# shim that takes and returns plain values (Socket.ReceiveMessageFrom is such a method)."
+              "An out parameter is imported by declaring it (out T) in the signature, in the position C# has it."))
+        (str "\n  These overloads have byref parameters and are not considered:\n" shown "\n  " advice))))
+
+(: (-> (List MethodInfo) string))
+(defun (method-byref-note ms)
+  (byref-note (list-map #(Tuple (params-of &) (csharp-signature &)) ms)))
+
+;; ---------------------------------------------------------------------------
+;; Generic methods
+;; ---------------------------------------------------------------------------
+;;
+;; A generic method's type arguments come from the signature its import
+;; declares: matching the declaration against the method's own signature
+;; solves each type parameter, once, at the import.
+
+(: (-> Symbol bool))
+(defun (span-name? n)
+  (or (= (symbol->string n) "System.ReadOnlySpan") (= (symbol->string n) "System.Span")))
+
+;; Solves the type parameters `tps` by matching a method's own type against
+;; the declared one (`solveTypeParams`).
+;; - One-way: a type variable of the declaration stands for itself.
+;; - A type parameter used twice must be solved to the same type both times.
+;; - A span is matched by the array it is passed as.
+(: (-> (List Symbol) (List (Tuple Symbol HMType)) HMType HMType (Option (List (Tuple Symbol HMType)))))
+(defun (solve-type-params tps solution from-method declared)
+  (match from-method
+    ((TVar v)
+     (if (list-contains? tps v)
+         (match (find #(= (fst &) v) solution)
+           ((Some (Tuple _ existing)) (if (= existing declared) (Some solution) None))
+           (None (Some (Cons (Tuple v declared) solution))))
+         (solve-structure tps solution from-method declared)))
+    (_ (solve-structure tps solution from-method declared))))
+
+(: (-> (List HMType) (List HMType) bool))
+(defun (same-length? xs ys) (= (list-length xs) (list-length ys)))
+
+(: (-> Symbol Symbol (List HMType) (List HMType) bool))
+(defun (same-head? n m xs ys) (and (= n m) (same-length? xs ys)))
+
+(: (-> Symbol Symbol bool))
+(defun (span-to-array? n m) (and (span-name? n) (= (symbol->string m) "Array")))
+
+(: (-> (List Symbol) (List (Tuple Symbol HMType)) HMType HMType (Option (List (Tuple Symbol HMType)))))
+(defun (solve-structure tps solution from-method declared)
+  (match (Tuple from-method declared)
+    ((Tuple (TVar a) (TVar b)) (if (= a b) (Some solution) None))
+    ((Tuple (TCon n (Cons x Nil) _) (TCon m (Cons y Nil) _))
+     #:when (span-to-array? n m)
+     (solve-type-params tps solution x y))
+    ((Tuple (TCon n xs _) (TCon m ys _))
+     #:when (same-head? n m xs ys)
+     (solve-all tps solution xs ys))
+    ((Tuple (TFun xs r1 _ _) (TFun ys r2 _ _))
+     #:when (same-length? xs ys)
+     (solve-all tps solution (Cons r1 xs) (Cons r2 ys)))
+    ((Tuple (TTuple xs _) (TTuple ys _))
+     #:when (same-length? xs ys)
+     (solve-all tps solution xs ys))
+    (_ (if (= from-method declared) (Some solution) None))))
+
+(: (-> (List Symbol) (List (Tuple Symbol HMType)) (List HMType) (List HMType) (Option (List (Tuple Symbol HMType)))))
+(defun (solve-all tps solution xs ys)
+  (list-foldl (fun (p acc)
+                (match acc
+                  ((Some s) (solve-type-params tps s (fst p) (snd p)))
+                  (None None)))
+              (Some solution)
+              (pairs-of xs ys)))
+
+;; What a resolved generic method gives the rest of the compiler
+;; (`ResolvedGenericMethod`).
+;; - `rg-type-args`: the method's type parameters, in C# order, solved in
+;;   terms of the declared signature's variables.
+;; - `rg-declaring-type-args`: for a static member of a generic type, the
+;;   type's own type arguments. Empty otherwise.
+;; - `rg-return`: the method's return type with the type arguments
+;;   substituted, or the declared one when the call converts a .NET string.
+;; - `rg-string-ins`: the parameters, by index, taken as a .NET string (or an
+;;   array of them) where the declaration has a Bjolang one, each with its
+;;   .NET type.
+;; - `rg-string-result`: the method's .NET result when the call converts it.
+(type (: ResolvedGenericMethod (Record (: rg-type-args (List HMType))
+                                       (: rg-declaring-type-args (List HMType))
+                                       (: rg-return HMType)
+                                       (: rg-string-ins (List (Tuple int HMType)))
+                                       (: rg-string-result (Option HMType)))))
+
+(def cancellation-token-type (tcon (string->symbol "System.Threading.CancellationToken") '()))
+
+(: (-> ClrType (List Symbol)))
+(defun (type-params-of t)
+  (list-map #(string->symbol (str "'" (type-short-name &))) (clr-list (.GetGenericArguments t))))
+
+(: (-> MethodInfo (List Symbol)))
+(defun (method-type-params m)
+  (if (method-generic? m)
+      (list-map #(string->symbol (str "'" (type-short-name &))) (clr-list (.GetGenericArguments m)))
+      '()))
+
+;; How many of a method's parameters a call must pass: a trailing optional
+;; parameter may be left out.
+(: (-> MethodInfo int))
+(defun (required-count m)
+  (loop (:for p (list-reverse (params-of m)))
+        (:for i (range 0 1000000))
+        (:finish (not (param-optional? p)) (- (list-length (params-of m)) i))
+    => 0))
+
+(: (-> ParamInfo bool))
+(defun (param-optional? p) (.-IsOptional p))
+
+(: (-> HMType HMType bool))
+(defun (viewed? from-method declared)
+  (match (clr-string-view-of from-method) ((Some v) (= v declared)) (None #f)))
+
+(: (-> Cells MethodInfo string))
+(defun (describe-generic-shape c m)
+  (str "  (-> " (show-params c (params-of m)) " " (show-type c (map-clr-type (method-return m))) ")"))
+
+;; Spans for arrays among the first `n` parameters: a writable span costs
+;; more than a read-only one, as the ordinary overload scoring has it.
+(: (-> int MethodInfo int))
+(defun (span-cost n m)
+  (list-foldl (fun (p acc)
+                (def t (param-type p))
+                (+ acc
+                   (match (span-element-of t)
+                     ((Some (Tuple _ #t)) 1)
+                     ((Some (Tuple _ #f)) 2)
+                     (None
+                      (if (and (.-IsGenericType t) (.-ContainsGenericParameters t))
+                          (case (.-FullName (.GetGenericTypeDefinition t))
+                            ("System.ReadOnlySpan`1" 1)
+                            ("System.Span`1" 2)
+                            (else 0))
+                          0)))))
+              0
+              (list-take-n (params-of m) n)))
+
+(: (-> (-> MethodInfo int) (List (Tuple MethodInfo %a)) (List (Tuple MethodInfo %a))))
+(defun (keep-cheapest cost candidates)
+  (def cheapest (list-foldl (fun (e best) (min best (cost (fst e)))) 1000000000 candidates))
+  (list-filter #(= (cost (fst &)) cheapest) candidates))
+
+;; Resolves a generic method against the signature its import declared
+;; (`resolveGenericMethod`).
+;; - `declared-params` excludes the receiver.
+;; - `awaited`: the declared result is what the method's Task returns.
+;; - `threads-token`: the method takes a CancellationToken after the declared
+;;   parameters.
+;; - A member of a generic type definition is resolved here too, generic or
+;;   not: the type's parameters are solved with the method's, and
+;;   `declared-receiver` is matched against the type.
+;; Raises when no overload fits the signature, or more than one does.
+(: (-> Cells string bool ClrType string (Option HMType) (List HMType) HMType bool bool ResolvedGenericMethod))
+(defun (resolve-generic-method c where static? t name declared-receiver declared-params declared-return awaited threads-token)
+  (def generic-type (.-IsGenericTypeDefinition t))
+  (def same-name (named-methods t name static?))
+  (def candidates
+    (list-filter #(and (or generic-type (method-generic? &)) (not (any? byref-or-pointer? (params-of &)))) same-name))
+  (def type-level (if generic-type (type-params-of t) '()))
+  (def receiver-pairs
+    (match declared-receiver
+      ((Some recv) #:when generic-type (list (Tuple (map-clr-type t) recv)))
+      (_ '())))
+  (when (list-empty? candidates)
+    (fail! (str "Type Error at " where ": '" (csharp-type-name t) "' has no " (if generic-type "" "generic ")
+                "method named '" name "'." (method-byref-note (list-filter method-generic? same-name)))))
+  (def matched
+    (if threads-token (list-append declared-params (list cancellation-token-type)) declared-params))
+  (def n (list-length matched))
+  (def by-arity (list-filter #(and (<= n (list-length (params-of &))) (>= n (required-count &))) candidates))
+  (when (list-empty? by-arity)
+    (def arities
+      (list-sort
+       (distinct-strings
+        (list-map (fun (m)
+                    (def total (list-length (params-of m)))
+                    (def required (required-count m))
+                    (if (= required total) (int->string total) (str (int->string required) " to " (int->string total))))
+                  candidates))))
+    (fail! (str "Type Error at " where ": '" (.-FullName t) "." name "' takes " (string-join (list->vec arities) " or ")
+                " argument(s), but the declared signature has " (int->string (list-length declared-params))
+                (if threads-token ", and a CancellationToken after them for the ambient one" "") ".")))
+  (: (-> MethodInfo (Option (Tuple MethodInfo ResolvedGenericMethod))))
+  (defun (attempt m)
+    (def method-level (method-type-params m))
+    (def tps (list-append type-level method-level))
+    (def method-params (list-take-n (list-map #(map-clr-type (param-type &)) (params-of m)) n))
+    (def method-return
+      (if awaited
+          (match (awaited-result-type (method-return m))
+            ((Some r) r)
+            (None (named "<not a task>")))
+          (map-clr-result-type (method-return m))))
+    (def declared-ret
+      (if (and (= method-return void-type) (= declared-return unit-type)) void-type declared-return))
+    (def string-ins
+      (loop (:for (Tuple fm d) (pairs-of method-params matched))
+            (:for i (range 0 1000000))
+            (:when (viewed? fm d))
+            (:acc out (listing (Tuple i fm)))
+        => out))
+    (def string-result (if (viewed? method-return declared-ret) (Some method-return) None))
+    (def solved
+      (list-foldl (fun (p acc)
+                    (cond
+                      ((viewed? (fst p) (snd p)) acc)
+                      (else (match acc
+                              ((Some s) (solve-type-params tps s (fst p) (snd p)))
+                              (None None)))))
+                  (Some '())
+                  (list-append receiver-pairs (pairs-of (Cons method-return method-params) (Cons declared-ret matched)))))
+    (match solved
+      (None None)
+      ((Some solution)
+       (def wanted (list-append method-level (if static? type-level '())))
+       (def ordered (list-map (fun (p) (match (find #(= (fst &) p) solution) ((Some (Tuple _ to)) (Some to)) (None None))) wanted))
+       (def return-type (match string-result ((Some _) declared-ret) (None (subst-type-vars solution method-return))))
+       (if (all? some? ordered)
+           (let ()
+             (def solved-args (list-map #(match & ((Some x) x) (None (fail "unreachable"))) ordered))
+             (def k (list-length method-level))
+             (Some (Tuple m (ResolvedGenericMethod (rg-type-args (list-take-n solved-args k))
+                                                   (rg-declaring-type-args (list-drop-n solved-args k))
+                                                   (rg-return return-type)
+                                                   (rg-string-ins string-ins)
+                                                   (rg-string-result string-result)))))
+           None))))
+  (def fits (loop (:for m by-arity) (:when-let (Some f) (attempt m)) (:acc out (listing f)) => out))
+  (def fitting
+    (if (<= (list-length fits) 1)
+        fits
+        (keep-cheapest #(list-length (params-of &)) (keep-cheapest #(span-cost n &) fits))))
+  (match fitting
+    ((Cons (Tuple _ resolved) Nil) resolved)
+    (Nil
+     (fail (str "Type Error at " where ": the declared signature " (show-type c (tfun-sync declared-params declared-return))
+                " does not match '" (.-FullName t) "." name "'. Its shape is:\n"
+                (string-join (list->vec (list-map #(describe-generic-shape c &) by-arity)) "\n")
+                "\nA generic method's type arguments come from the signature, so the two have to agree exactly — a type variable of the signature stands for one of the method's.")))
+    (several
+     (fail (str "Type Error at " where ": '" (.-FullName t) "." name "' is ambiguous — the declared signature fits more than one of its overloads:\n"
+                (string-join (list->vec (list-map #(describe-generic-shape c (fst &)) several)) "\n"))))))
+
+;; For a group with both generic definitions and ordinary overloads: the
+;; generic definition the declared signature names, if it names one
+;; (`tryResolveMixedGenericMethod`). An ordinary overload with exactly the
+;; declared signature keeps the import on the call-site path.
+(: (-> Cells string bool ClrType string (List HMType) HMType bool bool (Option ResolvedGenericMethod)))
+(defun (try-resolve-mixed-generic-method c where static? t name declared-params declared-return awaited threads-token)
+  (def all (named-methods t name static?))
+  (if (or (not (any? method-generic? all))
+          (all? method-generic? all)
+          (exact-ordinary-overload? static? t name declared-params declared-return awaited threads-token))
+      None
+      (match (try (resolve-generic-method c where static? t name None declared-params declared-return awaited threads-token)
+                  #:catch (System.Exception))
+        ((Ok resolved) (Some resolved))
+        ((Err _) None))))
+
+;; Checks a `#:get` or `#:set` import of a member of a generic type
+;; definition against its declared signature (`resolveGenericTypeMember`).
+;; Returns the type's own type arguments in terms of the signature's
+;; variables. Raises when the signature does not match or does not give
+;; every type argument.
+(: (-> Cells string ClrType string HMType (Option HMType) HMType (List HMType)))
+(defun (resolve-generic-type-member c where t name member-type declared-receiver declared-member)
+  (def tps (type-params-of t))
+  (def pairs
+    (list-append (match declared-receiver ((Some recv) (list (Tuple (map-clr-type t) recv))) (None '()))
+                 (list (Tuple member-type declared-member))))
+  (def solved
+    (list-foldl (fun (p acc) (match acc ((Some s) (solve-type-params tps s (fst p) (snd p))) (None None)))
+                (Some '())
+                pairs))
+  (def shown
+    (match declared-receiver
+      ((Some recv) (show-type c (tfun-sync (list recv) declared-member)))
+      (None (show-type c declared-member))))
+  (match solved
+    (None
+     (def own
+       (match declared-receiver
+         ((Some _) (show-type c (tfun-sync (list (map-clr-type t)) member-type)))
+         (None (show-type c member-type))))
+     (fail (str "Type Error at " where ": the declared type " shown " does not match '" (csharp-type-name t) "." name
+                "', which is " own ".")))
+    ((Some solution)
+     (match (find (fun (p) (none? (find #(= (fst &) p) solution))) tps)
+       ((Some missing)
+        (fail (str "Type Error at " where ": the declared type " shown " of '" (csharp-type-name t) "." name
+                   "' does not give the type parameter " (string-trim-left-char (symbol->string missing) "'")
+                   " of the type. Name the type in the signature, as (" name " (: ... (-> (MyType %a) ...)))).")))
+       (None
+        (list-map (fun (p) (match (find #(= (fst &) p) solution) ((Some (Tuple _ to)) to) (None (fail "unreachable")))) tps))))))
+
+(: (-> string string string))
+(defun (string-trim-left-char s ch)
+  (if (string-starts-with? s ch) (string-trim-left-char (substring s (string-cursor-forward s (string-cursor-start s) 1) (string-cursor-end s)) ch) s))

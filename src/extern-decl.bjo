@@ -1,8 +1,7 @@
 ;; (bjoc extern-decl) — `import/extern`: each clause checked against what
 ;; .NET has, and bound as an extern (`CheckDecl.checkImportExtern`).
 ;;
-;; Not here yet: out parameters, generic methods, and members of a generic
-;; type.
+;; Not here yet: out parameters and events.
 
 (export check-import-extern
         check-import-class
@@ -133,26 +132,21 @@
      (when (and cancellable (not (has-token-overload? (not instance) clr-type member)))
        (fail! (str "Type Error at " where ": '" member-text "' is imported #:cancellable, but no overload of it takes a System.Threading.CancellationToken. There is nothing to thread.")))))
   (when declares-outs (refuse "an import/extern with out parameters" r))
-  (when (.-IsGenericTypeDefinition clr-type) (refuse "an import/extern of a generic type's member" r))
   (def declared-type
     (match (record-ref spec explicit-type)
       ((Some ft) (Some (resolve-type-annotation reg ft)))
       (None None)))
-  (when (method-kind? kind)
-    (cond
-      ((generic-only-method? (not instance) clr-type member) (refuse "an import/extern of a generic method" r))
-      ((and (has-generic-definition? (not instance) clr-type member) (mixed-generic? instance clr-type member declared-type spec))
-       (refuse "an import/extern of a method with generic overloads" r))
-      (else unit)))
+  (def resolved (resolve-generic-import where spec kind instance clr-type member declared-type))
+  (def (Tuple generic-type-args declaring-type-args bound-type strings) resolved)
   (match (record-ref spec raises)
     ((Raises names) (check-exception-names where "#:raises" names))
     (_ unit))
   (ClrExternInfo (alias (record-ref spec alias))
-                 (clr-type full)
+                 (clr-type (if (.-IsGenericTypeDefinition clr-type) (clr-type-name clr-type) full))
                  (member-name member)
                  (kind kind)
                  (instance instance)
-                 (declared-type declared-type)
+                 (declared-type bound-type)
                  (exceptions (record-ref spec exceptions))
                  (async async)
                  (uncancellable uncancellable)
@@ -161,26 +155,132 @@
                  (uses-type (record-ref spec uses-type))
                  (copy copy)
                  (raises (record-ref spec raises))
-                 (generic-type-args None)
-                 (declaring-type-args '())
+                 (generic-type-args generic-type-args)
+                 (declaring-type-args declaring-type-args)
                  (outs None)
-                 (string-ins '())
-                 (string-result None)))
+                 (string-ins (fst strings))
+                 (string-result (snd strings))))
 
-;; Whether the import names one of a group's generic definitions rather than
-;; one of its ordinary overloads.
-(: (-> bool ClrType string (Option HMType) ExternImportSpec bool))
-(defun (mixed-generic? instance clr-type member declared-type spec)
-  (match declared-type
-    ((Some (TFun params ret _ _))
-     (cond
-       ((and instance (list-empty? params)) #f)
-       (else
-        (not (exact-ordinary-overload? (not instance) clr-type member (if instance (list-tail params) params) ret
-                                       (record-ref spec async)
-                                       (and (or (record-ref spec async) (record-ref spec cancellable))
-                                            (not (record-ref spec uncancellable))))))))
-    (_ #f)))
+;; What a generic import resolves to: the method's type arguments (`None`
+;; when the call site resolves the overload), the declaring type's type
+;; arguments, the binding's type, and the .NET strings the call converts.
+(type (: GenericImport (Tuple (Option (List HMType)) (List HMType) (Option HMType)
+                              (Tuple (List (Tuple int HMType)) (Option HMType)))))
+
+;; Resolves the generic part of an import, if it has one
+;; (`checkImportExtern`'s `genericMember`, `mixedGeneric` and generic-only
+;; paths).
+;; - A member of a generic type definition gets the type's arguments from
+;;   the declared signature.
+;; - A method group of generic definitions only is resolved against the
+;;   declared signature, once.
+;; - A mixed group is resolved that way only when the signature names a
+;;   generic definition and none of the ordinary overloads.
+;; - Anything else is resolved per call site.
+(: (-> string ExternImportSpec ClrExternKind bool ClrType string (Option HMType) GenericImport))
+(defun (resolve-generic-import where spec kind instance clr-type member declared-type)
+  (def c (make-cells))
+  (def full (.-FullName clr-type))
+  (def alias-text (symbol->string (record-ref spec alias)))
+  (def async (record-ref spec async))
+  (def threads-token (and (or async (record-ref spec cancellable)) (not (record-ref spec uncancellable))))
+  (def no-strings (Tuple '() None))
+  (: (-> (List HMType) HMType HMType (Option HMType)))
+  (defun (normalize declared-params declared-return resolved-return)
+    (match (span-array-view-of resolved-return)
+      ((Some array)
+       (cond
+         ((record-ref spec copy) (if (= array declared-return) declared-type (Some (tfun-sync declared-params array))))
+         ((not (= resolved-return declared-return))
+          (fail (str "Type Error at " where ": '" full "." member "' answers a " (show-type-plain resolved-return)
+                     ", not an array. Declare the result as " (show-type-plain resolved-return)
+                     " to use the span in place, or write #:copy in the clause to answer a new array with a copy of its elements.")))
+         (else declared-type)))
+      (None (if (= resolved-return declared-return) declared-type (Some (tfun-sync declared-params resolved-return))))))
+  (: (-> (List HMType) (List HMType)))
+  (defun (without-receiver declared-params)
+    (cond
+      ((not instance) declared-params)
+      ((list-empty? declared-params)
+       (fail (str "Type Error at " where ": '" alias-text "' names the instance method '"
+                  (if (.-IsGenericTypeDefinition clr-type) (csharp-type-name clr-type) full) "." member
+                  "', whose receiver is its first argument, but its declared type takes none.")))
+      (else (list-tail declared-params))))
+  (: (-> GenericImport))
+  (defun (generic-member)
+    (def declared
+      (match declared-type
+        ((Some t) t)
+        (None (fail (str "Type Error at " where ": '" (record-ref spec clr-target) "' is a member of the generic type '"
+                         (csharp-type-name clr-type) "', so this import needs a declared signature. The signature gives the type arguments. Write one, as in (: "
+                         (record-ref spec clr-target) " (-> (MyType %a) ...)).")))))
+    (when (and (not instance) (not (method-kind? kind)))
+      (fail! (str "Type Error at " where ": '" (record-ref spec clr-target) "' is a static property or field of the generic type '"
+                  (csharp-type-name clr-type) "'. import/extern cannot name one yet. Use a static method of the type, or a C# shim.")))
+    (match (Tuple kind declared)
+      ((Tuple ExternGet (TFun (Cons receiver Nil) member-type _ _))
+       (def own (resolve-member-read where clr-type member #f))
+       (ignore (resolve-generic-type-member c where clr-type member own (Some receiver) member-type))
+       (Tuple (Some '()) '() declared-type no-strings))
+      ((Tuple ExternSet (TFun (Cons receiver (Cons member-type Nil)) _ _ _))
+       (def own (resolve-member-write where clr-type member #f))
+       (ignore (resolve-generic-type-member c where clr-type member own (Some receiver) member-type))
+       (Tuple (Some '()) '() declared-type no-strings))
+      ((Tuple ExternGet _)
+       (fail (str "Type Error at " where ": '" alias-text "' reads a property of a generic type, so its declared type is a function of the receiver, as (-> (MyType %a) int).")))
+      ((Tuple ExternSet _)
+       (fail (str "Type Error at " where ": '" alias-text "' writes a property of a generic type, so its declared type is a function of the receiver and the value, as (-> (MyType %a) int void).")))
+      ((Tuple (ExternEvent _) _)
+       (fail (str "Type Error at " where ": '" (record-ref spec clr-target) "' is an event of a generic type, which #:event cannot name yet.")))
+      ((Tuple ExternMethod (TFun declared-params declared-return _ _))
+       (def method-params (without-receiver declared-params))
+       (def receiver (if instance (Some (list-head declared-params)) None))
+       (def resolved (resolve-generic-method c where (not instance) clr-type member receiver method-params declared-return
+                                             async threads-token))
+       (Tuple (Some (record-ref resolved rg-type-args))
+              (record-ref resolved rg-declaring-type-args)
+              (normalize declared-params declared-return (record-ref resolved rg-return))
+              (Tuple (record-ref resolved rg-string-ins) (record-ref resolved rg-string-result))))
+      (_ (fail (str "Type Error at " where ": '" alias-text "' names a method, so its declared type has to be a function type.")))))
+  (cond
+    ((.-IsGenericTypeDefinition clr-type) (generic-member))
+    ((not (method-kind? kind)) (Tuple None '() declared-type no-strings))
+    ((not (generic-only-method? (not instance) clr-type member))
+     (match declared-type
+       ((Some (TFun declared-params declared-return _ _))
+        (match (if (and instance (list-empty? declared-params))
+                   None
+                   (try-resolve-mixed-generic-method c where (not instance) clr-type member
+                                                     (if instance (list-tail declared-params) declared-params)
+                                                     declared-return async threads-token))
+          ((Some resolved)
+           (Tuple (Some (record-ref resolved rg-type-args))
+                  '()
+                  (normalize declared-params declared-return (record-ref resolved rg-return))
+                  (Tuple (record-ref resolved rg-string-ins) (record-ref resolved rg-string-result))))
+          (None (Tuple None '() declared-type no-strings))))
+       (_ (Tuple None '() declared-type no-strings))))
+    (else
+     (match declared-type
+       ((Some (TFun declared-params declared-return _ _))
+        (def method-params
+          (cond
+            ((not instance) declared-params)
+            ((list-empty? declared-params)
+             (fail (str "Type Error at " where ": '" alias-text "' names the instance method '" full "." member
+                        "', whose receiver is its first argument, but its declared type takes none.")))
+            (else (list-tail declared-params))))
+        (def resolved (resolve-generic-method c where (not instance) clr-type member None method-params declared-return
+                                              async threads-token))
+        (Tuple (Some (record-ref resolved rg-type-args))
+               '()
+               (normalize declared-params declared-return (record-ref resolved rg-return))
+               (Tuple (record-ref resolved rg-string-ins) (record-ref resolved rg-string-result))))
+       ((Some _)
+        (fail (str "Type Error at " where ": '" alias-text "' names a method, so its declared type has to be a function type.")))
+       (None
+        (fail (str "Type Error at " where ": '" full "." member "' is generic, so this import needs a declared signature — that is where its type arguments come from. Write one, as in (: "
+                   (record-ref spec clr-target) " (-> (Set %a) %a (Set %a))).")))))))
 
 (: (-> HMType string))
 (defun (show-type-plain t)
