@@ -1,0 +1,564 @@
+;; (bjoc dotnet-interop) — the .NET method a call means: the parts of the F#
+;; compiler's `DotNetInterop` that map .NET types into the language and choose
+;; an overload.
+;;
+;; Not here yet: the byref note on a failed choice, a writable `ref` indexer's
+;; `set_Item`, and the cache `mapClrType` keeps.
+
+(export Conversion
+        ResolvedCall
+        map-clr-type
+        map-clr-result-type
+        show-clr-type
+        conversion-to
+        conversion-rank
+        resolve-method-returning
+        resolve-named-type-or-generic
+        clr-string-view-of
+        span-array-view-of
+        unresolved?)
+
+(import (std prelude))
+(import (only (std interop) clr-default))
+(import (bjoc fail))
+(import (bjoc types))
+(import (bjoc literals))
+(import (bjoc clr-reflect))
+(import (bjoc typed-ast))
+(import (only (bjoc type-show) show-type))
+
+(import/class
+  (MethodInfo (: System.Reflection.MethodInfo))
+  (ParamInfo (: System.Reflection.ParameterInfo))
+  (PropInfo (: System.Reflection.PropertyInfo))
+  (FieldInfo (: System.Reflection.FieldInfo)))
+
+(: (-> (Array %a) (List %a)))
+(defun (clr-list xs)
+  (vec->list (array->vec xs)))
+
+(: (-> MethodInfo bool))
+(defun (null-method? m)
+  (eq? m (clr-default)))
+
+;; ---------------------------------------------------------------------------
+;; .NET types in the language
+;; ---------------------------------------------------------------------------
+
+;; The generic definitions Bjolang has its own name for.
+(: (-> string (Option string)))
+(defun (bjolang-of-clr-generic name)
+  (case name
+    ("System.Collections.Generic.IEnumerable`1" (Some "Seq"))
+    ("System.Collections.Generic.IAsyncEnumerable`1" (Some "AsyncSeq"))
+    ("SchemeList.SchemeList`1" (Some "List"))
+    ("SchemeList.SchemeListBuilder`1" (Some "ListBuilder"))
+    ("Bjolang.Runtime.Rrb.RrbList`1" (Some "Vec"))
+    ("Bjolang.Runtime.Rrb.RrbBuilder`1" (Some "VecBuilder"))
+    ("BjolangRuntime+Option`1" (Some "Option"))
+    ("BjolangRuntime+Result`2" (Some "Result"))
+    ("Bjoml.Promise`1" (Some "Promise"))
+    ("Bjoml.IEvent`1" (Some "Event"))
+    ("Bjoml.Channel`1" (Some "Chan"))
+    ("Bjoml.Inbox`1" (Some "Inbox"))
+    ("Bjoml.Call`2" (Some "Call"))
+    ("System.Threading.Tasks.Task`1" (Some "Task"))
+    (else None)))
+
+;; The nullary .NET types that are a Bjolang type of another name.
+(: (-> string (Option string)))
+(defun (clr-to-nullary name)
+  (case name
+    ("Bjolang.Runtime.BjoChar" (Some "Char"))
+    ("BjoString.StringCursor" (Some "StringCursor"))
+    ("BjoString.Utf8String" (Some "String"))
+    ("BjoString.Utf8StringBuilder" (Some "StringBuilder"))
+    ("Bjolang.Runtime.Syntax" (Some "Syntax"))
+    ("BjolangRuntime+Symbol" (Some "Symbol"))
+    ("BjolangRuntime+Keyword" (Some "Keyword"))
+    ("System.Threading.Tasks.Task" (Some "Task"))
+    (else None)))
+
+;; The name a .NET type is known by in a type constructor (`clrTypeName`).
+(: (-> ClrType string))
+(defun (clr-type-name t)
+  (def d (if (and (.-IsGenericType t) (not (.-IsGenericTypeDefinition t))) (.GetGenericTypeDefinition t) t))
+  (def written (.-FullName d))
+  (def full
+    (cond
+      ((not (= written "")) written)
+      ((= (.-Namespace d) "") (.-Name d))
+      (else (str (.-Namespace d) "." (.-Name d)))))
+  (if (.-IsNested d)
+      full
+      (match (string-search full "`")
+        ((Some at) (substring full (string-cursor-start full) at))
+        (None full))))
+
+;; The elements of a closed `ValueTuple`, its `TRest` nesting flattened.
+(: (-> ClrType (List ClrType)))
+(defun (clr-tuple-elements t)
+  (def args (clr-list (.GetGenericArguments t)))
+  (if (= (list-length args) 8)
+      (let ((rest (list-head (list-drop-n args 7))))
+        (if (and (.-IsConstructedGenericType rest)
+                 (string-starts-with? (.-FullName (.GetGenericTypeDefinition rest)) "System.ValueTuple`"))
+            (list-append (list-take-n args 7) (clr-tuple-elements rest))
+            args))
+      args))
+
+(: (-> string HMType))
+(defun (named s)
+  (tcon (string->symbol s) '()))
+
+;; The Bjolang type a .NET type corresponds to (`mapClrType`).
+(: (-> ClrType HMType))
+(defun (map-clr-type t)
+  (cond
+    ((.-IsGenericParameter t) (TVar (string->symbol (str "'" (.-Name t)))))
+    ((.-IsArray t) (array-of (map-clr-type (.GetElementType t))))
+    ((or (.-IsByRef t) (.-IsPointer t)) (tcon (string->symbol "<byref>") (list (map-clr-type (.GetElementType t)))))
+    ((.-IsGenericType t) (map-clr-generic t))
+    (else
+     (def name (.-FullName t))
+     (case name
+       ("" (named "<open>"))
+       ("System.Void" void-type)
+       ("System.Int32" int-type)
+       ("System.Int64" long-type)
+       ("System.Double" double-type)
+       ("System.String" clr-string-type)
+       ("System.Boolean" bool-type)
+       ("System.Byte" byte-type)
+       ("System.Int16" short-type)
+       ("System.UInt16" ushort-type)
+       ("System.UInt32" uint-type)
+       ("System.UInt64" ulong-type)
+       ("System.Object" obj-type)
+       ("System.Action" (tfun-sync '() void-type))
+       ("Bjoml.Unit" unit-type)
+       (else (match (clr-to-nullary name)
+               ((Some bjolang) (named bjolang))
+               (None (named name))))))))
+
+(: (-> ClrType HMType))
+(defun (map-clr-generic t)
+  (def d (.GetGenericTypeDefinition t))
+  (def raw (clr-list (.GetGenericArguments t)))
+  (def args (list-map map-clr-type raw))
+  (def dname (.-FullName d))
+  (def n (list-length args))
+  (cond
+    ((string-starts-with? dname "System.Func`")
+     (def ret (list-head (list-drop-n raw (- n 1))))
+     (def params (list-take-n args (- n 1)))
+     (if (and (.-IsGenericType ret) (= (.-FullName (.GetGenericTypeDefinition ret)) "Bjoml.Fiber`1"))
+         (tfun params (map-clr-type (list-head (clr-list (.GetGenericArguments ret)))) EAsync)
+         (tfun-sync params (list-head (list-drop-n args (- n 1))))))
+    ((string-starts-with? dname "System.Action`") (tfun-sync args void-type))
+    ((string-starts-with? dname "System.ValueTuple`") (ttuple (list-map map-clr-type (clr-tuple-elements t))))
+    (else
+     (match (bjolang-of-clr-generic dname)
+       ((Some name) (tcon (string->symbol name) args))
+       (None (tcon (string->symbol (clr-type-name t)) args))))))
+
+;; What a member answers: a `ref T` answer is a `T`.
+(: (-> ClrType HMType))
+(defun (map-clr-result-type t)
+  (if (.-IsByRef t) (map-clr-type (.GetElementType t)) (map-clr-type t)))
+
+;; A .NET type for a diagnostic (`showClrType`).
+(: (-> Cells ClrType string))
+(defun (show-clr-type c t)
+  (if (or (.-IsNested t) (and (.-IsGenericType t) (not (.-IsGenericTypeDefinition t))))
+      (show-type c (map-clr-type t))
+      (.-FullName t)))
+
+;; `string` for `System.String` and an array of them for `string[]`.
+(: (-> HMType (Option HMType)))
+(defun (clr-string-view-of t)
+  (match t
+    ((TCon name Nil _) #:when (= (symbol->string name) "System.String") (Some string-type))
+    ((TCon name (Cons (TCon inner Nil _) Nil) _)
+     #:when (and (= (symbol->string name) "Array") (= (symbol->string inner) "System.String"))
+     (Some (array-of string-type)))
+    (_ None)))
+
+;; The element of a constructed span, and whether it is the read-only one.
+(: (-> ClrType (Option (Tuple ClrType bool))))
+(defun (span-element-of t)
+  (if (and (.-IsGenericType t) (not (.-IsGenericTypeDefinition t)))
+      (case (.-FullName (.GetGenericTypeDefinition t))
+        ("System.ReadOnlySpan`1" (Some (Tuple (list-head (clr-list (.GetGenericArguments t))) #t)))
+        ("System.Span`1" (Some (Tuple (list-head (clr-list (.GetGenericArguments t))) #f)))
+        (else None))
+      None))
+
+;; The array a span parameter is passed as.
+(: (-> HMType (Option HMType)))
+(defun (span-array-view-of t)
+  (match t
+    ((TCon name (Cons elem Nil) _)
+     #:when (or (= (symbol->string name) "System.ReadOnlySpan") (= (symbol->string name) "System.Span"))
+     (Some (array-of elem)))
+    (_ None)))
+
+;; ---------------------------------------------------------------------------
+;; Conversions
+;; ---------------------------------------------------------------------------
+
+(type (: Conversion (Union ConvExact ConvSettle ConvClrString (: ConvArrayToSpan bool) ConvOpenArrayToSpan
+                           ConvWiden ConvUpcast ConvBox)))
+
+(: (-> Conversion int))
+(defun (conversion-rank conv)
+  (match conv
+    (ConvExact 0)
+    (ConvClrString 1)
+    (ConvWiden 1)
+    ((ConvArrayToSpan read-only) (if read-only 1 2))
+    (ConvUpcast 2)
+    (ConvBox 3)
+    (ConvOpenArrayToSpan 50)
+    (ConvSettle 100)))
+
+(: (-> string (List string)))
+(defun (widenings-of name)
+  (case name
+    ("System.Byte" (list "System.Int16" "System.UInt16" "System.Int32" "System.UInt32" "System.Int64" "System.UInt64"
+                         "System.Single" "System.Double"))
+    ("System.Int16" (list "System.Int32" "System.Int64" "System.Single" "System.Double"))
+    ("System.UInt16" (list "System.Int32" "System.UInt32" "System.Int64" "System.UInt64" "System.Single" "System.Double"))
+    ("System.Int32" (list "System.Int64" "System.Single" "System.Double"))
+    ("System.UInt32" (list "System.Int64" "System.UInt64" "System.Single" "System.Double"))
+    ("System.Int64" (list "System.Single" "System.Double"))
+    ("System.UInt64" (list "System.Single" "System.Double"))
+    ("System.Char" (list "System.Int32" "System.UInt32" "System.Int64" "System.UInt64" "System.Single" "System.Double"))
+    ("System.Single" (list "System.Double"))
+    (else '())))
+
+;; `t` solved, a number whose unit is 1 being its carrier (`pruneLocal`).
+(: (-> Cells HMType HMType))
+(defun (prune-local c t)
+  (match (resolve-head c t)
+    ((TNum carrier u _) #:when (unit-one? (unit-prune c u)) (prune-local c carrier))
+    (other other)))
+
+;; Whether `t` is a metavariable nothing has solved.
+(: (-> Cells HMType bool))
+(defun (unresolved? c t)
+  (match (resolve-head c t)
+    ((TMeta _) #t)
+    (_ #f)))
+
+(: (-> Cells HMType bool))
+(defun (has-open-part? c t)
+  (match (resolve-head c t)
+    ((TMeta _) #t)
+    ((TAssoc _ _ _ _) #t)
+    ((TCon _ args _) (any? #(has-open-part? c &) args))
+    ((TTuple args _) (any? #(has-open-part? c &) args))
+    ((TFun args ret _ _) (or (has-open-part? c ret) (any? #(has-open-part? c &) args)))
+    ((TNum carrier _ _) (has-open-part? c carrier))
+    (_ #f)))
+
+(: (-> ClrType bool))
+(defun (object-type? t)
+  (= (.-FullName t) "System.Object"))
+
+;; The conversion that makes `arg` a value of `param` (`conversionTo`).
+;; `newtype?` says whether a type is a newtype, which fits no parameter.
+(: (-> Cells (-> HMType bool) ClrType HMType (Option Conversion)))
+(defun (conversion-to c newtype? param arg)
+  (def a (prune-local c arg))
+  (cond
+    ((newtype? a) None)
+    ((unresolved? c a) (Some ConvSettle))
+    (else
+     (match (try-clr-type-of c a)
+       (None (unconverted c param a))
+       ((Some arg-type) (converted param arg-type))))))
+
+;; `conversionTo` for an argument with no .NET type yet.
+(: (-> Cells ClrType HMType (Option Conversion)))
+(defun (unconverted c param a)
+  (match a
+    ((TCon name (Cons elem Nil) _)
+     #:when (and (= (symbol->string name) "Array") (unresolved? c elem) (some? (span-element-of param)))
+     (Some ConvOpenArrayToSpan))
+    ((TCon _ _ _) #:when (object-type? param) (Some ConvBox))
+    ((TTuple _ _) #:when (object-type? param) (Some ConvBox))
+    ((TVar _) #:when (object-type? param) (Some ConvBox))
+    (_ (if (has-open-part? c a) (Some ConvSettle) None))))
+
+;; `conversionTo` for an argument of a .NET type.
+(: (-> ClrType ClrType (Option Conversion)))
+(defun (converted param arg-type)
+  (def to-span
+    (match (span-element-of param)
+      ((Some (Tuple elem read-only))
+       (if (and (.-IsArray arg-type) (eq? (.GetElementType arg-type) elem)) (Some (ConvArrayToSpan read-only)) None))
+      (None None)))
+  (def param-name (.-FullName param))
+  (def arg-name (.-FullName arg-type))
+  (cond
+    ((eq? arg-type param) (Some ConvExact))
+    ((or (and (= param-name "System.String") (= arg-name "BjoString.Utf8String"))
+         (and (= param-name "System.String[]") (= arg-name "BjoString.Utf8String[]")))
+     (Some ConvClrString))
+    ((and (not (= param-name "")) (list-contains? (widenings-of arg-name) param-name)) (Some ConvWiden))
+    ((some? to-span) to-span)
+    ((.IsAssignableFrom param arg-type) (Some ConvUpcast))
+    ((object-type? param) (Some ConvBox))
+    (else None)))
+
+;; ---------------------------------------------------------------------------
+;; Overloads
+;; ---------------------------------------------------------------------------
+
+;; What a resolved call tells the checker (`ResolvedCall`).
+(type (: ResolvedCall (Record (: rc-params (List HMType))
+                              (: rc-clr-params (List (Option ClrType)))
+                              (: rc-return HMType)
+                              (: rc-raw-return ClrType)
+                              (: rc-declaring string)
+                              (: rc-name string)
+                              (: rc-static bool)
+                              (: rc-syntax CallSyntax))))
+
+(: (-> (List %a) (List %b) (List (Tuple %a %b))))
+(defun (pairs-of xs ys)
+  (if (or (list-empty? xs) (list-empty? ys))
+      Nil
+      (Cons (Tuple (list-head xs) (list-head ys)) (pairs-of (list-tail xs) (list-tail ys)))))
+
+(: (-> MethodInfo (List ParamInfo)))
+(defun (params-of m)
+  (clr-list (.GetParameters m)))
+
+(: (-> ParamInfo ClrType))
+(defun (param-type p)
+  (.-ParameterType p))
+
+(: (-> MethodInfo bool))
+(defun (has-byref-param? m)
+  (any? #(or (.-IsByRef (param-type &)) (.-IsPointer (param-type &))) (params-of m)))
+
+(: (-> ClrType int))
+(defun (type-depth d)
+  (if (eq? d (clr-default)) 0 (+ 1 (type-depth (.-BaseType d)))))
+
+(: (-> (List ClrType) (List ClrType) bool))
+(defun (same-types? xs ys)
+  (and (= (list-length xs) (list-length ys))
+       (all? #(eq? (fst &) (snd &)) (pairs-of xs ys))))
+
+(: (-> MethodInfo (List ClrType)))
+(defun (param-types-of m)
+  (list-map param-type (params-of m)))
+
+;; Only the most derived of methods with the same parameters (`withoutHidden`).
+(: (-> (List MethodInfo) (List MethodInfo)))
+(defun (without-hidden methods)
+  (list-filter (fun (m)
+                 (def mine (param-types-of m))
+                 (def same (list-filter #(same-types? (param-types-of &) mine) methods))
+                 (def deepest (list-foldl (fun (o best) (max best (type-depth (.-DeclaringType o)))) 0 same))
+                 (= (type-depth (.-DeclaringType m)) deepest))
+               methods))
+
+;; The public methods named `name` on the half of `t` that `static?` says.
+(: (-> ClrType string bool (List MethodInfo)))
+(defun (named-methods t name static?)
+  (list-filter #(and (= (.-Name &) name) (= (.-IsStatic &) static?)) (clr-list (.GetMethods t))))
+
+;; The ones Bjolang can call (`callableMethods`).
+(: (-> ClrType string bool (List MethodInfo)))
+(defun (callable-methods t name static?)
+  (without-hidden
+   (list-filter #(and (not (.-IsGenericMethodDefinition &)) (not (has-byref-param? &)))
+                (named-methods t name static?))))
+
+(: (-> Cells ClrType string string))
+(defun (describe-method c t name)
+  (str "'" (show-clr-type c t) "." name "'"))
+
+(: (-> Cells MethodInfo string))
+(defun (show-params c m)
+  (string-join (list->vec (list-map #(show-type c (map-clr-type (param-type &))) (params-of m))) " "))
+
+(: (-> (List string) (List string)))
+(defun (distinct-strings xs)
+  (list-reverse (list-foldl (fun (x acc) (if (list-contains? acc x) acc (Cons x acc))) '() xs)))
+
+(: (-> Cells (-> HMType bool) MethodInfo (List HMType) (Option int)))
+(defun (score-method c newtype? m arg-types)
+  (list-foldl (fun (pair acc)
+                (match acc
+                  (None None)
+                  ((Some total)
+                   (match (conversion-to c newtype? (param-type (fst pair)) (snd pair))
+                     ((Some conv) (Some (+ total (conversion-rank conv))))
+                     (None None)))))
+              (Some 0)
+              (pairs-of (params-of m) arg-types)))
+
+;; The single best-fitting candidate, or why there is none
+;; (`selectOverload`).
+(: (-> Cells (-> HMType bool) string string (List MethodInfo) (List HMType) (Result string MethodInfo)))
+(defun (select-overload c newtype? describe where candidates arg-types)
+  (def n (list-length arg-types))
+  (def shown-args
+    (if (list-empty? arg-types)
+        "no arguments"
+        (str "(" (string-join (list->vec (list-map #(show-type c &) arg-types)) " ") ")")))
+  (def by-arity (list-filter #(= (list-length (params-of &)) n) candidates))
+  (cond
+    ((list-empty? candidates) (Err (str "Type Error at " where ": " describe " does not exist.")))
+    ((list-empty? by-arity)
+     (def arities (list-sort (distinct-strings (list-map #(int->string (list-length (params-of &))) candidates))))
+     (Err (str "Type Error at " where ": " describe " takes " (string-join (list->vec arities) " or ")
+               " argument(s), but was given " (int->string n) ".")))
+    (else
+     (def scored
+       (loop (:for m by-arity)
+             (:when-let (Some s) (score-method c newtype? m arg-types))
+             (:acc out (listing (Tuple s m)))
+         => out))
+     (if (list-empty? scored)
+         (Err (str "Type Error at " where ": no overload of " describe " accepts " shown-args ". The candidates are:\n"
+                   (string-join (list->vec (list-map #(str "  (" (show-params c &) ")") by-arity)) "\n")
+                   (if (any? newtype? arg-types)
+                       "\nA newtype is not the type it wraps here: take the value out of it with a pattern first."
+                       "")))
+         (let ((best (list-foldl (fun (p b) (min b (fst p))) (fst (list-head scored)) scored)))
+           (def winners (list-filter #(= (fst &) best) scored))
+           (if (= (list-length winners) 1)
+               (Ok (snd (list-head winners)))
+               (Err (str "Type Error at " where ": " describe " is ambiguous for " shown-args
+                         " — these overloads fit equally well:\n"
+                         (string-join (list->vec (list-map #(str "  (" (show-params c (snd &)) ")") winners)) "\n")
+                         "\nAnnotate the arguments to say which one you mean.\n"))))))))
+
+;; Refuses blocking on a task (`rejectSyncOverAsync`).
+(: (-> string ClrType string void))
+(defun (reject-sync-over-async where t name)
+  (def full (if (.-IsGenericType t) (.-FullName (.GetGenericTypeDefinition t)) (.-FullName t)))
+  (when (and (list-contains? (list "System.Threading.Tasks.Task" "System.Threading.Tasks.Task`1"
+                                   "System.Threading.Tasks.ValueTask" "System.Threading.Tasks.ValueTask`1")
+                             full)
+             (list-contains? (list "Wait" "WaitAll" "WaitAny" "Result" "GetAwaiter") name))
+    (fail! (str "Type Error at " where ": '" name "' on a task blocks the thread it is called on, and inside a bjoroutine that is a thread-pool thread — which deadlocks or starves the pool depending on the host.\n  Bjolang does not support calling asynchronous .NET methods synchronously (sync-over-async). Instead, you must import the method using the #:async flag. When you do this, Bjolang handles the async state machine under the hood. To the caller, it looks like a normal synchronous function, but behind the scenes, the thread is correctly freed back to the thread pool while waiting (§7.2).\n  For genuinely synchronous work that has to block something, `(blocking (fun () ...))` moves it to a thread the pool can grow to replace."))))
+
+(: (-> PropInfo MethodInfo bool))
+(defun (getter-of? p m)
+  (def g (.-GetMethod p))
+  (and (not (null-method? g)) (= (.-Name g) (.-Name m))))
+
+(: (-> PropInfo MethodInfo bool))
+(defun (setter-of? p m)
+  (def s (.-SetMethod p))
+  (and (not (null-method? s)) (= (.-Name s) (.-Name m))))
+
+;; How C# calls `m` (`accessorSyntax`).
+(: (-> string ClrType MethodInfo CallSyntax))
+(defun (accessor-syntax where t m)
+  (if (not (.-IsSpecialName m))
+      ByName
+      (match (find #(or (getter-of? & m) (setter-of? & m)) (clr-list (.GetProperties t)))
+        (None ByName)
+        ((Some p)
+         (def getter (getter-of? p m))
+         (cond
+           ((> (array-length (.GetIndexParameters p)) 0) (if getter IndexerGet IndexerSet))
+           (getter
+            (fail (str "Type Error at " where ": '" (.-Name m) "' is the getter of the property '" (.-Name p)
+                       "', which is read with (.-" (.-Name p) " x), or imported with #:get: (name (: " (.-FullName t) "."
+                       (.-Name p) " (-> ...) #:get)).")))
+           (else
+            (fail (str "Type Error at " where ": '" (.-Name m) "' is the setter of the property '" (.-Name p)
+                       "', which is written through an import with #:set: (name (: " (.-FullName t) "." (.-Name p)
+                       " (-> ... void) #:set))."))))))))
+
+;; `resolveMethod`, the declared return choosing among conversion operators
+;; (`resolveMethodReturning`).
+(: (-> Cells (-> HMType bool) string bool ClrType string (List HMType) (Option HMType) ResolvedCall))
+(defun (resolve-method-returning c newtype? where static? t name arg-types declared-return)
+  (reject-sync-over-async where t name)
+  (def all (callable-methods t name static?))
+  (when (and (= name "set_Item") (list-empty? all) (not (list-empty? arg-types)))
+    (fail! "bjoc: a writable ref indexer is not ported yet"))
+  (def candidates
+    (match declared-return
+      ((Some wanted)
+       #:when (or (= name "op_Explicit") (= name "op_Implicit"))
+       (match (list-filter #(= (map-clr-type (.-ReturnType &)) wanted) all)
+         (Nil all)
+         (narrowed narrowed)))
+      (_ all)))
+  (def byref? (any? has-byref-param? (named-methods t name static?)))
+  (when (list-empty? candidates)
+    (if byref?
+        (fail! "bjoc: the note on byref overloads is not ported yet")
+        (fail! (str "Type Error at " where ": '" (show-clr-type c t) "' has no public " (if static? "static" "instance")
+                    " method named '" name "'."))))
+  (def m
+    (match (select-overload c newtype? (describe-method c t name) where candidates arg-types)
+      ((Ok m) m)
+      ((Err message) (if byref? (fail "bjoc: the note on byref overloads is not ported yet") (fail message)))))
+  (ResolvedCall (rc-params (list-map #(map-clr-type (param-type &)) (params-of m)))
+                (rc-clr-params (list-map #(Some (param-type &)) (params-of m)))
+                (rc-return (map-clr-result-type (.-ReturnType m)))
+                (rc-raw-return (.-ReturnType m))
+                (rc-declaring (.-FullName t))
+                (rc-name name)
+                (rc-static static?)
+                (rc-syntax (accessor-syntax where t m))))
+
+;; ---------------------------------------------------------------------------
+;; Declaring types
+;; ---------------------------------------------------------------------------
+
+(: (-> ClrType string bool))
+(defun (has-member? t name)
+  (or (any? #(= (method-name &) name) (clr-list (.GetMethods t)))
+      (any? #(= (property-name &) name) (clr-list (.GetProperties t)))
+      (any? #(= (field-name &) name) (clr-list (.GetFields t)))))
+
+(: (-> MethodInfo string))
+(defun (method-name m) (.-Name m))
+(: (-> PropInfo string))
+(defun (property-name p) (.-Name p))
+(: (-> FieldInfo string))
+(defun (field-name f) (.-Name f))
+
+(: (-> string string void))
+(defun (check-nameable where full-name)
+  (when (list-contains? (list "System.Runtime.InteropServices.MemoryMarshal" "System.Runtime.InteropServices.SequenceMarshal"
+                              "System.Runtime.CompilerServices.Unsafe")
+                        full-name)
+    (fail! (str "Type Error at " where ": '" full-name "' cannot be used from Bjolang. It can make a read-only span or memory writable, or read and write memory with no checks, and the bytes of a Bjolang string must never change. Use the members of the span, the memory or the collection itself, or write a C# function that does the one thing that is needed."))))
+
+(: (-> string string ClrType))
+(defun (resolve-named-type where full-name)
+  (match (try-resolve-type full-name)
+    ((Some t) (check-nameable where (.-FullName t)) t)
+    (None (fail (str "bjoc: the .NET type '" full-name "' did not resolve at " where)))))
+
+;; The declaring type of `member`: the plain name if it has one, else a
+;; generic definition of that name that does (`resolveNamedTypeOrGeneric`).
+(: (-> string string string ClrType))
+(defun (resolve-named-type-or-generic where full-name member)
+  (match (try-resolve-type full-name)
+    ((Some t) #:when (has-member? t member) (resolve-named-type where full-name))
+    (_
+     (def generic
+       (loop (:for n (range 1 9))
+             (:let found (match (try-resolve-type (str full-name "`" (int->string n)))
+                           ((Some t) (if (has-member? t member) (Some t) None))
+                           (None None)))
+             (:finish (some? found) found)
+         => None))
+     (match generic
+       ((Some t) (check-nameable where (.-FullName t)) t)
+       (None (resolve-named-type where full-name))))))

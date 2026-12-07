@@ -1,0 +1,214 @@
+;; (bjoc foreign-typing) — a .NET call as the checker types it: the parts of
+;; the F# compiler's `ForeignTyping` an extern call is checked with.
+
+(export wrap-foreign-exceptions
+        seen-type
+        seen-param-type
+        extern-result-type
+        reconcile-foreign-args
+        check-declared-extern
+        metadata-of
+        foreign-call-node
+        erase-units
+        newtype-test)
+
+(import (std prelude))
+(import (bjoc fail))
+(import (bjoc ast))
+(import (bjoc types))
+(import (bjoc registry))
+(import (bjoc unify))
+(import (bjoc literals))
+(import (bjoc check-env))
+(import (bjoc typed-ast))
+(import (bjoc clr-reflect))
+(import (bjoc dotnet-interop))
+(import (only (bjoc type-show) show-type))
+
+;; The type of a foreign call once its declared exceptions are accounted
+;; for: a `Result` over them, `void` being the unit tuple there.
+(: (-> (List string) HMType HMType))
+(defun (wrap-foreign-exceptions exceptions ret)
+  (if (list-empty? exceptions)
+      ret
+      (tcon (string->symbol "Result")
+            (list (tcon (string->symbol "System.Exception") '()) (if (= ret void-type) (ttuple '()) ret)))))
+
+;; The Bjolang type a .NET string type is seen as at a call.
+(: (-> HMType HMType))
+(defun (seen-type t)
+  (match (clr-string-view-of t)
+    ((Some v) v)
+    (None t)))
+
+;; A parameter as a caller sees it: `seen-type`, and an array for a span.
+(: (-> HMType HMType))
+(defun (seen-param-type t)
+  (match (span-array-view-of t)
+    ((Some array) array)
+    (None (seen-type t))))
+
+;; Whether an import declares a .NET string as its result, which keeps it
+;; unconverted.
+(: (-> ClrExternInfo bool))
+(defun (declares-clr-result? info)
+  (match (record-ref info declared-type)
+    ((Some (TFun _ result _ _)) (some? (clr-string-view-of result)))
+    (_ #f)))
+
+;; What a call to an import answers (`externResultType`).
+(: (-> ClrExternInfo HMType HMType))
+(defun (extern-result-type info member-type)
+  (match (span-array-view-of member-type)
+    ((Some array) #:when (record-ref info copy) array)
+    (_ (if (declares-clr-result? info) member-type (seen-type member-type)))))
+
+;; A number's type without its unit, all the way down.
+(: (-> HMType HMType))
+(defun (erase-units t)
+  (match t
+    ((TNum carrier _ _) (erase-units carrier))
+    ((TCon name args _) (tcon name (list-map erase-units args)))
+    ((TFun args ret eff _) (tfun (list-map erase-units args) (erase-units ret) eff))
+    ((TTuple args _) (ttuple (list-map erase-units args)))
+    ((TAssoc tr a impl _) (tassoc tr a (erase-units impl)))
+    (other other)))
+
+;; Whether a type is a newtype, which fits no .NET parameter.
+(: (-> Registry (-> HMType bool)))
+(defun (newtype-test reg)
+  (fun (t)
+    (match t
+      ((TCon name _ _) (some? (newtype-of reg name)))
+      (_ #f))))
+
+(: (-> string TypedExpr HMType TypedExpr))
+(defun (runtime-conversion helper arg result)
+  (typed result (record-ref arg range) (TForeignStaticCall "BjolangRuntime" helper (list arg) None)))
+
+;; A Bjolang string, or array of them, as the .NET type `clr`.
+(: (-> TypedExpr HMType TypedExpr))
+(defun (to-clr-string arg clr)
+  (match clr
+    ((TCon name _ _) #:when (= (symbol->string name) "Array") (runtime-conversion "StringsToClr" arg clr))
+    (_ (runtime-conversion "StringToClr" arg clr))))
+
+(: (-> TypedExpr HMType TypedExpr))
+(defun (cast-to arg t)
+  (typed t (record-ref arg range) (TCast arg t)))
+
+;; One argument made to fit its parameter.
+(: (-> Ctx Registry TypedExpr HMType (Option ClrType) TypedExpr))
+(defun (reconcile-arg cx reg arg param clr-param)
+  (def ch (ctx-checker cx))
+  (def c (ctx-cells cx))
+  (def arg-type (prune ch reg (record-ref arg type)))
+  (def param-type (prune ch reg param))
+  (: (-> TypedExpr))
+  (defun (settled)
+    (match (Tuple (clr-string-view-of param-type) (span-array-view-of param-type))
+      ((Tuple (Some wanted) _)
+       #:when (not (= arg-type param-type))
+       (unify ch reg arg-type wanted)
+       (to-clr-string arg param-type))
+      ((Tuple _ (Some array))
+       #:when (not (= arg-type param-type))
+       (unify ch reg arg-type array)
+       (cast-to arg param-type))
+      (_
+       (unify ch reg arg-type param-type)
+       arg)))
+  (: (-> TypedExpr))
+  (defun (widened)
+    (if (= arg-type param-type) arg (cast-to arg param-type)))
+  (match clr-param
+    (None (settled))
+    ((Some p)
+     (match (conversion-to c (newtype-test reg) p arg-type)
+       ((Some ConvExact) (widened))
+       ((Some ConvWiden) (widened))
+       ((Some ConvUpcast) (widened))
+       ((Some ConvBox) (widened))
+       ((Some _) (settled))
+       (None
+        (fail (str "Type Error at " (format-pos (record-ref arg range)) ": this has the type '" (show-type c arg-type)
+                   "', and the .NET type '" (show-type c param-type)
+                   "' is wanted here. There is no conversion from one to the other.")))))))
+
+;; The arguments of a foreign call, each reconciled with the parameter of the
+;; overload chosen for it (`reconcileForeignArgs`).
+(: (-> Ctx Registry (List TypedExpr) (List HMType) (List (Option ClrType)) (List TypedExpr)))
+(defun (reconcile-foreign-args cx reg args params clr-params)
+  (loop (:for a args)
+        (:for p params)
+        (:for cp clr-params)
+        (:acc out (listing (reconcile-arg cx reg a p cp)))
+    => out))
+
+;; The import's declared signature checked against the overload chosen
+;; (`checkDeclaredExtern`).
+(: (-> string Ctx Registry ClrExternInfo HMType bool (List HMType) HMType void))
+(defun (check-declared-extern where cx reg info receiver-type has-receiver visible-params result)
+  (def ch (ctx-checker cx))
+  (def c (ctx-cells cx))
+  (def copy (record-ref info copy))
+  (def member (str (record-ref info clr-type) "." (record-ref info member-name)))
+  (def pruned-result (prune ch reg result))
+  (def copied (span-array-view-of pruned-result))
+  (when (and copy (none? copied))
+    (fail! (str "Type Error at " where ": '" member "' is imported #:copy, but the overload selected here answers "
+                (show-type c pruned-result) ", not a span. #:copy only turns a span into an array.")))
+  (match (record-ref info declared-type)
+    ((Some (TFun _ written _ _))
+     (when (and (some? copied) (not copy) (not (= (prune ch reg written) pruned-result)))
+       (fail! (str "Type Error at " where ": '" member "' answers a " (show-type c pruned-result)
+                   ", not an array. An array can be passed where a method takes a span, but a span it answers is not copied unless the clause asks. Declare the result as "
+                   (show-type c pruned-result) " to use the span in place, or write #:copy in the clause to answer a new array with a copy of its elements."))))
+    (_ unit))
+  (def result*
+    (match copied
+      ((Some array) #:when copy array)
+      (_ result)))
+  (match (record-ref info declared-type)
+    ((Some declared)
+     (def declared-params (if has-receiver (Cons receiver-type visible-params) visible-params))
+     (: (-> (-> HMType HMType) HMType HMType HMType))
+     (defun (seen-as view written actual)
+       (if (= (prune ch reg written) actual) actual (view actual)))
+     (def erased (erase-units (prune ch reg declared)))
+     (def plain (tfun-sync (list-map seen-param-type declared-params) (seen-type result*)))
+     (match erased
+       ((TFun written written-result _ _)
+        (if (= (list-length written) (list-length declared-params))
+            (unify ch reg erased
+                   (tfun-sync (loop (:for w written) (:for d declared-params) (:acc out (listing (seen-as seen-param-type w d))) => out)
+                              (seen-as seen-type written-result result*)))
+            (unify ch reg erased plain)))
+       (_ (unify ch reg erased plain))))
+    (None unit)))
+
+;; The metadata of a call reflection chose (`metadataOf`).
+(: (-> ResolvedCall (List string) DotNetMethodMetadata))
+(defun (metadata-of resolved exceptions)
+  (DotNetMethodMetadata (declaring-type (record-ref resolved rc-declaring))
+                        (method-name (record-ref resolved rc-name))
+                        (parameter-types (record-ref resolved rc-params))
+                        (return-type (record-ref resolved rc-return))
+                        (static (record-ref resolved rc-static))
+                        (exceptions exceptions)
+                        (await #f)
+                        (ambient-token #f)
+                        (blocking #f)
+                        (uses-type #f)
+                        (raises Undeclared)
+                        (type-arguments '())
+                        (declaring-type-arguments '())
+                        (outs None)
+                        (syntax (record-ref resolved rc-syntax))))
+
+;; The node of a foreign call: on a receiver, or static.
+(: (-> string string (Option TypedExpr) (List TypedExpr) (Option DotNetMethodMetadata) TExprNode))
+(defun (foreign-call-node declaring member receiver args meta)
+  (match receiver
+    ((Some recv) (TDotMethodCall recv member args meta))
+    (None (TForeignStaticCall declaring member args meta))))
