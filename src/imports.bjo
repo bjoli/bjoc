@@ -1,0 +1,170 @@
+;; (bjoc imports) — what each file's imports carry into its compilation, read
+;; from what `LexBench imports` writes, until bjoc loads imports itself.
+;;
+;; The text has each distinct declaration once, after `=== D N`, before the
+;; first file that has it, and for each file, after `== path`:
+;; - `DECLS`, then the numbers of its declarations in order, `*` for its own
+;;   module.
+;; - `FACTS`, then a line per fact, as below.
+;; - or `ERROR message`, for a file whose imports are not built.
+
+(export ImportedFacts
+        FileImports
+        ImportsTable
+        DeclRef
+        read-imports
+        imports-of
+        roundtrip-imports)
+
+(import (std prelude))
+(import (std mutable map))
+(import (bjoc ast))
+(import (bjoc ast-dump))
+(import (bjoc ast-read))
+(import (bjoc dump-read))
+
+;; A declaration of a file: one of the run's, by number, or its own module.
+(type (: DeclRef (Union Own (: Imported int))))
+
+;; What the imports say about their exports beyond the declarations, which
+;; the start environment's registry gets. A name with its origin is
+;; `(Tuple name module original)`.
+;; - `blocking`: a call parks a thread. `waiting`: it waits for another.
+;; - `raising`: what a call can raise.
+;; - `run-time`: by origin, the type parameters a function uses at run time.
+;; - `elsewhere`: by origin, the parameters it runs on another thread.
+;; - `doubles`: written with `defbjouble`.
+(type (: ImportedFacts
+         (Record (: blocking (List (Tuple Symbol string Symbol)))
+                 (: waiting (List (Tuple Symbol string Symbol)))
+                 (: raising (List (Tuple (Tuple Symbol string Symbol) (List string))))
+                 (: run-time (List (Tuple string Symbol (List (Tuple int Symbol)))))
+                 (: elsewhere (List (Tuple string Symbol (List int))))
+                 (: doubles (List (Tuple Symbol string Symbol))))))
+
+;; A file's declarations, in order, and its facts; or why the F# compiler
+;; could not load its imports.
+(type (: FileImports (Union (: Loaded (List DeclRef) ImportedFacts)
+                            (: Failed string))))
+
+(type (: ImportsTable (Record (: decls (MutableMap int Decl))
+                              (: files (MutableMap string FileImports)))))
+
+(: (-> (List string) (Tuple Symbol string Symbol)))
+(defun (origin-of fields)
+  (match fields
+    ((Cons name (Cons m (Cons original _))) (Tuple (string->symbol name) m (string->symbol original)))
+    (_ (panic! (str "a name and its origin, not " (string-join (list->vec fields) " "))))))
+
+;; The facts on the lines after `FACTS`, up to the next file or declaration.
+(: (-> DumpReader ImportedFacts))
+(defun (read-facts rd)
+  (def blocking (listbuilder-empty))
+  (def waiting (listbuilder-empty))
+  (def raising (listbuilder-empty))
+  (def run-time (listbuilder-empty))
+  (def elsewhere (listbuilder-empty))
+  (def doubles (listbuilder-empty))
+  (let go ()
+    (when (and (not (dump-at-end? rd))
+               (not (string-starts-with? (dump-peek-line rd) "==")))
+      (match (vec->list (string-split (dump-next-line rd) " "))
+        ((Cons "BLOCKING" rest) (listbuilder-add! blocking (origin-of rest)))
+        ((Cons "WAITING" rest) (listbuilder-add! waiting (origin-of rest)))
+        ((Cons "RAISING" (Cons n (Cons m (Cons o types))))
+         (listbuilder-add! raising (Tuple (origin-of (list n m o)) types)))
+        ((Cons "RUNTIME" (Cons m (Cons o params)))
+         (listbuilder-add! run-time
+                           (Tuple m
+                                  (string->symbol o)
+                                  (list-map #(match (string-split-once & "=")
+                                               ((Some (Tuple i v)) (Tuple (string->int/raise i) (string->symbol v)))
+                                               (None (panic! (str "a parameter, not " &))))
+                                            params))))
+        ((Cons "ELSEWHERE" (Cons m (Cons o params)))
+         (listbuilder-add! elsewhere (Tuple m (string->symbol o) (list-map string->int/raise params))))
+        ((Cons "DOUBLE" rest) (listbuilder-add! doubles (origin-of rest)))
+        (fields (panic! (str "a fact, not " (string-join (list->vec fields) " ")))))
+      (go)))
+  (ImportedFacts (blocking (listbuilder->list blocking))
+                 (waiting (listbuilder->list waiting))
+                 (raising (listbuilder->list raising))
+                 (run-time (listbuilder->list run-time))
+                 (elsewhere (listbuilder->list elsewhere))
+                 (doubles (listbuilder->list doubles))))
+
+;; `N` of a line `=== D N`.
+(: (-> string int))
+(defun (block-number line)
+  (string->int/raise (string-drop line 6)))
+
+;; The table in the file at `path`.
+(: (-> string ImportsTable))
+(defun (read-imports path)
+  (def rd (open-dump path))
+  (def table (ImportsTable (decls (mutablemap)) (files (mutablemap))))
+  (let go ()
+    (unless (dump-at-end? rd)
+      (def line (dump-next-line rd))
+      (cond
+        ((string-starts-with? line "=== D ")
+         (mutablemap-set! (record-ref table decls) (block-number line) (read-decl (dump-tree rd))))
+        ((string-starts-with? line "== ")
+         (def file (string-drop line 3))
+         (def next (dump-next-line rd))
+         (def entry
+           (if (string-starts-with? next "ERROR ")
+               (Failed (string-drop next 6))
+               (let ((refs (list-map #(if (= & "*") Own (Imported (string->int/raise &)))
+                                     (vec->list (vec-drop (string-split next " ") 1)))))
+                 (ignore (dump-next-line rd))
+                 (Loaded refs (read-facts rd)))))
+           (mutablemap-set! (record-ref table files) file entry))
+        ((= line "") unit)
+        (else (panic! (str path ": a declaration or a file, not " line))))
+      (go)))
+  table)
+
+;; The declarations and the facts of `file`, or why there are none.
+(: (-> ImportsTable string (Option FileImports)))
+(defun (imports-of table file)
+  (mutablemap-try-ref (record-ref table files) file))
+
+;; Reads each declaration of the file at `path`, writes it raw again, and
+;; compares the text with what was read. Writes the first lines that differ
+;; of each declaration that does not come out the same, and returns how many
+;; are the same and how many are not.
+(: (-> string (Tuple int int)))
+(defun (roundtrip-imports path)
+  (def rd (open-dump path))
+  (def/mutable same 0)
+  (def/mutable different 0)
+  (let go ()
+    (unless (dump-at-end? rd)
+      (def line (dump-next-line rd))
+      (when (string-starts-with? line "=== D ")
+        (def start (record-ref rd pos))
+        (def d (read-decl (dump-tree rd)))
+        (def end (record-ref rd pos))
+        (def original
+          (bytes->string/lossy (record-ref rd bytes) #:start start #:end (- end 1)))
+        (def out (listbuilder-empty))
+        (dump-decl-raw #(listbuilder-add! out &) d)
+        (def again (string-join (list->vec (listbuilder->list out)) "\n"))
+        (if (= again original)
+            (set! same (+ same 1))
+            (begin
+              (set! different (+ different 1))
+              (println (str line " differs"))
+              (def a (string-split original "\n"))
+              (def b (string-split again "\n"))
+              (match (loop (:for i (range 0 (min (vec-length a) (vec-length b))))
+                           (:finish (not (= (vec-ref a i) (vec-ref b i))) (Some i))
+                       => None)
+                ((Some i)
+                 (println (str "  read:    " (vec-ref a i)))
+                 (println (str "  written: " (vec-ref b i))))
+                (None (println (str "  lines: " (int->string (vec-length a)) " read, "
+                                    (int->string (vec-length b)) " written")))))))
+      (go)))
+  (Tuple same different))
