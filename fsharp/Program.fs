@@ -19,6 +19,10 @@
 ///   ../src/main.bjo `normalize` reads.
 /// - `macros FILE...`: the macros each file's parse can reach, as
 ///   ../src/main.bjo `parse` reads them.
+/// - `imports FILE...`: the declarations and facts each file's imports carry
+///   into its compilation, raw, for bjoc to read until it loads imports.
+/// - `typed FILE...`: each file's module as the type checker returns it, the
+///   schemes of its top-level names, and the diagnostics.
 module Program
 
 open System
@@ -516,45 +520,146 @@ let private benchExpansions (runs: int) (paths: string list) =
     printfn $"expansions collected %d{collected.Count}"
     timeRuns runs "expansions" expandAll
 
-/// The AST fields of type `int` that hold a number, as (case, field index).
-/// `Name` is `int<name>`, and the measure is gone at run time, so every other
-/// `int` is written as a name.
-let private plainInts = set [ "PChar", 0; "EChar", 0; "DTrait", 2 ]
+/// The fields of type `int` that hold a number, as (case, field index), in the
+/// AST and the typed tree. `Name` is `int<name>`, and the measure is gone at
+/// run time, so every other `int` is written as a name.
+let private plainInts =
+    set
+        [ "PChar", 0
+          "EChar", 0
+          "DTrait", 2
+          "TPChar", 0
+          "TChar", 0
+          "TRecur", 0
+          "TRecur", 1
+          "TEventHandler", 4
+          "TTrait", 3
+          "TImpl", 2
+          "ValueSlot", 0
+          "ValueSlot", 1 ]
+
+/// The record fields that hold numbers, or lists of them.
+let private plainFields =
+    set [ "HoleArity"; "MandatoryCount"; "Positions"; "StringIns"; "ValueSlots" ]
 
 /// A name the compiler made: hygiene's `base__N`, the parser's own
 /// `Gensym.fresh`, and the reader's `&N__M`.
 let private madeName = Regex(@"__\d+$")
 
-/// Parses each file with its imports, as the compiler does, and writes the
-/// module `Pipeline.loadModuleGraph` returns for it, without the
-/// declarations its imports carry in, a line per node, indented by two
-/// spaces a level:
+let private isGeneric (def: Type) (t: Type) =
+    t.IsGenericType && t.GetGenericTypeDefinition() = def
+
+/// How `Dumper` takes a value of a type apart, made once per type: the
+/// reflection that finds it is the most of a dump's time otherwise.
+type private Shape =
+    /// A list or a set, by its head.
+    | SItems of string
+    /// A map, and a map entry as a tuple of its key and value.
+    | SMap of (obj -> obj)
+    | SLazy of (obj -> obj)
+    | STuple of (obj -> obj[])
+    /// The labels, `Field=`, which of them hold numbers, and the fields.
+    | SRecord of string[] * bool[] * (obj -> obj[])
+    /// The tag, and per case its name, which of its fields are plain
+    /// numbers (`plainInts`), and its fields.
+    | SUnion of (obj -> int) * (string * bool[] * (obj -> obj[]))[]
+    | SOther of string
+
+let private shapes = Dictionary<Type, Shape>()
+
+let private shapeOf (t: Type) : Shape =
+    match shapes.TryGetValue t with
+    | true, shape -> shape
+    | _ ->
+        // A union case of fields is a subclass of its union.
+        let u =
+            if not (isNull t.BaseType) && FSharpType.IsUnion(t.BaseType, true) then t.BaseType else t
+
+        let shape =
+            if isGeneric typedefof<list<obj>> t then
+                SItems "List"
+            elif isGeneric typedefof<Set<int>> t then
+                SItems "Set"
+            elif isGeneric typedefof<Map<int, int>> t then
+                let kvType = typedefof<KeyValuePair<int, int>>.MakeGenericType(t.GetGenericArguments())
+                let key, value = kvType.GetProperty "Key", kvType.GetProperty "Value"
+                SMap(fun kv -> box (key.GetValue kv, value.GetValue kv))
+            elif isGeneric typedefof<Lazy<obj>> t then
+                let value = t.GetProperty "Value"
+                SLazy value.GetValue
+            elif FSharpType.IsTuple t then
+                STuple(FSharpValue.PreComputeTupleReader t)
+            elif FSharpType.IsRecord(t, true) then
+                let fields = FSharpType.GetRecordFields(t, true)
+                let labels = fields |> Array.map (fun p -> p.Name + "=")
+                let plain = fields |> Array.map (fun p -> plainFields.Contains p.Name)
+                SRecord(labels, plain, FSharpValue.PreComputeRecordReader(t, true))
+            elif FSharpType.IsUnion(u, true) then
+                let cases =
+                    FSharpType.GetUnionCases(u, true)
+                    |> Array.map (fun c ->
+                        let n = c.GetFields().Length
+                        c.Name, Array.init n (fun i -> plainInts.Contains(c.Name, i)), FSharpValue.PreComputeUnionReader(c, true))
+
+                SUnion(FSharpValue.PreComputeUnionTagReader(u, true), cases)
+            else
+                SOther t.Name
+
+        shapes[t] <- shape
+        shape
+
+/// What a dump does besides the generic cases.
+type private DumpOptions =
+    { /// Each name as it is, and each range with its module and file: what a
+      /// reader needs to make the values again. Otherwise a made name is
+      /// written `base__gK`, and a range without the module when it is the
+      /// file's.
+      Raw: bool }
+
+/// Writes values a line per node, indented by two spaces a level:
 ///
 /// - A union case is its name, then its fields that are leaves. Each field
 ///   that is not is a line of its own below it, in order.
 /// - A record is `{}`, then its leaf fields as `Field=value`. Each other
 ///   field is a line below it that starts `Field=`.
 /// - A list is `[]` when empty, else `List`, with a line per item. A tuple is
-///   `Tuple`, with a line per item. `None` is `None`.
+///   `Tuple`, with a line per item. `None` is `None`. A map is `Map`, with a
+///   `Tuple` of key and value per entry, in the map's order, and a set is
+///   `Set`, with a line per item. A lazy value is its value.
 /// - Leaves: a string in double quotes, `#t` and `#f`, a number, a name, and a
 ///   range as `L:C-L:C[module]`, without the module when it is the file's.
+///   Raw, a range is `L:C-L:C[module]"file"`.
 /// - A made name is written `base__gK`, K by the order the made names of the
-///   file first appear in.
+///   file first appear in, unless raw.
+/// - A type of the typed tree (`HMType`) is a leaf, written as `typeText`
+///   below describes, and so is an effect.
 ///
-/// A file whose imports are not built fails, and is written `ERROR`.
-///
-/// `transform` is applied to every declaration `loadModuleGraph` returns,
-/// before the file's own module is picked out: `id` for the parse, the
-/// passes after it for `normalize`.
-let private parsed (transform: Decl list -> Decl list) (out: TextWriter) (paths: string list) =
-    for path in paths do
-        out.WriteLine("== " + path)
-        let normal = Dictionary<string, string>()
-        let key = Naming.moduleKeyOfPath (Path.GetFullPath path)
+/// `key` is the module of the file. One dumper is made per file, since the
+/// numbering of made names and of unsolved variables is per file.
+type private Dumper(out: TextWriter, key: string, opts: DumpOptions) =
+    let normal = Dictionary<string, string>()
+    let metas = Dictionary<int, string>()
+    let effects = Dictionary<int, string>()
+    let unitCells = Dictionary<int, string>()
 
-        let name (n: Name) =
-            let text = Name.text n
+    let numbered (table: Dictionary<int, string>) (prefix: string) (id: int) =
+        match table.TryGetValue id with
+        | true, s -> s
+        | _ ->
+            let s = $"%s{prefix}%d{table.Count + 1}"
+            table[id] <- s
+            s
 
+    /// A name. An `int` that is not one is written `?int N`: a field
+    /// `plainInts` or `plainFields` should list.
+    member _.Name(n: Name) =
+        let text = try Name.text n with _ -> null
+
+        if isNull text then
+            $"?int %d{int n}"
+        elif opts.Raw then
+            text
+        else
             match normal.TryGetValue text with
             | true, to' -> to'
             | _ when madeName.IsMatch text ->
@@ -564,81 +669,253 @@ let private parsed (transform: Decl list -> Decl list) (out: TextWriter) (paths:
                 to'
             | _ -> text
 
-        let isList (t: Type) =
-            t.IsGenericType && t.GetGenericTypeDefinition() = typedefof<list<obj>>
+    member this.Range(r: Range) =
+        if opts.Raw then $"%s{range r}[%s{r.Module}]%s{quoted r.File}"
+        elif r.Module = key then range r
+        else $"%s{range r}[%s{r.Module}]"
 
-        /// The text of `v` if it is a leaf.
-        let leaf (plain: bool) (v: obj) : string option =
-            match v with
-            | null -> Some "None"
-            | :? string as s -> Some(quoted s)
-            | :? bool as b -> Some(if b then "#t" else "#f")
-            | :? int as i -> Some(if plain then string i else name (LanguagePrimitives.Int32WithMeasure i))
-            | :? Range as r when r.Module = key -> Some(range r)
-            | :? Range as r -> Some $"%s{range r}[%s{r.Module}]"
-            | _ ->
-                let t = v.GetType()
+    /// An arrow: `->`, `-bjo->`, `-?->` (polymorphic), `-eN->` (an effect
+    /// variable) and `-?eK->` for an unsolved cell, K by first appearance.
+    member this.Arrow(e: TypedAST.Effect) =
+        match e with
+        | TypedAST.ESync -> "->"
+        | TypedAST.EAsync -> "-bjo->"
+        | TypedAST.EPoly -> "-?->"
+        | TypedAST.EEffVar n -> $"-e%d{n}->"
+        | TypedAST.EMeta { EValue = Some inner } -> this.Arrow inner
+        | TypedAST.EMeta cell -> "-" + numbered effects "?e" cell.EId + "->"
 
-                if isList t then
-                    if Seq.isEmpty (v :?> Collections.IEnumerable |> Seq.cast<obj>) then Some "[]" else None
-                elif FSharpType.IsUnion(t, true) then
-                    let case, fields = FSharpValue.GetUnionFields(v, t, true)
-                    if fields.Length = 0 then Some case.Name else None
-                elif FSharpType.IsTuple t || FSharpType.IsRecord(t, true) then None
-                else Some $"?%s{t.Name}"
+    /// A unit: `[atom^exp ...]`, the atoms sorted by their text. An atom is a
+    /// unit's key, `'v` for a variable, and `?uK` for an unsolved cell.
+    member this.Unit(u: Units.UnitTerm) =
+        let u = Units.prune u
 
-        let rec write (depth: int) (prefix: string) (v: obj) =
-            let indent = String(' ', depth * 2)
+        let atom (a: Units.UnitAtom) =
+            match a with
+            | Units.UName s -> s
+            | Units.UVar s -> "'" + s
+            | Units.UMeta c -> numbered unitCells "?u" c.UId
 
-            match leaf false v with
-            | Some text -> out.WriteLine(indent + prefix + text)
-            | None ->
-                let t = v.GetType()
+        let exp (r: Units.Rational) =
+            if r.Den.IsOne then string r.Num else $"%O{r.Num}/%O{r.Den}"
 
-                // Leaf fields on the line, the others below it.
-                let node (head: string) (fields: (string * bool * obj) list) =
-                    let leaves, rest =
-                        fields
-                        |> List.map (fun (label, plain, f) -> label, f, leaf plain f)
-                        |> List.partition (fun (_, _, l) -> l.IsSome)
+        u.Exps
+        |> Seq.map (fun kv -> atom kv.Key + "^" + exp kv.Value)
+        |> Seq.sort
+        |> fun parts -> "[" + String.Join(" ", parts) + "]"
 
-                    let inline' = leaves |> List.map (fun (label, _, l) -> label + l.Value)
-                    out.WriteLine(indent + prefix + String.Join(" ", head :: inline'))
+    /// A type, solved variables followed:
+    ///
+    /// - `name` for a constructor without arguments or a type variable, and
+    ///   `(name arg...)` with them.
+    /// - `(ARROW arg... ret)` for a function, ARROW as `Arrow` writes it.
+    /// - `(Tuple t...)`, `(assoc Trait name implementor)`, and `(num carrier
+    ///   unit)` for a number with a unit.
+    /// - `?K` for an unsolved variable, K by first appearance in the file.
+    member this.Type(t: TypedAST.HMType) : string =
+        let all (ts: TypedAST.HMType list) = ts |> List.map (fun t -> " " + this.Type t) |> String.concat ""
 
-                    for label, f, _ in rest do
-                        write (depth + 1) label f
+        match t with
+        | TypedAST.TMeta { Value = Some inner } -> this.Type inner
+        | TypedAST.TMeta m -> numbered metas "?" m.Id
+        | TypedAST.TCon(n, []) -> this.Name n
+        | TypedAST.TCon(n, args) -> $"(%s{this.Name n}%s{all args})"
+        | TypedAST.TFun(args, ret, eff) -> $"(%s{this.Arrow eff}%s{all (args @ [ ret ])})"
+        | TypedAST.TTuple args -> $"(Tuple%s{all args})"
+        | TypedAST.TVar n -> this.Name n
+        | TypedAST.TAssoc(tr, a, impl) -> $"(assoc %s{this.Name tr} %s{this.Name a} %s{this.Type impl})"
+        | TypedAST.TNum(carrier, u) -> $"(num %s{this.Type carrier} %s{this.Unit u})"
 
-                if isList t then
-                    node "List" (v :?> Collections.IEnumerable |> Seq.cast<obj> |> Seq.map (fun x -> "", false, x) |> List.ofSeq)
-                elif FSharpType.IsTuple t then
-                    node "Tuple" (FSharpValue.GetTupleFields v |> Seq.map (fun x -> "", false, x) |> List.ofSeq)
-                elif FSharpType.IsRecord(t, true) then
-                    let props = FSharpType.GetRecordFields(t, true)
+    /// The text of `v` if it is a leaf.
+    member this.Leaf (plain: bool) (v: obj) : string option =
+        match v with
+        | null -> Some "None"
+        | :? string as s -> Some(quoted s)
+        | :? bool as b -> Some(if b then "#t" else "#f")
+        | :? int as i -> Some(if plain then string i else this.Name(LanguagePrimitives.Int32WithMeasure i))
+        | :? int64 as i -> Some(string i)
+        | :? char as c -> Some $"#\\%d{int c}"
+        | :? Range as r -> Some(this.Range r)
+        | :? TypedAST.HMType as t -> Some(this.Type t)
+        | :? TypedAST.Effect as e -> Some(this.Arrow e)
+        | :? Units.UnitTerm as u -> Some(this.Unit u)
+        | _ ->
+            match shapeOf (v.GetType()) with
+            | SItems _
+            | SMap _ -> if Seq.isEmpty (v :?> Collections.IEnumerable |> Seq.cast<obj>) then Some "[]" else None
+            | SUnion(tag, cases) ->
+                let name, _, read = cases[tag v]
+                if read v |> Array.isEmpty then Some name else None
+            | SOther name -> Some $"?%s{name}"
+            | SLazy _
+            | STuple _
+            | SRecord _ -> None
 
-                    node "{}" [ for p in props -> p.Name + "=", false, p.GetValue v ]
-                else
-                    let case, fields = FSharpValue.GetUnionFields(v, t, true)
+    member this.Write (depth: int) (prefix: string) (v: obj) = this.WritePlain depth prefix false v
 
-                    node case.Name [ for i in 0 .. fields.Length - 1 -> "", plainInts.Contains(case.Name, i), fields[i] ]
+    /// `plain`: `v` is a number, or a list or a tuple of numbers.
+    member this.WritePlain (depth: int) (prefix: string) (plain: bool) (v: obj) =
+        let indent = String(' ', depth * 2)
+
+        match this.Leaf plain v with
+        | Some text -> out.WriteLine(indent + prefix + text)
+        | None ->
+            // Leaf fields on the line, the others below it.
+            let node (head: string) (fields: (string * bool * obj) seq) =
+                let line = StringBuilder(indent + prefix + head)
+                let rest = ResizeArray()
+
+                for label, plain, f in fields do
+                    match this.Leaf plain f with
+                    | Some l -> line.Append(' ').Append(label).Append(l) |> ignore
+                    | None -> rest.Add((label, plain, f))
+
+                out.WriteLine(line.ToString())
+
+                for label, plain, f in rest do
+                    this.WritePlain (depth + 1) label plain f
+
+            let items (v: obj) = v :?> Collections.IEnumerable |> Seq.cast<obj>
+
+            match shapeOf (v.GetType()) with
+            | SItems head -> node head (items v |> Seq.map (fun x -> "", plain, x))
+            | SMap entry -> node "Map" (items v |> Seq.map (fun kv -> "", false, entry kv))
+            | SLazy force -> this.WritePlain depth prefix plain (force v)
+            | STuple read -> node "Tuple" (read v |> Seq.map (fun x -> "", plain, x))
+            | SRecord(labels, plains, read) -> node "{}" (Seq.mapi (fun i x -> labels[i], plains[i], x) (read v))
+            | SUnion(tag, cases) ->
+                let name, plain, read = cases[tag v]
+                node name (Seq.mapi (fun i x -> "", plain[i], x) (read v))
+            | SOther _ -> ()
+
+/// Runs `work` in a new compilation, with the compiler's assembly where a
+/// built tree has it.
+let private inCompilation (work: unit -> unit) =
+    Compilation.inNew (fun () ->
+        Paths.compilerAssembly.Value <- Path.Combine(Paths.root, "bin", "compiler", "Bjolang.dll")
+        work ())
+
+/// Parses each file with its imports, as the compiler does, and writes the
+/// module `Pipeline.loadModuleGraph` returns for it, without the
+/// declarations its imports carry in, as `Dumper` writes it.
+///
+/// A file whose imports are not built fails, and is written `ERROR`.
+///
+/// `transform` is applied to every declaration `loadModuleGraph` returns,
+/// before the file's own module is picked out: `id` for the parse, the
+/// passes after it for `normalize`.
+let private parsed (transform: Decl list -> Decl list) (out: TextWriter) (paths: string list) =
+    for path in paths do
+        out.WriteLine("== " + path)
+        let key = Naming.moduleKeyOfPath (Path.GetFullPath path)
+        let dumper = Dumper(out, key, { Raw = false })
 
         try
-            Compilation.inNew (fun () ->
-                Paths.compilerAssembly.Value <- Path.Combine(Paths.root, "bin", "compiler", "Bjolang.dll")
+            inCompilation (fun () ->
                 let decls, _, _, _, _, _, _, _, _, _, _ = Pipeline.loadModuleGraph path
                 let decls = transform decls
 
                 // The file's own module. The others are the declarations its
                 // imports carry in.
                 match decls |> List.tryFind (function DModule(n, _, _) -> Name.text n = key | _ -> false) with
-                | Some d -> write 0 "" (box d)
+                | Some d -> dumper.Write 0 "" (box d)
                 | None -> out.WriteLine("NO MODULE " + key))
         with e ->
             let first = e.Message.Split('\n')[0]
             out.WriteLine("ERROR " + first)
 
-/// The diagnostics collected since the first `skip`, as `(isError, message)`.
-/// The store is private to `Diagnostics`, so it is read by reflection.
-let private collectedSince (skip: int) : (bool * string) list =
+/// What each file's imports carry into its compilation, which bjoc takes
+/// from here until it loads imports itself.
+///
+/// The declarations are what `Pipeline.loadModuleGraph` returns besides the
+/// file's own module, after the passes the compiler runs over the whole list
+/// (`Normalize`, then `LetRecify`): the modules of the imports and what they
+/// carry. Most files share most of them, so each distinct one is written
+/// once in the run, raw, as `Dumper` writes it, after a line `=== D N`, before
+/// the first file that has it. For each file, after `== path`:
+///
+/// - `DECLS`, then the numbers of its declarations in order, `*` for the
+///   file's own module.
+/// - `FACTS`, then what the imports say about their exports beyond the
+///   declarations, which `Pipeline.runFrontend` puts in the start
+///   environment's registry, a line each, where `NAME MODULE ORIGINAL` is a
+///   name and the module and name it was defined as:
+///   - `BLOCKING NAME MODULE ORIGINAL`: a call parks a thread.
+///   - `WAITING NAME MODULE ORIGINAL`: a call waits for another thread.
+///   - `RAISING NAME MODULE ORIGINAL TYPE...`: a call can raise those.
+///   - `RUNTIME MODULE ORIGINAL I=VAR...`: the type parameters the function
+///     uses at run time.
+///   - `ELSEWHERE MODULE ORIGINAL I...`: the parameters it runs on another
+///     thread.
+///   - `DOUBLE NAME MODULE ORIGINAL`: written with `defbjouble`.
+///
+/// A file whose imports are not built is written `ERROR`.
+let private imports (out: TextWriter) (paths: string list) =
+    let seen = Dictionary<string, int>()
+
+    for path in paths do
+        let key = Naming.moduleKeyOfPath (Path.GetFullPath path)
+
+        let text (v: obj) =
+            use w = new StringWriter()
+            w.NewLine <- "\n"
+            Dumper(w, key, { Raw = true }).Write 0 "" v
+            w.ToString()
+
+        try
+            inCompilation (fun () ->
+                let decls, _, blocking, waiting, raising, runTime, elsewhere, doubles, _, _, _ =
+                    Pipeline.loadModuleGraph path
+
+                let decls = Normalize.normalizeModuleWith Prelude.builtinNames decls |> LetRecify.letrecifyModule
+
+                let numbers =
+                    decls
+                    |> List.map (function
+                        | DModule(n, _, _) when Name.text n = key -> "*"
+                        | d ->
+                            let t = text (box d)
+
+                            match seen.TryGetValue t with
+                            | true, n -> string n
+                            | _ ->
+                                let n = seen.Count + 1
+                                seen[t] <- n
+                                out.WriteLine $"=== D %d{n}"
+                                out.Write t
+                                string n)
+
+                out.WriteLine("== " + path)
+                out.WriteLine("DECLS " + String.Join(" ", numbers))
+                out.WriteLine "FACTS"
+                let n (x: Name) = Name.text x
+                let origin (name: Name, (m: string, o: Name)) = $"%s{n name} %s{m} %s{n o}"
+                let line (parts: string seq) = out.WriteLine(String.Join(" ", parts))
+
+                for b in blocking do
+                    line [ "BLOCKING"; origin b ]
+
+                for w in waiting do
+                    line [ "WAITING"; origin w ]
+
+                for (o, types) in raising do
+                    line ([ "RAISING"; origin o ] @ types)
+
+                for KeyValue((m, o), ps) in runTime do
+                    line ([ "RUNTIME"; m; n o ] @ [ for i, v in ps -> $"%d{i}=%s{n v}" ])
+
+                for KeyValue((m, o), ps) in elsewhere do
+                    line ([ "ELSEWHERE"; m; n o ] @ List.map string ps)
+
+                for d in doubles do
+                    line [ "DOUBLE"; origin d ])
+        with e ->
+            out.WriteLine("== " + path)
+            out.WriteLine("ERROR " + e.Message.Split('\n')[0])
+
+/// The diagnostics collected in this compilation. The store is private to
+/// `Diagnostics`, so it is read by reflection.
+let private allDiagnostics () : Diagnostics.Diagnostic list =
     let diagnostics = typeof<Diagnostics.Diagnostic>.DeclaringType
     let flags = BindingFlags.Static ||| BindingFlags.NonPublic ||| BindingFlags.Public
 
@@ -648,8 +925,11 @@ let private collectedSince (skip: int) : (bool * string) list =
         | p -> p.GetValue null
 
     let current = store.GetType().GetProperty("Current").GetValue store :?> Collections.IEnumerable
+    List.ofSeq (Seq.cast<Diagnostics.Diagnostic> current)
 
-    [ for d in Seq.cast<Diagnostics.Diagnostic> current -> d.Severity = Diagnostics.Error, d.Message ]
+/// The diagnostics collected since the first `skip`, as `(isError, message)`.
+let private collectedSince (skip: int) : (bool * string) list =
+    [ for d in allDiagnostics () -> d.Severity = Diagnostics.Error, d.Message ]
     |> List.skip skip
 
 /// Writes what `Unused` reports about each file in `paths`: `ERROR` and the
@@ -691,6 +971,83 @@ let private unused (out: TextWriter) (paths: string list) =
         with e ->
             out.WriteLine("FAILED " + firstLine e.Message)
 
+/// The names a typed declaration binds at the top of its module.
+let rec private boundBy (d: TypedAST.TDecl) : Name list =
+    match d with
+    | TypedAST.TDef(n, _, _, _)
+    | TypedAST.TDefMutable(n, _, _, _)
+    | TypedAST.TDefun(n, _, _, _, _, _, _, _, _)
+    | TypedAST.TExtern(n, _, _, _) -> [ n ]
+    | TypedAST.TDefTuple(ns, _, _, _) -> ns
+    | TypedAST.TDefPattern(_, _, bound, _) -> List.map fst bound
+    | _ -> []
+
+/// Type checks each file as the compiler does, and writes, after `== path`:
+///
+/// - `TYPED`, then the file's own module as `Inference.checkProgram` returns
+///   it, before the checks it runs on the whole program afterwards, as
+///   `Dumper` writes it. A declaration that failed to check is not in it.
+/// - `SCHEMES`, then a line `name: [vars] constraints type` for each name the
+///   module binds at the top, from the environment the check left. A
+///   constraint is `(Trait type pin...)`. A name the environment does not
+///   have is written `name: NONE`.
+/// - `DIAGNOSTICS`, then each diagnostic the compilation made, through the
+///   checks after the type check: `ERROR` or `WARN`, the phase in brackets,
+///   and the message's first line.
+///
+/// The type check is `Pipeline.runFrontend` without code generation, watched
+/// through `Inference.observe`. A file the frontend stops before the type
+/// check has no `TYPED` and `SCHEMES`. A file whose imports are not built is
+/// written `ERROR`.
+let private typed (out: TextWriter) (paths: string list) =
+    let firstLine (m: string) = m.Split('\n')[0]
+
+    for path in paths do
+        out.WriteLine("== " + path)
+        let key = Naming.moduleKeyOfPath (Path.GetFullPath path)
+        let dumper = Dumper(out, key, { Raw = false })
+
+        try
+            inCompilation (fun () ->
+                Inference.observe.Value <-
+                    Some(fun env decls ->
+                        let own =
+                            decls
+                            |> List.tryPick (function
+                                | TypedAST.TModule(n, inner, _) as d when Name.text n = key -> Some(d, inner)
+                                | _ -> None)
+
+                        match own with
+                        | None -> out.WriteLine("NO MODULE " + key)
+                        | Some(d, inner) ->
+                            out.WriteLine "TYPED"
+                            dumper.Write 0 "" (box d)
+                            out.WriteLine "SCHEMES"
+
+                            for n in List.collect boundBy inner do
+                                match NameMap.tryFind n env.Bindings with
+                                | None -> out.WriteLine $"%s{dumper.Name n}: NONE"
+                                | Some { Scheme = TypedAST.Scheme(vars, constraints, t) } ->
+                                    let pins (ps: (Name * TypedAST.HMType) list) =
+                                        ps |> List.map (fun (p, t) -> $" #:%s{dumper.Name p} %s{dumper.Type t}") |> String.concat ""
+
+                                    let cs =
+                                        constraints
+                                        |> List.map (fun c -> $"(%s{dumper.Name c.TraitName} %s{dumper.Type c.TargetType}%s{pins c.Pins}) ")
+                                        |> String.concat ""
+
+                                    let vs = vars |> List.map dumper.Name |> String.concat " "
+                                    out.WriteLine $"%s{dumper.Name n}: [%s{vs}] %s{cs}%s{dumper.Type t}")
+
+                Pipeline.runFrontend false path |> ignore
+                out.WriteLine "DIAGNOSTICS"
+
+                for d in allDiagnostics () do
+                    let severity = if d.Severity = Diagnostics.Error then "ERROR" else "WARN"
+                    out.WriteLine $"%s{severity} [%s{d.Phase}] %s{firstLine d.Message}")
+        with e ->
+            out.WriteLine("ERROR " + firstLine e.Message)
+
 [<EntryPoint>]
 let main args =
     let out = new StreamWriter(Console.OpenStandardOutput(), UTF8Encoding false)
@@ -728,6 +1085,17 @@ let main args =
         | [ "builtins" ] ->
             for n in Prelude.builtinNames |> Seq.map Name.text |> Seq.sort do
                 out.WriteLine n
+            0
+        | "imports" :: paths ->
+            Console.SetOut Console.Error
+            imports out paths
+            0
+        | "typed" :: paths ->
+            // What the frontend prints goes to stdout, through another
+            // writer, and would land inside the dump.
+            Console.SetOut Console.Error
+            typed out paths
+            Timing.report ()
             0
         | "normalize" :: paths ->
             parsed (Normalize.normalizeModuleWith Prelude.builtinNames >> LetRecify.letrecifyModule) out paths

@@ -1,0 +1,85 @@
+#+title: Potential Algorithmic Speedups for the Type Checker
+
+Algorithmic and representation improvements to design into ~bjoc~'s type checker when porting from the F# compiler. Ordered roughly by payoff versus complexity.
+
+* 1. ~TypeFlags~ bitmask on every ~HMType~ node
+
+Store a 1-byte bitmask on every ~HMType~, computed bottom-up at construction:
+
+#+begin_example
+HasMeta | HasTVar | HasTAssoc | HasTNum | HasEPoly
+#+end_example
+
+This turns five different O(|type|) tree walks into O(1) checks on every ground subtree:
+
+- ~occursAndLower~: if ~HasMeta == 0~, return ~false~ immediately (unifying ~?a~ with ~(Map string (Vec Entry))~ does zero walk).
+- ~prune~: if ~(HasMeta | HasTAssoc | HasTNum) == 0~, return ~t~ immediately.
+- ~instantiate~: if ~(HasTVar | HasEPoly | HasTNum) == 0~, return ~t~ immediately.
+- ~awaitsImplementor~: if ~HasTAssoc == 0~, return ~false~ immediately (called on every parameter of every ~TFun~ unification).
+- ~generalize~: if ~HasMeta == 0~, skip generalization immediately.
+
+* 2. Split ~Mono~ and ~Poly~ bindings
+
+Most local ~let~ bindings (80–90%) and many top-level functions are monomorphic (~boundVars = []~, ~constraints = []~, no ~EPoly~). Representing environment bindings as ~Mono of HMType | Poly of Scheme~ lets every monomorphic lookup skip ~instantiate~ completely: no walk, no ~withoutPins~, and no allocation.
+
+* 3. Arena-indexed ~MetaVar~s + iterative path halving
+
+Instead of allocating a heap record ~{ Id; Level; mutable Value }~ for every fresh metavariable, store them in flat per-checker arrays (~metaValue: HMType[]~, ~metaLevel: int[]~) and represent ~TMeta~ as an ~int~ index:
+
+- Zero heap allocation per metavariable and O(1) reset between modules or functions.
+- ~pruneHead~ becomes a small ~while~ loop with path halving (no recursion, better cache locality).
+- Pairs naturally with singleton primitive ~HMType~s (~int~, ~string~, ~bool~, ~unit~, ~void~, ~char~, ~float~) and optional hash-consing for ground ~TCon~s so ground type equality reduces to a single pointer or ID comparison.
+
+* 4. Full bidirectional checking (~check env expr expected~)
+
+The F# compiler already pushes expected types in a few places (~expectedParam~ for list/vec literals and lambda arguments). Pushing ~expected~ through ~if~, ~match~, ~let~, records, and constructors removes the "allocate fresh ~MetaVar~ -> infer -> unify with expected" cycle on every branch:
+
+- A 20-arm ~match~ checks each arm directly against ~expected~ instead of allocating 20 result metavariables and running 20 unifications.
+- Type errors point directly at the offending branch or argument instead of the enclosing form.
+
+* 5. Memoized ground trait resolution + wake-on-bind obligation solving
+
+- *Ground impl cache:* Cache ~(TraitName, GroundType) -> ImplTarget~. Ground obligations like ~(Eq int)~, ~(Num int)~, ~(Show string)~, and ~(Iterable (Vec T))~ are resolved thousands of times per compile; a small cache skips head lookup, prefix matching, and sub-constraint checks on repeats.
+- *Wake-on-bind for pending obligations:* Instead of re-scanning all pending ~Wanted~s and ~deferredProjections~ in a fixpoint loop (O(W^2) worst case), attach each blocked obligation to the ~MetaVar~ ID it waits on and only re-queue it when ~bindMeta~ binds that ID (O(W)).
+
+* 6. Explicit per-checker state (unlocks per-function parallelism)
+
+Once a module's type, signature, and impl headers are registered, top-level ~defun~s with explicit signatures have independent bodies. Keeping the metavariable arena and pending obligations in an explicit ~Checker~ value (rather than thread-local or global state) makes parallelizing function-body checking within large modules straightforward later.
+
+* 7. A held count on each metavariable
+
+Each generalization calls ~heldMetaIds ()~ (~Traits.fs~), which builds a set of
+every metavariable in every pending wanted, literal, projection, open case and
+hole, so every ~let~ costs time proportional to the pending work. A counter per
+metavariable, raised when an obligation that mentions it is queued and lowered
+when it settles, makes "is it held" O(1) and generalization O(|type|). With #3
+it is one more ~int[]~ in the arena.
+
+* 8. Associated types and ~sameType~
+
+~prune~ and ~pruneHead~ resolve every ~TAssoc~ through ~implsFor~ each time they
+meet one, and ~PinnedAssocs~ is searched linearly. In ~implsMatching~,
+~sameType~ prunes both whole subtrees at every level of the comparison, which
+is quadratic in the size of the type. ~HasTAssoc~ (#1) skips most of the
+former, a cache of ground ~(trait, assoc, type)~ results can sit beside #5's
+impl cache, and ~sameType~ needs only ~pruneHead~.
+
+* When
+
+- With the port of ~TypedAST~ and ~Unification~: #1, #2, #3, #7, and the
+  explicit state of #6. They decide the shape of the data every later file
+  touches, so adding them afterwards means rewriting ~InferExpr~ and
+  ~CheckDecl~. They cannot show in the comparison with the F# compiler:
+  ~LexBench typed~ writes types as canonical text, and #7 changes how "held"
+  is computed, not the answer.
+- After ~typed~ matches: #5, the caches of #8, and ~sameType~. They change the
+  order obligations are solved in, which can change which error comes first,
+  how a literal defaults and which impls are reported as undecided. Done one
+  at a time, each is then an experiment with a diff over the corpus. Profile
+  the F# checker with ~dotnet-trace~ before porting ~Traits~, to rank them.
+- Last: #4, which moves where errors point and so breaks the comparison on
+  purpose, and running #6 in parallel.
+
+* Suggested starting set for the port
+
+~#1~ (~TypeFlags~ bitmask), ~#2~ (~Mono | Poly~), ~#3~ (arena ~MetaVar~s), and ~#5~ (ground trait cache) are all low-risk, idiomatic in Bjolang, and compound directly on top of each other.
