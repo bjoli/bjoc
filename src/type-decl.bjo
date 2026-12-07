@@ -1,0 +1,348 @@
+;; (bjoc type-decl) — a module's `type` declarations registered: the F#
+;; compiler's `CheckDecl.registerTypeDefs`, with the spellings a declaration
+;; files (`addSpelling`) and the names its declarations are qualified by
+;; (`Annotations.qualifyFTypeNames`).
+;;
+;; Not here: the set of newtype keys a call to .NET reads
+;; (`DotNetInterop.newtypeKeys`), as .NET calls are not ported.
+
+(export add-spelling
+        union-of-case-key
+        qualify-ftype-names
+        register-type-defs)
+
+(import (std prelude))
+(import (bjoc ast))
+(import (bjoc fail))
+(import (bjoc types))
+(import (bjoc registry))
+(import (bjoc unify))
+(import (bjoc env))
+(import (bjoc annotations))
+(import (bjoc check-env))
+(import (bjoc clr-reflect))
+(import (bjoc trait-decl))
+(import (only (bjoc type-show) show-type show-type-name))
+
+(: (-> Symbol string))
+(defun (text n)
+  (symbol->string n))
+
+;; ---------------------------------------------------------------------------
+;; Spellings
+;; ---------------------------------------------------------------------------
+
+;; The union a case key `key` belongs to (`Naming.unionOfCaseKey`).
+(: (-> string (Option string)))
+(defun (union-of-case-key key)
+  (match (last-index-of key #\.)
+    ((Some i)
+     (if (and (> i 0) (string-starts-with? key "BjoMod."))
+         (let ()
+           (def union (string-take key i))
+           (def last (string-drop key (+ i 1)))
+           (def union-last (match (last-index-of union #\.) ((Some j) (string-drop union (+ j 1))) (None union)))
+           (match (string-split-once last "__")
+             ((Some (Tuple before _))
+              (def j (string-length before))
+              (if (and (> j 0) (> (string-length union-last) (+ j 2))
+                       (string-starts-with? union-last (string-take last (+ j 2))))
+                  (Some union)
+                  None))
+             (None None)))
+         None))
+    (None None)))
+
+(: (-> string char (Option int)))
+(defun (last-index-of s c)
+  (def v (string->vec s))
+  (loop (:for k (range 0 (vec-length v)))
+        (:let i (- (- (vec-length v) 1) k))
+        (:finish (= (vec-ref v i) c) (Some i))
+    => None))
+
+;; `visible` filed as a spelling of what `alias` names (`addSpelling`).
+(: (-> Symbol ImportAlias Registry Registry))
+(defun (add-spelling visible alias reg)
+  (match (record-ref alias kind)
+    (AliasType (record-set reg (type-spellings (map-set (record-ref reg type-spellings) visible alias))))
+    (AliasTrait (record-set reg (trait-spellings (map-set (record-ref reg trait-spellings) visible alias))))
+    (AliasConstructor
+     (def original (record-ref alias original-name))
+     (def with-alias (record-set reg (import-aliases (map-set (record-ref reg import-aliases) visible alias))))
+     (match (union-of-case-key (text original))
+       ((Some _)
+        (def candidates (match (map-try-ref (record-ref reg case-spellings) visible) ((Some cs) cs) (None '())))
+        (if (list-contains? candidates original)
+            with-alias
+            (record-set with-alias (case-spellings (map-set (record-ref reg case-spellings) visible
+                                                            (list-append candidates (list original)))))))
+       (None with-alias)))
+    (_ (record-set reg (import-aliases (map-set (record-ref reg import-aliases) visible alias))))))
+
+;; Every type name `ftype` mentions, resolved to the name it stands for
+;; (`qualifyFTypeNames`).
+(: (-> Registry FType FType))
+(defun (qualify-ftype-names reg ftype)
+  (defun (qualify n) (if (string-starts-with? (text n) "'") n (original-type-name reg n)))
+  (match ftype
+    ((TName n r) (TName (qualify n) r))
+    ((TApp n args r)
+     (match (Tuple (text n) args)
+       ((Tuple "assoc" (Cons (TName tr tr-range) (Cons item (Cons impl-type Nil))))
+        (TApp n (list (TName (original-trait-name reg tr) tr-range) item (qualify-ftype-names reg impl-type)) r))
+       ((Tuple "dyn" (Cons (TName tr tr-range) items))
+        (TApp n (Cons (TName (original-trait-name reg tr) tr-range) (list-map #(qualify-ftype-names reg &) items)) r))
+       (_ (TApp (qualify n) (list-map #(qualify-ftype-names reg &) args) r))))
+    ((TArrow mandatory keywords rest ret colour r)
+     (TArrow (list-map #(qualify-ftype-names reg &) mandatory)
+             (list-map #(match & ((Tuple k t) (Tuple k (qualify-ftype-names reg t)))) keywords)
+             (match rest ((Some t) (Some (qualify-ftype-names reg t))) (None None))
+             (qualify-ftype-names reg ret)
+             colour
+             r))))
+
+;; ---------------------------------------------------------------------------
+;; Type declarations
+;; ---------------------------------------------------------------------------
+
+(def record-member-names
+  (list "ToString" "Equals" "GetHashCode" "GetType" "MemberwiseClone" "Deconstruct" "EqualityContract" "PrintMembers"))
+
+(: (-> UnionCase Symbol))
+(defun (case-name c)
+  (match c ((SimpleCase n _) n) ((DataCase n _ _) n)))
+
+(: (-> UnionCase SrcRange))
+(defun (case-range c)
+  (match c ((SimpleCase _ r) r) ((DataCase _ _ r) r)))
+
+(: (-> TypeDef bool))
+(defun (constructor-def? td)
+  (match (record-ref td kind) ((Record _ _) #t) ((Newtype _) #t) (_ #f)))
+
+(: (-> TypeDef string))
+(defun (constructor-kind td)
+  (match (record-ref td kind) ((Record _ _) "record") (_ "newtype")))
+
+(: (-> RecordField Symbol))
+(defun (field-name f)
+  (record-ref f name))
+
+;; Registers `type-defs`, declared in the environment's module: their keys
+;; and spellings, the records, unions, aliases and newtypes they make, and the
+;; constructors they bind. Answers the declarations with their names keyed
+;; (`registerTypeDefs`).
+(: (-> Checker bool (List TypeDef) Env (Tuple Env (List TypeDef))))
+(defun (register-type-defs ch is-rec type-defs env)
+  (def module (record-ref env current-module))
+  (defun (key name) (string->symbol (type-key module (text name))))
+  (defun (case-key-of union-name case)
+    (string->symbol (case-key module (text (key union-name)) (text case))))
+  (defun (bare k) (bare-type-name module (text k)))
+  (: (-> Symbol AliasKind Symbol Registry Registry))
+  (defun (with-spelling-of keyed kind name reg)
+    (if (= keyed name)
+        reg
+        (add-spelling name (ImportAlias (origin-module module) (original-name keyed) (kind kind) (method #f) (mutable #f)) reg)))
+  (def pre-registry
+    (list-foldl (fun (td reg)
+                  (def name (record-ref td name))
+                  (def with-type
+                    (with-spelling-of (key name) AliasType name
+                                      (record-set reg (local-types (set-add (record-ref reg local-types) (key name))))))
+                  (if (constructor-def? td) (with-spelling-of (key name) AliasConstructor name with-type) with-type))
+                (record-ref env registry)
+                type-defs))
+  ;; A case may not share its name with a record or newtype of the module.
+  (defun (constructor-type-named name)
+    (match (find #(and (constructor-def? &) (= (record-ref & name) name)) type-defs)
+      ((Some td) (Some (constructor-kind td)))
+      (None (cond
+              ((map-has-key? (record-ref pre-registry records) (key name)) (Some "record"))
+              ((map-has-key? (record-ref pre-registry newtypes) (key name)) (Some "newtype"))
+              (else None)))))
+  (defun (union-with-case-named name)
+    (def prefix (type-key module ""))
+    (def candidates
+      (loop (:for (Tuple union-key entry) (map->list (record-ref pre-registry unions)))
+            (:when (or (= module "") (string-starts-with? (text union-key) prefix)))
+            (:when (= (key (string->symbol (bare union-key))) union-key))
+            (:subloop)
+            (:for (Tuple c _) (snd entry))
+            (:when (= (bare c) (text name)))
+            (:acc out (listing union-key))
+        => out))
+    (match (list-sort-by (fun (a b) (compare (text a) (text b))) candidates)
+      ((Cons u _) (Some u))
+      (Nil None)))
+  (defun (refuse-case-named-like-type case-n union-name kind r)
+    (fail! (str "Type Error at " (format-pos r) ": the case " (text case-n) " of " union-name " has the name of the " kind " "
+                (text case-n) ", declared in the same module. A " kind " is built by its name, as a case is, so the two would be one constructor. Rename one of them, or move one to a module of its own.")))
+  (loop (:for td type-defs)
+        (:do (match (record-ref td kind)
+               ((Union cases)
+                (loop (:for c cases)
+                      (:do (match (constructor-type-named (case-name c))
+                             ((Some kind) (refuse-case-named-like-type (case-name c) (text (record-ref td name)) kind (case-range c)))
+                             (None unit)))))
+               ((Alias _) unit)
+               (_
+                (match (union-with-case-named (record-ref td name))
+                  ((Some union-key)
+                   (refuse-case-named-like-type (record-ref td name) (bare union-key) (constructor-kind td) (record-ref td range)))
+                  (None unit))))))
+  (def/mutable reg pre-registry)
+  (def/mutable bindings (record-ref env bindings))
+  (def/mutable keyed-defs '())
+  (loop (:for td type-defs)
+        (:do
+         (def td-name (record-ref td name))
+         (def td-range (record-ref td range))
+         (match (record-ref td kind)
+           ((Record fields _)
+            (loop (:for f fields)
+                  (:do (when (list-contains? record-member-names (text (field-name f)))
+                         (fail! (str "Type Error at " (format-pos td-range) ": the record " (text td-name) " has a field called "
+                                     (text (field-name f)) ", which is the name of a member every .NET record has. Call it something else."))))))
+           ((Union cases)
+            (loop (:for c cases)
+                  (:do (when (= (case-name c) td-name)
+                         (fail! (str "Type Error at " (format-pos (case-range c)) ": the case " (text td-name)
+                                     " has the name of its type, which is a class its cases are nested in, and .NET does not let a member share it. Rename the case or the type."))))))
+           (_ unit))
+         (match (record-ref td kind)
+           ((Union cases)
+            (loop (:for c cases)
+                  (:do (set! reg (with-spelling-of (case-key-of td-name (case-name c)) AliasConstructor (case-name c) reg)))))
+           (_ unit))
+         (def name (key td-name))
+         (def keyed-kind
+           (match (record-ref td kind)
+             ((Alias ft) (Alias (qualify-ftype-names reg ft)))
+             ((Newtype ft) (Newtype (qualify-ftype-names reg ft)))
+             ((Record fields is-struct)
+              (Record (list-map #(record-set & (type (qualify-ftype-names reg (record-ref & type)))) fields) is-struct))
+             ((Union cases)
+              (Union (list-map #(match &
+                                  ((SimpleCase n r) (SimpleCase (case-key-of td-name n) r))
+                                  ((DataCase n types r) (DataCase (case-key-of td-name n) (list-map (fun (t) (qualify-ftype-names reg t)) types) r)))
+                               cases)))))
+         (def keyed-td (record-set td (name name) (kind keyed-kind)))
+         (set! keyed-defs (Cons keyed-td keyed-defs))
+         (def t-args (list-map #(if (string-starts-with? (text &) "'") & (string->symbol (str "'" (text &)))) (record-ref td type-args)))
+         (def parent-type (tcon name (list-map TVar t-args)))
+         (def shown-name (bare name))
+         (: (-> string HMType SrcRange void))
+         (defun (reject-unit-variable part t r)
+           (match (unit-vars-of ch t)
+             ((Cons v _)
+              (def shown (show-type (checker-cells ch) t))
+              (fail! (str "Type Error at " (format-pos r) ": " part " has the type " shown ", and its unit %"
+                          (trim-quote (text v)) " is a variable. The parameters of a type are types, not units. Make the whole number type the parameter instead: declare ("
+                          shown-name " %a), write %a in place of " shown ", and write (" shown-name " (double m)) where the type is used.")))
+             (Nil unit)))
+         (match keyed-kind
+           ((Alias ft)
+            (def resolved (resolve-type-annotation reg ft))
+            (reject-unit-variable (str "the alias " shown-name) resolved td-range)
+            (set! reg (record-set reg (aliases (map-set (record-ref reg aliases) name (Tuple t-args resolved))))))
+           ((Newtype ft)
+            (def underlying (resolve-type-annotation reg ft))
+            (reject-unit-variable (str "the newtype " shown-name) underlying td-range)
+            (set! reg (record-set reg (newtypes (map-set (record-ref reg newtypes) name (Tuple t-args underlying)))))
+            (set! bindings (map-set bindings name (Binding (scheme (make-scheme t-args '() (tfun (list underlying) parent-type ESync)))
+                                                           (mutable #f)))))
+           ((Record fields _)
+            (def resolved-fields (list-map #(Tuple (field-name &) (resolve-type-annotation reg (record-ref & type))) fields))
+            (loop (:for (Tuple f-name f-type) resolved-fields)
+                  (:do (reject-unit-variable (str "the field '" (text f-name) "' of " shown-name) f-type td-range)))
+            (set! reg (record-set reg (records (map-set (record-ref reg records) name (Tuple t-args resolved-fields)))))
+            (def mutable-names (list-filter-map #(if (record-ref & mutable) (Some (field-name &)) None) fields))
+            (unless (list-empty? mutable-names)
+              (set! reg (record-set reg (mutable-record-fields (map-set (record-ref reg mutable-record-fields) name mutable-names)))))
+            (loop (:for (Tuple f-name _) resolved-fields)
+                  (:do (def owners (match (map-try-ref (record-ref reg record-fields) f-name) ((Some os) os) (None '())))
+                       (unless (list-contains? owners name)
+                         (set! reg (record-set reg (record-fields (map-set (record-ref reg record-fields) f-name
+                                                                           (list-append owners (list name))))))))))
+           ((Union cases)
+            (def/mutable case-table '())
+            (loop (:for c cases)
+                  (:do
+                   (def c-name (case-name c))
+                   (def c-range (case-range c))
+                   (def resolved-args
+                     (match c
+                       ((SimpleCase _ _) '())
+                       ((DataCase _ types _) (list-map #(resolve-type-annotation reg &) types))))
+                   (loop (:for arg resolved-args)
+                         (:do (reject-unit-variable (str "the case " (bare c-name) " of " shown-name) arg c-range)))
+                   (when (any? #(= (fst &) c-name) case-table)
+                     (fail! (str "Type Error at " (format-pos c-range) ": " (show-type-name (text name)) " lists the case "
+                                 (bare c-name) " twice. Remove one of them.")))
+                   (def cons-type (if (list-empty? resolved-args) parent-type (tfun resolved-args parent-type ESync)))
+                   (set! bindings (map-set bindings c-name (Binding (scheme (make-scheme t-args '() cons-type)) (mutable #f))))
+                   (set! case-table (list-append case-table (list (Tuple c-name resolved-args))))))
+            (set! reg (record-set reg (unions (map-set (record-ref reg unions) name (Tuple t-args case-table)))))))
+         (when (record-ref td opaque)
+           (def case-keys
+             (match keyed-kind
+               ((Union cases) (list-map case-name cases))
+               ((Newtype _) (list name))
+               (_ '())))
+           (set! reg (record-set reg
+                                 (opaque-types (map-set (record-ref reg opaque-types) name (list (ScopeModule module))))
+                                 (opaque-cases (list-foldl (fun (c acc) (map-set acc c name)) (record-ref reg opaque-cases) case-keys)))))
+         (def carries (record-ref td carries))
+         (unless (list-empty? carries)
+           (def where (format-pos td-range))
+           (loop (:for n carries)
+                 (:do (match (try-resolve-type n)
+                        ((Some t)
+                         (unless (exception-type? t)
+                           (fail! (str "Type Error at " where ": '" n "' is named in #:carries but does not derive from System.Exception."))))
+                        (None
+                         (fail! (str "Interop Error at " where ": cannot find the .NET type '" n
+                                     "'. Names must be fully qualified, as in System.IO.StreamWriter."))))))
+           (set! reg (record-set reg (carried-exceptions (map-set (record-ref reg carried-exceptions) name carries)))))))
+  ;; A newtype may not contain itself.
+  (loop (:for td (list-reverse keyed-defs))
+        (:do (match (record-ref td kind)
+               ((Newtype _)
+                (def name (record-ref td name))
+                (match (map-try-ref (record-ref reg newtypes) name)
+                  ((Some (Tuple _ underlying))
+                   (when (reaches-newtype? reg name (list name) underlying)
+                     (fail! (str "Type Error at " (format-pos (record-ref td range)) ": the newtype " (show-type-name (text name))
+                                 " contains itself. A newtype is what it wraps at run time, so one inside itself would have no end. Declare it as a Record or a Union, whose values are objects that may refer to one another."))))
+                  (None unit)))
+               (_ unit))))
+  (Tuple (record-set env (registry reg) (bindings bindings)) (list-reverse keyed-defs)))
+
+;; Whether `t` reaches the newtype `name`, through the newtypes not in `seen`.
+(: (-> Registry Symbol (List Symbol) HMType bool))
+(defun (reaches-newtype? reg name seen t)
+  (match t
+    ((TCon n args _)
+     (or (= n name)
+         (any? #(reaches-newtype? reg name seen &) args)
+         (and (not (list-contains? seen n))
+              (match (map-try-ref (record-ref reg newtypes) n)
+                ((Some (Tuple _ inner)) (reaches-newtype? reg name (Cons n seen) inner))
+                (None #f)))))
+    ((TFun args ret _ _) (any? #(reaches-newtype? reg name seen &) (Cons ret args)))
+    ((TTuple args _) (any? #(reaches-newtype? reg name seen &) args))
+    (_ #f)))
+
+(: (-> string string))
+(defun (trim-quote s)
+  (if (string-starts-with? s "'") (trim-quote (string-drop s 1)) s))
+
+(: (-> (-> %a (Option %b)) (List %a) (List %b)))
+(defun (list-filter-map f xs)
+  (loop (:for x xs) (:when-let (Some y) (f x)) (:acc out (listing y)) => out))
+
+(: (-> (-> %a %a int) (List %a) (List %a)))
+(defun (list-sort-by cmp xs)
+  (vec->list (vec-sort-by cmp (list->vec xs))))
