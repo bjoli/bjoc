@@ -545,7 +545,7 @@ let private plainInts =
 
 /// The record fields that hold numbers, or lists of them.
 let private plainFields =
-    set [ "HoleArity"; "MandatoryCount"; "Positions"; "StringIns"; "ValueSlots" ]
+    set [ "HoleArity"; "MandatoryCount"; "Positions"; "StringIns"; "ValueSlots"; "ElsewhereParams" ]
 
 /// A name the compiler made: hygiene's `base__N`, the parser's own
 /// `Gensym.fresh`, and the reader's `&N__M`.
@@ -798,7 +798,8 @@ type private Dumper(out: TextWriter, key: string, opts: DumpOptions) =
         | Some text -> out.WriteLine(indent + prefix + text)
         | None ->
             // Leaf fields on the line, the others below it.
-            let node (head: string) (fields: (string * bool * obj) seq) =
+            let nodeAt (depth: int) (prefix: string) (head: string) (fields: (string * bool * obj) seq) =
+                let indent = String(' ', depth * 2)
                 let line = StringBuilder(indent + prefix + head)
                 let rest = ResizeArray()
 
@@ -814,10 +815,19 @@ type private Dumper(out: TextWriter, key: string, opts: DumpOptions) =
                 for label, plain, f in rest do
                     this.WritePlain (depth + 1) label plain f
 
+            let node = nodeAt depth prefix
+
             let items (v: obj) = v :?> Collections.IEnumerable |> Seq.cast<obj>
 
             match shapeOf (v.GetType()) with
             | SItems head -> node head (items v |> Seq.map (fun x -> "", plain, x))
+            // A map of numbers: its keys are not, and its values are.
+            | SMap entry when plain ->
+                out.WriteLine(indent + prefix + "Map")
+
+                for kv in items v do
+                    let pair = entry kv :?> System.Tuple<obj, obj>
+                    nodeAt (depth + 1) "" "Tuple" [ "", false, pair.Item1; "", true, pair.Item2 ]
             | SMap entry -> node "Map" (items v |> Seq.map (fun kv -> "", false, entry kv))
             | SLazy force -> this.WritePlain depth prefix plain (force v)
             | STuple read -> node "Tuple" (read v |> Seq.map (fun x -> "", plain, x))
@@ -1361,6 +1371,22 @@ let main args =
         | [ "env-summary"; path ] ->
             Console.SetOut Console.Error
             envSummary out path
+            0
+        // `start-envs DIR FILE...`: each file's start environment, as
+        // `start-env` writes it, to DIR/<the path with / as _>.env.
+        | "start-envs" :: dir :: paths ->
+            Console.SetOut Console.Error
+            Directory.CreateDirectory dir |> ignore
+
+            for path in paths do
+                let target = Path.Combine(dir, path.Replace('/', '_') + ".env")
+
+                try
+                    use w = new StreamWriter(target)
+                    startEnv w path
+                with e ->
+                    eprintfn $"start-envs: %s{path}: %s{e.Message}"
+
             0
         | [ "start-env"; path ] ->
             Console.SetOut Console.Error
