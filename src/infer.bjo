@@ -17,6 +17,7 @@
 
 (import (std prelude))
 (import (std mutable map))
+(import (std hashset))
 (import (bjoc ast))
 (import (bjoc ast-util))
 (import (bjoc fail))
@@ -34,6 +35,7 @@
 (import (bjoc typed-visit))
 (import (bjoc check-pattern))
 (import (only (bjoc type-show) show-types-together))
+(import (only (bjoc clr-reflect) try-resolve-type))
 
 (: (-> string SrcRange %a))
 (defun (not-ported what r)
@@ -183,7 +185,18 @@
 (defun (infer-node cx env expr)
   (def reg (reg-of env))
   (match expr
-    ((EApp (EResolved marker _) _ r) (not-ported (str "the form " (text marker)) r))
+    ((EApp (EResolved marker _) (Cons _ (Cons _ (Cons call Nil))) _)
+     #:when (= (text marker) "%field-or-call")
+     (infer cx env call))
+    ((EApp (EResolved marker _) (Cons (EString message _) Nil) _)
+     #:when (= (text marker) "%call-error")
+     (fail message))
+    ((EApp (EResolved marker _) _ r)
+     #:when (= (text marker) "%by-colour")
+     (not-ported "a (by-colour ...) outside a definition" r))
+    ((EApp (EResolved marker _) _ r)
+     #:when (= (text marker) "%def-panic")
+     (not-ported "a :panic def" r))
     ((EApp (EIdent name _) _ r)
      #:when (and (or (= (text name) "quantity") (= (text name) "number-in")) (not (contains-binding? env name)))
      (not-ported "a quantity" r))
@@ -210,6 +223,13 @@
     ((EIdent name r) #:when (dot-name? env name) (not-ported "a dot name" r))
     ((EIdent name r) #:when (not (list-empty? (case-candidates env name))) (not-ported "an open case" r))
     ((EIdent name r) (infer-ident cx env name r))
+    ((EResolved name r)
+     (def (Tuple t te) (infer cx (unshadow env name) (EIdent name r)))
+     (Tuple t (requalify-resolved name env te)))
+    ((EApp (EResolved name mr) args r)
+     (def (Tuple shielded args*) (shield-local env name args))
+     (def (Tuple t te) (infer cx (unshadow shielded name) (EApp (EIdent name mr) args* r)))
+     (Tuple t (requalify-resolved name env te)))
     ((EApp (EIdent name _) _ r) #:when (not (list-empty? (case-candidates env name))) (not-ported "an open case" r))
     ((EApp (EIdent name _) _ r) #:when (in-set? (record-ref env trait-method-names) name) (not-ported "a trait method call" r))
     ((EApp (EIdent name _) _ r) #:when (map-has-key? (record-ref reg records) name) (not-ported "a record constructor" r))
@@ -232,6 +252,17 @@
     ((EVec exprs r) (infer-collection cx env "Vec" "vec" (fun (xs) (TVecMake xs)) exprs r))
     ((EArray exprs r) (infer-collection cx env "Array" "array" (fun (xs) (TArrayMake xs)) exprs r))
     ((EWhen c body negated r) (infer-when cx env c body negated r))
+    ((ETryFinally body cleanup r)
+     (def (Tuple body-type t-body) (infer cx env body))
+     (def (Tuple _ t-cleanup) (infer cx env cleanup))
+     (typed-as body-type r (TTryFinally t-body t-cleanup)))
+    ((ETryCatch body exceptions r)
+     (check-exception-types r exceptions)
+     (def (Tuple body-type t-body) (infer cx env body))
+     (typed-as (wrap-foreign-exceptions exceptions body-type) r (TTryCatch t-body exceptions)))
+    ((EHoist body r)
+     (def (Tuple body-type t-body) (infer cx env body))
+     (typed-as body-type r (THoist t-body)))
     ((ESet name value r) (infer-set cx env name value r))
     ((EFun args body colour r) (infer-lambda cx None env args body colour r))
     (form
@@ -239,7 +270,90 @@
      (match (infer-tail-form cx (fun (e x) (infer cx e x)) env form)
        ((Some answer) answer)
        (None (not-ported "this form" (expr-range form)))))
-    (other (not-ported "this expression" (expr-range other)))))
+    (other (not-ported (str "this expression (" (expr-kind other) ")") (expr-range other)))))
+
+;; The constructor of `e`, for a refusal.
+(: (-> Expr string))
+(defun (expr-kind e)
+  (match e
+    ((ECast _ _ _) "ECast") ((EDynPack _ _ _) "EDynPack") ((ERecordUpdate _ _ _) "ERecordUpdate")
+    ((ERecordSet _ _ _) "ERecordSet") ((EGetField _ _ _) "EGetField") ((ESplice _ _) "ESplice")
+    ((ETryFinally _ _ _) "ETryFinally") ((ETryCatch _ _ _) "ETryCatch") ((EHoist _ _) "EHoist")
+    ((ESeq _ _) "ESeq") ((EBjo _ _ _) "EBjo") ((ETaskEvent _ _) "ETaskEvent") ((EYield _ _) "EYield")
+    ((EYieldFrom _ _) "EYieldFrom") ((EWithReturn _ _ _) "EWithReturn") ((EResolved _ _) "EResolved")
+    (_ "other")))
+
+;; ---------------------------------------------------------------------------
+;; Names the compiler wrote
+;; ---------------------------------------------------------------------------
+
+;; Whether `name` is the method of a trait that is in scope, not one only
+;; .NET sees.
+(: (-> Registry Symbol bool))
+(defun (scoped-trait-method? reg name)
+  (match (map-try-ref (record-ref reg trait-methods) name)
+    ((Some trait) (not (in-set? (record-ref reg linked-traits) trait)))
+    (None #f)))
+
+;; `env` with `name` meaning what it means at module level.
+(: (-> Env Symbol Env))
+(defun (unshadow env0 name)
+  (def reg (reg-of env0))
+  (def env1
+    (if (shadows-module-level? env0 name)
+        (record-set env0 (unshadowed (set-add (record-ref env0 unshadowed) name)))
+        env0))
+  (def env2
+    (if (scoped-trait-method? reg name)
+        (record-set env1 (trait-method-names (set-add (record-ref env1 trait-method-names) name)))
+        env1))
+  (def env3
+    (match (map-try-ref (record-ref env2 resolved-fun-metas) name)
+      ((Some meta)
+       (if (= (map-try-ref (record-ref env2 fun-metas) name) (Some meta))
+           env2
+           (record-set env2 (fun-metas (map-set (record-ref env2 fun-metas) name meta)))))
+      (None env2)))
+  (match (map-try-ref (record-ref env3 resolved) name)
+    ((Some b)
+     #:when (shadows-module-level? env3 name)
+     (record-set env3 (local-bindings (map-set (record-ref env3 local-bindings) name (Some b)))))
+    (_
+     (if (and (shadows-module-level? env3 name) (not (= (original-name reg name) name)))
+         (remove-local-binding name env3)
+         env3))))
+
+;; `te`, whose head is a resolved reference to `name`.
+;;
+;; Not here yet: the F# compiler spells the head by the module it is imported
+;; from where a local hides it (`requalifyResolved`); the schemes do not
+;; depend on it.
+(: (-> Symbol Env TypedExpr TypedExpr))
+(defun (requalify-resolved name env te)
+  te)
+
+;; A local that hides `name`, which a call of the module-level `name` is given
+;; among its arguments: renamed in them, so that they still see it.
+;;
+;; Not here yet: the typed arguments name the local by its hidden name.
+(: (-> Env Symbol (List Expr) (Tuple Env (List Expr))))
+(defun (shield-local env name args)
+  (def local (try-find-binding env name))
+  (def escape (map-try-ref (record-ref env escapes) name))
+  (def shadowed (or (some? escape) (and (some? local) (shadows-module-level? env name))))
+  (if (or (not shadowed)
+          (not (any? #(hashset-contains? (free-names (hashset-empty) &) name) args)))
+      (Tuple env args)
+      (let ((hidden (string->symbol (str (text name) " (local)"))))
+        (defun (carry m) (match (map-try-ref m name) ((Some v) (map-set m hidden v)) (None m)))
+        (def env*
+          (record-set env
+                      (local-bindings (match local
+                                        ((Some b) (map-set (record-ref env local-bindings) hidden (Some b)))
+                                        (None (record-ref env local-bindings))))
+                      (fun-metas (carry (record-ref env fun-metas)))
+                      (escapes (carry (record-ref env escapes)))))
+        (Tuple env* (list-map #(rename-free (map-set (map-empty) name hidden) &) args)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Names
@@ -857,6 +971,31 @@
                 (bridge-to-suspending cx env elem-ty te))
               exprs))
   (typed-as collection-type r (make typed-exprs)))
+
+;; ---------------------------------------------------------------------------
+;; Exceptions
+;; ---------------------------------------------------------------------------
+
+;; What a call that may raise one of `exceptions` returns: a `Result` of the
+;; exception or the value.
+(: (-> (List string) HMType HMType))
+(defun (wrap-foreign-exceptions exceptions ret)
+  (if (list-empty? exceptions)
+      ret
+      (tcon (string->symbol "Result")
+            (list (tcon (string->symbol "System.Exception") '())
+                  (if (= ret void-type) (ttuple '()) ret)))))
+
+;; That each of `exceptions` is a .NET exception type.
+(: (-> SrcRange (List string) void))
+(defun (check-exception-types r exceptions)
+  (loop (:for name exceptions)
+        (:do (match (try-resolve-type name)
+               ((Some t)
+                (unless (.IsAssignableFrom (option-get (try-resolve-type "System.Exception")) t)
+                  (fail! (str "Type Error at " (format-pos r) ": '" name
+                              "' is named in #:exceptions but does not derive from System.Exception."))))
+               (None (not-ported "an exception type reflection does not find" r))))))
 
 ;; The forms whose last part is in tail position, inferred with `tail` there.
 (: (-> Ctx (-> Env Expr (Tuple HMType TypedExpr)) Env Expr (Option (Tuple HMType TypedExpr))))
