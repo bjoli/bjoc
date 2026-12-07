@@ -1,0 +1,315 @@
+;; (bjoc unused) — `Unused.fs`: what the compiler says about the names of a
+;; module as parsed, macros expanded and before any pass rewrites it.
+;;
+;; - `illegal-names` returns an error for each name with `_` the module binds.
+;; - `unused-warnings` returns a warning for each top-level definition the
+;;   module neither exports nor uses, and each local binding nothing reads.
+;; - What a macro wrote is passed over: each node an expansion builds carries
+;;   the call site's range (`expanded-at?`).
+;; - Messages come in the order `Unused.fs` makes them, before
+;;   `Diagnostics.humanize`.
+
+(export illegal-names unused-warnings)
+
+(import (std prelude))
+(import (std hashset))
+(import (std mutable map))
+(import (bjoc ast))
+(import (bjoc ast-util))
+(import (bjoc fail))
+(import (bjoc gensym))
+(import (only (bjoc macro-env) expanded-at?))
+
+(import/class
+  (ClrString (: System.String)))
+
+(import/extern
+  (from-clr (: BjolangRuntime.StringFromClr (-> ClrString string) #:no-raise)))
+
+;; The REPL's wrapper names, which it writes into an entry's source.
+;; `Gensym.compilerWritten`.
+(def compiler-written (list '__bjo_value '__bjo_show '__bjo_anchor))
+
+;; Whether the warnings pass over `name`: `_`, and the names the compiler
+;; makes (`x__3`, `#name`, `%name`).
+(: (-> Symbol bool))
+(defun (exempt? name)
+  (def text (symbol->string name))
+  (or (= text "_")
+      (string-contains? text "__")
+      (string-starts-with? text "#")
+      (string-starts-with? text "%")))
+
+;; Whether the program wrote what is at `r`, rather than a macro.
+(: (-> SrcRange bool))
+(defun (written? r)
+  (not (expanded-at? r)))
+
+;; Every expression `d` holds, keyword defaults included, as
+;; `map-decl-exprs` visits them.
+(: (-> Decl (List Expr)))
+(defun (exprs-of d)
+  (def found (listbuilder-empty))
+  (ignore (map-decl-exprs (fun (e)
+                            (listbuilder-add! found e)
+                            e)
+                          d))
+  (listbuilder->list found))
+
+;; The names a top-level declaration defines, each with where.
+(: (-> Decl (List (Tuple Symbol SrcRange))))
+(defun (defines d)
+  (match d
+    ((DDef name _ r) (list (Tuple name r)))
+    ((DDefMutable name _ r) (list (Tuple name r)))
+    ((DDefun name _ _ _ r) (list (Tuple name r)))
+    ((DDefDouble name _ _ _ r) (list (Tuple name r)))
+    ((DDefTuple names _ r)
+     (loop (:for n names)
+           (:acc out (listing (Tuple n r)))
+       => out))
+    ((DDefPattern pattern _ r)
+     (loop (:for n (pattern-binders pattern))
+           (:acc out (listing (Tuple n r)))
+       => out))
+    (_ Nil)))
+
+;; The names of every parameter: positional, keyword and rest.
+(: (-> (List DefunArg) (List Symbol)))
+(defun (parameters args)
+  (loop (:for a args)
+        (:acc out (listing (match a
+                             ((MandatoryArg n _) n)
+                             ((KeywordArg n _) n)
+                             ((RestArg n) n))))
+    => out))
+
+;; ---------------------------------------------------------------------------
+;; Illegal names
+;; ---------------------------------------------------------------------------
+
+;; Whether `name`, bound in the source file `file`, is a name with `_` that
+;; the user wrote there. `_` alone is the wildcard. A name the compiler made
+;; was not read from the file.
+(: (-> string Symbol bool))
+(defun (illegal? file name)
+  (and (not (= name '_))
+       (string-contains? (symbol->string name) "_")
+       (user-written? file name)
+       (not (list-contains? compiler-written name))))
+
+;; Adds every name bound inside `e` to `out`, each with the range of the form
+;; that binds it, outermost first: locals, parameters and pattern variables.
+(: (-> (ListBuilder (Tuple Symbol SrcRange)) Expr void))
+(defun (add-binders! out e)
+  (defun (add-all! names r)
+    (loop (:for n names)
+          (:do (listbuilder-add! out (Tuple n r)))))
+  (match e
+    ((ELet name _ args _ _ _ r) (add-all! (Cons name (parameters args)) r))
+    ((ELetMono name _ _ r) (listbuilder-add! out (Tuple name r)))
+    ((ELetMutable name _ _ _ r) (listbuilder-add! out (Tuple name r)))
+    ((EWithReturn name _ r) (listbuilder-add! out (Tuple name r)))
+    ((ELetTuple names _ _ r) (add-all! names r))
+    ((EFun names _ _ r) (add-all! names r))
+    ((ELetRec bindings _ r)
+     (loop (:for (Tuple name _ args _ _) bindings)
+           (:do (add-all! (Cons name (parameters args)) r))))
+    ((EMatch _ clauses r)
+     (loop (:for (Tuple pattern _ _) clauses)
+           (:do (add-all! (pattern-binders pattern) r))))
+    ((EDefMatch pattern _ _ _ r) (add-all! (pattern-binders pattern) r))
+    (_ unit))
+  (loop (:for child (expr-children e))
+        (:do (add-binders! out child))))
+
+;; An error for each name with `_` that `decls`, one module's, bind:
+;; top-level definitions, parameters, local bindings and pattern variables, as
+;; `Unused.rejectNames`.
+;; - Each is at the range of its binding form, once, in the order of the
+;;   forms in the file. A binding a macro wrote is passed over.
+;; - Only binding sites count. An unbound `_total` is a typed hole.
+(: (-> (List Decl) (List string)))
+(defun (illegal-names decls)
+  (def out (listbuilder-empty))
+  (: (-> Decl void))
+  (defun (bound! d)
+    (match d
+      ((DModule _ inner _)
+       (loop (:for i inner)
+             (:do (bound! i))))
+      ((DDerived _) unit)
+      (_
+       (loop (:for pair (defines d))
+             (:do (listbuilder-add! out pair)))
+       (match d
+         ((DDefun _ args _ _ r)
+          (loop (:for n (parameters args))
+                (:do (listbuilder-add! out (Tuple n r)))))
+         ((DDefDouble _ args _ _ r)
+          (loop (:for n (parameters args))
+                (:do (listbuilder-add! out (Tuple n r)))))
+         (_ unit))
+       (loop (:for e (exprs-of d))
+             (:do (add-binders! out e))))))
+  (loop (:for d decls)
+        (:do (bound! d)))
+  (def seen (transienthashset-empty))
+  (def found
+    (loop (:for (Tuple name r) (listbuilder->list out))
+          (:let file (from-clr (.-File r)))
+          (:when (and (illegal? file name) (written? r)))
+          (:let key (str (symbol->string name) " " (site-key r)))
+          (:when (not (transienthashset-contains? seen key)))
+          (:do (transienthashset-add! seen key))
+          (:acc out (vecing (Tuple file
+                                   (.-StartLine r)
+                                   (.-StartColumn r)
+                                   (str "Syntax Error at " (format-pos r) ": '" (symbol->string name)
+                                        "' is an illegal name."))))
+      => out))
+  ;; By file and start, as `List.sortBy`, which keeps the order of ties.
+  (defun (earlier (Tuple file-a line-a col-a _) (Tuple file-b line-b col-b _))
+    (def by-file (compare file-a file-b))
+    (cond
+      ((not (= by-file 0)) by-file)
+      ((not (= line-a line-b)) (compare line-a line-b))
+      (else (compare col-a col-b))))
+  (loop (:for (Tuple _ _ _ message) (vec-sort-by earlier found))
+        (:acc out (listing message))
+    => out))
+
+;; A range as text: its file, start and end.
+(: (-> SrcRange string))
+(defun (site-key r)
+  (str (from-clr (.-File r)) ":" (int->string (.-StartLine r)) ":" (int->string (.-StartColumn r)) "-"
+       (int->string (.-EndLine r)) ":" (int->string (.-EndColumn r))))
+
+;; ---------------------------------------------------------------------------
+;; Unused definitions
+;; ---------------------------------------------------------------------------
+
+;; A local binding: its name, the binding form's range, the value's, and a
+;; function that returns whether its scope reads it, which traverses the scope.
+(type (: Local (Record (: name Symbol)
+                       (: form SrcRange)
+                       (: value SrcRange)
+                       (: read? (-> bool)))))
+
+;; Adds every local binding in `e` to `out`, outermost first.
+(: (-> (ListBuilder Local) Expr void))
+(defun (add-locals! out e)
+  (defun (local! name form value read?)
+    (listbuilder-add! out (Local (name name) (form form) (value (expr-range value)) (read? read?))))
+  (match e
+    ((ELet name _ _ _ value body r) (local! name r value #(reads-name? name body)))
+    ((ELetMono name value body r) (local! name r value #(reads-name? name body)))
+    ((ELetMutable name _ value body r) (local! name r value #(reads-name? name body)))
+    ((ELetTuple names value body r)
+     (loop (:for name names)
+           (:do (local! name r value #(hashset-contains? (free-names (hashset-empty) body) name)))))
+    ((ELetRec bindings body r)
+     (loop (:for (Tuple name _ _ _ value) bindings)
+           (:do (local! name r value (fun ()
+                                       (or (reads-name? name body)
+                                           (loop (:for (Tuple other _ _ _ v) bindings)
+                                                 (:acc hit (oring (and (not (= other name))
+                                                                       (reads-name? name v))))
+                                             => hit)))))))
+    (_ unit))
+  (loop (:for child (expr-children e))
+        (:do (add-locals! out child))))
+
+;; A warning for each local binding in `exprs`, one declaration's, that
+;; nothing reads, as `Unused.warnLocals`.
+;; - A loop clause's variable is bound once for each place the loop reads it,
+;;   each time to the clause's value. A name is reported only when no binding
+;;   of it to that value is read.
+;; - The form's range says whether a macro wrote the binding. The warning
+;;   names the value's.
+(: (-> (ListBuilder string) (List Expr) void))
+(defun (warn-locals! out exprs)
+  (def all (listbuilder-empty))
+  (loop (:for e exprs)
+        (:do (add-locals! all e)))
+  ;; The groups by name and value, in the order each first occurs.
+  (def groups (: (mutablemap) (MutableMap string (List Local))))
+  (def order (listbuilder-empty))
+  (loop (:for l (listbuilder->list all))
+        (:when (and (not (exempt? (record-ref l name))) (written? (record-ref l form))))
+        (:let key (str (symbol->string (record-ref l name)) " " (site-key (record-ref l value))))
+        (:do (match (mutablemap-try-ref groups key)
+               ((Some ls) (mutablemap-set! groups key (Cons l ls)))
+               (None
+                (listbuilder-add! order key)
+                (mutablemap-set! groups key (list l))))))
+  (loop (:for key (listbuilder->list order))
+        (:let ls (list-reverse (mutablemap-ref groups key)))
+        (:when (loop (:for l ls)
+                     (:acc none (anding (not ((record-ref l read?)))))
+                 => none))
+        (:let first (list-head ls))
+        (:do (listbuilder-add!
+              out
+              (str "'" (symbol->string (record-ref first name)) "' is bound to the value at "
+                   (format-pos (record-ref first value))
+                   " and nothing reads it. Remove it, or write _ in place of the name.")))))
+
+;; A warning for each top-level definition of `decls`, one module's, that it
+;; does not export and nothing in it uses, and for each local binding in it
+;; that nothing reads, as `Unused.warn` with `topLevel` set.
+(: (-> (List Decl) (List string)))
+(defun (unused-warnings decls)
+  (def out (listbuilder-empty))
+  (warn-module! out decls)
+  (listbuilder->list out))
+
+(: (-> (ListBuilder string) (List Decl) void))
+(defun (warn-module! out decls)
+  ;; Named in an export, or kept alive by a second name for it.
+  (def kept
+    (loop (:for d decls)
+          (:subloop)
+          (:for n (match d
+                    ((DExport names _) names)
+                    ((DReExport names _) names)
+                    ((DAlias _ original _) (list original))
+                    ((DMacro name _) (list name))
+                    ((DClauseMacro name _) (list name))
+                    ((DAccMacro name _) (list name))
+                    ((DPatternMacro name _) (list name))
+                    ((DHashMacro name _) (list name))
+                    (_ Nil)))
+          (:acc out (hash-setting n))
+      => out))
+  ;; Every name a declaration reads, other than the ones it defines: a
+  ;; recursive call does not keep a definition.
+  (def read-elsewhere (transienthashset-empty))
+  (loop (:for d decls)
+        (:let own (loop (:for (Tuple n _) (defines d))
+                        (:acc out (listing n))
+                    => out))
+        (:subloop)
+        (:for e (exprs-of d))
+        (:do (free-names-with (fun (n _ _)
+                                (when (not (list-contains? own n))
+                                  (transienthashset-add! read-elsewhere n)))
+                              #f
+                              (hashset-empty)
+                              e)))
+  (loop (:for d decls)
+        (:do (loop (:for (Tuple name r) (defines d))
+                   (:when (and (not (= (symbol->string name) "main"))
+                               (not (exempt? name))
+                               (not (hashset-contains? kept name))
+                               (written? r)
+                               (not (transienthashset-contains? read-elsewhere name))))
+                   (:do (listbuilder-add!
+                         out
+                         (str "'" (symbol->string name) "' is defined at " (format-pos r)
+                              " and nothing uses it: this module does not export it, and none of its \
+                               code reads it. Remove it, or export it."))))
+             (match d
+               ((DModule _ inner _) (warn-module! out inner))
+               ((DDerived _) unit)
+               (_ (warn-locals! out (exprs-of d)))))))

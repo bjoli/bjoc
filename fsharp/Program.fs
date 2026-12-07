@@ -12,6 +12,9 @@
 ///   times making them again.
 /// - `parse FILE...`: the declarations each file parses to, a line per node.
 /// - `normalize FILE...`: the same after `Normalize` and `LetRecify`.
+/// - `unused FILE...`: what `Unused` reports about each file, as `Pipeline`
+///   runs it after the parse: a line `ERROR message` or `WARN message` per
+///   diagnostic, in the order `Unused` makes them.
 /// - `builtins`: `Prelude.builtinNames`, a name to a line, sorted, which
 ///   ../src/main.bjo `normalize` reads.
 /// - `macros FILE...`: the macros each file's parse can reach, as
@@ -633,6 +636,61 @@ let private parsed (transform: Decl list -> Decl list) (out: TextWriter) (paths:
             let first = e.Message.Split('\n')[0]
             out.WriteLine("ERROR " + first)
 
+/// The diagnostics collected since the first `skip`, as `(isError, message)`.
+/// The store is private to `Diagnostics`, so it is read by reflection.
+let private collectedSince (skip: int) : (bool * string) list =
+    let diagnostics = typeof<Diagnostics.Diagnostic>.DeclaringType
+    let flags = BindingFlags.Static ||| BindingFlags.NonPublic ||| BindingFlags.Public
+
+    let store =
+        match diagnostics.GetProperty("collected", flags) with
+        | null -> diagnostics.GetField("collected", flags).GetValue null
+        | p -> p.GetValue null
+
+    let current = store.GetType().GetProperty("Current").GetValue store :?> Collections.IEnumerable
+
+    [ for d in Seq.cast<Diagnostics.Diagnostic> current -> d.Severity = Diagnostics.Error, d.Message ]
+    |> List.skip skip
+
+/// Writes what `Unused` reports about each file in `paths`: `ERROR` and the
+/// first line of each error, `WARN` and the first line of each warning. A
+/// file the parse gate stops is written `GATED`, and one that fails to load
+/// `FAILED` and the message's first line.
+let private unused (out: TextWriter) (paths: string list) =
+    let firstLine (m: string) = m.Split('\n')[0]
+
+    for path in paths do
+        out.WriteLine("== " + path)
+
+        try
+            Compilation.inNew (fun () ->
+                Paths.compilerAssembly.Value <- Path.Combine(Paths.root, "bin", "compiler", "Bjolang.dll")
+                let decls, _, _, _, _, _, _, _, _, _, _ = Pipeline.loadModuleGraph path
+
+                if Diagnostics.hasErrors () then
+                    out.WriteLine "GATED"
+                else
+                    let before = (collectedSince 0).Length
+
+                    let raised =
+                        try
+                            match List.tryLast decls with
+                            | Some(DModule(_, inner, _)) ->
+                                Unused.rejectNames inner
+                                Unused.warn true inner
+                            | _ -> ()
+
+                            None
+                        with e ->
+                            Some e.Message
+
+                    raised |> Option.iter (fun m -> out.WriteLine("ERROR " + firstLine m))
+
+                    for isError, m in collectedSince before do
+                        out.WriteLine((if isError then "ERROR " else "WARN ") + firstLine m))
+        with e ->
+            out.WriteLine("FAILED " + firstLine e.Message)
+
 [<EntryPoint>]
 let main args =
     let out = new StreamWriter(Console.OpenStandardOutput(), UTF8Encoding false)
@@ -664,6 +722,9 @@ let main args =
             0
         // The module after the passes between the parse and the type check,
         // as `Pipeline` runs them: `Normalize`, then `LetRecify`.
+        | "unused" :: paths ->
+            unused out paths
+            0
         | [ "builtins" ] ->
             for n in Prelude.builtinNames |> Seq.map Name.text |> Seq.sort do
                 out.WriteLine n
