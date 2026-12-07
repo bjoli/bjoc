@@ -11,6 +11,8 @@
 ///   file, as ../src/replay.bjo reads them. `bench-expansions RUNS FILE...`
 ///   times making them again.
 /// - `parse FILE...`: the declarations each file parses to, a line per node.
+/// - `macros FILE...`: the macros each file's parse can reach, as
+///   ../src/main.bjo `parse` reads them.
 module Program
 
 open System
@@ -357,6 +359,53 @@ let private expansions (out: TextWriter) (paths: string list) =
             let first = e.Message.Split('\n')[0]
             out.WriteLine("ERROR " + first)
 
+/// Loads each file's module graph, as `expansions` does, and writes the
+/// macros its parse could reach, as `bjoc parse` reads them:
+///
+/// - `== path`, then `KIND NAME MODULE CLASS METHOD ASSEMBLY` per binding,
+///   KIND one of `macro`, `pattern`, `hash`, `clause` and `acc`;
+/// - `exports MODULE NAME QUALIFIED...` the first time a module is named:
+///   what the module exports, each followed by the name rule 2 of
+///   `Macro.resolveIntroduced` qualifies it to. A name may hold `=`.
+///
+/// A file whose imports are not built is written `ERROR`.
+let private macros (out: TextWriter) (paths: string list) =
+    let written = HashSet<string>()
+
+    for path in paths do
+        out.WriteLine("== " + path)
+
+        try
+            let state =
+                Compilation.inNew (fun () ->
+                    Paths.compilerAssembly.Value <- Path.Combine(Paths.root, "bin", "compiler", "Bjolang.dll")
+                    Pipeline.loadModuleGraph path |> ignore
+                    Macro.snapshot ())
+
+            let write kind (bindings: (Name * Macro.MacroBinding) list) =
+                for (name, b) in bindings do
+                    if written.Add b.ModuleName then
+                        let names =
+                            b.Exports
+                            |> Seq.map (fun kv ->
+                                let home = if kv.Value = "" then b.ModuleName else kv.Value
+                                $"%s{Name.text kv.Key} %s{Naming.qualifiedBinding home (Name.text kv.Key)}")
+
+                        out.WriteLine("exports " + b.ModuleName + " " + String.concat " " names)
+
+                    out.WriteLine
+                        $"%s{kind} %s{Name.text name} %s{b.ModuleName} %s{b.Method.DeclaringType.FullName} %s{b.Method.Name} %s{b.Method.DeclaringType.Assembly.Location}"
+
+            write "macro" state.Bindings
+            write "pattern" state.PatternBindings
+            write "hash" state.HashBindings
+            write "clause" state.ClauseBindings
+            write "acc" state.AccBindings
+
+        with e ->
+            let first = e.Message.Split('\n')[0]
+            out.WriteLine("ERROR " + first)
+
 /// Times what `Macro.expandIn` does for each expansion the F# compiler makes
 /// while parsing `paths`: `Macro.syntaxOfSExpr`, the transformer called
 /// through reflection, and `toSExpr`, which is private and is called through a
@@ -568,6 +617,9 @@ let main args =
             0
         | "expansions" :: paths ->
             expansions out paths
+            0
+        | "macros" :: paths ->
+            macros out paths
             0
         | "bench-cond" :: runs :: stdDir :: paths ->
             out.Flush()

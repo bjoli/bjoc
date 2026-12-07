@@ -1,0 +1,629 @@
+;; (bjoc grammar) — `def/grammar`: reading the form, and the types a grammar
+;; declares, as `Grammar.fs` in the F# compiler.
+;;
+;; - The trees, their ranges and the error messages are the F# compiler's.
+;; - Each production is also a type: an `:or` is a union, an `:each` or a
+;;   sequence is a record, and a single type is an alias. `derive-types`
+;;   makes those declarations. `(bjoc decl-parser)` puts them in a `DTypeRec`
+;;   before the `DGrammar`.
+
+(export
+  terminal-names
+  parse-grammar
+  ProductionShape
+  shape-of
+  apply-productions
+  item-value-type
+  element-value-type
+  record-fields
+  case-payload
+  derive-types)
+
+(import (std prelude))
+(import (bjoc ast))
+(import (bjoc fail))
+(import (bjoc parse-forms))
+(import (bjoc type-syntax))
+
+(import/class
+  (SrcRange (: Bjolang.Runtime.SrcRange)))
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+;; Raises "Grammar Error at POS: message".
+(: (-> SrcRange string %a))
+(defun (grammar-fail r message)
+  (fail (str "Grammar Error at " (format-pos r) ": " message)))
+
+(: (-> Symbol string))
+(defun (text n)
+  (symbol->string n))
+
+;; A type variable's name: `'a` for the parameter `a`.
+(: (-> Symbol Symbol))
+(defun (quoted v)
+  (string->symbol (str "'" (text v))))
+
+;; The name of `s` without `#:` when it is a keyword.
+(: (-> Syntax (Option string)))
+(defun (key-text s)
+  (match s
+    ((SKey k) (Some (keyword->string k)))
+    (_ None)))
+
+(: (-> Symbol bool))
+(defun (upper? n)
+  (upper-initial? (text n)))
+
+;; The first name `names` holds more than once, as `List.countBy` and
+;; `List.tryFind` find it.
+(: (-> (List Symbol) (Option Symbol)))
+(defun (first-repeat names)
+  {finding n (:for n names) (:when (> {counting m (:for m names) (:when (= m n))} 1))})
+
+;; `t` with `f` applied to each type directly inside it.
+(: (-> (-> FType FType) FType FType))
+(defun (map-children f t)
+  (match t
+    ((TName _ _) t)
+    ((TApp n args r) (TApp n (list-map f args) r))
+    ((TArrow ps kws rest ret c r)
+     (TArrow (list-map f ps)
+             (list-map #(match &
+                          ((Tuple k kt) (Tuple k (f kt))))
+                       kws)
+             (match rest
+               ((Some x) (Some (f x)))
+               (None None))
+             (f ret)
+             c
+             r))))
+
+;; ---------------------------------------------------------------------------
+;; Reading the form
+;; ---------------------------------------------------------------------------
+
+;; The lower-case names that are types in a grammar. A lower-case symbol at
+;; the head of a list is a keyword, except these.
+(: (List Symbol))
+(def terminal-names
+  (list-map string->symbol
+            (list "string"
+                  "symbol"
+                  "int"
+                  "long"
+                  "double"
+                  "float"
+                  "char"
+                  "bool"
+                  "byte"
+                  "sbyte"
+                  "short"
+                  "ushort"
+                  "uint"
+                  "ulong"
+                  "decimal")))
+
+;; A grammar writes the type of a symbol as `symbol`, as it writes `string`.
+(: (-> Symbol Symbol))
+(defun (type-name n)
+  (if (= (text n) "symbol") 'Symbol n))
+
+;; `t` with each `symbol` read as `Symbol`.
+(: (-> FType FType))
+(defun (rename-symbol-type t)
+  (match (map-children rename-symbol-type t)
+    ((TName n r) (TName (type-name n) r))
+    ((TApp n args r) (TApp (type-name n) args r))
+    (other other)))
+
+(: (-> Syntax FType))
+(defun (parse-gtype s)
+  (rename-symbol-type (parse-type s)))
+
+;; What the reader needs to know about the grammar it reads.
+(type (: Scope (Record (: params (List Symbol))
+                       (: productions (List Symbol))
+                       (: has-params bool))))
+
+;; An item of a grammar: a type, a production, `'keyword`, a combinator or a
+;; list. Raises on any other form.
+(: (-> Scope Syntax GItem))
+(defun (parse-item scope s)
+  (def r (.-Range s))
+  (def params (record-ref scope params))
+  (match s
+    ((:view ident (Some name)) (GType (TName (type-name name) r) r))
+    ((SDatum q) #:when (list-contains? params q) (GType (TName (quoted q) r) r))
+    ((SDatum q) (GKeyword q r))
+    ((SKey k)
+     (grammar-fail r
+                   (str "`:" (keyword->string k)
+                        "` alone is not an item. A combinator is the head of a list: "
+                        "(:or ...), (:each ...) or (:? item).")))
+    ((SList Nil) (GList None Nil r))
+    ((SList (Cons (:view key-text (Some "or")) alternatives))
+     (when (list-empty? alternatives)
+       (grammar-fail r "(:or) has no alternatives."))
+     (GOr (list-map #(parse-labelled scope "an alternative of :or" "(: Case item)" &) alternatives)
+          r))
+    ((SList (Cons (:view key-text (Some "each")) fields))
+     (when (list-empty? fields)
+       (grammar-fail r "(:each) has no items."))
+     (GEach (list-map #(parse-labelled scope "an item of :each" "(: field item)" &) fields) r))
+    ((SList (List (:view key-text (Some "?")) item)) (GOpt (parse-item scope item) r))
+    ((SList (Cons (:view key-text (Some "?")) _)) (grammar-fail r "(:? item) takes one item."))
+    ;; A list without a keyword, said explicitly. Module metadata writes every
+    ;; such list this way.
+    ((SList (Cons (:view key-text (Some "list")) elements))
+     (GList None (parse-elements scope elements) r))
+    ;; A keyword, said explicitly. Module metadata writes every keyword this
+    ;; way, because 'kw and the parameter %kw are the same token.
+    ((SList (List (:view key-text (Some "keyword")) (:view ident (Some kw)))) (GKeyword kw r))
+    ((SList (Cons (:view key-text (Some "keyword-list")) (Cons (:view ident (Some kw)) elements)))
+     (GList (Some kw) (parse-elements scope elements) r))
+    ((SList (Cons (SKey k) _))
+     (grammar-fail r
+                   (str "`:" (keyword->string k)
+                        "` is not a combinator. The combinators are :or, :each, :? and :list.")))
+    ((SList (List t (:view key-text (Some "check")) (:view ident (Some f))))
+     (GChecked (parse-gtype t) f None r))
+    ((SList (List t
+                  (:view key-text (Some "check"))
+                  (:view ident (Some f))
+                  (:view key-text (Some "module"))
+                  (:view ident (Some m))))
+     (GChecked (parse-gtype t) f (Some (text m)) r))
+    ((SList (Cons _ (Cons (:view key-text (Some "check")) _)))
+     (grammar-fail r
+                   "a checked item is written (T #:check function), with the type of the atom and \
+                    the name of the function."))
+    ((SList (Cons h elements)) #:when (ident-sym? h 'vec-literal)
+     (GVec (parse-elements scope elements) r))
+    ((SList (Cons (SPunct ":") _))
+     (grammar-fail r
+                   "a label (: name item) is an element of a sequence, of :or or of :each, not an \
+                    item by itself."))
+    ;; `'kw` at the head names the keyword whatever its spelling.
+    ((SList (Cons (SDatum q) rest)) #:when (not (list-contains? params q))
+     (GList (Some q) (parse-elements scope rest) r))
+    ((SList (and items (Cons (:view ident (Some name)) rest)))
+     (parse-named-list scope s name items rest))
+    ((SList items) (GList None (parse-elements scope items) r))
+    (_
+     (grammar-fail
+      r
+      "this is not an item of a grammar. An item is a type, a production, 'keyword or a list."))))
+
+;; A list `s` headed by the identifier `name`.
+;; - A production of a generic grammar applied to type arguments, an
+;;   upper-case name from outside the grammar, or `->` is a type.
+;; - Another production or a terminal type at the head starts a list of
+;;   items.
+;; - Any other lower-case name is the list's keyword.
+(: (-> Scope Syntax Symbol (List Syntax) (List Syntax) GItem))
+(defun (parse-named-list scope s name items rest)
+  (def r (.-Range s))
+  (cond
+    ((upper? name)
+     (cond
+       ((not (list-contains? (record-ref scope productions) name)) (GType (parse-gtype s) r))
+       ((and (record-ref scope has-params) (not (list-empty? rest)) (type-arguments? rest))
+        (GType (parse-gtype s) r))
+       (else (GList None (parse-elements scope items) r))))
+    ((= (text name) "->") (GType (parse-gtype s) r))
+    ((list-contains? terminal-names name) (GList None (parse-elements scope items) r))
+    (else (GList (Some name) (parse-elements scope rest) r))))
+
+;; Whether the rest of a list, after a production's name, are type arguments
+;; and not elements. Elements can be repeats, labels and combinators.
+(: (-> (List Syntax) bool))
+(defun (type-arguments? items)
+  (all? #(match &
+           ((:view ident (Some _)) #t)
+           ((SDatum _) #t)
+           ((SList (Cons (:view ident (Some n)) _)) (upper? n))
+           (_ #f))
+        items))
+
+;; `(: Name item)` in `:or` and `:each`. `,T` is allowed as the item.
+;; - `what` and `shape` name the form in the message raised on any other
+;;   shape.
+(: (-> Scope string string Syntax (Tuple Symbol GItem SrcRange)))
+(defun (parse-labelled scope what shape s)
+  (def r (.-Range s))
+  (match s
+    ((SList (Cons (SPunct ":") (Cons (:view ident (Some name)) parts)))
+     (match parts
+       ((List (SPunct ",") t) (Tuple name (GSpliceOnly (parse-gtype t) (.-Range t)) r))
+       ((List item) (Tuple name (parse-item scope item) r))
+       (Nil (grammar-fail r (str (text name) " has no item. Write " shape ".")))
+       (_
+        (grammar-fail
+         r
+         (str (text name)
+              " has more than one item. Put them in a list, or in a production of their own.")))))
+    (_ (grammar-fail r (str what " is written " shape ".")))))
+
+;; The repeat mark at the start of `rest`, if there is one, and what follows
+;; it: `...+` is `GPlus`, `...` is `GStar`, none is `GOne`.
+(: (-> (List Syntax) (Tuple GRep (List Syntax))))
+(defun (take-rep rest)
+  (match rest
+    ((Cons (SPunct "...") (Cons plus after)) #:when (ident-sym? plus '+) (Tuple GPlus after))
+    ((Cons (SPunct "...") after) (Tuple GStar after))
+    (_ (Tuple GOne rest))))
+
+;; The elements of a sequence: items, labels and repeats.
+(: (-> Scope (List Syntax) (List GElem)))
+(defun (parse-elements scope items)
+  (match items
+    (Nil Nil)
+    ((Cons (and mark (SPunct "...")) _)
+     (grammar-fail (.-Range mark) "... repeats the item before it, and there is no item before it."))
+    ((List (and comma (SPunct ","))) (grammar-fail (.-Range comma) ", needs a type after it."))
+    ((Cons (and comma (SPunct ",")) (Cons t after))
+     (def (Tuple rep rest) (take-rep after))
+     (def e
+       (GElem (label None)
+              (item (GSpliceOnly (parse-gtype t) (.-Range t)))
+              (rep rep)
+              (range (.-Range comma))))
+     (Cons e (parse-elements scope rest)))
+    ((Cons (and l (SList (Cons (SPunct ":") (Cons (:view ident (Some label)) parts)))) after)
+     (def lr (.-Range l))
+     (def (Tuple item rep) (parse-label-parts scope label parts lr))
+     (def e (GElem (label (Some label)) (item item) (rep rep) (range lr)))
+     (Cons e (parse-elements scope after)))
+    ((Cons item after)
+     (def (Tuple rep rest) (take-rep after))
+     (def e (GElem (label None) (item (parse-item scope item)) (rep rep) (range (.-Range item))))
+     (Cons e (parse-elements scope rest)))))
+
+;; The item and repeat of the label `(: label part ...)` at `lr`.
+;; Raises when there is no item, or more than one.
+(: (-> Scope Symbol (List Syntax) SrcRange (Tuple GItem GRep)))
+(defun (parse-label-parts scope label parts lr)
+  (match parts
+    ((List (SPunct ",") t) (Tuple (GSpliceOnly (parse-gtype t) (.-Range t)) GOne))
+    ((Cons (SPunct ",") (Cons t marks))
+     (def (Tuple rep left) (take-rep marks))
+     (unless (list-empty? left)
+       (grammar-fail lr (str "the label " (text label) " has more than one item.")))
+     (Tuple (GSpliceOnly (parse-gtype t) (.-Range t)) rep))
+    ((Cons item marks)
+     (def (Tuple rep left) (take-rep marks))
+     (unless (list-empty? left)
+       (grammar-fail lr
+                     (str "the label " (text label) " has more than one item. Put them in a list.")))
+     (Tuple (parse-item scope item) rep))
+    (Nil (grammar-fail lr (str "the label " (text label) " has no item.")))))
+
+;; Whether `s` starts a production: `(Name elem ...)` with an upper-case
+;; name.
+(: (-> Syntax bool))
+(defun (production? s)
+  (match s
+    ((SList (Cons (:view ident (Some n)) (Cons _ _))) (upper? n))
+    (_ #f)))
+
+;; A production form: its name, its body and its range.
+(: (-> Syntax (Tuple Symbol (List Syntax) SrcRange)))
+(defun (production-form s)
+  (match s
+    ((SList (Cons (:view ident (Some n)) body)) #:when (upper? n) (Tuple n body (.-Range s)))
+    (_
+     (grammar-fail (.-Range s)
+                   "a production is written (Name item ...), with an upper-case name. If one form of \
+                    a grammar is a production, all of them are."))))
+
+;; `(def/grammar head form ...)` at `r`, `forms` being what follows the head.
+;; - The forms are productions, `(Name elem ...)`, when the first one starts
+;;   with an upper-case name. Otherwise they are the one production of a
+;;   grammar with the head's name: `(def/grammar Disp (:or ...))`.
+;; - Raises when there are no forms, a production is declared twice or
+;;   empty, or the first production does not have the grammar's name.
+(: (-> bool Syntax (List Syntax) SrcRange Grammar))
+(defun (parse-grammar rules-only head forms r)
+  (def (Tuple name type-args) (parse-type-def-head head))
+  (def production-forms
+    (match forms
+      (Nil (grammar-fail r (str "the grammar " (text name) " has no productions.")))
+      ((Cons first _) #:when (production? first) (list-map production-form forms))
+      (_ (list (Tuple name forms r)))))
+  (def production-names
+    (list-map #(match &
+                 ((Tuple n _ _) n))
+              production-forms))
+  (match (first-repeat production-names)
+    ((Some dup) (grammar-fail r (str "the production " (text dup) " is declared twice.")))
+    (None unit))
+  (def (Cons first-name _) production-names :panic)
+  (unless (= first-name name)
+    (grammar-fail
+     r
+     (str "the first production of the grammar " (text name) " is " (text first-name)
+          ". The first production is the grammar's own type, so it has the grammar's name.")))
+  (def scope
+    (Scope (params type-args)
+           (productions production-names)
+           (has-params (not (list-empty? type-args)))))
+  (defun (production pf)
+    (def (Tuple n body pr) pf)
+    (when (list-empty? body)
+      (grammar-fail pr (str "the production " (text n) " is empty.")))
+    (GProduction (name n) (body (parse-elements scope body)) (range pr)))
+  (Grammar (name name)
+           (type-args type-args)
+           (productions (list-map production production-forms))
+           (rules-only rules-only)
+           (range r)))
+
+;; ---------------------------------------------------------------------------
+;; The types a grammar declares
+;; ---------------------------------------------------------------------------
+
+;; The kind of type a production is, read off its body.
+;; - `ShapeUnion`: `(:or ...)`, a union.
+;; - `ShapeAlias`: one type, an alias of it.
+;; - `ShapeNested`: `(kw elem ...)` or `[elem ...]`, a record read from a
+;;   nested list.
+;; - `ShapeEach`: `(:each ...)`, a record read in place.
+;; - `ShapeSequence`: several elements, a record read in place.
+;; - `ShapeChecked`: `(T #:check f)`, a type the program declares itself,
+;;   with the production's name.
+(type (: ProductionShape (Union (: ShapeUnion (List (Tuple Symbol GItem SrcRange)))
+                                (: ShapeAlias GItem)
+                                (: ShapeNested GItem)
+                                (: ShapeEach (List (Tuple Symbol GItem SrcRange)))
+                                (: ShapeSequence (List GElem))
+                                (: ShapeChecked FType Symbol (Option string)))))
+
+;; Whether `e` has no label and occurs once.
+(: (-> GElem bool))
+(defun (plain-once? e)
+  (match (Tuple (record-ref e label) (record-ref e rep))
+    ((Tuple None GOne) #t)
+    (_ #f)))
+
+;; The shape of the production `p`.
+(: (-> GProduction ProductionShape))
+(defun (shape-of p)
+  (def body (record-ref p body))
+  (match body
+    ((List e) #:when (plain-once? e)
+     (def item (record-ref e item))
+     (match item
+       ((GChecked t f m _) (ShapeChecked t f m))
+       ((GOr alternatives _) (ShapeUnion alternatives))
+       ((or (GType _ _) (GSpliceOnly _ _)) (ShapeAlias item))
+       ((or (GList _ _ _) (GVec _ _)) (ShapeNested item))
+       ((GEach fields _) (ShapeEach fields))
+       (_ (ShapeSequence body))))
+    (_ (ShapeSequence body))))
+
+;; `t` with each production of `g` applied to the grammar's parameters: `T`
+;; for a production of a grammar without parameters, `(T %a ...)` for one
+;; with.
+(: (-> Grammar FType FType))
+(defun (apply-productions g t)
+  (apply-names (list-map #(record-ref & name) (record-ref g productions)) (record-ref g type-args) t))
+
+(: (-> (List Symbol) (List Symbol) FType FType))
+(defun (apply-names names type-args t)
+  (match t
+    ((TName n r) #:when (and (list-contains? names n) (not (list-empty? type-args)))
+     (TApp n (list-map #(TName (quoted &) r) type-args) r))
+    (_ (map-children #(apply-names names type-args &) t))))
+
+(: (-> GItem SrcRange))
+(defun (item-range item)
+  (match item
+    ((GType _ r) r)
+    ((GSpliceOnly _ r) r)
+    ((GKeyword _ r) r)
+    ((GList _ _ r) r)
+    ((GVec _ r) r)
+    ((GOpt _ r) r)
+    ((GOr _ r) r)
+    ((GEach _ r) r)
+    ((GChecked _ _ _ r) r)))
+
+;; The types of the values `elements` keep, in order.
+(: (-> Grammar (List GElem) (List FType)))
+(defun (kept-types g elements)
+  (loop (:for e elements)
+        (:when-let (Some t) (element-value-type g e))
+        (:acc out (listing t))
+    => out))
+
+;; The type of the value `item` keeps, or `None` for an item that keeps
+;; nothing, as a keyword.
+;; - Raises on a list that keeps more than one value, and on an `:or`, an
+;;   `:each` or a checked item inside another item.
+(: (-> Grammar GItem (Option FType)))
+(defun (item-value-type g item)
+  (match item
+    ((GType t _) (Some (apply-productions g t)))
+    ((GSpliceOnly t _) (Some (apply-productions g t)))
+    ((GKeyword _ _) None)
+    ((GOpt inner r)
+     (match (item-value-type g inner)
+       ((Some t) (Some (TApp 'Option (list t) r)))
+       (None (Some (TName 'bool r)))))
+    ((GList _ elements r) (list-value-type g elements r))
+    ((GVec elements r) (list-value-type g elements r))
+    ((GOr _ r)
+     (grammar-fail
+      r
+      "an :or inside another item. Make it a production of its own and name the production here."))
+    ((GEach _ r)
+     (grammar-fail r
+                   "an :each inside another item. Make it a production of its own, or put it \
+                    directly in a sequence."))
+    ((GChecked _ _ _ r)
+     (grammar-fail r
+                   "a checked item inside another item. Make it a production of its own, \
+                    (Name (T #:check f)), and name the production here."))))
+
+;; The type of the value a list item at `r` keeps: its one kept value's.
+(: (-> Grammar (List GElem) SrcRange (Option FType)))
+(defun (list-value-type g elements r)
+  (match (kept-types g elements)
+    (Nil None)
+    ((List t) (Some t))
+    (many
+     (grammar-fail r
+                   (str "this list keeps " (int->string (list-length many))
+                        " values, and a list item can keep one. Make it a production of its own: a \
+                         record if its elements have labels.")))))
+
+;; The type of the value an element keeps: its item's, or a list of them for
+;; a repeat. Raises on an `:each`, and on a repeat of an item that keeps
+;; nothing.
+(: (-> Grammar GElem (Option FType)))
+(defun (element-value-type g e)
+  (match (record-ref e item)
+    ((GEach _ r) (grammar-fail r "an :each in a list item. Make the list a production of its own."))
+    (_ unit))
+  (match (Tuple (record-ref e rep) (item-value-type g (record-ref e item)))
+    ((Tuple GOne t) t)
+    ((Tuple _ (Some t)) (Some (TApp 'List (list t) (record-ref e range))))
+    (_
+     (grammar-fail (record-ref e range)
+                   "a repeat of an item that keeps nothing. A repeated keyword is not a value."))))
+
+(: (-> Symbol FType SrcRange RecordField))
+(defun (field name t r)
+  (RecordField (name name) (type t) (mutable #f) (range r)))
+
+;; The fields an `:each` adds to a record. Raises on an item that keeps
+;; nothing.
+(: (-> Grammar (List (Tuple Symbol GItem SrcRange)) (List RecordField)))
+(defun (each-fields g fields)
+  (list-map
+   #(match &
+      ((Tuple name item r)
+       (match (item-value-type g item)
+         ((Some t) (field name t r))
+         (None
+          (grammar-fail
+           r
+           (str "the item " (text name)
+                " keeps nothing. Write it as (:? 'keyword) to keep whether it is there."))))))
+   fields))
+
+;; The fields one element of a record production adds.
+(: (-> Grammar GElem (List RecordField)))
+(defun (element-fields g e)
+  (match (Tuple (record-ref e label) (record-ref e rep) (record-ref e item))
+    ((Tuple None GOne (GEach fields _)) (each-fields g fields))
+    ((Tuple (Some label) _ _)
+     (match (element-value-type g e)
+       ((Some t) (list (field label t (record-ref e range))))
+       (None
+        (grammar-fail (record-ref e range)
+                      (str "the label " (text label) " is on an item that keeps nothing.")))))
+    (_
+     (match (element-value-type g e)
+       (None Nil)
+       ((Some _)
+        (grammar-fail (record-ref e range)
+                      "this element keeps a value, and in a record production every value has a \
+                       label. Write (: name item)."))))))
+
+;; The fields of a record production.
+;; - A labelled element is a field. An `:each` in the sequence adds its
+;;   fields. An element without a label must keep nothing.
+;; - Raises when a field is given twice.
+(: (-> Grammar (List GElem) (List RecordField)))
+(defun (record-fields g elements)
+  (def fields
+    (loop (:for e elements)
+          (:subloop)
+          (:for f (element-fields g e))
+          (:acc out (listing f))
+      => out))
+  (match (first-repeat (list-map #(record-ref & name) fields))
+    ((Some dup)
+     (def (Cons first _) elements :panic)
+     (grammar-fail (record-ref first range) (str "the field " (text dup) " is given twice.")))
+    (None fields)))
+
+;; The payload of a case of an `:or`: the values its item keeps, in order.
+;; Raises on an `:or`, an `:each` or a checked item as the case's item.
+(: (-> Grammar GItem (List FType)))
+(defun (case-payload g item)
+  (match item
+    ((GList _ elements _) (kept-types g elements))
+    ((GVec elements _) (kept-types g elements))
+    ((GOr _ r)
+     (grammar-fail
+      r
+      "an :or as an alternative. Make it a production of its own and name the production here."))
+    ((GEach _ r)
+     (grammar-fail
+      r
+      "an :each as an alternative. Make it a production of its own and name the production here."))
+    ((GChecked _ _ _ r)
+     (grammar-fail r
+                   "a checked item as an alternative. Make it a production of its own and name the \
+                    production here."))
+    (_
+     (match (item-value-type g item)
+       ((Some t) (list t))
+       (None Nil)))))
+
+(: (-> Grammar (Tuple Symbol GItem SrcRange) UnionCase))
+(defun (union-case g alternative)
+  (def (Tuple case item r) alternative)
+  (match (case-payload g item)
+    (Nil (SimpleCase case r))
+    (payload (DataCase case payload r))))
+
+;; The kind of type the production `p` declares. Raises when it is a record
+;; that keeps no value.
+(: (-> Grammar GProduction TypeDefKind))
+(defun (production-kind g p)
+  (def pr (record-ref p range))
+  (def kind
+    (match (shape-of p)
+      ((ShapeChecked _ _ _) (fail "internal: a checked production has no type of its own"))
+      ((ShapeUnion alternatives) (Union (list-map #(union-case g &) alternatives)))
+      ((ShapeAlias item)
+       (def (Some t) (item-value-type g item) :panic)
+       (Alias t))
+      ((ShapeNested (GList _ elements _)) (Record (record-fields g elements) #f))
+      ((ShapeNested (GVec elements _)) (Record (record-fields g elements) #f))
+      ((ShapeNested other)
+       (grammar-fail (item-range other) "internal: a nested production that is not a list"))
+      ((ShapeEach fields)
+       (Record
+        (record-fields g (list (GElem (label None) (item (GEach fields pr)) (rep GOne) (range pr))))
+        #f))
+      ((ShapeSequence elements) (Record (record-fields g elements) #f))))
+  (match kind
+    ((Record Nil _)
+     (grammar-fail
+      pr
+      (str "the production " (text (record-ref p name))
+           " keeps no value, so it is no type. Put its keywords in the item that uses it.")))
+    (_ kind)))
+
+;; The type declarations of a grammar: one for each production, except a
+;; checked one, whose type the program declares itself.
+(: (-> Grammar (List TypeDef)))
+(defun (derive-types g)
+  (loop (:for p (record-ref g productions))
+        (:when (match (shape-of p)
+                 ((ShapeChecked _ _ _) #f)
+                 (_ #t)))
+        (:acc out (listing (TypeDef (name (record-ref p name))
+                                    (type-args (record-ref g type-args))
+                                    (kind (production-kind g p))
+                                    (opaque #f)
+                                    (carries Nil)
+                                    (range (record-ref p range)))))
+    => out))

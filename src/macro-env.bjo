@@ -1,0 +1,303 @@
+;; (bjoc macro-env) — the macros a file's parse can reach, as the parser's
+;; hooks. `Macro.expand` and its kin, and `Macro.resolveIntroduced`.
+;;
+;; - The macros come from a table that `LexBench macros` writes: for each
+;;   file, the bindings the F# compiler's tables hold once its imports are
+;;   loaded, and what each macro's module exports. bjoc does not load imports
+;;   yet.
+;; - `install-macros!` sets the parser's hooks for one file, with a new
+;;   expander in marking mode. A transformer is loaded once per run.
+;; - The macros a file defines itself are read from its forms, as
+;;   `Pipeline.fs` does (`declaredHere`).
+;; - An expansion's `resolve` applies rules 2 and 3 to the names the
+;;   expansion introduced and left free. Rule 1 is scoping: a name the
+;;   expansion binds is not free.
+;;   - Rule 2: a name the macro's module exports becomes an `EResolved` of
+;;     its qualified name, `Module::name`.
+;;   - Rule 3: any other name becomes an `EResolved` of the symbol the
+;;     template wrote.
+;; - Raises, as `Macro.expandIn` does, for a macro the file defines itself, a
+;;   transformer that raises, and a call site that expanded 100 times.
+
+(export MacroTable read-macro-table install-macros!)
+
+(import (std prelude))
+(import (std hashset))
+(import (std mutable map))
+(import (bjoc ast))
+(import (bjoc ast-util))
+(import (bjoc fail))
+(import (bjoc marks))
+(import (bjoc parse-forms))
+(import (bjoc parser))
+(import (bjoc expander))
+
+(import/class
+  (ClrString (: System.String))
+  (SrcRange (: Bjolang.Runtime.SrcRange)))
+
+(import/extern
+  (clr-string (: BjolangRuntime.StringToClr (-> string ClrString) #:no-raise)))
+
+;; One binding of the table: `KIND NAME MODULE CLASS METHOD ASSEMBLY`.
+(type (: Entry (Record (: kind Kind)
+                       (: name Symbol)
+                       (: module string)
+                       (: class string)
+                       (: method string)
+                       (: assembly string))))
+
+;; One file of the table: its bindings.
+(type (: FileMacros (Record (: entries (List Entry) #:mutable))))
+
+;; - `files`: by the path the table names each by.
+;; - `exports`: what each module exports, each to its qualified name.
+;; - `transformers`: each loaded so far, by assembly, class and method.
+(type (: MacroTable (Record (: files (MutableMap string FileMacros))
+                            (: exports (MutableMap string (Map Symbol Symbol)))
+                            (: transformers (MutableMap string Transformer)))
+         #:opaque))
+
+;; How many times a form may expand at one call site. `Macro.maxDepth`.
+(: int)
+(def max-depth 100)
+
+;; ---------------------------------------------------------------------------
+;; The table
+;; ---------------------------------------------------------------------------
+
+(: (-> string Kind))
+(defun (kind-of text)
+  (case text
+    ("pattern" PatternKind)
+    ("hash" HashKind)
+    ("clause" ClauseKind)
+    ("acc" AccKind)
+    (else MacroKind)))
+
+;; What a diagnostic calls a macro of `kind`.
+(: (-> Kind string))
+(defun (kind-name kind)
+  (match kind
+    (MacroKind "macro")
+    (PatternKind "pattern macro")
+    (HashKind "hash macro")
+    (ClauseKind "clause macro")
+    (AccKind "collector macro")))
+
+;; The fields of `line`, split at spaces.
+(: (-> string (List string)))
+(defun (fields line)
+  (vec->list (string-split line " ")))
+
+;; `NAME QUALIFIED...` as a map.
+(: (-> (List string) (Map Symbol Symbol)))
+(defun (exports-of fields)
+  (: (-> (List string) (Map Symbol Symbol) (Map Symbol Symbol)))
+  (defun (go rest m)
+    (match rest
+      ((Cons name (Cons qualified more))
+       (go more (map-set m (string->symbol name) (string->symbol qualified))))
+      (_ m)))
+  (go fields (map-empty)))
+
+;; The table in the file at `path`. Raises when it cannot be read.
+(: (-> string MacroTable))
+(defun (read-macro-table path)
+  (def (Ok lines) (file-read-lines path) :panic)
+  (def table (MacroTable (files (mutablemap)) (exports (mutablemap)) (transformers (mutablemap))))
+  (def/mutable current (FileMacros (entries Nil)))
+  (loop (:for line lines)
+        (:do (match (fields line)
+               ((Cons "==" _)
+                (set! current (FileMacros (entries Nil)))
+                (mutablemap-set! (record-ref table files) (string-drop line 3) current))
+               ((Cons "ERROR" _) unit)
+               ((Cons "exports" (Cons module names))
+                (mutablemap-set! (record-ref table exports) module (exports-of names)))
+               ((List kind name module class method assembly)
+                (record-set! current (entries (Cons (Entry (kind (kind-of kind))
+                                                           (name (string->symbol name))
+                                                           (module module)
+                                                           (class class)
+                                                           (method method)
+                                                           (assembly assembly))
+                                                    (record-ref current entries)))))
+               (_ unit))))
+  table)
+
+;; The transformer of `e`, loaded once.
+(: (-> MacroTable Entry Transformer))
+(defun (transformer-of table e)
+  (def key (str (record-ref e assembly) " " (record-ref e class) " " (record-ref e method)))
+  (def cache (record-ref table transformers))
+  (match (mutablemap-try-ref cache key)
+    ((Some t) t)
+    (None
+     (def t (load-transformer (record-ref e assembly) (record-ref e class) (record-ref e method)))
+     (mutablemap-set! cache key t)
+     t)))
+
+;; ---------------------------------------------------------------------------
+;; Resolution
+;; ---------------------------------------------------------------------------
+
+;; The `resolve` of the expansion with the mark `mark`, by a macro whose
+;; module exports `exports`. See the top of the file.
+(: (-> (Map Symbol Symbol) int (-> (HashSet Symbol) Expr Expr)))
+(defun (resolver exports mark)
+  (fun (bound e)
+    (def introduced-free
+      (loop (:for n (hashset->list (free-names bound e)))
+            (:when-let (Some (Tuple original m)) (introduced n))
+            (:when (= m mark))
+            (:acc out (listing (Tuple n original)))))
+    (def subst
+      (loop (:for (Tuple n original) introduced-free)
+            (:acc m (folding (map-empty)
+                             (map-set m n (option-ref-or (map-try-ref exports original) original))))))
+    (def resolved
+      (loop (:for (Tuple n _) introduced-free)
+            (:acc s (folding (hashset-empty) (hashset-add s n)))))
+    (rename-free-resolving resolved subst e)))
+
+;; ---------------------------------------------------------------------------
+;; Hooks
+;; ---------------------------------------------------------------------------
+
+;; A call site as text, for counting expansions at it.
+(: (-> SrcRange string))
+(defun (site-key r)
+  (str (.-File r) ":" (int->string (.-StartLine r)) ":" (int->string (.-StartColumn r)) "-"
+       (int->string (.-EndLine r)) ":" (int->string (.-EndColumn r))))
+
+;; The macros `forms` define, by kind: the name of each top-level
+;; `(def/macro (name ...) ...)` and its kin.
+(: (-> (List Syntax) (List (Tuple Kind Symbol))))
+(defun (macros-defined forms)
+  (loop (:for form forms)
+        (:when-let (SList (Cons (:view head-symbol (Some d))
+                                (Cons (SList (Cons (:view head-symbol (Some name)) _)) _)))
+                   form)
+        (:when-let (Some kind) (case (symbol->string d)
+                                 ("def/macro" (Some MacroKind))
+                                 ("def/pattern" (Some PatternKind))
+                                 ("def/hash-extend" (Some HashKind))
+                                 ("def/loop-clause" (Some ClauseKind))
+                                 ("def/acc-clause" (Some AccKind))
+                                 (else None)))
+        (:acc out (listing (Tuple kind name)))))
+
+;; Sets the parser's hooks to the macros the table holds for the file at
+;; `path`, whose forms are `forms`. A file the table does not name has no
+;; macros.
+;; - A hash macro is filed under `#name` in the expander, and under `name`
+;;   everywhere else, as the table names it.
+(: (-> MacroTable string (List Syntax) void))
+(defun (install-macros! table path forms)
+  (def file (mutablemap-ref-or (record-ref table files) path (FileMacros (entries Nil))))
+  (def locals (macros-defined forms))
+  (def ex (make-expander #t))
+  ;; The module of each binding, by kind and name.
+  (def modules (: (mutablemap) (MutableMap string string)))
+  (: (-> Kind Symbol string))
+  (defun (table-key kind name)
+    (str (kind-name kind) " " (symbol->string name)))
+  (loop (:for e (list-reverse (record-ref file entries)))
+        (:do (def kind (record-ref e kind))
+             (def name
+               (match kind
+                 (HashKind (string->symbol (str "#" (symbol->string (record-ref e name)))))
+                 (_ (record-ref e name))))
+             (add-macro! ex
+                         kind
+                         name
+                         (Binding (name (record-ref e name))
+                                  (module (clr-string (record-ref e module)))
+                                  (transformer (transformer-of table e))))
+             (mutablemap-set! modules (table-key kind (record-ref e name)) (record-ref e module))))
+  (def counts (: (mutablemap) (MutableMap string int)))
+  (: (-> Kind Symbol bool))
+  (defun (local? kind name)
+    (any? (fun ((Tuple k n)) (and (= (kind-name k) (kind-name kind)) (= n name))) locals))
+  ;; `form`, whose head is `head`, expanded as a macro of `kind` at `call`.
+  (: (-> Kind Syntax Symbol Symbol SrcRange (Option Expanded)))
+  (defun (expand-in kind form head key call)
+    (def what (kind-name kind))
+    (match (binding-of ex kind form)
+      (None
+       (when (local? kind key)
+         (fail (str "'" (symbol->string head) "' is a " what " defined in this module, and a " what
+                    " cannot be used where it is defined, at " (format-pos call)
+                    ". Its transformer runs inside the compiler, so it has to be compiled before \
+                     whatever uses it is read — which cannot be true of the file it is written in. \
+                     Move it to a module of its own and import that. An (include ...) will not do: \
+                     an included file becomes part of this one.")))
+       None)
+      ((Some b)
+       (def name (symbol->string (record-ref b name)))
+       (def site (str what ":" name " " (site-key call)))
+       (def seen (mutablemap-ref-or counts site 0))
+       (when (>= seen max-depth)
+         (fail (str "'" name "' has expanded " (int->string max-depth) " times at " (format-pos call)
+                    ", which is as far as expansion goes. A transformer that expands to a call to \
+                     itself on the same input does not terminate; one that recurses on a smaller \
+                     form does, so check that this one is taking something off.")))
+       (mutablemap-set! counts site (+ seen 1))
+       (match (expand-once ex b form)
+         ((Ok e)
+          (def module (mutablemap-ref-or modules (table-key kind key) ""))
+          (def exports (mutablemap-ref-or (record-ref table exports) module (map-empty)))
+          (Some (Expanded (form (record-ref e form))
+                          (resolve (resolver exports (record-ref e mark))))))
+         ((Err message)
+          (fail (str "The " what " '" name "' failed at " (format-pos call) ": " message)))))))
+  (: (-> Syntax (Option Expanded)))
+  (defun (expand form)
+    (match form
+      ((SList (Cons (:view head-symbol (Some head)) _))
+       (expand-in MacroKind form head head (.-Range form)))
+      (_ None)))
+  (: (-> Syntax (Option Expanded)))
+  (defun (expand-pattern form)
+    (match form
+      ((SList (Cons (:view head-symbol (Some head)) _))
+       (expand-in PatternKind form head head (.-Range form)))
+      ((:view head-symbol (Some head)) #:when (upper-initial? (symbol->string head))
+       (expand-in PatternKind form head head (.-Range form)))
+      (_ None)))
+  (: (-> Syntax (Option Expanded)))
+  (defun (expand-hash form)
+    (match form
+      ((SList (Cons (:view head-symbol (Some head)) _))
+       #:when (string-starts-with? (symbol->string head) "#")
+       (def name (string->symbol (string-drop (symbol->string head) 1)))
+       (expand-in HashKind form name name (.-Range form)))
+      (_ None)))
+  (: (-> Syntax (Option Expanded)))
+  (defun (expand-clause form)
+    (match form
+      ((SList (List (SKey #:for) _ (SList (Cons (:view head-symbol (Some head)) _))))
+       (expand-in ClauseKind form head head (.-Range form)))
+      (_ None)))
+  (: (-> Syntax (Option Expanded)))
+  (defun (expand-acc form)
+    (match form
+      ((SList (Cons (SKey #:acc)
+                    (Cons (:view head-symbol (Some _))
+                          (Cons (SList (Cons (:view head-symbol (Some head)) _)) _))))
+       (expand-in AccKind form head head (.-Range form)))
+      ((SList (Cons (SKey #:acc) (Cons (SList (Cons (:view head-symbol (Some head)) _)) _)))
+       (expand-in AccKind form head head (.-Range form)))
+      (_ None)))
+  (: (-> Kind (-> Symbol bool)))
+  (defun (named? kind)
+    (fun (name) (mutablemap-has-key? modules (table-key kind name))))
+  (set-hooks! (Hooks (expand expand)
+                     (expand-pattern expand-pattern)
+                     (expand-hash expand-hash)
+                     (expand-clause expand-clause)
+                     (expand-acc expand-acc)
+                     (macro? (named? MacroKind))
+                     (clause-macro? (named? ClauseKind))
+                     (acc-macro? (named? AccKind)))))
