@@ -1,0 +1,286 @@
+;; (bjoc colour-twins) — the source-to-source passes that give a definition
+;; its suspending copy (`ColourTwins`).
+;;
+;; Both rewrite the declarations of a group before any of it is checked: a
+;; copy is the same source checked again at the other colour.
+;; - `expand-polymorphic-defuns`: a `defun` whose signature declares a `-?->`
+;;   parameter gets a copy with that parameter at the suspending colour.
+;; - `expand-reaching-defuns`: a `defun` that can reach a `defbjouble` gets a
+;;   suspending copy with the same signature.
+;; - `resolve-by-colour`: each `(by-colour ...)` replaced by the body for the
+;;   colour of the code it stands in.
+
+(export contains-by-colour?
+        resolve-in
+        resolve-by-colour
+        expand-polymorphic-defuns
+        expand-reaching-defuns)
+
+(import (std prelude))
+(import (std hashset))
+(import (bjoc ast))
+(import (bjoc ast-util))
+(import (bjoc fail))
+(import (bjoc registry))
+(import (only (bjoc trait-decl) suspending-copy suspending-copy?))
+
+(: (-> (-> %a (Option %b)) (List %a) (List %b)))
+(defun (list-filter-map f xs)
+  (loop (:for x xs) (:when-let (Some y) (f x)) (:acc out (listing y)) => out))
+
+(: (-> (List (List %a)) (List %a)))
+(defun (list-concat xss)
+  (list-foldr (fun (xs acc) (list-append xs acc)) '() xss))
+
+(: (-> Symbol bool))
+(defun (by-colour-marker? n)
+  (= (symbol->string n) "%by-colour"))
+
+;; A copy's body with the original's name, where it calls itself, naming the
+;; copy (`callingItself`). Only when every use of the name is a call made
+;; where the body itself runs: one inside a lambda, a `seq` or a `bjo`, or the
+;; name passed as a value, keeps the original's name.
+(: (-> Symbol Expr Expr))
+(defun (calling-itself name body)
+  (def uses (make-box 0))
+  (def deferred (make-box #f))
+  (free-names-with (fun (n _ guarded)
+                     (when (= n name)
+                       (box-set! uses (+ (box-ref uses) 1))
+                       (when guarded (box-set! deferred #t))))
+                   #f
+                   (hashset-empty)
+                   body)
+  (: (-> Expr int))
+  (defun (calls e)
+    (+ (match e
+         ((EApp (EIdent n _) _ _) (if (= n name) 1 0))
+         (_ 0))
+       (list-foldl (fun (c acc) (+ acc (calls c))) 0 (expr-children e))))
+  (if (and (> (box-ref uses) 0) (not (box-ref deferred)) (= (calls body) (box-ref uses)))
+      (rename-free (map-set (map-empty) name (suspending-copy name)) body)
+      body))
+
+;; Whether a `(by-colour ...)` is written anywhere in `e`.
+(: (-> Expr bool))
+(defun (contains-by-colour? e)
+  (match e
+    ((EApp (EResolved marker _) _ _)
+     (or (by-colour-marker? marker) (any? contains-by-colour? (expr-children e))))
+    ((ELet _ _ args _ _ _ _)
+     (or (any? #(match & ((KeywordArg _ d) (contains-by-colour? d)) (_ #f)) args)
+         (any? contains-by-colour? (expr-children e))))
+    (_ (any? contains-by-colour? (expr-children e)))))
+
+;; `e` with each `(by-colour (#:sync s) (#:bjo b))` replaced by `s` or `b`,
+;; for the colour of the code it stands in (`resolveIn`). `suspending` is the
+;; colour of the enclosing body.
+;; - A lambda has the colour it was written with.
+;; - A `(bjo ...)` is suspending, and a `(seq ...)` body is not.
+;; - A body-local `defun` takes the colour of the body around it.
+(: (-> bool Expr Expr))
+(defun (resolve-in suspending e)
+  (match e
+    ((EApp (EResolved marker _) (Cons sync-body (Cons bjo-body Nil)) _)
+     (if (by-colour-marker? marker)
+         (resolve-in suspending (if suspending bjo-body sync-body))
+         (map-children #(resolve-in suspending &) #t e)))
+    ((EFun args body colour r) (EFun args (resolve-in (suspending-colour? colour) body) colour r))
+    ((EBjo body kind r) (EBjo (resolve-in #t body) kind r))
+    ((ESeq body r) (ESeq (resolve-in #f body) r))
+    (_ (map-children #(resolve-in suspending &) #t e))))
+
+(: (-> Colour bool))
+(defun (suspending-colour? c)
+  (match c (Suspending #t) (Ordinary #f)))
+
+;; Every `(by-colour ...)` in the declarations replaced by one of its bodies
+;; (`resolveByColour`). Runs after both expansions: the original takes the
+;; `#:sync` body and the copy the `#:bjo` one. A module's declarations are
+;; resolved when that group is checked.
+(: (-> (List Decl) (List Decl)))
+(defun (resolve-by-colour decls)
+  (list-map (fun (d)
+              (match d
+                ((DDefun _ _ _ colour _) (map-decl-exprs #(resolve-in (suspending-colour? colour) &) d))
+                ((DDefDouble name args sync-body bjo-body r)
+                 (match (map-decl-exprs #(resolve-in #f &) d)
+                   ((DDefDouble n a s _ r*) (DDefDouble n a s (resolve-in #t bjo-body) r*))
+                   (other other)))
+                ((DTrait name v arity assoc signatures defaults clr supers r)
+                 (DTrait name v arity assoc signatures (resolve-by-colour defaults) clr supers r))
+                ((DImpl name target assoc constraints method-wheres methods r)
+                 (DImpl name target assoc constraints method-wheres (resolve-by-colour methods) r))
+                ((DDerived inner) (DDerived (list-head (resolve-by-colour (list inner)))))
+                ((DModule _ _ _) d)
+                (_ (map-decl-exprs #(resolve-in #f &) d))))
+            decls))
+
+;; The same signature, with every `-?->` parameter at the suspending colour
+;; (`suspendingSignature`).
+(: (-> FType FType))
+(defun (suspending-signature ftype)
+  (: (-> FType FType))
+  (defun (repaint t)
+    (match t
+      ((TApp n args r) (if (= (symbol->string n) "-?->") (TApp (string->symbol "-bjo->") args r) t))
+      (_ t)))
+  (match ftype
+    ((TArrow mandatory keywords rest ret colour r)
+     (TArrow (list-map repaint mandatory)
+             (list-map #(Tuple (fst &) (repaint (snd &))) keywords)
+             (match rest ((Some t) (Some (repaint t))) (None None))
+             ret
+             colour
+             r))
+    (_ ftype)))
+
+(: (-> (List Decl) (List (Tuple Symbol (Tuple FType (List MemberConstraint) SrcRange)))))
+(defun (signatures-of decls)
+  (list-filter-map #(match & ((DSignature n ftype constraints r) (Some (Tuple n (Tuple ftype constraints r)))) (_ None))
+                   decls))
+
+(: (-> (List (Tuple Symbol %a)) Symbol (Option %a)))
+(defun (assoc-ref xs name)
+  (match (find #(= (fst &) name) xs)
+    ((Some (Tuple _ v)) (Some v))
+    (None None)))
+
+;; Every `defun` whose signature declares a `-?->` parameter gets a second
+;; definition from the same body, checked at the suspending colour, with a
+;; signature of its own (`expandPolymorphicDefuns`).
+(: (-> (List Decl) (List Decl)))
+(defun (expand-polymorphic-defuns decls)
+  (: (-> FType bool))
+  (defun (declares-poly? ftype)
+    (match ftype
+      ((TArrow mandatory keywords rest _ _ _)
+       (any? #(match & ((TApp n _ _) (= (symbol->string n) "-?->")) (_ #f))
+             (list-append mandatory (list-append (list-map snd keywords) (match rest ((Some t) (list t)) (None '()))))))
+      (_ #f)))
+  (def signatures (signatures-of decls))
+  (list-concat
+   (list-map (fun (d)
+               (match d
+                 ((DDefun name args body _ r)
+                  (match (assoc-ref signatures name)
+                    ((Some (Tuple ftype constraints sig-range))
+                     (if (declares-poly? ftype)
+                         (list d
+                               (DSignature (suspending-copy name) (suspending-signature ftype) constraints sig-range)
+                               (DDefun (suspending-copy name) args (calling-itself name body) Suspending r))
+                         (list d)))
+                    (None (list d))))
+                 (_ (list d))))
+             decls)))
+
+;; The first `Some` that `f` returns for an element of `xs`.
+(: (-> (-> %a (Option %b)) (List %a) (Option %b)))
+(defun (first-some f xs)
+  (match xs
+    (Nil None)
+    ((Cons x rest) (match (f x) ((Some y) (Some y)) (None (first-some f rest))))))
+
+;; Every ordinary `defun` with a signature that can reach a `defbjouble`, by
+;; name, gets a suspending copy with the same signature
+;; (`expandReachingDefuns`). Returns the declarations and each original
+;; mapped to its copy.
+;; - A free name counts as a call; a call through a parameter does not.
+;; - `main`, a `#:sync` function and a definition that already has a copy are
+;;   not copied.
+;; - A body with a `(by-colour ...)` is always copied.
+;; Raises when `#:sync` names a `defbjo` or a `defbjouble`.
+(: (-> Registry (List Decl) (Tuple (List Decl) (Map Symbol Symbol))))
+(defun (expand-reaching-defuns reg decls)
+  (def signatures (signatures-of decls))
+  (def sync-only
+    (list-filter-map
+     (fun (d)
+       (match d
+         ((DSyncOnly name r)
+          (def definer
+            (first-some #(match &
+                         ((DDefun n _ _ Suspending _) (if (= n name) (Some "defbjo") None))
+                         ((DDefDouble n _ _ _ _) (if (= n name) (Some "defbjouble") None))
+                         (_ None))
+                      decls))
+          (match definer
+            ((Some "defbjouble")
+             (fail! (str "Type Error at " (format-pos r) ": '" (symbol->string name)
+                         "' is written #:sync, but it is a defbjouble — it has a #:bjo body, written by hand. #:sync says there is to be no second body; delete one of the two.")))
+            ((Some definer-name)
+             (fail! (str "Type Error at " (format-pos r) ": '" (symbol->string name) "' is written #:sync, but it is defined with "
+                         definer-name ", which is the suspending colour. #:sync suppresses the copy an ordinary defun would be given; a bjoroutine has no copy to suppress.")))
+            (None unit))
+          (Some name))
+         (_ None)))
+     decls))
+  (def candidates
+    (list-filter-map
+     (fun (d)
+       (match d
+         ((DDefun name args body Ordinary r)
+          (if (and (not (suspending-copy? name))
+                   (not (= (symbol->string name) "main"))
+                   (not (list-contains? sync-only name))
+                   (some? (assoc-ref signatures name))
+                   (none? (assoc-ref signatures (suspending-copy name))))
+              (Some (Tuple name body))
+              None))
+         (_ None)))
+     decls))
+  (def local-seeds (list-filter-map #(match & ((DDefDouble n _ _ _ _) (Some n)) (_ None)) decls))
+  (: (-> Symbol bool))
+  (defun (seed? n)
+    (or (list-contains? local-seeds n) (map-has-key? (record-ref reg double-defs) n)))
+  (: (-> Symbol bool))
+  (defun (candidate? n)
+    (some? (assoc-ref candidates n)))
+  (def initially-reaching
+    (list-filter-map #(if (contains-by-colour? (snd &)) (Some (fst &)) None) candidates))
+  (def mentions
+    (list-filter-map
+     (fun (c)
+       (def (Tuple name body) c)
+       (if (contains-by-colour? body)
+           None
+           (let ()
+             (def found (make-box '()))
+             (free-names-with (fun (n _ _)
+                                (when (and (or (seed? n) (candidate? n)) (not (list-contains? (box-ref found) n)))
+                                  (box-set! found (Cons n (box-ref found)))))
+                              #f
+                              (hashset-empty)
+                              body)
+             (Some (Tuple name (box-ref found))))))
+     candidates))
+  ;; Iterated to a fixpoint: a round that adds nothing is the end.
+  (: (-> (List Symbol) (List Symbol)))
+  (defun (grow reaching)
+    (def added
+      (list-filter-map (fun (m)
+                         (def (Tuple name mentioned) m)
+                         (if (and (not (list-contains? reaching name))
+                                  (any? #(or (seed? &) (list-contains? reaching &)) mentioned))
+                             (Some name)
+                             None))
+                       mentions))
+    (if (list-empty? added) reaching (grow (list-append reaching added))))
+  (def reaching (grow initially-reaching))
+  (if (list-empty? reaching)
+      (Tuple decls (map-empty))
+      (Tuple (list-concat
+              (list-map (fun (d)
+                          (match d
+                            ((DDefun name args body Ordinary r)
+                             (if (list-contains? reaching name)
+                                 (match (assoc-ref signatures name)
+                                   ((Some (Tuple ftype constraints sig-range))
+                                    (list d
+                                          (DSignature (suspending-copy name) ftype constraints sig-range)
+                                          (DDefun (suspending-copy name) args (calling-itself name body) Suspending r)))
+                                   (None (list d)))
+                                 (list d)))
+                            (_ (list d))))
+                        decls))
+             (list-foldl (fun (n acc) (map-set acc n (suspending-copy n))) (map-empty) reaching))))
