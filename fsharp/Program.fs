@@ -20,6 +20,7 @@
 /// - `macros FILE...`: the macros each file's parse can reach, as
 ///   ../src/main.bjo `parse` reads them.
 /// - `prelude`: the environment the type checker starts from, raw.
+/// - `prelude-schemes`: its bindings' schemes, as `typed` writes schemes.
 /// - `imports FILE...`: the declarations and facts each file's imports carry
 ///   into its compilation, raw, for bjoc to read until it loads imports.
 /// - `typed FILE...`: each file's module as the type checker returns it, the
@@ -1012,6 +1013,19 @@ let rec private boundBy (d: TypedAST.TDecl) : Name list =
     | TypedAST.TDefPattern(_, _, bound, _) -> List.map fst bound
     | _ -> []
 
+/// A scheme as `typed` writes it after a name: `[vars] constraints type`.
+let private schemeText (dumper: Dumper) (TypedAST.Scheme(vars, constraints, t)) =
+    let pins (ps: (Name * TypedAST.HMType) list) =
+        ps |> List.map (fun (p, t) -> $" #:%s{dumper.Name p} %s{dumper.Type t}") |> String.concat ""
+
+    let cs =
+        constraints
+        |> List.map (fun c -> $"(%s{dumper.Name c.TraitName} %s{dumper.Type c.TargetType}%s{pins c.Pins}) ")
+        |> String.concat ""
+
+    let vs = vars |> List.map dumper.Name |> String.concat " "
+    $"[%s{vs}] %s{cs}%s{dumper.Type t}"
+
 /// Type checks each file as the compiler does, and writes, after `== path`:
 ///
 /// - `TYPED`, then the file's own module as `Inference.checkProgram` returns
@@ -1057,17 +1071,7 @@ let private typed (out: TextWriter) (paths: string list) =
                             for n in List.collect boundBy inner do
                                 match NameMap.tryFind n env.Bindings with
                                 | None -> out.WriteLine $"%s{dumper.Name n}: NONE"
-                                | Some { Scheme = TypedAST.Scheme(vars, constraints, t) } ->
-                                    let pins (ps: (Name * TypedAST.HMType) list) =
-                                        ps |> List.map (fun (p, t) -> $" #:%s{dumper.Name p} %s{dumper.Type t}") |> String.concat ""
-
-                                    let cs =
-                                        constraints
-                                        |> List.map (fun c -> $"(%s{dumper.Name c.TraitName} %s{dumper.Type c.TargetType}%s{pins c.Pins}) ")
-                                        |> String.concat ""
-
-                                    let vs = vars |> List.map dumper.Name |> String.concat " "
-                                    out.WriteLine $"%s{dumper.Name n}: [%s{vs}] %s{cs}%s{dumper.Type t}")
+                                | Some b -> out.WriteLine $"%s{dumper.Name n}: %s{schemeText dumper b.Scheme}")
 
                 Pipeline.runFrontend false path |> ignore
                 out.WriteLine "DIAGNOSTICS"
@@ -1117,6 +1121,18 @@ let main args =
         // until it builds it itself.
         | [ "prelude" ] ->
             inCompilation (fun () -> Dumper(out, "", { Raw = true }).Write 0 "" (box Prelude.prelude))
+            0
+        // Each binding of `Prelude.prelude`, a line `name: scheme` as `typed`
+        // writes schemes, ` mutable` after a mutable one, sorted by name: what
+        // bjoc's reading of `prelude` and its printing of types are checked
+        // against.
+        | [ "prelude-schemes" ] ->
+            inCompilation (fun () ->
+                let dumper = Dumper(out, "", { Raw = false })
+
+                for n, b in NameMap.toList Prelude.prelude.Bindings |> List.sortWith (fun (a, _) (b, _) -> String.CompareOrdinal(Name.text a, Name.text b)) do
+                    let m = if b.IsMutable then " mutable" else ""
+                    out.WriteLine $"%s{dumper.Name n}: %s{schemeText dumper b.Scheme}%s{m}")
             0
         | [ "builtins" ] ->
             for n in Prelude.builtinNames |> Seq.map Name.text |> Seq.sort do

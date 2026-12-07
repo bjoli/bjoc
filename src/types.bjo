@@ -1,0 +1,657 @@
+;; (bjoc types) — the types of the type checker, as `TypedAST.fs` and
+;; `Units.fs` in the F# compiler, built differently in three ways
+;; (potential-speedups-typechecker.org):
+;;
+;; - Each type node that has others in it carries flags (#1), computed when it
+;;   is made, that say what is anywhere below it: a metavariable, a type
+;;   variable, an associated type, a unit, the polymorphic effect, an effect
+;;   cell or a unit cell. A walk that looks for one of them stops at a subtree
+;;   whose flag is clear. Make the nodes with `tcon`, `tfun`, `ttuple`,
+;;   `tassoc` and `tnum`, which compute them.
+;; - A metavariable, an effect cell and a unit cell are indices into the
+;;   arenas of a `Cells` (#3), which belongs to one checker (#6). An unsolved
+;;   one holds itself. Each metavariable also has its level and how many
+;;   pending obligations mention it (#7).
+;; - An exponent of a unit is a ratio of two `long`s, where the F# compiler's
+;;   are `BigInteger`s.
+;;
+;; A name is a `Symbol`.
+
+(export HMType
+        Effect
+        TraitConstraint
+        Scheme
+        Binding
+        make-scheme
+        scheme-vars
+        scheme-constraints
+        scheme-type
+        Rational
+        UnitAtom
+        UnitTerm
+        Cells
+        flag-meta
+        flag-tvar
+        flag-assoc
+        flag-num
+        flag-epoly
+        flag-emeta
+        flag-umeta
+        flag-cells
+        type-flags
+        has-flags?
+        tcon
+        tfun
+        tfun-sync
+        ttuple
+        tassoc
+        tnum
+        make-tnum
+        make-cells
+        cells-level
+        cells-enter-level!
+        cells-exit-level!
+        cells-set-level!
+        fresh-meta!
+        fresh-meta-at!
+        meta-value
+        meta-solved?
+        meta-level
+        set-meta-level!
+        bind-meta!
+        meta-held
+        hold-meta!
+        release-meta!
+        meta-count
+        fresh-effect!
+        bind-effect!
+        prune-effect
+        ground-effect
+        fresh-unit-cell!
+        unit-cell-level
+        set-unit-cell-level!
+        resolve-head
+        rational
+        rational-int
+        rational-zero?
+        rational-integer?
+        rational-add
+        rational-mul
+        rational-div
+        rational-neg
+        rational-text
+        unit-one
+        unit-one?
+        unit-atom-pow
+        unit-of-atom
+        unit-mul
+        unit-pow
+        unit-div
+        unit-prune
+        unit-metas
+        unit-vars
+        unit-subst-vars
+        unit-unify!
+        unit-entries)
+
+(import (std prelude))
+(import (std maths))
+
+;; ---------------------------------------------------------------------------
+;; Units
+;; ---------------------------------------------------------------------------
+
+;; A ratio in lowest terms, its denominator positive.
+(type (: Rational (Record (: num long) (: den long))))
+
+;; - `UName`: a declared unit, by its module-qualified key.
+;; - `UVar`: a unit variable of a signature, rigid in unification.
+;; - `UMeta`: a unit cell.
+(type (: UnitAtom (Union (: UName string) (: UVar string) (: UMeta int))))
+
+;; Atoms to nonzero exponents, sorted by `atom<`, an atom once.
+(type (: UnitTerm (Record (: exps (List (Tuple UnitAtom Rational))))))
+
+;; ---------------------------------------------------------------------------
+;; Types
+;; ---------------------------------------------------------------------------
+
+;; - `TFun`: the parameters, the result, and whether calling it can suspend.
+;; - `TAssoc`: the trait, the associated type's name, and the implementor.
+;; - `TNum`: a number with a unit other than 1. Made only by `tnum`.
+;; - The `int` last in a case is its flags.
+;;
+;; - `ESync`: an ordinary function. `EAsync`: a bjoroutine.
+;; - `EPoly`: a signature's one anonymous effect variable, `-?->`.
+;; - `EEffVar`: a named effect variable, reserved.
+;; - `EMeta`: an effect cell, what `EPoly` becomes when a signature is
+;;   instantiated.
+(type-rec
+  (: HMType (Union (: TCon Symbol (List HMType) int)
+                   (: TFun (List HMType) HMType Effect int)
+                   (: TTuple (List HMType) int)
+                   (: TVar Symbol)
+                   (: TMeta int)
+                   (: TAssoc Symbol Symbol HMType int)
+                   (: TNum HMType UnitTerm int)))
+  (: Effect (Union ESync EAsync EPoly (: EEffVar int) (: EMeta int))))
+
+(: flag-meta int)
+(def flag-meta 1)
+(: flag-tvar int)
+(def flag-tvar 2)
+(: flag-assoc int)
+(def flag-assoc 4)
+(: flag-num int)
+(def flag-num 8)
+(: flag-epoly int)
+(def flag-epoly 16)
+(: flag-emeta int)
+(def flag-emeta 32)
+(: flag-umeta int)
+(def flag-umeta 64)
+
+;; Any cell: what can change under a type once it is made.
+(: flag-cells int)
+(def flag-cells (+ flag-meta (+ flag-emeta flag-umeta)))
+
+(: (-> HMType int))
+(defun (type-flags t)
+  (match t
+    ((TCon _ _ f) f)
+    ((TFun _ _ _ f) f)
+    ((TTuple _ f) f)
+    ((TVar _) flag-tvar)
+    ((TMeta _) flag-meta)
+    ((TAssoc _ _ _ f) f)
+    ((TNum _ _ f) f)))
+
+;; Whether any of `flags` is set on `t`.
+(: (-> HMType int bool))
+(defun (has-flags? t flags)
+  (not (= (bitwise-and (type-flags t) flags) 0)))
+
+(: (-> (List HMType) int))
+(defun (flags-of ts)
+  (list-foldl (fun (t acc) (bitwise-ior acc (type-flags t))) 0 ts))
+
+(: (-> Effect int))
+(defun (effect-flags e)
+  (match e
+    (EPoly flag-epoly)
+    ((EMeta _) flag-emeta)
+    (_ 0)))
+
+(: (-> UnitTerm int))
+(defun (unit-flags u)
+  (if (any? #(match & ((Tuple (UMeta _) _) #t) (_ #f)) (record-ref u exps))
+      flag-umeta
+      0))
+
+(: (-> Symbol (List HMType) HMType))
+(defun (tcon name args)
+  (TCon name args (flags-of args)))
+
+(: (-> (List HMType) HMType Effect HMType))
+(defun (tfun args ret eff)
+  (TFun args ret eff (bitwise-ior (flags-of args) (bitwise-ior (type-flags ret) (effect-flags eff)))))
+
+;; `(-> ...)` as every signature is written.
+(: (-> (List HMType) HMType HMType))
+(defun (tfun-sync args ret)
+  (tfun args ret ESync))
+
+(: (-> (List HMType) HMType))
+(defun (ttuple args)
+  (TTuple args (flags-of args)))
+
+(: (-> Symbol Symbol HMType HMType))
+(defun (tassoc trait name implementor)
+  (TAssoc trait name implementor (bitwise-ior flag-assoc (type-flags implementor))))
+
+;; ---------------------------------------------------------------------------
+;; Schemes
+;; ---------------------------------------------------------------------------
+
+;; A trait the type `target` has to implement, and the associated types it is
+;; pinned to by name, `#:elem %a`.
+(type (: TraitConstraint (Record (: trait Symbol)
+                                 (: target HMType)
+                                 (: pins (List (Tuple Symbol HMType))))))
+
+;; - `Poly`: the variables it quantifies over, its constraints and its type.
+(type (: Scheme (Union (: Mono HMType)
+                       (: Poly (List Symbol) (List TraitConstraint) HMType))))
+
+(type (: Binding (Record (: scheme Scheme) (: mutable bool))))
+
+(: (-> (List Symbol) (List TraitConstraint) HMType Scheme))
+(defun (make-scheme vars constraints t)
+  (if (and (list-empty? vars)
+           (list-empty? constraints)
+           (not (has-flags? t (bitwise-ior flag-epoly flag-assoc))))
+      (Mono t)
+      (Poly vars constraints t)))
+
+(: (-> Scheme (List Symbol)))
+(defun (scheme-vars s)
+  (match s
+    ((Mono _) '())
+    ((Poly vars _ _) vars)))
+
+(: (-> Scheme (List TraitConstraint)))
+(defun (scheme-constraints s)
+  (match s
+    ((Mono _) '())
+    ((Poly _ cs _) cs)))
+
+(: (-> Scheme HMType))
+(defun (scheme-type s)
+  (match s
+    ((Mono t) t)
+    ((Poly _ _ t) t)))
+
+;; ---------------------------------------------------------------------------
+;; Cells
+;; ---------------------------------------------------------------------------
+
+;; The metavariables, effect cells and unit cells of one checker.
+;; - `values`: what each metavariable is; an unsolved one is itself.
+;; - `levels`: the level each was made at, lowered as it is unified with
+;;   something of an outer level.
+;; - `held`: how many pending obligations mention it, which generalization
+;;   leaves alone.
+;; - `effects`: what each effect cell is; an unsolved one is itself.
+;; - `units`: what each unit cell is, `None` while unsolved, and `unit-levels`.
+;; - `level`: the current level, entered around a `let`'s value.
+(type (: Cells (Record (: values (Array HMType) #:mutable)
+                       (: levels (Array int) #:mutable)
+                       (: held (Array int) #:mutable)
+                       (: count int #:mutable)
+                       (: effects (Array Effect) #:mutable)
+                       (: effect-count int #:mutable)
+                       (: units (Array (Option UnitTerm)) #:mutable)
+                       (: unit-levels (Array int) #:mutable)
+                       (: unit-count int #:mutable)
+                       (: level int #:mutable))))
+
+(: (-> Cells))
+(defun (make-cells)
+  (Cells (values (make-array 1024 #:fill (TMeta 0)))
+         (levels (make-array 1024 #:fill 0))
+         (held (make-array 1024 #:fill 0))
+         (count 0)
+         (effects (make-array 256 #:fill ESync))
+         (effect-count 0)
+         (units (make-array 16 #:fill None))
+         (unit-levels (make-array 16 #:fill 0))
+         (unit-count 0)
+         (level 0)))
+
+(: (-> Cells int))
+(defun (cells-level c)
+  (record-ref c level))
+
+(: (-> Cells void))
+(defun (cells-enter-level! c)
+  (record-set! c (level (+ (record-ref c level) 1))))
+
+(: (-> Cells void))
+(defun (cells-exit-level! c)
+  (record-set! c (level (- (record-ref c level) 1))))
+
+(: (-> Cells int void))
+(defun (cells-set-level! c n)
+  (record-set! c (level n)))
+
+;; How many metavariables there are: the next one's index.
+(: (-> Cells int))
+(defun (meta-count c)
+  (record-ref c count))
+
+;; A new metavariable at `level`.
+(: (-> Cells int HMType))
+(defun (fresh-meta-at! c level)
+  (def i (record-ref c count))
+  (when (= i (array-length (record-ref c values)))
+    (def n (* 2 i))
+    (record-set! c (values (array-resize (record-ref c values) n)))
+    (record-set! c (levels (array-resize (record-ref c levels) n)))
+    (record-set! c (held (array-resize (record-ref c held) n))))
+  (def m (TMeta i))
+  (array-set! (record-ref c values) i m)
+  (array-set! (record-ref c levels) i level)
+  (array-set! (record-ref c held) i 0)
+  (record-set! c (count (+ i 1)))
+  m)
+
+;; A new metavariable at the current level.
+(: (-> Cells HMType))
+(defun (fresh-meta! c)
+  (fresh-meta-at! c (record-ref c level)))
+
+(: (-> Cells int HMType))
+(defun (meta-value c i)
+  (array-ref (record-ref c values) i))
+
+(: (-> Cells int bool))
+(defun (meta-solved? c i)
+  (match (array-ref (record-ref c values) i)
+    ((TMeta j) (not (= i j)))
+    (_ #t)))
+
+(: (-> Cells int int))
+(defun (meta-level c i)
+  (array-ref (record-ref c levels) i))
+
+(: (-> Cells int int void))
+(defun (set-meta-level! c i level)
+  (array-set! (record-ref c levels) i level))
+
+;; Solves metavariable `i` as `t`. The occurs check and the lowering of
+;; levels are the caller's.
+(: (-> Cells int HMType void))
+(defun (bind-meta! c i t)
+  (array-set! (record-ref c values) i t))
+
+(: (-> Cells int int))
+(defun (meta-held c i)
+  (array-ref (record-ref c held) i))
+
+(: (-> Cells int void))
+(defun (hold-meta! c i)
+  (def held (record-ref c held))
+  (array-set! held i (+ (array-ref held i) 1)))
+
+(: (-> Cells int void))
+(defun (release-meta! c i)
+  (def held (record-ref c held))
+  (array-set! held i (- (array-ref held i) 1)))
+
+;; `t` with the solved metavariables at its head followed, and each one on
+;; the way pointed two steps on, which halves the chain each time it is
+;; walked. Only the head: what is below it is as it is.
+(: (-> Cells HMType HMType))
+(defun (resolve-head c t)
+  (def values (record-ref c values))
+  (let go ((t t))
+    (match t
+      ((TMeta i)
+       (def v (array-ref values i))
+       (match v
+         ((TMeta j)
+          (if (= i j)
+              t
+              (let ((w (array-ref values j)))
+                (array-set! values i w)
+                (go w))))
+         (_ v)))
+      (_ t))))
+
+(: (-> Cells Effect))
+(defun (fresh-effect! c)
+  (def i (record-ref c effect-count))
+  (when (= i (array-length (record-ref c effects)))
+    (record-set! c (effects (array-resize (record-ref c effects) (* 2 i)))))
+  (def e (EMeta i))
+  (array-set! (record-ref c effects) i e)
+  (record-set! c (effect-count (+ i 1)))
+  e)
+
+(: (-> Cells int Effect void))
+(defun (bind-effect! c i e)
+  (array-set! (record-ref c effects) i e))
+
+;; `e` with solved cells followed, each on the way pointed at the end.
+(: (-> Cells Effect Effect))
+(defun (prune-effect c e)
+  (match e
+    ((EMeta i)
+     (def v (array-ref (record-ref c effects) i))
+     (match v
+       ((EMeta j) #:when (= i j) e)
+       (_
+        (def end (prune-effect c v))
+        (array-set! (record-ref c effects) i end)
+        end)))
+    (_ e)))
+
+;; The colour an arrow is emitted at: an unsolved cell and `EPoly` are
+;; ordinary.
+(: (-> Cells Effect Effect))
+(defun (ground-effect c e)
+  (match (prune-effect c e)
+    ((or (EMeta _) EPoly) ESync)
+    (other other)))
+
+(: (-> Cells int UnitAtom))
+(defun (fresh-unit-cell! c level)
+  (def i (record-ref c unit-count))
+  (when (= i (array-length (record-ref c units)))
+    (record-set! c (units (array-resize (record-ref c units) (* 2 i))))
+    (record-set! c (unit-levels (array-resize (record-ref c unit-levels) (* 2 i)))))
+  (array-set! (record-ref c units) i None)
+  (array-set! (record-ref c unit-levels) i level)
+  (record-set! c (unit-count (+ i 1)))
+  (UMeta i))
+
+(: (-> Cells int int))
+(defun (unit-cell-level c i)
+  (array-ref (record-ref c unit-levels) i))
+
+(: (-> Cells int int void))
+(defun (set-unit-cell-level! c i level)
+  (array-set! (record-ref c unit-levels) i level))
+
+;; ---------------------------------------------------------------------------
+;; Rationals
+;; ---------------------------------------------------------------------------
+
+(: (-> long long long))
+(defun (gcd* a b)
+  (let go ((a (abs a)) (b (abs b)))
+    (if (= b (cast long 0)) a (go b (remainder a b)))))
+
+(: (-> long long Rational))
+(defun (rational n d)
+  (when (= d (cast long 0))
+    (panic! "a rational with denominator 0"))
+  (def g (gcd* n d))
+  (def s (if (< d (cast long 0)) (cast long -1) (cast long 1)))
+  (Rational (num (quotient (* s n) g)) (den (quotient (* s d) g))))
+
+(: (-> int Rational))
+(defun (rational-int n)
+  (Rational (num (cast long n)) (den (cast long 1))))
+
+(: (-> Rational bool))
+(defun (rational-zero? q)
+  (= (record-ref q num) (cast long 0)))
+
+(: (-> Rational bool))
+(defun (rational-integer? q)
+  (= (record-ref q den) (cast long 1)))
+
+(: (-> Rational Rational Rational))
+(defun (rational-add a b)
+  (rational (+ (* (record-ref a num) (record-ref b den)) (* (record-ref b num) (record-ref a den)))
+            (* (record-ref a den) (record-ref b den))))
+
+(: (-> Rational Rational Rational))
+(defun (rational-mul a b)
+  (rational (* (record-ref a num) (record-ref b num)) (* (record-ref a den) (record-ref b den))))
+
+(: (-> Rational Rational Rational))
+(defun (rational-div a b)
+  (rational (* (record-ref a num) (record-ref b den)) (* (record-ref a den) (record-ref b num))))
+
+(: (-> Rational Rational))
+(defun (rational-neg q)
+  (Rational (num (- (cast long 0) (record-ref q num))) (den (record-ref q den))))
+
+;; `n`, or `n/d`.
+(: (-> Rational string))
+(defun (rational-text q)
+  (if (rational-integer? q)
+      (long->string (record-ref q num))
+      (str (long->string (record-ref q num)) "/" (long->string (record-ref q den)))))
+
+;; ---------------------------------------------------------------------------
+;; Unit terms
+;; ---------------------------------------------------------------------------
+
+;; The order of the F# compiler's `Map<UnitAtom, _>`: names, then variables,
+;; then cells, each by its text or its index.
+(: (-> UnitAtom UnitAtom bool))
+(defun (atom< a b)
+  (match (Tuple a b)
+    ((Tuple (UName x) (UName y)) (< x y))
+    ((Tuple (UVar x) (UVar y)) (< x y))
+    ((Tuple (UMeta x) (UMeta y)) (< x y))
+    ((Tuple (UName _) _) #t)
+    ((Tuple (UVar _) (UMeta _)) #t)
+    (_ #f)))
+
+(: (-> UnitAtom UnitAtom bool))
+(defun (atom= a b)
+  (match (Tuple a b)
+    ((Tuple (UName x) (UName y)) (= x y))
+    ((Tuple (UVar x) (UVar y)) (= x y))
+    ((Tuple (UMeta x) (UMeta y)) (= x y))
+    (_ #f)))
+
+(: unit-one UnitTerm)
+(def unit-one (UnitTerm (exps '())))
+
+(: (-> UnitTerm bool))
+(defun (unit-one? u)
+  (list-empty? (record-ref u exps)))
+
+(: (-> UnitTerm (List (Tuple UnitAtom Rational))))
+(defun (unit-entries u)
+  (record-ref u exps))
+
+(: (-> UnitAtom Rational UnitTerm))
+(defun (unit-atom-pow a q)
+  (if (rational-zero? q) unit-one (UnitTerm (exps (list (Tuple a q))))))
+
+(: (-> UnitAtom UnitTerm))
+(defun (unit-of-atom a)
+  (unit-atom-pow a (rational-int 1)))
+
+;; `exps` with `q` added to the exponent of `a`, kept sorted, an atom whose
+;; exponent comes to 0 removed.
+(: (-> (List (Tuple UnitAtom Rational)) UnitAtom Rational (List (Tuple UnitAtom Rational))))
+(defun (add-exp exps a q)
+  (match exps
+    (Nil (list (Tuple a q)))
+    ((Cons (Tuple b p) rest)
+     (cond
+       ((atom= a b)
+        (def sum (rational-add p q))
+        (if (rational-zero? sum) rest (Cons (Tuple b sum) rest)))
+       ((atom< a b) (Cons (Tuple a q) exps))
+       (else (Cons (Tuple b p) (add-exp rest a q)))))))
+
+(: (-> UnitTerm UnitTerm UnitTerm))
+(defun (unit-mul a b)
+  (UnitTerm (exps (list-foldl (fun (e acc) (match e ((Tuple atom q) (add-exp acc atom q))))
+                              (record-ref a exps)
+                              (record-ref b exps)))))
+
+(: (-> UnitTerm Rational UnitTerm))
+(defun (unit-pow t q)
+  (if (rational-zero? q)
+      unit-one
+      (UnitTerm (exps (list-map #(match & ((Tuple a p) (Tuple a (rational-mul p q)))) (record-ref t exps))))))
+
+(: (-> UnitTerm UnitTerm UnitTerm))
+(defun (unit-div a b)
+  (unit-mul a (unit-pow b (rational-int -1))))
+
+;; `t` with each solved cell replaced by its solution.
+(: (-> Cells UnitTerm UnitTerm))
+(defun (unit-prune c t)
+  (def units (record-ref c units))
+  (if (not (any? #(match & ((Tuple (UMeta i) _) (some? (array-ref units i))) (_ #f))
+                      (record-ref t exps)))
+      t
+      (list-foldl (fun (e acc)
+                    (match e
+                      ((Tuple (UMeta i) q)
+                       #:when (some? (array-ref units i))
+                       (def (Some solution) (array-ref units i) :panic)
+                       (def solved (unit-prune c solution))
+                       (array-set! units i (Some solved))
+                       (unit-mul acc (unit-pow solved q)))
+                      ((Tuple a q) (unit-mul acc (unit-atom-pow a q)))))
+                  unit-one
+                  (record-ref t exps))))
+
+;; The unsolved cells of `t` and their exponents.
+(: (-> Cells UnitTerm (List (Tuple int Rational))))
+(defun (unit-metas c t)
+  (loop (:for e (record-ref t exps))
+        (:when-let (Tuple (UMeta i) q) e)
+        (:when (none? (array-ref (record-ref c units) i)))
+        (:acc out (listing (Tuple i q)))
+    => out))
+
+;; The unit variables of `t`.
+(: (-> UnitTerm (List string)))
+(defun (unit-vars t)
+  (loop (:for e (record-ref t exps))
+        (:when-let (Tuple (UVar v) _) e)
+        (:acc out (listing v))
+    => out))
+
+;; `t` with each variable `subst` names replaced.
+(: (-> (List (Tuple string UnitTerm)) UnitTerm UnitTerm))
+(defun (unit-subst-vars subst t)
+  (list-foldl (fun (e acc)
+                (match e
+                  ((Tuple (UVar v) q)
+                   (match (find #(match & ((Tuple w _) (= w v))) subst)
+                     ((Some (Tuple _ u)) (unit-mul acc (unit-pow u q)))
+                     (None (unit-mul acc (unit-atom-pow (UVar v) q)))))
+                  ((Tuple a q) (unit-mul acc (unit-atom-pow a q)))))
+              unit-one
+              (record-ref t exps)))
+
+;; Makes `a` and `b` the same unit, by solving the newest cell in `a/b`, as
+;; `Units.unify`. `Err` with both sides, pruned, when no cell can.
+(: (-> Cells UnitTerm UnitTerm (Result (Tuple UnitTerm UnitTerm) Unit)))
+(defun (unit-unify! c a b)
+  (def a* (unit-prune c a))
+  (def b* (unit-prune c b))
+  (def d (unit-div a* b*))
+  (if (unit-one? d)
+      (Ok unit)
+      (match (unit-metas c d)
+        (Nil (Err (Tuple a* b*)))
+        (ms
+         (def (Tuple cell e)
+           (list-foldl (fun (m best) (match (Tuple best m) ((Tuple (Tuple i _) (Tuple j _)) (if (> j i) m best))))
+                       (list-head ms)
+                       ms))
+         (def rest (UnitTerm (exps (list-filter #(match & ((Tuple (UMeta i) _) (not (= i cell))) (_ #t))
+                                                (record-ref d exps)))))
+         (def solution (unit-pow rest (rational-neg (rational-div (rational-int 1) e))))
+         (loop (:for (Tuple other _) (unit-metas c solution))
+               (:do (set-unit-cell-level! c other (min (unit-cell-level c other) (unit-cell-level c cell)))))
+         (array-set! (record-ref c units) cell (Some solution))
+         (Ok unit)))))
+
+;; A number type with a unit: the carrier itself when the unit is 1.
+(: (-> Cells HMType UnitTerm HMType))
+(defun (tnum c carrier u)
+  (def u* (unit-prune c u))
+  (if (unit-one? u*)
+      carrier
+      (match carrier
+        ((TNum inner v _) (make-tnum inner (unit-mul v u*)))
+        (_ (make-tnum carrier u*)))))
+
+(: (-> HMType UnitTerm HMType))
+(defun (make-tnum carrier u)
+  (TNum carrier u (bitwise-ior flag-num (bitwise-ior (type-flags carrier) (unit-flags u)))))
