@@ -547,6 +547,15 @@ let private plainInts =
 let private plainFields =
     set [ "HoleArity"; "MandatoryCount"; "Positions"; "StringIns"; "ValueSlots"; "ElsewhereParams" ]
 
+/// `RunTimeTypeParams` pairs a number with a name, and a tuple's elements
+/// share one `plain` flag: the numbers are written as `int64`, which is
+/// always a number.
+let private indexedNames (label: string) (x: obj) : obj =
+    match label, x with
+    | "RunTimeTypeParams=", (:? Map<string * int, (int * int) list> as m) ->
+        box (m |> Map.map (fun _ ps -> ps |> List.map (fun (i, n) -> int64 i, n)))
+    | _ -> x
+
 /// A name the compiler made: hygiene's `base__N`, the parser's own
 /// `Gensym.fresh`, and the reader's `&N__M`.
 let private madeName = Regex(@"__\d+$")
@@ -831,7 +840,7 @@ type private Dumper(out: TextWriter, key: string, opts: DumpOptions) =
             | SMap entry -> node "Map" (items v |> Seq.map (fun kv -> "", false, entry kv))
             | SLazy force -> this.WritePlain depth prefix plain (force v)
             | STuple read -> node "Tuple" (read v |> Seq.map (fun x -> "", plain, x))
-            | SRecord(labels, plains, read) -> node "{}" (Seq.mapi (fun i x -> labels[i], plains[i], x) (read v))
+            | SRecord(labels, plains, read) -> node "{}" (Seq.mapi (fun i x -> labels[i], plains[i], indexedNames labels[i] x) (read v))
             | SUnion(tag, cases) ->
                 let name, plain, read = cases[tag v]
                 node name (Seq.mapi (fun i x -> "", plain[i], x) (read v))

@@ -40,7 +40,9 @@
         resolve-generic-method
         try-resolve-mixed-generic-method
         resolve-generic-type-member
-        csharp-type-name)
+        csharp-type-name
+        ResolvedOutMethod
+        resolve-out-method)
 
 (import (std prelude))
 (import (only (std interop) clr-default))
@@ -49,8 +51,8 @@
 (import (bjoc literals))
 (import (bjoc clr-reflect))
 (import (bjoc typed-ast))
-(import (only (bjoc type-show) show-type))
-(import (only (bjoc registry) subst-type-vars))
+(import (only (bjoc type-show) show-type show-types-together))
+(import (only (bjoc registry) subst-type-vars ExternOuts ExternOutForm))
 
 (import/class
   (MethodInfo (: System.Reflection.MethodInfo))
@@ -1276,6 +1278,259 @@
      (fail (str "Type Error at " where ": '" (.-FullName t) "." name "' is ambiguous — the declared signature fits more than one of its overloads:\n"
                 (string-join (loop (:for (Tuple m _) several) (:acc out (vecing (describe-generic-shape c m))) => out)
                              "\n"))))))
+
+;; ---------------------------------------------------------------------------
+;; Out parameters
+;; ---------------------------------------------------------------------------
+;;
+;; An import that declares `(out T)` is resolved once, against its whole
+;; declared signature, as a generic method is: the declaration is the only
+;; thing that says which overload is meant.
+
+;; What an out import resolves to (`ResolvedOutMethod`).
+;; - `ro-type-args`: the method's own type parameters, solved. Empty for a
+;;   non-generic one.
+;; - `ro-params`: the parameters that are not outs, receiver excluded, as
+;;   declared.
+;; - `ro-outs`: the outs, as declared.
+(type (: ResolvedOutMethod (Record (: ro-type-args (List HMType))
+                                   (: ro-params (List HMType))
+                                   (: ro-outs ExternOuts))))
+
+;; Whether an out holds nothing usable when the method returns false:
+;; `[MaybeNullWhen(false)]` or `[NotNullWhen(true)]` (`isGarbageOnFalse`).
+(: (-> ParamInfo bool))
+(defun (garbage-on-false? p)
+  (loop (:for a (.GetCustomAttributes p #f))
+        (:let ty (.GetType a))
+        (:let wanted (match (.-FullName ty)
+                       ("System.Diagnostics.CodeAnalysis.MaybeNullWhenAttribute" (Some "False"))
+                       ("System.Diagnostics.CodeAnalysis.NotNullWhenAttribute" (Some "True"))
+                       (_ None)))
+        (:finish (match wanted
+                   ((Some flag) (= (.ToString (.GetValue (.GetProperty ty "ReturnValue") a)) flag))
+                   (None #f))
+                 #t)
+    => #f))
+
+;; The C# type of an out or by-reference parameter, without the reference.
+(: (-> ParamInfo ClrType))
+(defun (param-own-type p)
+  (def pt (param-type p))
+  (if (.-IsByRef pt) (.GetElementType pt) pt))
+
+(: (-> (List HMType) HMType))
+(defun (bundle-types items)
+  (match items
+    ((Cons one Nil) one)
+    (many (ttuple many))))
+
+;; Why `m` does not have outs where the declaration puts them, if it does not
+;; (`resolveOutMethod`'s `shapeOf`).
+(: (-> Cells int (List (Tuple HMType bool)) MethodInfo (Option string)))
+(defun (out-shape-mismatch c declared-count declared-params m)
+  (def ps (params-of m))
+  (if (not (= (list-length ps) declared-count))
+      (Some (str "Every out parameter must be declared: the method takes " (int->string (list-length ps))
+                 " parameter(s), outs included, and the declaration has " (int->string declared-count) "."))
+      (loop (:for p ps)
+            (:for (Tuple _ declared-out) declared-params)
+            (:for i (range 0 1000000))
+            (:let pt (param-type p))
+            (:let byref (.-IsByRef pt))
+            (:let is-out (and byref (.-IsOut p)))
+            (:let n (int->string (+ i 1)))
+            (:let mode (string-trim-right (parameter-mode p)))
+            (:let reason
+                  (cond
+                    ((.-IsPointer pt)
+                     (Some (str "Ref parameters are not supported: parameter " n " '" (param-name p)
+                                "' is a pointer. A method with one needs a C# shim.")))
+                    ((and byref (not is-out) declared-out)
+                     (Some (str "(out T) matches only an out parameter: parameter " n " '" (param-name p) "' is " mode ", not out.")))
+                    ((and byref (not is-out))
+                     (Some (str "Ref parameters are not supported: parameter " n " '" (param-name p) "' is " mode
+                                ". A method with a ref or in parameter needs a C# shim that takes and returns plain values (Socket.ReceiveMessageFrom is such a method).")))
+                    ((and is-out (not declared-out))
+                     (Some (str "Every out parameter must be declared: parameter " n " '" (param-name p)
+                                "' is out, and the declaration has an ordinary parameter there. Write (out "
+                                (show-type c (map-clr-type (.GetElementType pt))) ") in its place.")))
+                    ((and declared-out (not is-out))
+                     (Some (str "(out T) matches only an out parameter: parameter " n " '" (param-name p) "' is an ordinary one.")))
+                    (else None)))
+            (:finish (some? reason) reason)
+        => None)))
+
+(: string)
+(def parameter-mismatch "The declared parameter types")
+
+;; `m` resolved against the declaration, or why it does not fit: everything
+;; but the shape (`resolveOutMethod`'s `attempt`).
+(: (-> Cells ClrType (List Symbol) (Option HMType) (List (Tuple HMType bool)) HMType MethodInfo (Result string ResolvedOutMethod)))
+(defun (attempt-out-method c t type-level declared-receiver declared-params declared-result m)
+  (def ps (params-of m))
+  (def tps (list-append (method-type-params m) type-level))
+  (def param-pairs
+    (loop (:for p ps)
+          (:for (Tuple declared is-out) declared-params)
+          (:let own (map-clr-type (param-own-type p)))
+          (:acc out (listing (if (and (not is-out) (= (clr-string-view-of own) (Some declared)))
+                                 (Tuple declared declared)
+                                 (Tuple own declared))))
+      => out))
+  (def receiver-pairs
+    (match declared-receiver
+      ((Some recv) (list (Tuple (map-clr-type t) recv)))
+      (None '())))
+  (def all-pairs (list-append receiver-pairs param-pairs))
+  (: (-> (List (Tuple Symbol HMType)) (List (Tuple HMType HMType)) (Option (List (Tuple Symbol HMType)))))
+  (defun (solve-pairs solution pairs)
+    (loop (:for (Tuple from to) pairs)
+          (:acc got (folding (Some solution)
+                             (match got
+                               ((Some s) (solve-type-params tps s from to))
+                               (None None))))
+      => got))
+  (: (-> HMType HMType (Tuple string string)))
+  (defun (show-together a b)
+    (match (show-types-together c (list a b))
+      ((Cons x (Cons y Nil)) (Tuple x y))
+      (_ (Tuple (show-type c a) (show-type c b)))))
+  (match (solve-pairs '() all-pairs)
+    (None
+     (def (Tuple shown-own shown-declared)
+       (show-together (ttuple (loop (:for (Tuple o _) all-pairs) (:acc out (listing o)) => out))
+                      (ttuple (loop (:for (Tuple _ d) all-pairs) (:acc out (listing d)) => out))))
+     (Err (str parameter-mismatch " " shown-declared " do not match the method's " shown-own ".")))
+    ((Some solution)
+     (def out-indices
+       (loop (:for p ps) (:for i (range 0 1000000)) (:when (.-IsByRef (param-type p))) (:acc out (listing i)) => out))
+     (def out-own (loop (:for i out-indices) (:acc out (listing (map-clr-type (param-own-type (list-ref ps i))))) => out))
+     (def out-declared (loop (:for i out-indices) (:acc out (listing (fst (list-ref declared-params i)))) => out))
+     (def method-return-type (map-clr-type (method-return m)))
+     (def returns-void (= (.-FullName (method-return m)) "System.Void"))
+     (def returns-bool (= (.-FullName (method-return m)) "System.Boolean"))
+     (def tuple-elements (list-append (if returns-void '() (list method-return-type)) out-own))
+     (def declares-option
+       (match declared-result
+         ((TCon n (Cons _ Nil) _) (= (symbol->string n) "Option"))
+         (_ #f)))
+     (def option-form (and declares-option returns-bool))
+     (def expected
+       (if option-form
+           (tcon (string->symbol "Option") (list (bundle-types out-own)))
+           (bundle-types tuple-elements)))
+     (def garbage (loop (:for i out-indices) (:when (garbage-on-false? (list-ref ps i))) (:acc out (listing i)) => out))
+     (match (solve-pairs solution (list (Tuple expected declared-result)))
+       (None
+        (if (and declares-option (not returns-bool))
+            (Err (str "The Option form needs a bool return: the declared result " (show-type c declared-result)
+                      " is the Option form, and the method returns " (csharp-type-name (method-return m))
+                      ". Declare the tuple form, " (show-type c (bundle-types tuple-elements)) "."))
+            (let ()
+              (def (Tuple shown-expected shown-declared) (show-together expected declared-result))
+              (Err (str "The declared result must be exactly what the form produces: the "
+                        (if option-form "Option" "tuple") " form of this method produces " shown-expected
+                        ", and the declaration says " shown-declared ". The result is checked, never rewritten.")))))
+       ((Some _)
+        #:when (and (not option-form) (not (list-empty? garbage)))
+        (def names
+          (string-join (loop (:for i garbage) (:acc out (vecing (str "'" (param-name (list-ref ps i)) "'"))) => out) ", "))
+        (Err (str "An out that is garbage on false forces the Option form: " names
+                  " is marked [MaybeNullWhen(false)] or [NotNullWhen(true)], so it holds nothing usable when the method returns false. Declare the result as "
+                  (show-type c (tcon (string->symbol "Option") (list (bundle-types out-declared)))) ".")))
+       ((Some solution)
+        (def generic-args (if (method-generic? m) (clr-list (.GetGenericArguments m)) '()))
+        (def method-type-args
+          (loop (:for a generic-args)
+                (:let key (string->symbol (str "'" (type-short-name a))))
+                (:acc out (listing (loop (:for (Tuple v to) solution) (:finish (= v key) (Some to)) => None)))
+            => out))
+        (match (loop (:for a generic-args) (:for o method-type-args) (:finish (none? o) (Some a)) => None)
+          ((Some unpinned)
+           (Err (str "The declared signature never mentions the method's type parameter " (.-Name unpinned)
+                     ", so nothing says what to call it at.")))
+          (None
+           (def in-pairs
+             (loop (:for p ps) (:for (Tuple d is-out) declared-params) (:when (not is-out)) (:acc out (listing (Tuple p d))) => out))
+           (def string-ins
+             (loop (:for (Tuple p d) in-pairs)
+                   (:for i (range 0 1000000))
+                   (:let own (map-clr-type (param-type p)))
+                   (:when (= (clr-string-view-of own) (Some d)))
+                   (:acc out (listing (Tuple i own)))
+               => out))
+           (Ok (ResolvedOutMethod
+                (ro-type-args (loop (:for o method-type-args) (:when-let (Some x) o) (:acc out (listing x)) => out))
+                (ro-params (loop (:for (Tuple _ d) in-pairs) (:acc out (listing d)) => out))
+                (ro-outs (ExternOuts (positions out-indices)
+                                     (types out-declared)
+                                     (form (if option-form OutOption OutTuple))
+                                     (keeps-return (and (not option-form) (not returns-void)))
+                                     (method-return (subst-type-vars solution method-return-type))
+                                     (string-ins string-ins))))))))))))
+
+;; Raises the reason `m` does not fit an out import, with its C# signature.
+(: (-> string MethodInfo string %a))
+(defun (out-method-error where m reason)
+  (fail (str "Type Error at " where ": " reason "\n  C# signature: " (csharp-signature m))))
+
+;; Resolves an import whose signature declares `(out T)` parameters
+;; (`resolveOutMethod`).
+;; - `declared-params` are the method's own parameters in C# order, receiver
+;;   excluded, each flagged when it was declared `(out T)`.
+;; - `declared-receiver` is the receiver's declared type, for an instance
+;;   method.
+;; - Raises when no overload fits, or more than one does.
+(: (-> Cells string bool ClrType string (Option HMType) (List (Tuple HMType bool)) HMType ResolvedOutMethod))
+(defun (resolve-out-method c where static? t name declared-receiver declared-params declared-result)
+  (when (and (.-IsGenericTypeDefinition t) static?)
+    (fail! (str "Type Error at " where ": '" name "' is a static method of the generic type '" (csharp-type-name t)
+                "', which import/extern cannot name. Only an instance method of a generic type is reachable, through its receiver.")))
+  (def candidates (named-methods t name static?))
+  (when (list-empty? candidates)
+    (fail! (str "Type Error at " where ": '" (.-FullName t) "' has no public " (if static? "static" "instance")
+                " method named '" name "'.")))
+  (def type-level (if (.-IsGenericTypeDefinition t) (type-params-of t) '()))
+  (: (-> (List (Tuple MethodInfo string)) string))
+  (defun (list-reasons items)
+    (string-join (loop (:for (Tuple m reason) items) (:acc out (vecing (str "    " (csharp-signature m) "\n      " reason))) => out)
+                 "\n"))
+  (def shaped
+    (loop (:for m candidates)
+          (:acc out (listing (Tuple m (out-shape-mismatch c (list-length declared-params) declared-params m))))
+      => out))
+  (def fitting (loop (:for (Tuple m s) shaped) (:when (none? s)) (:acc out (listing m)) => out))
+  (match fitting
+    (Nil
+     (match shaped
+       ((Cons (Tuple m (Some reason)) Nil) (out-method-error where m reason))
+       (_ (fail (str "Type Error at " where ": no overload of '" (csharp-type-name t) "." name
+                     "' has out parameters where the declaration puts them:\n"
+                     (list-reasons (loop (:for (Tuple m s) shaped) (:when-let (Some r) s) (:acc out (listing (Tuple m r))) => out)))))))
+    (_
+     (def attempts
+       (loop (:for m fitting)
+             (:acc out (listing (Tuple m (attempt-out-method c t type-level declared-receiver declared-params declared-result m))))
+         => out))
+     (def oks (loop (:for (Tuple m a) attempts) (:when-let (Ok r) a) (:acc out (listing (Tuple m r))) => out))
+     (def errors (loop (:for (Tuple m a) attempts) (:when-let (Err r) a) (:acc out (listing (Tuple m r))) => out))
+     (match oks
+       ((Cons (Tuple _ resolved) Nil) resolved)
+       (Nil
+        ;; An overload whose parameters fit is the one the declaration
+        ;; meant, and its own reason is the answer.
+        (def params-fit
+          (loop (:for (Tuple m r) errors) (:when (not (string-starts-with? r parameter-mismatch))) (:acc out (listing (Tuple m r))) => out))
+        (match (Tuple errors params-fit)
+          ((Tuple (Cons (Tuple m reason) Nil) _) (out-method-error where m reason))
+          ((Tuple _ (Cons (Tuple m reason) Nil)) (out-method-error where m reason))
+          (_ (fail (str "Type Error at " where ": no overload of '" (csharp-type-name t) "." name
+                        "' fits the declared signature:\n" (list-reasons errors))))))
+       (several
+        (fail (str "Type Error at " where ": '" (csharp-type-name t) "." name
+                   "' is ambiguous — the declared signature fits more than one overload:\n"
+                   (string-join (loop (:for (Tuple m _) several) (:acc out (vecing (str "    " (csharp-signature m)))) => out) "\n"))))))))
 
 ;; For a group with both generic definitions and ordinary overloads: the
 ;; generic definition the declared signature names, if it names one
