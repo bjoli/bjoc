@@ -11,7 +11,8 @@
 ;; - a grammar's literal, as the registry is read without its grammars.
 
 (export infer
-        infer-checked)
+        infer-checked
+        bridge-to-suspending)
 
 (import (std prelude))
 (import (std mutable map))
@@ -27,6 +28,9 @@
 (import (bjoc typed-ast))
 (import (bjoc check-env))
 (import (bjoc obligations))
+(import (bjoc gensym))
+(import (bjoc annotations))
+(import (bjoc typed-visit))
 
 (: (-> string SrcRange %a))
 (defun (not-ported what r)
@@ -52,6 +56,45 @@
     ((Err e)
      (set-inference-site! ch outer)
      (raise (if (needs-location? e) (with-location r e) e)))))
+
+;; ---------------------------------------------------------------------------
+;; Lists
+;; ---------------------------------------------------------------------------
+
+(: (-> (List %a) (List %b) (List (Tuple %a %b))))
+(defun (zip-two xs ys)
+  (match (Tuple xs ys)
+    ((Tuple (Cons x xr) (Cons y yr)) (Cons (Tuple x y) (zip-two xr yr)))
+    (_ '())))
+
+(: (-> (-> %a %b %c) (List %a) (List %b) (List %c)))
+(defun (list-map2 f xs ys)
+  (list-map #(match & ((Tuple x y) (f x y))) (zip-two xs ys)))
+
+(: (-> (-> %a (List %b)) (List %a) (List %b)))
+(defun (list-concat-map f xs)
+  (loop (:for x xs) (:subloop) (:for y (f x)) (:acc out (listing y)) => out))
+
+(: (-> (-> %a bool) (List %a) (List %a)))
+(defun (list-take-while keep? xs)
+  (match xs
+    ((Cons x rest) #:when (keep? x) (Cons x (list-take-while keep? rest)))
+    (_ '())))
+
+(: (-> (List %a) int (List %a)))
+(defun (list-take xs n)
+  (match xs
+    ((Cons x rest) #:when (> n 0) (Cons x (list-take rest (- n 1))))
+    (_ '())))
+
+(: (-> (-> %a bool) (List %a) (Option int)))
+(defun (list-find-index found? xs)
+  (loop (:for x xs) (:for i (range 0 (list-length xs))) (:finish (found? x) (Some i)) => None))
+
+;; `xs` without repeats, each where it first occurs.
+(: (-> (List Symbol) (List Symbol)))
+(defun (list-distinct xs)
+  (list-reverse (list-foldl (fun (x acc) (if (list-contains? acc x) acc (Cons x acc))) '() xs)))
 
 ;; ---------------------------------------------------------------------------
 ;; Scope
@@ -199,6 +242,18 @@
     ((EApp target args r) (infer-general-app cx env target args r))
     ((EIf c t f r) (infer-if cx (fun (e x) (infer cx e x)) env c t f r))
     ((EBool b r) (typed-as bool-type r (TBool b)))
+    ((EQuotedSymbol s r) (typed-as symbol-type r (TSymbol s)))
+    ((EChar ch r) (typed-as char-type r (TChar ch)))
+    ((EKeyword k r) (typed-as keyword-type r (TKeyword k)))
+    ((ETuple exprs r) (infer-tuple cx env exprs r))
+    ((EWhen c body negated r) (infer-when cx env c body negated r))
+    ((ESet name value r) (infer-set cx env name value r))
+    ((EFun args body colour r) (infer-lambda cx None env args body colour r))
+    (form
+     #:when (tail-form? form)
+     (match (infer-tail-form cx (fun (e x) (infer cx e x)) env form)
+       ((Some answer) answer)
+       (None (not-ported "this form" (expr-range form)))))
     (other (not-ported "this expression" (expr-range other)))))
 
 ;; ---------------------------------------------------------------------------
@@ -254,6 +309,475 @@
   (located-at r #(unify-labelled ch reg "two branches here give values of different types."
                                  (Tuple "one" true-type) (Tuple "other" false-type)))
   (typed-as true-type r (TIf t-cond t-true t-false)))
+
+;; ---------------------------------------------------------------------------
+;; Colour
+;; ---------------------------------------------------------------------------
+
+;; Whether calling a function of type `t` is a yield point.
+(: (-> Cells HMType bool))
+(defun (call-suspends? c t)
+  (match (resolve-head c t)
+    ((TFun _ _ eff _) (match (prune-effect c eff) (EAsync #t) (_ #f)))
+    (_ #f)))
+
+;; Whether evaluating `body` in the member it is written in reaches a yield
+;; point. A lambda, a sequence and a hoisted body are members of their own.
+(: (-> Cells TypedExpr bool))
+(defun (has-yield-point? c body)
+  (: (-> TypedExpr bool))
+  (defun (lambda-body value)
+    (match (record-ref value node)
+      ((TLambda _ inner) (has-yield-point? c inner))
+      (_ (has-yield-point? c value))))
+  (match (record-ref body node)
+    ((TLet _ #t _ value rest) (or (lambda-body value) (has-yield-point? c rest)))
+    ((TLetRec bindings rest)
+     (or (any? #(match & ((Tuple _ _ _ value) (lambda-body value))) bindings)
+         (has-yield-point? c rest)))
+    ((or (TLambda _ _) (TSeq _) (THoist _)) #f)
+    ((TBjo _ _) (not-ported "a yield point in a bjo" (record-ref body range)))
+    ((TApply callee _ _) #:when (call-suspends? c (record-ref callee type)) #t)
+    ((or (TTraitCall _ _ _) (TForeignStaticCall _ _ _ _) (TDotMethodCall _ _ _ _))
+     (not-ported "a yield point in a .NET or trait call" (record-ref body range)))
+    (_ (any? #(has-yield-point? c &) (typed-children body)))))
+
+;; A function that does not suspend, where one that may is expected: wrapped
+;; in a lambda of the expected type that calls it.
+(: (-> Ctx Env HMType TypedExpr TypedExpr))
+(defun (bridge-to-suspending cx env expected typed-e)
+  (def ch (ctx-checker cx))
+  (def c (ctx-cells cx))
+  (def reg (reg-of env))
+  (def wanted (prune ch reg expected))
+  (match (Tuple wanted (prune ch reg (record-ref typed-e type)))
+    ((Tuple (TFun param-types ret w _) (TFun _ _ s _))
+     #:when (and (match (ground-effect c w) (EAsync #t) (_ #f))
+                 (match (ground-effect c s) (ESync #t) (_ #f)))
+     (def r (record-ref typed-e range))
+     (def names (list-map (fun (_) (gensym "__lift_arg")) param-types))
+     (def args (list-map2 (fun (n t) (typed t r (TIdent n '()))) names param-types))
+     (def (Tuple callee bind)
+       (match (record-ref typed-e node)
+         ((or (TIdent _ _) (TLambda _ _)) (Tuple typed-e (fun (b) b)))
+         (_
+          (def local (gensym "__lifted"))
+          (Tuple (record-set typed-e (node (TIdent local '())))
+                 (fun (b) (typed wanted r (TLet local #f (no-params '()) typed-e b)))))))
+     (bind (typed wanted r (TLambda names (typed ret r (TApply callee args '()))))))
+    (_ typed-e)))
+
+;; What a function whose body has type `body-type` returns: a body of `void`
+;; returns `Unit`, unless `void` is what is expected.
+(: (-> Ctx Env HMType (Option HMType) HMType))
+(defun (function-result cx env body-type expected)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (defun (void? t) (match t ((TCon n Nil _) (= (text n) "System.Void")) (_ #f)))
+  (def body (prune ch reg body-type))
+  (cond
+    ((not (void? body)) body-type)
+    ((match expected ((Some e) (void? (prune ch reg e))) (None #f)) body-type)
+    (else unit-type)))
+
+;; ---------------------------------------------------------------------------
+;; let
+;; ---------------------------------------------------------------------------
+
+(type (: LocalFunShape (Record (: mandatory (List (Tuple Symbol HMType)))
+                               (: keywords (List (Tuple Symbol HMType Expr)))
+                               (: rest (Option (Tuple Symbol HMType)))
+                               (: ret HMType)
+                               (: fun-type HMType)
+                               (: meta FunMeta))))
+
+(: (-> Ctx Env (List DefunArg) (Option FType) LocalFunShape))
+(defun (local-fun-shape cx env args ret-ann)
+  (def c (ctx-cells cx))
+  (def reg (reg-of env))
+  (defun (annotated ann)
+    (match ann
+      ((Some t) (resolve-type-annotation reg t))
+      (None (fresh-meta! c))))
+  (def mandatory
+    (loop (:for a args) (:when-let (MandatoryArg n t) a) (:acc out (listing (Tuple n (annotated t)))) => out))
+  (def keywords
+    (loop (:for a args) (:when-let (KeywordArg n d) a) (:acc out (listing (Tuple n (fresh-meta! c) d))) => out))
+  (def rest
+    (loop (:for a args) (:when-let (RestArg n) a) (:finish #t (Some (Tuple n (fresh-meta! c)))) => None))
+  (def ret (annotated ret-ann))
+  (def arg-types
+    (list-append (list-map snd mandatory)
+                 (list-append (list-map #(match & ((Tuple _ t _) t)) keywords)
+                              (match rest ((Some (Tuple _ t)) (list (array-of t))) (None '())))))
+  (LocalFunShape (mandatory mandatory)
+                 (keywords keywords)
+                 (rest rest)
+                 (ret ret)
+                 (fun-type (tfun arg-types ret (fresh-effect! c)))
+                 (meta (FunMeta (mandatory-count (list-length mandatory))
+                                (keyword-params (list-map #(match & ((Tuple n t _) (Tuple n t))) keywords))
+                                (rest-param (match rest ((Some (Tuple _ t)) (Some t)) (None None)))))))
+
+(: (-> Env Symbol HMType Env))
+(defun (bind-local env name t)
+  (add-local-binding name (Binding (scheme (Mono t)) (mutable #f)) env))
+
+;; The body of a local function, as the lambda it is bound to.
+(: (-> Ctx Env Symbol LocalFunShape (List DefunArg) SrcRange Expr (Tuple TypedExpr LocalFun)))
+(defun (infer-local-fun-body cx env name shape args r value)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (def env-with-mandatory
+    (list-foldl (fun (p acc) (match p ((Tuple n t) (bind-local acc n t)))) env (record-ref shape mandatory)))
+  (def body-env*
+    (list-foldl (fun (p acc) (match p ((Tuple n t _) (bind-local acc n t)))) env-with-mandatory (record-ref shape keywords)))
+  (def body-env
+    (match (record-ref shape rest)
+      ((Some (Tuple n t)) (bind-local body-env* n (array-of t)))
+      (None body-env*)))
+  (def outer-scoped (scoped-type-vars ch))
+  (set-scoped-type-vars! ch (list-append outer-scoped (free-tvars ch reg (record-ref shape fun-type))))
+  (def result
+    (try
+      (let ()
+        (def ret (record-ref shape ret))
+        (def (Tuple body-type* typed-body) (infer-checked cx ret body-env value))
+        (def body-type
+          (match (prune ch reg ret)
+            ((TMeta _) (function-result cx env body-type* None))
+            (_ body-type*)))
+        (located-at (expr-range (result-expr value))
+                    #(unify-expecting ch reg ret body-type (str "what '" (text name) "' returns")))
+        (def typed-keywords
+          (fst (list-foldl
+                (fun (kw acc)
+                  (match (Tuple kw acc)
+                    ((Tuple (Tuple n t default) (Tuple out current))
+                     (def dt (infer cx current default))
+                     (located-at (expr-range default)
+                                 #(unify-expecting ch reg t (fst dt) (str "the default of #:" (text n))))
+                     (Tuple (list-append out (list (Tuple n t (snd dt)))) (bind-local current n t)))))
+                (Tuple '() env-with-mandatory)
+                (record-ref shape keywords))))
+        (Tuple typed-body typed-keywords))
+      #:catch (System.Exception)))
+  (set-scoped-type-vars! ch outer-scoped)
+  (def (Tuple typed-body typed-keywords) (match result ((Ok v) v) ((Err e) (raise e))))
+  (def param-names (all-arg-names args))
+  (Tuple (typed (record-ref shape fun-type) r (TLambda param-names typed-body))
+         (LocalFun (params param-names) (keyword-args typed-keywords) (rest-arg (record-ref shape rest)))))
+
+(: (-> Ctx (-> Env Expr (Tuple HMType TypedExpr)) Env Symbol Expr Expr SrcRange (Tuple HMType TypedExpr)))
+(defun (infer-let-mono cx tail env name value body r)
+  (def (Tuple val-type typed-val) (infer cx env value))
+  (def (Tuple body-type typed-body) (tail (bind-local env name val-type) body))
+  (typed-as body-type r (TLet name #f (no-params '()) typed-val typed-body)))
+
+(: (-> Ctx (-> Env Expr (Tuple HMType TypedExpr)) Env (List Symbol) Expr Expr SrcRange (Tuple HMType TypedExpr)))
+(defun (infer-let-tuple cx tail env names value body r)
+  (def ch (ctx-checker cx))
+  (def (Tuple val-type typed-val) (infer cx env value))
+  (def metas (list-map (fun (_) (fresh-meta! (ctx-cells cx))) names))
+  (located-at (expr-range value) #(unify ch (reg-of env) val-type (ttuple metas)))
+  (def local-env (list-foldl (fun (p acc) (match p ((Tuple n t) (bind-local acc n t)))) env (zip-two names metas)))
+  (def (Tuple body-type typed-body) (tail local-env body))
+  (typed-as body-type r (TLetTuple names typed-val typed-body)))
+
+;; A value with its type written: checked against it, and bridged.
+(: (-> Ctx Env FType Expr (Tuple HMType TypedExpr)))
+(defun (infer-annotated cx env ann value)
+  (def reg (reg-of env))
+  (def expected (resolve-type-annotation reg ann))
+  (def (Tuple t typed-v) (infer-checked cx expected env value))
+  (located-at (expr-range value) #(unify (ctx-checker cx) reg expected t))
+  (Tuple expected (bridge-to-suspending cx env expected typed-v)))
+
+(: (-> Ctx (-> Env Expr (Tuple HMType TypedExpr)) Env Symbol bool (List DefunArg) (Option FType) Expr Expr SrcRange
+       (Tuple HMType TypedExpr)))
+(defun (infer-let cx tail env name fun? args type-ann value body r)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (defun (infer-binding)
+    (if fun?
+        (let ((s (local-fun-shape cx env args type-ann)))
+          (def (Tuple lambda lf) (infer-local-fun-body cx env name s args r value))
+          (Tuple (Some s) (record-ref s fun-type) lambda lf))
+        (let ((tv (match type-ann
+                    ((Some ann) (infer-annotated cx env ann value))
+                    (None (infer cx env value)))))
+          (Tuple None (fst tv) (snd tv) (no-params '())))))
+  (def (Tuple shape val-type typed-val local-fun)
+    (if fun? (at-level cx infer-binding) (infer-binding)))
+  (def scheme (if fun? (generalize-local ch reg (fun (_) #f) val-type) (Mono val-type)))
+  (def local-env* (add-local-binding name (Binding (scheme scheme) (mutable #f)) env))
+  (def local-env
+    (match shape
+      ((Some s) (add-fun-meta name (record-ref s meta) local-env*))
+      (None local-env*)))
+  (def (Tuple body-type typed-body) (tail local-env body))
+  (typed-as body-type r (TLet name fun? local-fun typed-val typed-body)))
+
+(: (-> Ctx (-> Env Expr (Tuple HMType TypedExpr)) Env Symbol (Option FType) Expr Expr SrcRange (Tuple HMType TypedExpr)))
+(defun (infer-let-mutable cx tail env name type-ann value body r)
+  (def (Tuple val-type typed-val)
+    (match type-ann
+      ((Some ann) (infer-annotated cx env ann value))
+      (None (infer cx env value))))
+  (def local-env (add-local-binding name (Binding (scheme (Mono val-type)) (mutable #t)) env))
+  (def (Tuple body-type typed-body) (tail local-env body))
+  (typed-as body-type r (TLetMutable name typed-val typed-body)))
+
+;; The type the initial value `e` of a loop parameter has, where it is known
+;; without inferring `e`: a name with a monomorphic type, or a call whose
+;; result the types of its arguments settle.
+(: (-> Ctx Env Expr (Option HMType)))
+(defun (init-type cx env e)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (defun (tvars t)
+    (match t
+      ((TVar v) (list v))
+      ((TCon _ ts _) (list-concat-map tvars ts))
+      ((TTuple ts _) (list-concat-map tvars ts))
+      ((TFun ps r _ _) (list-concat-map tvars (Cons r ps)))
+      ((TAssoc _ _ i _) (tvars i))
+      ((TNum c _ _) (tvars c))
+      (_ '())))
+  (defun (scheme-of name)
+    (match (try-find-binding env name)
+      ((Some b) (Some (record-ref b scheme)))
+      (None
+       (match (map-try-ref (record-ref reg clr-externs) name)
+         ((Some x)
+          (match (Tuple (record-ref x declared-type) (record-ref x exceptions))
+            ((Tuple (Some t) Nil) (Some (Poly (list-distinct (tvars t)) '() t)))
+            (_ None)))
+         (None None)))))
+  (defun (has-assoc? t)
+    (match t
+      ((TAssoc _ _ _ _) #t)
+      ((TCon _ ts _) (any? has-assoc? ts))
+      ((TTuple ts _) (any? has-assoc? ts))
+      ((TFun ps r _ _) (any? has-assoc? (Cons r ps)))
+      ((TNum c _ _) (has-assoc? c))
+      (_ #f)))
+  (: (-> (List Symbol) (Map Symbol HMType) HMType HMType (Option (Map Symbol HMType))))
+  (defun (match-type vars sol pattern actual)
+    (match (Tuple pattern actual)
+      ((Tuple (TVar v) _)
+       #:when (list-contains? vars v)
+       (match (map-try-ref sol v)
+         ((Some known) (if (= known actual) (Some sol) None))
+         (None (Some (map-set sol v actual)))))
+      ;; Another pair matches no later clause: `actual` is no metavariable.
+      ((Tuple (TCon n ps _) (TCon m xs _))
+       (if (and (= n m) (= (list-length ps) (list-length xs))) (match-all vars sol ps xs) None))
+      ((Tuple (TTuple ps _) (TTuple xs _))
+       (if (= (list-length ps) (list-length xs)) (match-all vars sol ps xs) None))
+      ((Tuple (TFun ps r _ _) (TFun xs q _ _))
+       (if (= (list-length ps) (list-length xs)) (match-all vars sol (Cons r ps) (Cons q xs)) None))
+      ((Tuple _ (TMeta _)) (Some sol))
+      (_ None)))
+  (: (-> (List Symbol) (Map Symbol HMType) (List HMType) (List HMType) (Option (Map Symbol HMType))))
+  (defun (match-all vars sol ps xs)
+    (list-foldl (fun (px acc) (match acc ((Some s) (match px ((Tuple p x) (match-type vars s p x)))) (None None)))
+                (Some sol)
+                (zip-two ps xs)))
+  (defun (answer t)
+    (def p (prune ch reg t))
+    (if (has-assoc? p) None (Some p)))
+  (defun (scheme-parts s)
+    (match s
+      ((Mono t) (Tuple '() t))
+      ((Poly vs _ t) (Tuple vs t))))
+  (match e
+    ((EIdent name _)
+     (match (scheme-of name)
+       ((Some s) (match (scheme-parts s) ((Tuple Nil t) (answer t)) (_ None)))
+       (None None)))
+    ((EApp (EIdent f _) args _)
+     (match (scheme-of f)
+       ((Some s)
+        (match (scheme-parts s)
+          ((Tuple vars (TFun ps ret _ _))
+           (def positional (list-take-while #(match & ((EKeyword _ _) #f) (_ #t)) args))
+           (def pairs (zip-two (list-take ps (list-length positional)) (list-take positional (list-length ps))))
+           (def solution
+             (list-foldl (fun (pa acc)
+                           (match (Tuple acc (init-type cx env (snd pa)))
+                             ((Tuple (Some s) (Some actual)) (match-type vars s (fst pa) actual))
+                             (_ acc)))
+                         (Some (map-empty))
+                         pairs))
+           (match solution
+             ((Some s)
+              (defun (unsolved? t)
+                (match t
+                  ((TVar v) (and (list-contains? vars v) (not (map-has-key? s v))))
+                  ((TCon _ ts _) (any? unsolved? ts))
+                  ((TTuple ts _) (any? unsolved? ts))
+                  ((TFun qs r _ _) (any? unsolved? (Cons r qs)))
+                  ((TAssoc _ _ _ _) #t)
+                  ((TNum c _ _) (unsolved? c))
+                  (_ #f)))
+              (if (unsolved? ret) None (answer (subst-type-vars (map->list s) ret))))
+             (None None)))
+          (_ None)))
+       (None None)))
+    (_ None)))
+
+(: (-> Ctx (-> Env Expr (Tuple HMType TypedExpr)) Env (List (Tuple Symbol bool (List DefunArg) (Option FType) Expr)) Expr SrcRange
+       (Tuple HMType TypedExpr)))
+(defun (infer-let-rec cx tail env bindings body r)
+  (def ch (ctx-checker cx))
+  (def c (ctx-cells cx))
+  (def reg (reg-of env))
+  (def binding-metas (list-map #(match & ((Tuple n _ _ _ _) (Tuple n (fresh-meta! c)))) bindings))
+  (def shapes
+    (list-map #(match & ((Tuple _ fun? args ann _) (if fun? (Some (local-fun-shape cx env args ann)) None))) bindings))
+  (loop (:for (Tuple shape bm) (zip-two shapes binding-metas))
+        (:do (match shape
+               ((Some s) (unify ch reg (record-ref s fun-type) (snd bm)))
+               (None unit))))
+  (match body
+    ((EApp (EIdent callee _) inits _)
+     (match (list-find-index #(match & ((Tuple n _ _ _ _) (= n callee))) bindings)
+       ((Some k)
+        (match (Tuple (list-ref bindings k) (list-ref shapes k))
+          ((Tuple (Tuple _ #t args _ _) (Some s))
+           (when (and (= (list-length inits) (list-length (record-ref s mandatory)))
+                      (= (list-length inits) (list-length args)))
+             (loop (:for (Tuple arg pi) (zip-two args (zip-two (record-ref s mandatory) inits)))
+                   (:do (match (Tuple arg (init-type cx env (snd pi)))
+                          ((Tuple (MandatoryArg _ None) (Some t)) (unify ch reg (snd (fst pi)) t))
+                          (_ unit))))))
+          (_ unit)))
+       (None unit)))
+    (_ unit))
+  (defun (with-metas start)
+    (list-foldl (fun (sb acc)
+                  (match sb
+                    ((Tuple (Some s) (Tuple n _)) (add-fun-meta n (record-ref s meta) acc))
+                    (_ acc)))
+                start
+                (zip-two shapes binding-metas)))
+  (def rec-env
+    (with-metas (list-foldl (fun (bm acc) (match bm ((Tuple n t) (bind-local acc n t)))) env binding-metas)))
+  (def typed-bindings
+    (loop (:for (Tuple b sb) (zip-two bindings (zip-two shapes binding-metas)))
+          (:acc out
+                (listing
+                 (match (Tuple b sb)
+                   ((Tuple (Tuple name fun? args ann expr) (Tuple shape bm))
+                    (def (Tuple val-type typed-val local-fun)
+                      (match shape
+                        ((Some s)
+                         (def (Tuple lambda lf) (infer-local-fun-body cx rec-env name s args r expr))
+                         (Tuple (record-ref s fun-type) lambda lf))
+                        (None
+                         (def (Tuple t typed-v) (infer cx rec-env expr))
+                         (match ann
+                           ((Some a)
+                            (def expected (resolve-type-annotation reg a))
+                            (located-at (expr-range expr) #(unify ch reg expected t))
+                            (Tuple expected (bridge-to-suspending cx env expected typed-v) (no-params '())))
+                           (None (Tuple t typed-v (no-params '())))))))
+                    (located-at (expr-range expr) #(unify ch reg val-type (snd bm)))
+                    (Tuple name fun? local-fun typed-val)))))
+      => out))
+  (def final-env
+    (with-metas
+     (list-foldl (fun (bb acc)
+                   (match bb
+                     ((Tuple (Tuple _ fun? _ _ _) (Tuple n t))
+                      (add-local-binding n
+                                         (Binding (scheme (if fun? (generalize-local ch reg (fun (_) #f) t) (Mono t))) (mutable #f))
+                                         acc))))
+                 env
+                 (zip-two bindings binding-metas))))
+  (def (Tuple body-type typed-body) (tail final-env body))
+  (typed-as body-type r (TLetRec typed-bindings typed-body)))
+
+;; ---------------------------------------------------------------------------
+;; fun
+;; ---------------------------------------------------------------------------
+
+(: (-> Ctx (Option (Tuple (List HMType) HMType)) Env (List Symbol) Expr Colour SrcRange (Tuple HMType TypedExpr)))
+(defun (infer-lambda cx expected env args body colour r)
+  (def ch (ctx-checker cx))
+  (def c (ctx-cells cx))
+  (def reg (reg-of env))
+  (def arg-types (list-map (fun (_) (fresh-meta! c)) args))
+  (match expected
+    ((Some (Tuple params _))
+     (loop (:for (Tuple a p) (zip-two arg-types params)) (:do (unify ch reg a p))))
+    (None unit))
+  (def expected-result (match expected ((Some (Tuple _ ret)) (Some ret)) (None None)))
+  (def local-env
+    (list-foldl (fun (p acc) (match p ((Tuple n t) (bind-local acc n t))))
+                (remove-local-binding (string->symbol " seq-element") env)
+                (zip-two args arg-types)))
+  (def (Tuple body-type typed-body)
+    (match (match expected-result ((Some t) (Some (prune ch reg t))) (None None))
+      ((Some (TMeta _)) (infer cx local-env body))
+      (None (infer cx local-env body))
+      ((Some result) (infer-checked cx result local-env body))))
+  (def effect
+    (if (and (match colour (Ordinary #t) (_ #f)) (has-yield-point? c typed-body))
+        (fresh-effect! c)
+        (colour-effect colour)))
+  (def fun-type (tfun arg-types (function-result cx env body-type expected-result) effect))
+  (typed-as fun-type r (TLambda args typed-body)))
+
+;; ---------------------------------------------------------------------------
+;; Small forms
+;; ---------------------------------------------------------------------------
+
+(: (-> Ctx Env Symbol Expr SrcRange (Tuple HMType TypedExpr)))
+(defun (infer-set cx env name value r)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (def b (lookup env name))
+  (unless (record-ref b mutable)
+    (: void)
+    (def refused
+      (match (map-try-ref (record-ref reg import-aliases) name)
+        ((Some alias)
+         #:when (record-ref alias mutable)
+         (not-ported "set! of another module's def/mutable" r))
+        (_ (not-ported "set! of a binding that is not mutable" r))))
+    refused)
+  (def (Tuple val-type typed-val) (infer cx env value))
+  (def (Tuple target-type _ _) (instantiate ch reg (record-ref b scheme)))
+  (unify ch reg val-type target-type)
+  (typed-as unit-type r (TSet name typed-val)))
+
+(: (-> Ctx Env Expr Expr bool SrcRange (Tuple HMType TypedExpr)))
+(defun (infer-when cx env c body negated r)
+  (def (Tuple cond-type t-cond) (infer cx env c))
+  (located-at (expr-range c) #(unify (ctx-checker cx) (reg-of env) cond-type bool-type))
+  (def (Tuple _ t-body) (infer cx env body))
+  (typed-as unit-type r (TWhen t-cond t-body negated)))
+
+(: (-> Ctx Env (List Expr) SrcRange (Tuple HMType TypedExpr)))
+(defun (infer-tuple cx env exprs r)
+  (def typed-exprs (list-map #(infer cx env &) exprs))
+  (typed-as (ttuple (list-map fst typed-exprs)) r (TTupleMake (list-map snd typed-exprs))))
+
+;; The forms whose last part is in tail position, inferred with `tail` there.
+(: (-> Ctx (-> Env Expr (Tuple HMType TypedExpr)) Env Expr (Option (Tuple HMType TypedExpr))))
+(defun (infer-tail-form cx tail env expr)
+  (match expr
+    ((EIf c t f r) (Some (infer-if cx tail env c t f r)))
+    ((ELetMono name value body r) (Some (infer-let-mono cx tail env name value body r)))
+    ((ELet name fun? args ann value body r) (Some (infer-let cx tail env name fun? args ann value body r)))
+    ((ELetRec bindings body r) (Some (infer-let-rec cx tail env bindings body r)))
+    ((ELetMutable name ann value body r) (Some (infer-let-mutable cx tail env name ann value body r)))
+    ((ELetTuple names value body r) (Some (infer-let-tuple cx tail env names value body r)))
+    ((EMatch _ _ r) (not-ported "match" r))
+    ((EDefMatch _ _ _ _ r) (not-ported "a def with a pattern" r))
+    (_ None)))
 
 ;; ---------------------------------------------------------------------------
 ;; Application
@@ -316,7 +840,6 @@
   (loop (:for a args)
         (:do (match a
                ((EKeyword _ kr) (not-ported "a keyword argument" kr))
-               ((EFun _ _ _ fr) (not-ported "a lambda argument" fr))
                ((EIdent name ir) #:when (dot-name? env name) (not-ported "a field accessor argument" ir))
                (_ unit))))
   (def callee
@@ -340,14 +863,33 @@
        #:when (not (or (awaits-implementor? ch reg param) (awaits-implementor? ch reg arg-type)))
        (located-at where #(unify-expecting ch reg param arg-type what)))
       (_ unit)))
-  (def positional
+  (defun (lambda? e) (match e ((EFun _ _ _ _) #t) (_ #f)))
+  (defun (what i) (str "the " (ordinal (+ i 1)) " argument to " callee))
+  ;; A lambda is inferred after the other arguments, which may say what its
+  ;; parameters are.
+  (def first-pass
     (loop (:for arg args)
           (:for i (range 0 (list-length args)))
           (:acc out (listing
-                     (let ((typed-arg (infer-arg arg (expected-param i))))
-                       (pin (declared-param i) (fst typed-arg)
-                            (str "the " (ordinal (+ i 1)) " argument to " callee) (expr-range arg))
-                       typed-arg)))
+                     (if (lambda? arg)
+                         None
+                         (let ((typed-arg (infer-arg arg (expected-param i))))
+                           (pin (declared-param i) (fst typed-arg) (what i) (expr-range arg))
+                           (Some typed-arg)))))
+      => out))
+  (def positional
+    (loop (:for (Tuple arg slot) (zip-two args first-pass))
+          (:for i (range 0 (list-length args)))
+          (:acc out (listing
+                     (match slot
+                       ((Some typed-arg) typed-arg)
+                       (None
+                        (def typed-arg
+                          (match (expected-param i)
+                            ((Some param) (infer-checked cx param env arg))
+                            (None (infer cx env arg))))
+                        (pin (expected-param i) (fst typed-arg) (what i) (expr-range arg))
+                        typed-arg))))
       => out))
   (def ret-type (fresh-meta! c))
   (match (prune ch reg target-type)
@@ -392,9 +934,19 @@
     ((EIdent name r) #:when (hole-name? env name) (not-ported "a hole" r))
     ((EIdent name r) #:when (not (list-empty? (case-candidates env name))) (not-ported "an open case" r))
     ((EApp (EIdent name _) _ r) #:when (not (list-empty? (case-candidates env name))) (not-ported "an open case" r))
-    ((EFun _ _ _ r) (not-ported "a lambda" r))
-    ((EIf c t f r) (infer-if cx tail env c t f r))
-    (form #:when (tail-form? form) (not-ported "this form" (expr-range form)))
+    ((EFun args body colour r)
+     (def expected-fun (prune ch reg expected))
+     (match expected-fun
+       ((TFun params ret _ _)
+        (if (= (list-length params) (list-length args))
+            (infer-lambda cx (Some (Tuple params ret)) env args body colour r)
+            (infer cx env expr)))
+       (_ (infer cx env expr))))
+    (form
+     #:when (tail-form? form)
+     (match (infer-tail-form cx tail env form)
+       ((Some answer) answer)
+       (None (not-ported "this form" (expr-range form)))))
     ((EIdent name r)
      (match (prune ch reg expected)
        ((TFun _ _ _ _)
