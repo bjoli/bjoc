@@ -1,0 +1,294 @@
+;; (bjoc diagnostics) — what a check collects and reports: the F# compiler's
+;; `Diagnostics`, as a value the checker carries rather than per-compilation
+;; state, so that two checks never share one.
+;;
+;; A diagnostic is raised as a `System.Exception` (`fail`) and caught where a
+;; unit of work can recover from it (`recover-with`); anything else raised is a
+;; fault in the compiler and goes on up.
+;;
+;; Not here yet: showing a trait's key as its name in a message
+;; (`showTraitKeys`), which needs the table of the keys `Naming` makes.
+
+(export Severity
+        Diagnostic
+        Diags
+        make-diags
+        diagnostic-exception?
+        humanize
+        record!
+        poison!
+        poisoned?
+        has-poison?
+        warn!
+        recover-with
+        attempt
+        speculate
+        snapshot
+        diagnostic-text)
+
+(import (std prelude))
+(import (std mutable map))
+(import (std rx))
+(import (bjoc fail))
+
+(import/class
+  (Exception (: System.Exception (-> string Exception) #:no-raise))
+  (SrcRange (: Bjolang.Runtime.SrcRange)))
+
+(type (: Severity (Union Error Warning)))
+
+;; - `where`: the range it is at, when its message does not say.
+;; - `phase`: the pass that found it, `type check`, `warn`.
+(type (: Diagnostic (Record (: severity Severity)
+                            (: message string)
+                            (: where (Option SrcRange))
+                            (: phase string))))
+
+;; - `collected`: the latest first, and `count` of them.
+;; - `poisoned`: each name of a declaration that failed to check, with how
+;;   many diagnostics were collected when it did. An error after that which
+;;   mentions the name is the first failure told again, and is not reported.
+(type (: Diags (Record (: collected (List Diagnostic) #:mutable)
+                       (: count int #:mutable)
+                       (: poisoned (MutableMap string int)))))
+
+(: (-> Diags))
+(defun (make-diags)
+  (Diags (collected '()) (count 0) (poisoned (mutablemap))))
+
+;; What was collected, in the order it was found.
+(: (-> Diags (List Diagnostic)))
+(defun (in-order d)
+  (list-reverse (record-ref d collected)))
+
+(: (-> (MutableMap string int) (List string)))
+(defun (keys-of table)
+  (list-map #(match & ((Tuple k _) k)) (mutablemap->list table)))
+
+;; Whether `e` is a diagnostic: exactly a `System.Exception`, as `fail`
+;; raises, and not one of its subclasses.
+(: (-> Exception bool))
+(defun (diagnostic-exception? e)
+  (= (.-FullName (.GetType e)) "System.Exception"))
+
+;; ---------------------------------------------------------------------------
+;; Messages
+;; ---------------------------------------------------------------------------
+
+(def name-before "(?<=[A-Za-z0-9_?!*/<>=+'&.-])")
+
+;; A made name's number, `x__12`.
+(def invented (rx-compile (str name-before "__\\d+\\b") ""))
+;; A suspending copy's mark, `f__bjo`.
+(def generated-copy (rx-compile (str name-before "__bjo\\b") ""))
+;; A specialised copy's mark, `f__at_int`.
+(def specialized-copy (rx-compile (str name-before "__at_[A-Za-z0-9_]+") ""))
+;; The class a module's member is reached through, `BjoMod.m_Module::`.
+(def landing-pad (rx-compile "[A-Za-z0-9_.]+::(?=[A-Za-z0-9_?!*/<>=+'&.-])" ""))
+(def located (rx-compile "\\bat \\S+:\\d+" ""))
+
+;; A message without what the compiler made up: a made name's number, a
+;; copy's mark, the class a module's member is reached through.
+(: (-> string string))
+(defun (humanize message)
+  (if (string-ends-with? message "is an illegal name.")
+      message
+      (rx-replace landing-pad
+                  (rx-replace generated-copy
+                              (rx-replace specialized-copy (rx-replace invented message "") "")
+                              "")
+                  "")))
+
+;; Whether the message says where it is.
+(: (-> string bool))
+(defun (located? message)
+  (rx-search? located message))
+
+;; ---------------------------------------------------------------------------
+;; Collecting
+;; ---------------------------------------------------------------------------
+
+(: (-> Diags Diagnostic void))
+(defun (record! d diagnostic)
+  (record-set! d (collected (Cons diagnostic (record-ref d collected))))
+  (record-set! d (count (+ (record-ref d count) 1))))
+
+(: (-> Diags string void))
+(defun (warn! d message)
+  (record! d (Diagnostic (severity Warning) (message message) (where None) (phase "warn"))))
+
+(: (-> Diags (List string) void))
+(defun (poison! d names)
+  (def table (record-ref d poisoned))
+  (loop (:for n names)
+        (:when (not (mutablemap-contains? table n)))
+        (:do (mutablemap-set! table n (record-ref d count)))))
+
+(: (-> Diags string bool))
+(defun (poisoned? d name)
+  (mutablemap-contains? (record-ref d poisoned) name))
+
+(: (-> Diags bool))
+(defun (has-poison? d)
+  (> (mutablemap-length (record-ref d poisoned)) 0))
+
+;; The diagnostic a phase's failure `message` is: at `where` when the
+;; message does not say where it is.
+(: (-> string (Option SrcRange) string Diagnostic))
+(defun (of-message phase where message)
+  (Diagnostic (severity Error)
+              (message (humanize message))
+              (where (if (located? message) None where))
+              (phase phase)))
+
+;; Runs `f`, and answers `(fallback)` if it raised a diagnostic, which is
+;; collected. Anything else raised goes on up.
+(: (-> Diags string (Option SrcRange) (-> %a) (-> %a) %a))
+(defun (recover-with d phase where fallback f)
+  (match (try (f) #:catch (System.Exception))
+    ((Ok v) v)
+    ((Err e)
+     (cond
+       ((diagnostic-exception? e)
+        (record! d (of-message phase where (.-Message e)))
+        (fallback))
+       (else (raise e))))))
+
+;; Takes out what was collected and poisoned since `(rollback-from d)`.
+(: (-> Diags (-> void)))
+(defun (rollback-from d)
+  (def before (record-ref d count))
+  (def poisoned-before (keys-of (record-ref d poisoned)))
+  (fun ()
+    (record-set! d (collected (->list (drop (- (record-ref d count) before) (record-ref d collected)))))
+    (record-set! d (count before))
+    (def table (record-ref d poisoned))
+    (loop (:for n (keys-of table))
+          (:when (not (list-contains? poisoned-before n)))
+          (:do (ignore (mutablemap-remove! table n))))))
+
+;; Runs `f` for its result alone, or `None` if it fails. Nothing it records
+;; is kept, warnings included.
+(: (-> Diags (-> %a) (Option %a)))
+(defun (attempt d f)
+  (def rollback (rollback-from d))
+  (match (try (f) #:catch (System.Exception))
+    ((Ok v) (rollback) (Some v))
+    ((Err _) (rollback) None)))
+
+;; Runs `f` as an attempt its caller may abandon: an error it collected, or a
+;; name it poisoned, is taken back out, and the first error is raised.
+(: (-> Diags (-> %a) %a))
+(defun (speculate d f)
+  (def before (record-ref d count))
+  (def poisoned-before (mutablemap-length (record-ref d poisoned)))
+  (def rollback (rollback-from d))
+  (def result
+    (match (try (f) #:catch (System.Exception))
+      ((Ok v) v)
+      ((Err e) (rollback) (raise e))))
+  (def first-error
+    (loop (:for diagnostic (->list (drop before (in-order d))))
+          (:finish (match (record-ref diagnostic severity) (Error #t) (Warning #f)) (Some diagnostic))
+      => None))
+  (match first-error
+    ((Some diagnostic)
+     (rollback)
+     (fail (render diagnostic)))
+    (None
+     (cond
+       ((> (mutablemap-length (record-ref d poisoned)) poisoned-before)
+        (rollback)
+        (fail "a generated declaration failed to check"))
+       (else result)))))
+
+;; A diagnostic as it is printed, where it is included.
+(: (-> Diagnostic string))
+(defun (render diagnostic)
+  (match (record-ref diagnostic where)
+    ((Some r) (str (record-ref diagnostic message) "\n  at " (format-pos r)))
+    (None (record-ref diagnostic message))))
+
+(: (-> Diagnostic string))
+(defun (diagnostic-text diagnostic)
+  (render diagnostic))
+
+;; ---------------------------------------------------------------------------
+;; Reporting
+;; ---------------------------------------------------------------------------
+
+;; Whether `name` is in `message` as a whole name. Messages are short.
+(: (-> string string bool))
+(defun (mentions? name message)
+  (def m (string->vec message))
+  (def n (string->vec name))
+  (def mn (vec-length m))
+  (def nn (vec-length n))
+  (defun (name-char? c)
+    (or (char-alphabetic? c) (char-numeric? c) (string-contains? "_?!*/<>=+&.-" (char->string c))))
+  (defun (at? i)
+    (loop (:for k (range 0 nn))
+          (:finish (not (= (vec-ref m (+ i k)) (vec-ref n k))) #f)
+      => #t))
+  (and (> nn 0)
+       (loop (:for i (range 0 (+ (- mn nn) 1)))
+             (:finish (and (at? i)
+                           (or (= i 0) (not (name-char? (vec-ref m (- i 1)))))
+                           (or (= (+ i nn) mn) (not (name-char? (vec-ref m (+ i nn))))))
+                      #t)
+         => #f)))
+
+(: (-> Diags int Diagnostic bool))
+(defun (suppressed-at? d index diagnostic)
+  (and (match (record-ref diagnostic severity) (Error #t) (Warning #f))
+       (any? #(match & ((Tuple name at) (and (>= index at) (mentions? name (record-ref diagnostic message)))))
+             (mutablemap->list (record-ref d poisoned)))))
+
+(def location-parts (rx-compile "\\bat ([^\\s:]+):(\\d+)(?::(\\d+))?" ""))
+
+;; Where a diagnostic sorts: file, line, column; one without a location last.
+(: (-> Diagnostic (Tuple string int int)))
+(defun (sort-key diagnostic)
+  (match (record-ref diagnostic where)
+    ((Some r)
+     (def p (format-pos r))
+     (def parts (string-split p ":"))
+     (Tuple (vec-ref parts 0) (.-StartLine r) (.-StartColumn r)))
+    (None
+     (match (rx-search location-parts (record-ref diagnostic message))
+       ((Some m)
+        (def column (match (rx-group/n m 3) ((Some c) (- (string->int/raise c) 1)) (None 0)))
+        (def (Some file) (rx-group/n m 1) :panic)
+        (def (Some line) (rx-group/n m 2) :panic)
+        (Tuple file (string->int/raise line) column))
+       (None (Tuple "￿" 2147483647 0))))))
+
+(: (-> (Tuple string int int) (Tuple string int int) int))
+(defun (compare-keys a b)
+  (match (Tuple a b)
+    ((Tuple (Tuple f1 l1 c1) (Tuple f2 l2 c2))
+     (def by-file (compare f1 f2))
+     (cond
+       ((not (= by-file 0)) by-file)
+       ((not (= l1 l2)) (compare l1 l2))
+       (else (compare c1 c2))))))
+
+;; What is reported: the diagnostics not suppressed, by where they are, each
+;; once.
+(: (-> Diags (List Diagnostic)))
+(defun (snapshot d)
+  (def kept
+    (loop (:for diagnostic (in-order d))
+          (:for i (range 0 (record-ref d count)))
+          (:when (not (suppressed-at? d i diagnostic)))
+          (:acc out (listing diagnostic))
+      => out))
+  (def sorted (vec->list (vec-sort-by (fun (a b) (compare-keys (sort-key a) (sort-key b))) (list->vec kept))))
+  (def seen (mutablemap))
+  (defun (key-of diagnostic)
+    (str (match (record-ref diagnostic severity) (Error "E") (Warning "W")) (render diagnostic)))
+  (loop (:for diagnostic sorted)
+        (:when (not (mutablemap-contains? seen (key-of diagnostic))))
+        (:do (mutablemap-set! seen (key-of diagnostic) #t))
+        (:acc out (listing diagnostic))
+    => out))
