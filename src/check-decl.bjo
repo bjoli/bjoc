@@ -1333,16 +1333,57 @@
             => out))
          (InterfaceTrait (free-tvars ch reg target-type))))
      (def remaining-vars (distinct-syms (free-tvars ch reg expected)))
-     (unless (list-empty? (match (map-try-ref (record-ref info member-wheres) name) ((Some cs) cs) (None '())))
-       (not-ported "the implementation of a member with a where clause" method-range))
      (def substituted (loop (:for (Tuple v _) substitutions) (:acc out (listing v)) => out))
+     (: (-> TraitConstraint (List Symbol)))
+     (defun (constraint-vars k)
+       (list-append (free-tvars ch reg (record-ref k target))
+                    (loop (:for (Tuple _ t) (record-ref k pins))
+                          (:subloop)
+                          (:for v (free-tvars ch reg t))
+                          (:acc out (listing v))
+                      => out)))
+     ;; The member's own where clause. Its variables are the member's, as
+     ;; its signature's are; one only a pin names is renamed first, since
+     ;; the trait spelled it in its own namespace and the target may use
+     ;; the same letter.
+     (def member-cs
+       (let ()
+         (def raw (match (map-try-ref (record-ref info member-wheres) name) ((Some cs) cs) (None '())))
+         (def sig-vars (loop (:for v remaining-vars) (:when (not (list-contains? class-level-vars v))) (:acc out (listing v)) => out))
+         (def rename
+           (loop (:for v (distinct-syms (loop (:for k raw) (:subloop) (:for v (constraint-vars k)) (:acc out (listing v)) => out)))
+                 (:when (and (not (list-contains? sig-vars v)) (not (list-contains? substituted v))))
+                 (:acc out (listing (Tuple v (TVar (string->symbol (str (text v) "__mw"))))))
+             => out))
+         (loop (:for k raw)
+               (:acc out (listing (TraitConstraint (trait (record-ref k trait))
+                                                   (target (subst-type-vars rename (record-ref k target)))
+                                                   (pins (loop (:for (Tuple pn t) (record-ref k pins))
+                                                               (:acc ps (listing (Tuple pn (subst-type-vars rename t))))
+                                                           => ps)))))
+           => out)))
+     (def member-cs-vars (loop (:for k member-cs) (:subloop) (:for v (constraint-vars k)) (:acc out (listing v)) => out))
      (def inner-level (+ (cells-level c) 1))
      (def fresh-subst
-       (loop (:for v remaining-vars)
+       (loop (:for v (distinct-syms (list-append remaining-vars member-cs-vars)))
              (:when (and (not (list-contains? class-level-vars v)) (not (list-contains? substituted v))))
              (:acc out (listing (Tuple v (fresh-meta-at! c inner-level))))
          => out))
      (def instantiated (subst-type-vars fresh-subst expected))
+     ;; From the trait's variables to this implementation's.
+     (: (-> HMType HMType))
+     (defun (substitute-all t)
+       (subst-type-vars fresh-subst (apply-impl-subst ch reg substitutions t)))
+     ;; The member's pins hold in the body as given equalities: here the
+     ;; projection at the member's variable is the type it is pinned to.
+     (def given-pins
+       (loop (:for k member-cs)
+             (:subloop)
+             (:for (Tuple a t) (record-ref k pins))
+             (:acc out (listing (Pin (trait (record-ref k trait)) (assoc a)
+                                     (implementor (substitute-all (record-ref k target)))
+                                     (rhs (substitute-all t)))))
+         => out))
      (match instantiated
        ((TFun _ _ declared _)
         #:when (not (same-effect? declared (colour-effect colour)))
@@ -1363,18 +1404,22 @@
                                                           (match (record-ref k target) ((TVar _) #t) (_ #f))))
                                               (:acc out (listing (record-set k (pins '()))))
                                           => out)))))
-     (def method-reg (record-set reg (trait-methods (map-set (record-ref reg trait-methods) name trait))))
+     (def method-reg (record-set reg (trait-methods (map-set (record-ref reg trait-methods) name trait))
+                                 (pinned-assocs (list-append given-pins (record-ref reg pinned-assocs)))))
      (def method-env (record-set reg-env (impl-method (Some name)) (registry method-reg)))
      (def (Tuple _ _ tdecls) (check-decl cx method-env method-sigs method))
-     (def tdecl (list-head tdecls))
+     (def tdecl (with-member-dictionaries ch method-reg substitute-all member-cs (list-head tdecls)))
      (match tdecl
        ((TDefun _ _ _ _ _ _ _ typed-body _)
         (loop (:for k (collect-trait-constraints cx method-env typed-body))
               (:do
                (def var (match (prune ch reg (record-ref k target)) ((TVar v) v) (other (string->symbol (show-type c other)))))
-               (unless (loop (:for d impl-constraints)
-                             (:finish (constrains-var? d (record-ref k trait) var) #t)
-                         => #f)
+               ;; A member's where clause supplies its dictionary as a
+               ;; parameter of the method.
+               (unless (or (loop (:for d impl-constraints)
+                                 (:finish (constrains-var? d (record-ref k trait) var) #t)
+                             => #f)
+                           (loop (:for d member-cs) (:finish (= (record-ref d trait) (record-ref k trait)) #t) => #f))
                  (def written (written-tvar var))
                  (fail! (str "Type Error at " (format-pos method-range) ": '" (text name) "' uses '" (text (record-ref k trait))
                              "' at '" written "', which this implementation does not require. Add (where (" (text (record-ref k trait))
@@ -1382,6 +1427,55 @@
        (_ unit))
      tdecl)
     (_ (fail (str "Only 'defun' declarations are allowed inside 'impl' at " (format-pos r))))))
+
+;; `tdecl` with a dictionary parameter before its own for each constraint
+;; of the member's where clause `member-cs`, at this implementation's types:
+;; the dictionary of `(Iterable %s #:elem %added)` has the type its pins
+;; give it here.
+;; - A metavariable still open in a dictionary's type, which a pin to a
+;;   variable the signature never mentions leaves, is solved as one more of
+;;   the method's type variables, `'mw<id>`.
+(: (-> Checker Registry (-> HMType HMType) (List TraitConstraint) TDecl TDecl))
+(defun (with-member-dictionaries ch reg substitute-all member-cs tdecl)
+  (match tdecl
+    ((TDefun n type-args args kw-args rest ret effect body mr)
+     #:when (not (list-empty? member-cs))
+     (def c (checker-cells ch))
+     (def dict-params
+       (loop (:for k member-cs)
+             (:let target (prune ch reg (substitute-all (record-ref k target))))
+             (:let var (match target ((TVar v) v) (other (string->symbol (show-type c other)))))
+             (:let assoc-names (match (map-try-ref (record-ref reg traits) (record-ref k trait))
+                                 ((Some k-info) (record-ref k-info associated-types))
+                                 (None (panic! "a member's where clause names a trait that is not known"))))
+             (:let assoc-args
+                   (loop (:for a assoc-names)
+                         (:acc out (listing
+                                    (match (loop (:for (Tuple pn t) (record-ref k pins)) (:finish (= pn a) (Some t)) => None)
+                                      ((Some pin-type) (prune ch reg (substitute-all pin-type)))
+                                      (None (prune ch reg (tassoc (record-ref k trait) a target))))))
+                     => out))
+             (:acc out (listing (Tuple (string->symbol (str "_dict_" (text (record-ref k trait)) "_" (text var)))
+                                       (tcon (record-ref k trait) (Cons target assoc-args)))))
+         => out))
+     (def/mutable extra-vars '())
+     (: (-> HMType HMType))
+     (defun (settle t)
+       (match (prune ch reg t)
+         ((TMeta m)
+          (def v (string->symbol (str "'mw" (int->string m))))
+          (bind-meta! c m (TVar v))
+          (set! extra-vars (list-append extra-vars (list v)))
+          (TVar v))
+         ((TCon n2 args2 _) (tcon n2 (loop (:for a args2) (:acc out (listing (settle a))) => out)))
+         ((TTuple args2 _) (ttuple (loop (:for a args2) (:acc out (listing (settle a))) => out)))
+         ((TFun args2 ret2 eff2 _) (tfun (loop (:for a args2) (:acc out (listing (settle a))) => out) (settle ret2) eff2))
+         ((TAssoc tn an inner _) (tassoc tn an (settle inner)))
+         ((TNum carrier u _) (make-tnum (settle carrier) u))
+         (other other)))
+     (def settled (loop (:for (Tuple dn t) dict-params) (:acc out (listing (Tuple dn (settle t)))) => out))
+     (TDefun n (distinct-syms (list-append type-args extra-vars)) (list-append settled args) kw-args rest ret effect body mr))
+    (other other)))
 
 ;; `v` renamed `v_m<i>` for the first `i` not in `taken`.
 (: (-> (List Symbol) Symbol int Symbol))
