@@ -19,6 +19,7 @@
 ///   ../src/main.bjo `normalize` reads.
 /// - `macros FILE...`: the macros each file's parse can reach, as
 ///   ../src/main.bjo `parse` reads them.
+/// - `prelude`: the environment the type checker starts from, raw.
 /// - `imports FILE...`: the declarations and facts each file's imports carry
 ///   into its compilation, raw, for bjoc to read until it loads imports.
 /// - `typed FILE...`: each file's module as the type checker returns it, the
@@ -563,7 +564,23 @@ type private Shape =
     /// The tag, and per case its name, which of its fields are plain
     /// numbers (`plainInts`), and its fields.
     | SUnion of (obj -> int) * (string * bool[] * (obj -> obj[]))[]
+    /// Any other collection: its items, and an item that is a key-value pair
+    /// as a tuple of the two. The CHAMP map of `NameMap` is one.
+    | SEnum
     | SOther of string
+
+/// A `KeyValuePair` as a tuple of its key and value, and anything else as
+/// it is.
+let private pairOf (x: obj) : obj =
+    if isNull x then
+        x
+    else
+        let t = x.GetType()
+
+        if isGeneric typedefof<KeyValuePair<int, int>> t then
+            box (t.GetProperty("Key").GetValue x, t.GetProperty("Value").GetValue x)
+        else
+            x
 
 let private shapes = Dictionary<Type, Shape>()
 
@@ -602,6 +619,8 @@ let private shapeOf (t: Type) : Shape =
                         c.Name, Array.init n (fun i -> plainInts.Contains(c.Name, i)), FSharpValue.PreComputeUnionReader(c, true))
 
                 SUnion(FSharpValue.PreComputeUnionTagReader(u, true), cases)
+            elif typeof<Collections.IEnumerable>.IsAssignableFrom t then
+                SEnum
             else
                 SOther t.Name
 
@@ -631,8 +650,14 @@ type private DumpOptions =
 ///   Raw, a range is `L:C-L:C[module]"file"`.
 /// - A made name is written `base__gK`, K by the order the made names of the
 ///   file first appear in, unless raw.
-/// - A type of the typed tree (`HMType`) is a leaf, written as `typeText`
-///   below describes, and so is an effect.
+/// - Any other collection is `Items`, with a line per item, a key-value pair
+///   as a `Tuple`.
+/// - A type of the typed tree (`HMType`) is a leaf, written as `Type` below
+///   describes, and so are an effect and a unit, unless raw. Raw, they are
+///   written as the values they are, as everything else is.
+/// - Raw, a node's fields keep their order, so that a reader can tell which
+///   is which: its leaves are on its line only up to the first field that is
+///   not one, and each field from there is a line below it.
 ///
 /// `key` is the module of the file. One dumper is made per file, since the
 /// numbering of made names and of unsolved variables is per file.
@@ -736,12 +761,14 @@ type private Dumper(out: TextWriter, key: string, opts: DumpOptions) =
         | :? int64 as i -> Some(string i)
         | :? char as c -> Some $"#\\%d{int c}"
         | :? Range as r -> Some(this.Range r)
-        | :? TypedAST.HMType as t -> Some(this.Type t)
-        | :? TypedAST.Effect as e -> Some(this.Arrow e)
-        | :? Units.UnitTerm as u -> Some(this.Unit u)
+        | :? Numerics.BigInteger as i -> Some(string i)
+        | :? TypedAST.HMType as t when not opts.Raw -> Some(this.Type t)
+        | :? TypedAST.Effect as e when not opts.Raw -> Some(this.Arrow e)
+        | :? Units.UnitTerm as u when not opts.Raw -> Some(this.Unit u)
         | _ ->
             match shapeOf (v.GetType()) with
             | SItems _
+            | SEnum
             | SMap _ -> if Seq.isEmpty (v :?> Collections.IEnumerable |> Seq.cast<obj>) then Some "[]" else None
             | SUnion(tag, cases) ->
                 let name, _, read = cases[tag v]
@@ -766,9 +793,11 @@ type private Dumper(out: TextWriter, key: string, opts: DumpOptions) =
                 let rest = ResizeArray()
 
                 for label, plain, f in fields do
+                    // Raw, the fields keep their order: once one is below
+                    // the line, so is each after it, a leaf too.
                     match this.Leaf plain f with
-                    | Some l -> line.Append(' ').Append(label).Append(l) |> ignore
-                    | None -> rest.Add((label, plain, f))
+                    | Some l when not (opts.Raw && rest.Count > 0) -> line.Append(' ').Append(label).Append(l) |> ignore
+                    | _ -> rest.Add((label, plain, f))
 
                 out.WriteLine(line.ToString())
 
@@ -786,6 +815,7 @@ type private Dumper(out: TextWriter, key: string, opts: DumpOptions) =
             | SUnion(tag, cases) ->
                 let name, plain, read = cases[tag v]
                 node name (Seq.mapi (fun i x -> "", plain[i], x) (read v))
+            | SEnum -> node "Items" (items v |> Seq.map (fun x -> "", plain, pairOf x))
             | SOther _ -> ()
 
 /// Runs `work` in a new compilation, with the compiler's assembly where a
@@ -1081,6 +1111,12 @@ let main args =
         // as `Pipeline` runs them: `Normalize`, then `LetRecify`.
         | "unused" :: paths ->
             unused out paths
+            0
+        // The environment the type checker starts each compilation from,
+        // before the imports' facts join its registry, raw: what bjoc reads
+        // until it builds it itself.
+        | [ "prelude" ] ->
+            inCompilation (fun () -> Dumper(out, "", { Raw = true }).Write 0 "" (box Prelude.prelude))
             0
         | [ "builtins" ] ->
             for n in Prelude.builtinNames |> Seq.map Name.text |> Seq.sort do
