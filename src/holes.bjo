@@ -1,0 +1,452 @@
+;; (bjoc holes) — typed holes, `_` or an unbound `_name` in expression
+;; position (`Holes.fs`).
+;;
+;; - A hole is inferred as a fresh metavariable, held from generalization so
+;;   that the code around it decides its type.
+;; - A declaration with a hole always fails. `describe-hole` returns the error for
+;;   one: the type it stands for, the constraints the code around it raised,
+;;   and the bindings in scope that fit it.
+;; - Fitting is a unification of its own, over a substitution, which leaves
+;;   the declaration's cells as they are.
+
+(export HoleTools
+        describe-hole)
+
+(import (std prelude))
+(import (bjoc types))
+(import (bjoc registry))
+(import (bjoc unify))
+(import (bjoc env))
+(import (bjoc check-env))
+(import (only (bjoc ast) AliasKind))
+(import (only (bjoc diagnostics) poisoned?))
+(import (only (bjoc fail) format-pos))
+(import (only (bjoc type-show) show-types-together))
+
+;; What the solver lends the describer:
+;; - `clr-holds?`: whether a constraint over a .NET interface holds at a type.
+;; - `method-of`: the trait a method key belongs to, and the method's name.
+;; - `trait-text`: a trait as a message names it.
+(type (: HoleTools (Record (: clr-holds? (-> Symbol HMType bool))
+                           (: method-of (-> Symbol (Option (Tuple Symbol Symbol))))
+                           (: trait-text (-> Symbol string)))))
+
+;; ---------------------------------------------------------------------------
+;; Fitting
+;; ---------------------------------------------------------------------------
+
+;; A candidate's quantified variables are renamed with this prefix, which no
+;; written variable has, to be solved by the fit while the hole's own type
+;; variables stay rigid.
+(def flex-prefix "flex:")
+
+(: (-> Symbol bool))
+(defun (flex? v)
+  (string-starts-with? (symbol->string v) flex-prefix))
+
+(type (: Subst (Map string HMType)))
+
+;; The substitution key of `t` when the fit may choose it: an unsolved
+;; metavariable, or a candidate's flexible variable.
+(: (-> Cells HMType (Option string)))
+(defun (flex-key c t)
+  (match t
+    ((TMeta i) #:when (not (meta-solved? c i)) (Some (str "#" (int->string i))))
+    ((TVar v) #:when (flex? v) (Some (symbol->string v)))
+    (_ None)))
+
+(: (-> Cells Subst HMType HMType))
+(defun (walk c s t)
+  (match t
+    ((TMeta i) #:when (meta-solved? c i) (walk c s (meta-value c i)))
+    (_
+     (match (match (flex-key c t) ((Some k) (map-try-ref s k)) (None None))
+       ((Some chosen) (walk c s chosen))
+       (None t)))))
+
+;; `t` with `s` applied throughout.
+(: (-> Cells Subst HMType HMType))
+(defun (applied c s t)
+  (match (walk c s t)
+    ((TCon n xs _) (tcon n (loop (:for x xs) (:acc out (listing (applied c s x))) => out)))
+    ((TTuple xs _) (ttuple (loop (:for x xs) (:acc out (listing (applied c s x))) => out)))
+    ((TFun xs r e _) (tfun (loop (:for x xs) (:acc out (listing (applied c s x))) => out) (applied c s r) e))
+    ((TAssoc tn an impl _) (tassoc tn an (applied c s impl)))
+    ((TNum carrier u _) (tnum c (applied c s carrier) u))
+    (other other)))
+
+(: (-> Cells string HMType bool))
+(defun (mentions? c key t)
+  (if (= (flex-key c t) (Some key))
+      #t
+      (mentions-below? c key t)))
+
+(: (-> Cells string HMType bool))
+(defun (mentions-below? c key t)
+  (match t
+    ((TCon _ xs _) (loop (:for x xs) (:finish (mentions? c key x) #t) => #f))
+    ((TTuple xs _) (loop (:for x xs) (:finish (mentions? c key x) #t) => #f))
+    ((TFun xs r _ _) (or (loop (:for x xs) (:finish (mentions? c key x) #t) => #f) (mentions? c key r)))
+    ((TAssoc _ _ impl _) (mentions? c key impl))
+    ((TNum carrier _ _) (mentions? c key carrier))
+    (_ #f)))
+
+;; Whether two effects can meet: only sync against async cannot.
+(: (-> Cells Effect Effect bool))
+(defun (effects-meet? c a b)
+  (match (Tuple (prune-effect c a) (prune-effect c b))
+    ((Tuple ESync EAsync) #f)
+    ((Tuple EAsync ESync) #f)
+    (_ #t)))
+
+(: (-> Cells HMType bool))
+(defun (has-assoc? c t)
+  (match t
+    ((TMeta i) #:when (meta-solved? c i) (has-assoc? c (meta-value c i)))
+    ((TAssoc _ _ _ _) #t)
+    ((TCon _ xs _) (loop (:for x xs) (:finish (has-assoc? c x) #t) => #f))
+    ((TTuple xs _) (loop (:for x xs) (:finish (has-assoc? c x) #t) => #f))
+    ((TFun xs r _ _) (or (loop (:for x xs) (:finish (has-assoc? c x) #t) => #f) (has-assoc? c r)))
+    ((TNum carrier _ _) (has-assoc? c carrier))
+    (_ #f)))
+
+;; An associated type reduced once `s` says its implementor, or as it is.
+(: (-> Checker Registry Subst HMType HMType))
+(defun (reduced ch reg s t)
+  (match t
+    ((TAssoc _ _ _ _)
+     (match (try (prune ch reg (applied (record-ref ch cells) s t)) #:catch (System.Exception))
+       ((Ok r) r)
+       ((Err _) t)))
+    (_ t)))
+
+;; Extends `s` so that `a` and `b` meet, or `None`.
+;; - A function's parameters and result that hold an associated type meet
+;;   last, so the others can say its implementor first.
+(: (-> Checker Registry (Option Subst) HMType HMType (Option Subst)))
+(defun (meet ch reg s a b)
+  (def c (record-ref ch cells))
+  (match s
+    (None None)
+    ((Some subst)
+     (def a* (reduced ch reg subst (walk c subst a)))
+     (def b* (reduced ch reg subst (walk c subst b)))
+     (match (Tuple (flex-key c a*) (flex-key c b*))
+       ((Tuple (Some ka) (Some kb)) #:when (= ka kb) s)
+       ((Tuple (Some k) _) (if (mentions? c k (applied c subst b*)) None (Some (map-set subst k b*))))
+       ((Tuple _ (Some k)) (if (mentions? c k (applied c subst a*)) None (Some (map-set subst k a*))))
+       (_
+        (match (Tuple a* b*)
+          ((Tuple (TCon n Nil _) (TCon m Nil _))
+           #:when (or (and (= (symbol->string n) "System.Void") (= (symbol->string m) "Unit"))
+                      (and (= (symbol->string n) "Unit") (= (symbol->string m) "System.Void")))
+           s)
+          ((Tuple (TCon n xs _) (TCon m ys _))
+           #:when (heads-meet? n m xs ys)
+           (meet-all ch reg s xs ys))
+          ((Tuple (TTuple xs _) (TTuple ys _))
+           #:when (same-length? xs ys)
+           (meet-all ch reg s xs ys))
+          ((Tuple (TFun xs r e _) (TFun ys q f _))
+           #:when (arrows-meet? c xs ys e f)
+           (def pairs (loop (:for x (list-append xs (list r))) (:for y (list-append ys (list q))) (:acc out (listing (Tuple x y))) => out))
+           (def ready (loop (:for (Tuple x y) pairs) (:when (not (or (has-assoc? c x) (has-assoc? c y)))) (:acc out (listing (Tuple x y))) => out))
+           (def waiting (loop (:for (Tuple x y) pairs) (:when (or (has-assoc? c x) (has-assoc? c y))) (:acc out (listing (Tuple x y))) => out))
+           (loop (:for (Tuple x y) (list-append ready waiting))
+                 (:acc acc (folding s (meet ch reg acc x y)))
+             => acc))
+          ((Tuple (TVar v) (TVar w)) #:when (= v w) s)
+          ((Tuple (TAssoc tn an i _) (TAssoc tm am j _)) #:when (and (= tn tm) (= an am)) (meet ch reg s i j))
+          ((Tuple (TNum cc u _) (TNum d v _)) #:when (same-units? c u v) (meet ch reg s cc d))
+          (_ None)))))))
+
+(: (-> Cells UnitTerm UnitTerm bool))
+(defun (same-units? c u v)
+  (= (unit-prune c u) (unit-prune c v)))
+
+(: (-> (List HMType) (List HMType) bool))
+(defun (same-length? xs ys)
+  (= (list-length xs) (list-length ys)))
+
+(: (-> Symbol Symbol (List HMType) (List HMType) bool))
+(defun (heads-meet? n m xs ys)
+  (and (= n m) (same-length? xs ys)))
+
+(: (-> Cells (List HMType) (List HMType) Effect Effect bool))
+(defun (arrows-meet? c xs ys e f)
+  (and (same-length? xs ys) (effects-meet? c e f)))
+
+(: (-> Checker Registry (Option Subst) (List HMType) (List HMType) (Option Subst)))
+(defun (meet-all ch reg s xs ys)
+  (loop (:for x xs) (:for y ys) (:acc acc (folding s (meet ch reg acc x y))) => acc))
+
+;; The unsolved metavariables of `t`, through solved ones, without reducing
+;; an associated type (`metaIdsOf`).
+(: (-> Cells HMType (List int)))
+(defun (meta-ids c t)
+  (match t
+    ((TMeta i) (if (meta-solved? c i) (meta-ids c (meta-value c i)) (list i)))
+    ((TCon _ xs _) (loop (:for x xs) (:subloop) (:for i (meta-ids c x)) (:acc out (listing i)) => out))
+    ((TTuple xs _) (loop (:for x xs) (:subloop) (:for i (meta-ids c x)) (:acc out (listing i)) => out))
+    ((TFun xs r _ _) (list-append (loop (:for x xs) (:subloop) (:for i (meta-ids c x)) (:acc out (listing i)) => out) (meta-ids c r)))
+    ((TAssoc _ _ impl _) (meta-ids c impl))
+    ((TNum carrier _ _) (meta-ids c carrier))
+    (_ '())))
+
+(: (-> Cells HMType bool))
+(defun (has-flex-var? c t)
+  (match t
+    ((TMeta i) #:when (meta-solved? c i) (has-flex-var? c (meta-value c i)))
+    ((TVar v) (flex? v))
+    ((TCon _ xs _) (loop (:for x xs) (:finish (has-flex-var? c x) #t) => #f))
+    ((TTuple xs _) (loop (:for x xs) (:finish (has-flex-var? c x) #t) => #f))
+    ((TFun xs r _ _) (or (loop (:for x xs) (:finish (has-flex-var? c x) #t) => #f) (has-flex-var? c r)))
+    ((TAssoc _ _ impl _) (has-flex-var? c impl))
+    ((TNum carrier _ _) (has-flex-var? c carrier))
+    (_ #f)))
+
+(: (-> Cells HMType bool))
+(defun (open? c t)
+  (or (not (list-empty? (meta-ids c t))) (has-flex-var? c t)))
+
+;; `Some #f` if any failed, `Some #t` if all held, otherwise `None`.
+(: (-> (List (Option bool)) (Option bool)))
+(defun (all-of answers)
+  (cond
+    ((list-contains? answers (Some #f)) (Some #f))
+    ((loop (:for a answers) (:finish (not (= a (Some #t))) #f) => #t) (Some #t))
+    (else None)))
+
+;; Whether `trait` holds at `t`, or `None` while `t` is too open to say.
+;; - At a rigid variable an ordinary trait is taken to hold, since the
+;;   signature can ask for it; a .NET interface cannot be checked there.
+(: (-> HoleTools Checker Registry Symbol HMType (Option bool)))
+(defun (holds-at tools ch reg trait t)
+  (def c (record-ref ch cells))
+  (def clr? (match (map-try-ref (record-ref reg traits) trait)
+              ((Some info) (some? (record-ref info clr-constraint)))
+              (None #f)))
+  (def blanket? (map-has-key? (record-ref reg blanket-impls) trait))
+  (match t
+    ((TMeta _) None)
+    ((TVar v) #:when (flex? v) None)
+    ((TVar _) #:when blanket? (Some #t))
+    ((TVar _) (if clr? None (Some #t)))
+    (ground
+     #:when clr?
+     (if (open? c ground) None (Some ((record-ref tools clr-holds?) trait ground))))
+    (ground
+     (match (try (impl-for ch reg trait ground) #:catch (System.Exception))
+       ((Ok (Some (Tuple target subst)))
+        (all-of (loop (:for k (record-ref target constraints))
+                      (:acc out (listing (holds-at tools ch reg (record-ref k trait)
+                                                   (applied c (map-empty) (subst-type-vars subst (record-ref k target))))))
+                  => out)))
+       (_
+        (cond
+          ((and blanket? (match ground ((TFun _ _ _ _) #f) (_ #t))) (Some #t))
+          ((open? c ground) None)
+          (else (Some #f))))))))
+
+;; The name each key is written as where it differs: a constructor's or a
+;; trait method's shortest spelling (`spellingsOf`).
+(: (-> Registry (Map Symbol Symbol)))
+(defun (spellings-of reg)
+  (loop (:for (Tuple visible alias) (map->list (record-ref reg import-aliases)))
+        (:let key (record-ref alias original-name))
+        (:when (and (not (= visible key))
+                    (match (record-ref alias kind) ((or AliasDef AliasMacro) #f) (_ #t))))
+        (:acc acc (folding (map-empty)
+                           (match (map-try-ref acc key)
+                             ((Some shown) (if (shorter-spelling? shown visible) acc (map-set acc key visible)))
+                             (None (map-set acc key visible)))))
+    => acc))
+
+;; Whether `a` is the shorter spelling, or of equal length and first.
+(: (-> Symbol Symbol bool))
+(defun (shorter-spelling? a b)
+  (def ta (symbol->string a))
+  (def tb (symbol->string b))
+  (or (< (string-length ta) (string-length tb))
+      (and (= (string-length ta) (string-length tb)) (< (compare ta tb) 0))))
+
+;; How many fitting bindings are named; the rest are counted.
+(def fits-shown 6)
+
+(def eq-private-bindings (list "clr-eq" "clr-equals" "clr-hash"))
+
+;; The bindings in scope that fit a hole of type `t`, by their written names:
+;; locals first, then this module's and the builtins, then imports, and the
+;; least general first within each (`fitsFor`).
+;; - `waiting`: the constraints the code around the hole raised, which a fit
+;;   must not break. A candidate's own constraints must hold.
+;; - Passes over made, deprecated and poisoned names, and a binding of any
+;;   type at all.
+(: (-> HoleTools Ctx Hole HMType (List (Tuple Symbol HMType)) bool (List Symbol) (List Symbol)))
+(defun (fits-for tools cx h t waiting local-only declaring)
+  (def ch (ctx-checker cx))
+  (def c (ctx-cells cx))
+  (def env (record-ref h env))
+  (def reg (record-ref env registry))
+  (def spellings (spellings-of reg))
+  (: (-> Symbol (Option Symbol)))
+  (defun (written-as key)
+    (def k (symbol->string key))
+    (match (map-try-ref spellings key)
+      ((Some visible) (if (contains-binding? env visible) None (Some visible)))
+      (None
+       (if (or (string-contains? k ".") (string-contains? k "::") (string-contains? k "__") (string-starts-with? k "#"))
+           None
+           (Some key)))))
+  (: (-> Symbol Binding bool))
+  (defun (local? key b)
+    (and (not (list-contains? declaring key))
+         (not (= (record-ref env impl-method) (Some key)))
+         (match (map-try-ref (record-ref env resolved) key)
+           ((Some at-module) (not (eq? b at-module)))
+           (None #t))))
+  (: (-> Symbol Symbol Binding int))
+  (defun (tier key written b)
+    (cond
+      ((local? key b) 0)
+      (else
+       (match (map-try-ref (record-ref reg import-aliases) written)
+         ((Some a)
+          #:when (and (not (= (record-ref a origin-module) "")) (not (= (record-ref a origin-module) (record-ref env current-module))))
+          2)
+         (_ 1)))))
+  (: (-> Symbol (List Symbol) (List TraitConstraint)))
+  (defun (method-constraints key vars)
+    (match ((record-ref tools method-of) key)
+      ((Some (Tuple trait method))
+       #:when (and (in-set? (record-ref env trait-method-names) key) (not (list-empty? vars)))
+       (def member-wheres
+         (match (map-try-ref (record-ref reg traits) trait)
+           ((Some info) (match (map-try-ref (record-ref info member-wheres) method) ((Some ws) ws) (None '())))
+           (None '())))
+       (Cons (TraitConstraint (trait trait) (target (TVar (list-head vars))) (pins '())) member-wheres))
+      (_ '())))
+  (: (-> Symbol Scheme bool))
+  (defun (fits? key scheme)
+    (def vars (scheme-vars scheme))
+    (def flex (loop (:for v vars) (:acc out (listing (Tuple v (TVar (string->symbol (str flex-prefix (symbol->string v))))))) => out))
+    (: (-> HMType HMType))
+    (defun (own x) (subst-type-vars flex (applied c (map-empty) x)))
+    (match (meet ch reg (Some (map-empty)) t (own (scheme-type scheme)))
+      (None #f)
+      ((Some subst)
+       (def asked
+         (loop (:for k (list-append (scheme-constraints scheme) (method-constraints key vars)))
+               (:acc out (listing (holds-at tools ch reg (record-ref k trait) (applied c subst (own (record-ref k target))))))
+           => out))
+       (def around
+         (loop (:for (Tuple trait at) waiting)
+               (:acc out (listing (holds-at tools ch reg trait (applied c subst at))))
+           => out))
+       (and (= (all-of asked) (Some #t)) (not (= (all-of around) (Some #f)))))))
+  (def all-bindings
+    (loop (:for (Tuple k v) (map->list (record-ref env local-bindings)))
+          (:acc acc (folding (record-ref env bindings)
+                             (match v
+                               ((Some b) (map-set acc k b))
+                               (None (map-remove acc k)))))
+      => acc))
+  (def found
+    (loop (:for (Tuple key b) (map->list all-bindings))
+          (:when-let (Some written) (written-as key))
+          (:when (and (not (= (symbol->string key) "_"))
+                      (not (list-contains? eq-private-bindings (symbol->string key)))
+                      (not (map-has-key? (record-ref env deprecated-names) key))
+                      (not (string-starts-with? (symbol->string key) "#case:"))
+                      (not (poisoned? (ctx-diags cx) (symbol->string key)))
+                      (or (not local-only) (local? key b))))
+          (:let scheme (record-ref b scheme))
+          (:let vars (scheme-vars scheme))
+          (:when (not (match (applied c (map-empty) (scheme-type scheme))
+                        ((TVar v) (list-contains? vars v))
+                        (_ #f))))
+          (:when (fits? key scheme))
+          (:acc out (listing (Tuple (tier key written b) (Tuple (list-length vars) written))))
+      => out))
+  (def sorted
+    (vec-sorted-by (fun (x y)
+                    (def (Tuple ta (Tuple ga wa)) x)
+                    (def (Tuple tb (Tuple gb wb)) y)
+                    (cond
+                      ((not (= ta tb)) (compare ta tb))
+                      ((not (= ga gb)) (compare ga gb))
+                      (else (compare (symbol->string wa) (symbol->string wb)))))
+                  found))
+  (loop (:for (Tuple _ ranked) sorted)
+        (:let written (snd ranked))
+        (:acc acc (folding '() (if (list-contains? acc written) acc (Cons written acc))))
+    => (list-reverse acc)))
+
+;; ---------------------------------------------------------------------------
+;; The message
+;; ---------------------------------------------------------------------------
+
+(: (-> Cells HMType bool))
+(defun (names-a-type? c t)
+  (match t
+    ((TMeta i) #:when (meta-solved? c i) (names-a-type? c (meta-value c i)))
+    ((TCon _ _ _) #t)
+    ((TVar _) #t)
+    ((TTuple xs _) (loop (:for x xs) (:finish (names-a-type? c x) #t) => #f))
+    ((TFun xs r _ _) (or (loop (:for x xs) (:finish (names-a-type? c x) #t) => #f) (names-a-type? c r)))
+    (_ #f)))
+
+;; The error for the hole `h` (`Holes.describe`).
+;; - `waiting`: the constraints still raised in the declaration, of which
+;;   those over the hole's own metavariables are named.
+;; - `declaring`: the names the declaration binds, which are not its locals.
+(: (-> HoleTools Ctx (List (Tuple Symbol HMType)) (List Symbol) Hole string))
+(defun (describe-hole tools cx waiting declaring h)
+  (def ch (ctx-checker cx))
+  (def c (ctx-cells cx))
+  (def reg (record-ref (record-ref h env) registry))
+  (: (-> HMType HMType))
+  (defun (settled t)
+    (match (try (prune ch reg t) #:catch (System.Exception))
+      ((Ok r) r)
+      ((Err _) (applied c (map-empty) t))))
+  (def t (settled (record-ref h type)))
+  (def own (meta-ids c t))
+  (def raised
+    (loop (:for (Tuple trait at) waiting)
+          (:let at* (settled at))
+          (:when (loop (:for i (meta-ids c at*)) (:finish (list-contains? own i) #t) => #f))
+          (:acc acc (folding '() (if (list-contains? acc (Tuple trait at*)) acc (Cons (Tuple trait at*) acc))))
+      => (list-reverse acc)))
+  (def shown (show-types-together c (Cons t (loop (:for (Tuple _ at) raised) (:acc out (listing at)) => out))))
+  (def asked
+    (loop (:for (Tuple trait _) raised)
+          (:for at (list-tail shown))
+          (:let one (str "(" ((record-ref tools trait-text) trait) " " at ")"))
+          (:acc acc (folding '() (if (list-contains? acc one) acc (Cons one acc))))
+      => (list-reverse acc)))
+  (def head (list-head shown))
+  (def what
+    (match (Tuple t asked)
+      ((Tuple (TMeta _) Nil) "a value of any type: nothing around it says what it has to be")
+      ((Tuple _ Nil) (str "a value of type " head))
+      ((Tuple _ (Cons one Nil)) (str "a value of type " head ", where " one " has to hold"))
+      ((Tuple _ several) (str "a value of type " head ", where " (string-join (list->vec several) " and ") " have to hold"))))
+  (def fits
+    (match (Tuple t asked)
+      ((Tuple (TMeta _) Nil) '())
+      (_ (fits-for tools cx h t raised (not (names-a-type? c t)) declaring))))
+  (def count (list-length fits))
+  (def named
+    (string-join (loop (:for f fits) (:for _ (range 0 fits-shown)) (:acc out (vecing (symbol->string f))) => out) ", "))
+  (def fits-line
+    (cond
+      ((list-empty? fits) "")
+      ((> count fits-shown) (str "\n  Bindings in scope that fit: " named ", and " (int->string (- count fits-shown)) " more."))
+      (else (str "\n  Bindings in scope that fit: " named "."))))
+  (str "Hole at " (format-pos (record-ref h range)) ": '" (symbol->string (record-ref h written)) "' stands for " what "." fits-line))
+
+;; `xs` sorted by `cmp`, as a list.
+(: (-> (-> %a %a int) (List %a) (List %a)))
+(defun (vec-sorted-by cmp xs)
+  (vec->list (vec-sort-by cmp (list->vec xs))))
