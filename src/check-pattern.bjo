@@ -1,0 +1,347 @@
+;; (bjoc check-pattern) — a pattern checked against the type of the value it
+;; will meet: the F# compiler's `TypeEnv.checkPattern`.
+;;
+;; Not here yet, and refused where met: a `:is` type test, a case several
+;; unions may mean, the case of an opaque type, and a name two imports offer
+;; as different things (`refuseAmbiguous`). Nor the note an unknown
+;; constructor gets for a name an `only` or `except` withheld.
+
+(export check-pattern)
+
+(import (std prelude))
+(import (bjoc ast))
+(import (bjoc ast-util))
+(import (bjoc fail))
+(import (bjoc types))
+(import (bjoc registry))
+(import (bjoc unify))
+(import (bjoc env))
+(import (bjoc diagnostics))
+(import (bjoc literals))
+(import (bjoc type-show))
+(import (bjoc typed-ast))
+(import (bjoc check-env))
+(import (bjoc obligations))
+
+(: (-> string SrcRange %a))
+(defun (not-ported what r)
+  (fail (str "bjoc: " what " is not ported yet, at " (format-pos r))))
+
+(: (-> Symbol string))
+(defun (text n)
+  (symbol->string n))
+
+;; What a pattern's view step is checked with: `infer-checked`, passed in, as
+;; this is compiled before it is.
+(type (: Step (-> HMType Env Expr (Tuple HMType TypedExpr))))
+
+(type (: Bound (Map Symbol HMType)))
+
+(: (-> Bound Bound Bound))
+(defun (merge acc more)
+  (list-foldl (fun (kv m) (match kv ((Tuple k v) (map-set m k v)))) acc (map->list more)))
+
+(: (-> HMType SrcRange TPatternNode TypedPattern))
+(defun (tpat t r node)
+  (TypedPattern (type t) (range r) (node node)))
+
+;; Checks `pat` against `expected`: the typed pattern, and the type of each
+;; name it binds.
+(: (-> Ctx Step Env HMType Pattern (Tuple TypedPattern Bound)))
+(defun (check-pattern cx step env expected pat)
+  (located-at (pattern-range pat) #(check-pattern-node cx step env expected pat)))
+
+;; The items of a list, vec or array pattern, each at `elem`, and its tail at
+;; the whole.
+(: (-> Ctx Step Env HMType HMType (List Pattern) (Option Pattern)
+       (Tuple (List TypedPattern) (Option TypedPattern) Bound)))
+(defun (check-sequence cx step env elem whole items tail)
+  (def (Tuple typed-items bound)
+    (list-foldl (fun (p acc)
+                  (match acc
+                    ((Tuple out b)
+                     (def (Tuple tp more) (check-pattern cx step env elem p))
+                     (Tuple (Cons tp out) (merge b more)))))
+                (Tuple '() (map-empty))
+                items))
+  (match tail
+    ((Some p)
+     (def (Tuple tp more) (check-pattern cx step env whole p))
+     (Tuple (list-reverse typed-items) (Some tp) (merge bound more)))
+    (None (Tuple (list-reverse typed-items) None bound))))
+
+;; Each of `pats` at its type in `types`, in order.
+(: (-> Ctx Step Env (List HMType) (List Pattern) (Tuple (List TypedPattern) Bound)))
+(defun (check-each cx step env types pats)
+  (def (Tuple out bound)
+    (list-foldl (fun (tp acc)
+                  (match (Tuple tp acc)
+                    ((Tuple (Tuple t p) (Tuple out b))
+                     (def (Tuple typed more) (check-pattern cx step env t p))
+                     (Tuple (Cons typed out) (merge b more)))))
+                (Tuple '() (map-empty))
+                (zip-pairs types pats)))
+  (Tuple (list-reverse out) bound))
+
+(: (-> (List %a) (List %b) (List (Tuple %a %b))))
+(defun (zip-pairs xs ys)
+  (match (Tuple xs ys)
+    ((Tuple (Cons x xr) (Cons y yr)) (Cons (Tuple x y) (zip-pairs xr yr)))
+    (_ '())))
+
+;; Whether `t`, solved, is a number type a C# `case` label holds a constant of.
+(: (-> HMType bool))
+(defun (builtin-numeric? t)
+  (match t
+    ((TCon name Nil _)
+     (list-contains? (list "System.Int32" "System.Int64" "System.UInt32" "System.UInt64" "System.Byte" "System.Int16"
+                           "System.UInt16" "System.Double" "System.Decimal" "System.Single")
+                     (text name)))
+    (_ #f)))
+
+;; The number type `t` is at run time, when `t` is a newtype that implements
+;; `Num` by the number it wraps.
+(: (-> Ctx Registry HMType (Option HMType)))
+(defun (numeric-newtype cx reg t)
+  (def ch (ctx-checker cx))
+  (match (prune ch reg t)
+    ((TCon name _ _)
+     #:when (map-has-key? (record-ref reg newtypes) name)
+     (match (impl-for ch reg (string->symbol "Num") (prune ch reg t))
+       ((Some (Tuple target _))
+        (match (record-ref target via)
+          ((Some _) (Some (erase-newtypes reg (prune ch reg t))))
+          (None None)))
+       (None None)))
+    (_ None)))
+
+(: (-> Registry HMType HMType))
+(defun (erase-newtypes reg t)
+  (match t
+    ((TCon name args _)
+     (match (map-try-ref (record-ref reg newtypes) name)
+       ((Some (Tuple params underlying))
+        (erase-newtypes reg (subst-type-vars (zip-pairs params args) underlying)))
+       (None (tcon name (list-map #(erase-newtypes reg &) args)))))
+    ((TFun args ret eff _) (tfun (list-map #(erase-newtypes reg &) args) (erase-newtypes reg ret) eff))
+    ((TTuple args _) (ttuple (list-map #(erase-newtypes reg &) args)))
+    ((TAssoc trait assoc implementor _) (tassoc trait assoc (erase-newtypes reg implementor)))
+    ((TNum carrier _ _) (erase-newtypes reg carrier))
+    (other other)))
+
+(: (-> Ctx Registry HMType string SrcRange HMType))
+(defun (int-pattern-type cx reg expected value r)
+  (def ch (ctx-checker cx))
+  (def t
+    (match (spelled-type value)
+      ((Some t) t)
+      (None
+       (def scrutinee (prune ch reg expected))
+       (cond
+         ((builtin-numeric? scrutinee) scrutinee)
+         ((match (numeric-newtype cx reg scrutinee) ((Some n) (builtin-numeric? n)) (None #f))
+          (match (numeric-newtype cx reg scrutinee)
+            ((Some n) (ignore (check-literal-fits cx n value r)))
+            (None unit))
+          scrutinee)
+         ((numeric-type? cx scrutinee)
+          (fail (str "Pattern Error at " (format-pos r) ": '" value "' is matched against a '"
+                     (show-type (ctx-cells cx) scrutinee)
+                     "', and a pattern is a C# constant, which that type has none of. Compare it with = instead.")))
+         ((match scrutinee ((TVar _) #t) (_ #f))
+          (fail (str "Pattern Error at " (format-pos r) ": '" value
+                     "' is matched against a generic type, and a number has no spelling at a type parameter. Compare it instead, or give the function a concrete type.")))
+         (else (default-literal-type value))))))
+  (if (some? (numeric-newtype cx reg t)) t (check-literal-fits cx t value r)))
+
+(: (-> Ctx Step Env HMType Pattern (Tuple TypedPattern Bound)))
+(defun (check-pattern-node cx step env expected pat)
+  (def ch (ctx-checker cx))
+  (def c (ctx-cells cx))
+  (def reg (record-ref env registry))
+  (defun (at t r node) (Tuple (tpat t r node) (map-empty)))
+  (defun (fixed t r node)
+    (unify ch reg expected t)
+    (at t r node))
+  (match pat
+    ((PFieldOr _ _ (Ok other) _) (check-pattern cx step env expected other))
+    ((PFieldOr _ _ (Err message) _) (fail message))
+    ((PCompare bounds r)
+     (def typed-bounds
+       (list-map #(match & ((Tuple op bound) (Tuple op (fst (check-pattern cx step env expected bound))))) bounds))
+     (at expected r (TPCompare typed-bounds)))
+    ((PWildcard r) (at expected r TPWildcard))
+    ((PIdent name r)
+     (match (prune ch reg expected)
+       ((TCon union-name _ _)
+        (def keyed (original-name reg name))
+        (match (map-try-ref (record-ref reg unions) union-name)
+          ((Some (Tuple _ cases))
+           (when (any? #(match & ((Tuple k payload) (and (list-empty? payload) (or (= k keyed) (= k name))))) cases)
+             (def shown
+               (match (type-key-parts (text union-name))
+                 ((Some (Tuple _ bare)) bare)
+                 (None (text union-name))))
+             (fail! (str "Pattern Error at " (format-pos r) ": " (text name) " is a case of " shown
+                        ", but a bare name that does not begin with a capital is a variable in a pattern, and would match every value. Write ("
+                        (text name) ") to match the case."))))
+          (None unit)))
+       (_ unit))
+     (Tuple (tpat expected r (TPIdent name)) (map-set (map-empty) name expected)))
+    ((PInt value r)
+     (def t (int-pattern-type cx reg expected value r))
+     (unify ch reg expected t)
+     (at t r (TPInt value)))
+    ((PString value r) (fixed string-type r (TPString value)))
+    ((PChar value r) (fixed char-type r (TPChar value)))
+    ((PBool value r) (fixed bool-type r (TPBool value)))
+    ((PKeyword value r) (fixed keyword-type r (TPKeyword value)))
+    ((PQuotedSymbol value r) (fixed symbol-type r (TPSymbol value)))
+    ((POr alts r)
+     (def typed-alts
+       (list-map (fun (alt)
+                   (def (Tuple typed binders) (check-pattern cx step env expected alt))
+                   (unless (map-empty? binders)
+                     (def names
+                       (vec->list (vec-sort-by compare (list->vec (list-map #(text (fst &)) (map->list binders))))))
+                     (fail! (str "Pattern Error at " (format-pos (record-ref typed range)) ": this alternative binds "
+                                (string-join (list->vec names) ", ")
+                                ", and one of several alternatives cannot. Only one of them runs, so a name bound here has no value on the arms reached through the others.")))
+                   typed)
+                 alts))
+     (at expected r (TPOr typed-alts)))
+    ((PAnd alts r)
+     (def (Tuple typed-alts bound)
+       (check-each cx step env (list-map (fun (_) expected) alts) alts))
+     (Tuple (tpat expected r (TPAnd typed-alts)) bound))
+    ((PTypeTest _ _ r) (not-ported "a :is pattern" r))
+    ((PView view-step inner r)
+     (def result-type (fresh-meta! c))
+     (def wanted (tfun (list expected) result-type ESync))
+     (def (Tuple step-type typed-step) (step wanted env view-step))
+     (match (resolve-head c (prune ch reg step-type))
+       ((TFun _ _ eff _)
+        (match (prune-effect c eff)
+          (EAsync
+           (fail (str "Pattern Error at " (format-pos r)
+                      ": a view runs inside a match guard, which cannot suspend, so its step cannot be a bjoroutine. Call it before the match and match on the result.")))
+          (_ unit)))
+       (_ unit))
+     (unify ch reg step-type wanted)
+     (def (Tuple typed-inner binders) (check-pattern cx step env result-type inner))
+     (Tuple (tpat expected r (TPApp typed-step typed-inner)) binders))
+    ((PConstruct name args r)
+     (cond
+       ((or (map-has-key? (record-ref reg records) name)
+            (map-has-key? (record-ref reg records) (original-name reg name)))
+        (check-record-pattern cx step env expected name args r))
+       ((not (list-empty? (case-candidates env name))) (not-ported "a case several unions may mean" r))
+       (else (check-construct-pattern cx step env expected name args r))))
+    ((PList items tail r)
+     (def elem (fresh-meta! c))
+     (def whole (tcon (string->symbol "List") (list elem)))
+     (unify ch reg expected whole)
+     (def (Tuple typed-items typed-tail bound) (check-sequence cx step env elem whole items tail))
+     (Tuple (tpat whole r (TPList typed-items typed-tail)) bound))
+    ((PVec items tail r)
+     (def elem (fresh-meta! c))
+     (def whole (tcon (string->symbol "Vec") (list elem)))
+     (unify ch reg expected whole)
+     (def (Tuple typed-items typed-tail bound) (check-sequence cx step env elem whole items tail))
+     (Tuple (tpat whole r (TPVec typed-items typed-tail)) bound))
+    ((PArray items tail r)
+     (def elem (fresh-meta! c))
+     (def whole (tcon (string->symbol "Array") (list elem)))
+     (unify ch reg expected whole)
+     (def (Tuple typed-items typed-tail bound) (check-sequence cx step env elem whole items tail))
+     (Tuple (tpat whole r (TPArray typed-items typed-tail)) bound))
+    ((PTuple items r)
+     (def elem-types (list-map (fun (_) (fresh-meta! c)) items))
+     (def whole (ttuple elem-types))
+     (unify ch reg expected whole)
+     (def (Tuple typed-items bound) (check-each cx step env elem-types items))
+     (Tuple (tpat whole r (TPTuple typed-items)) bound))))
+
+(: (-> Ctx Step Env HMType Symbol (List Pattern) SrcRange (Tuple TypedPattern Bound)))
+(defun (check-construct-pattern cx step env expected name* args r)
+  (def ch (ctx-checker cx))
+  (def reg (record-ref env registry))
+  (def name (original-name reg name*))
+  (when (map-has-key? (record-ref reg opaque-cases) name)
+    (not-ported "the case of an opaque type in a pattern" r))
+  (def b
+    (match (try-find-binding env name)
+      ((Some b) b)
+      (None
+       (fail (str "Pattern Error: Unknown constructor '" (text name) "' at " (format-pos r)
+                  (hidden-spelling-note (record-ref reg import-aliases) name) ".")))))
+  (def (Tuple cons-type _ _) (instantiate ch reg (record-ref b scheme)))
+  (def (Tuple arg-types return-type)
+    (match (prune ch reg cons-type)
+      ((TFun t-args ret _ _) (Tuple t-args (prune ch reg ret)))
+      (other (Tuple '() other))))
+  (unify ch reg expected return-type)
+  (unless (= (list-length args) (list-length arg-types))
+    (fail! (str "Pattern Error: Constructor " (text name) " expects " (int->string (list-length arg-types))
+               " arguments but got " (int->string (list-length args)) " at " (format-pos r))))
+  (def (Tuple typed-args bound) (check-each cx step env arg-types args))
+  (Tuple (tpat return-type r (TPConstruct name typed-args)) bound))
+
+(: (-> Ctx Step Env HMType Symbol (List Pattern) SrcRange (Tuple TypedPattern Bound)))
+(defun (check-record-pattern cx step env expected name args r)
+  (def ch (ctx-checker cx))
+  (def reg (record-ref env registry))
+  (def record-name
+    (if (map-has-key? (record-ref reg records) name) name (original-name reg name)))
+  (when (map-has-key? (record-ref reg opaque-types) record-name)
+    (not-ported "an opaque record in a pattern" r))
+  (def (Tuple targs declared-fields) (map-ref (record-ref reg records) record-name))
+  (def (Tuple record-type fresh-vars _)
+    (instantiate ch reg (Poly targs '() (tcon record-name (list-map #(TVar &) targs)))))
+  (def subst (zip-pairs targs fresh-vars))
+  (def field-types
+    (list-foldl (fun (f m) (match f ((Tuple n t) (map-set m n (subst-type-vars subst t)))))
+                (map-empty)
+                declared-fields))
+  (unify ch reg expected record-type)
+  (def field-list (string-join (list->vec (list-map #(text (fst &)) declared-fields)) ", "))
+  (defun (field-and-pattern arg)
+    (match arg
+      ((PConstruct field (Cons inner Nil) fr)
+       #:when (lower-start? (text field))
+       (Tuple field inner fr))
+      ((PFieldOr field inner _ fr)
+       (Tuple (if (map-has-key? field-types field) field (string->symbol (base-name (text field)))) inner fr))
+      ((PIdent binder br)
+       (Tuple (if (map-has-key? field-types binder) binder (string->symbol (base-name (text binder)))) arg br))
+      (bad
+       (fail (str "Pattern Error at " (format-pos (pattern-range bad)) ": '" (text name)
+                  "' is a record type, so each part of its pattern is one of its fields, written (field-name pattern) or as a bare field name.")))))
+  (def written
+    (list-foldl (fun (arg acc)
+                  (def (Tuple field inner fr) (field-and-pattern arg))
+                  (when (map-has-key? acc field)
+                    (fail! (str "Pattern Error at " (format-pos fr) ": field '" (text field) "' of '" (text name)
+                               "' is matched twice.")))
+                  (match (map-try-ref field-types field)
+                    ((Some field-type) (map-set acc field (check-pattern cx step env field-type inner)))
+                    (None
+                     (fail (str "Pattern Error at " (format-pos fr) ": '" (text name) "' has no field '" (text field)
+                                "'. Its fields are: " field-list ".")))))
+                (map-empty)
+                args))
+  (def ordered
+    (list-map #(match &
+                 ((Tuple field _)
+                  (match (map-try-ref written field)
+                    ((Some (Tuple typed _)) (Tuple field typed))
+                    (None (Tuple field (tpat (map-ref field-types field) r TPWildcard))))))
+              declared-fields))
+  (def bound (list-foldl (fun (kv acc) (merge acc (snd (snd kv)))) (map-empty) (map->list written)))
+  (Tuple (tpat record-type r (TPRecord record-name ordered)) bound))
+
+;; Whether `s` starts with a character that is not an upper-case letter.
+(: (-> string bool))
+(defun (lower-start? s)
+  (and (> (string-length s) 0)
+       (not (char-upper-case? (string-cursor-ref s (string-cursor-start s))))))
