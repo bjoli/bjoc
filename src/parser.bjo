@@ -1,0 +1,2156 @@
+;; (bjoc parser) — expressions, patterns and bodies from `Syntax`, as the
+;; `parseExpr` group of `Parser.fs` in the F# compiler.
+;;
+;; - Every function reads what its F# counterpart reads, makes the same tree,
+;;   and raises the same message (through `fail`) where it rejects a form.
+;; - A head is dispatched on its symbol. An identifier a template wrote keeps
+;;   its symbol and has a mark, so dispatch needs no stripping.
+;; - Macros are reached through `Hooks`, which the driver sets. Without them
+;;   no form is a macro.
+;; - Not ported yet:
+;;   - resolving an expansion's introduced names (`expansion.Resolve`): an
+;;     expansion is parsed as it comes back;
+;;   - marked binders, which need a fresh symbol per symbol and mark;
+;;   - the `Codegen` markers of a published body.
+
+(export
+  DefTail
+  Hooks
+  hooks
+  set-hooks!
+  set-current-module!
+  parser-reset!
+  parse-expr
+  parse-pattern
+  parse-body
+  parse-defun-args
+  parse-defun-return
+  parse-def-tail
+  with-parameters
+  pattern-parameter?)
+
+(import (std prelude))
+(import (std hashset))
+(import (std mutable map))
+(import (bjoc ast))
+(import (bjoc ast-util))
+(import (bjoc fail))
+(import (bjoc gensym))
+(import (bjoc parse-forms))
+(import (bjoc type-syntax))
+(import (bjoc loop-desugar))
+
+(import/class
+  (SrcRange (: Bjolang.Runtime.SrcRange))
+  (SyntaxOrigin (: Bjolang.Runtime.SyntaxOrigin))
+  (Exception (: System.Exception)))
+
+(import/extern
+  (sym-at (: Bjolang.Runtime.Syntax.SymAt (-> Symbol SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (list-at (: Bjolang.Runtime.Syntax.ListAt (-> (List Syntax) SrcRange SyntaxOrigin Syntax) #:no-raise)))
+
+;; A `def` clause as `parse-def-tail` reads it.
+;; - `Leaves`: the pattern, its scrutinee and what happens when it does not
+;;   match.
+;; - `Defaults`: `:default`, the pattern's one binder and the expression it is
+;;   bound to.
+(type (: DefTail (Union (: Leaves Pattern Expr DefFailure)
+                        (: Defaults Symbol Expr))))
+
+;; How the parser reaches macros. Each expander returns the expansion of a
+;; form, or `None` when its head is no macro of that kind.
+;; - `expand`: a form in expression or body position.
+;; - `expand-pattern`: a pattern.
+;; - `expand-hash`: a `#name(...)` form.
+;; - `macro?`: whether a name is a macro, for body position.
+(type (: Hooks (Record (: expand (-> Syntax (Option Syntax)))
+                       (: expand-pattern (-> Syntax (Option Syntax)))
+                       (: expand-hash (-> Syntax (Option Syntax)))
+                       (: macro? (-> Symbol bool)))))
+
+;; What a head was read as, for the check in `parse-headed-checked`.
+(type (: HeadReading (Union SpecialForm MacroCall PlainCall)))
+
+(type (: Reading (Record (: as HeadReading #:mutable))))
+
+(: (-> Syntax (Option Syntax)))
+(defun (no-expansion _)
+  None)
+
+(: hooks Hooks)
+(def/mutable hooks
+  (Hooks (expand no-expansion)
+         (expand-pattern no-expansion)
+         (expand-hash no-expansion)
+         (macro? (fun (_) #f))))
+
+;; The key of the module being parsed, which `(current-module)` returns.
+(def/mutable current-module "")
+
+;; The pattern of each parameter written as a pattern, by the fresh name that
+;; stands for it in the parameter list.
+(def parameter-patterns (: (mutablemap) (MutableMap Symbol Pattern)))
+
+;; Sets how the parser reaches macros.
+(: (-> Hooks void))
+(defun (set-hooks! h)
+  (set! hooks h))
+
+;; Sets the key `(current-module)` returns.
+(: (-> string void))
+(defun (set-current-module! key)
+  (set! current-module key))
+
+;; Forgets the state of the last compilation: local bindings, parameter
+;; patterns and the fresh-name counter.
+(: (-> void))
+(defun (parser-reset!)
+  (locals-reset!)
+  (mutablemap-clear! parameter-patterns)
+  (gensym-reset!))
+
+;; ---------------------------------------------------------------------------
+;; Small helpers
+;; ---------------------------------------------------------------------------
+
+(: (-> Syntax SrcRange))
+(defun (range-of s)
+  (.-Range s))
+
+;; Whether hygiene marked `s`: a template wrote it.
+(: (-> Syntax bool))
+(defun (marked? s)
+  (not (= (.-Mark s) 0)))
+
+(: (-> Symbol string))
+(defun (text n)
+  (symbol->string n))
+
+;; `(name args...)`, with `name` resolved where it is written.
+(: (-> string (List Expr) SrcRange Expr))
+(defun (resolved-call name args r)
+  (EApp (EResolved (string->symbol name) r) args r))
+
+(: (-> (List Syntax) bool))
+(defun (no-keyword-args? args)
+  (not (any? keyword-text-some? args)))
+
+(: (-> Syntax string bool))
+(defun (keyword-is? s t)
+  (match (keyword-text s)
+    ((Some x) (= x t))
+    (None #f)))
+
+(: (-> Syntax Syntax bool))
+(defun (same-ident? a b)
+  (= (ident a) (ident b)))
+
+;; The keyword text of `s`, if it is one.
+(: (-> Syntax (Option string)))
+(defun (keyword-text s)
+  (match s
+    ((SKey k) (Some (keyword->string k)))
+    (_ None)))
+
+;; The items of `items` that are no `,`.
+(: (-> (List Syntax) (List Syntax)))
+(defun (without-commas items)
+  (list-filter #(not (punct? & ",")) items))
+
+;; Whether every item is a name or a `,`.
+(: (-> (List Syntax) bool))
+(defun (names-and-commas? items)
+  (all? #(or (some? (ident &)) (punct? & ",")) items))
+
+;; The names of a tuple binder `(a b)` or `(Tuple a b)`.
+(: (-> (List Syntax) (List Symbol)))
+(defun (tuple-names items)
+  (def raw
+    (loop (:for item items)
+          (:when-let (Some n) (ident item))
+          (:acc out (listing n))
+      => out))
+  (match raw
+    ((Cons 'Tuple rest) rest)
+    (_ raw)))
+
+;; A parameter written `_` gets a name of its own.
+(: (-> Symbol Symbol))
+(defun (unused-parameter name)
+  (if (= name '_) (gensym "unused") name))
+
+;; Every name an argument list binds, at `at`.
+(: (-> (List DefunArg) SrcRange (List (Tuple Symbol SrcRange))))
+(defun (arg-binders args at)
+  (list-map #(Tuple & at) (all-arg-names args)))
+
+;; Every name a pattern binds, at the pattern.
+(: (-> Pattern (List (Tuple Symbol SrcRange))))
+(defun (pattern-locals p)
+  (def at (pattern-range p))
+  (list-map #(Tuple & at) (pattern-binders p)))
+
+;; Whether a name is the fresh name of a parameter written as a pattern.
+(: (-> Symbol bool))
+(defun (pattern-parameter? name)
+  (mutablemap-has-key? parameter-patterns name))
+
+;; Where a local binding gives the name `sym`, when the author wrote the head
+;; `head`. A head a template wrote means the form the template meant.
+(: (-> Syntax Symbol (Option SrcRange)))
+(defun (local-binding-at head sym)
+  (if (marked? head) None (local-binding-of sym)))
+
+;; Raises for a special form or a macro whose name a local binding gives.
+(: (-> Symbol HeadReading SrcRange SrcRange %a))
+(defun (refuse-shadowed-head sym reading list-range bound-at)
+  (def kind
+    (match reading
+      (MacroCall "macro")
+      (_ "special form")))
+  (def name (text sym))
+  (fail (str "Syntax error at " (format-pos list-range) ": (" name " ...) is the " kind " '" name
+             "', not a call to the local '" name "' bound at " (format-pos bound-at) ". A " kind
+             " is chosen by its name before what is in scope is known, so a local binding with that \
+              name cannot be called. Give the local binding another name.")))
+
+;; Whether a call's head may be a record type or a union case: its name after
+;; any module prefix starts with a capital. `Foo.` is a .NET constructor.
+(: (-> Symbol bool))
+(defun (constructor-name? sym)
+  (def chars (string->list (text sym)))
+  (def after
+    (loop (:for c chars)
+          (:acc out (folding Nil (if (or (= c #\:) (= c #\.)) Nil (Cons c out))))
+      => (list-reverse out)))
+  (match after
+    ((Cons c _) (char-upper-case? c))
+    (Nil #f)))
+
+;; Whether a list with this head is a pattern in a parameter list: a
+;; constructor's name, which is capitalized.
+(: (-> Symbol bool))
+(defun (pattern-head? head)
+  (upper-initial? (text head)))
+
+;; ---------------------------------------------------------------------------
+;; Operators
+;; ---------------------------------------------------------------------------
+
+;; How many operands an operator `Codegen` emits as C# syntax takes.
+(: (-> Symbol (Option int)))
+(defun (operator-arity op)
+  (match op
+    ((or '+ '- '* '/ '% '= '< '> '<= '>= 'bitwise-and 'bitwise-ior 'bitwise-xor 'shift-left
+         'shift-right 'shift-right-logical)
+     (Some 2))
+    ((or 'negate 'recip 'bitwise-not) (Some 1))
+    (_ None)))
+
+;; The arithmetic and bitwise operators, which left-fold.
+(: (-> Symbol bool))
+(defun (folding-op? op)
+  (match op
+    ((or '+ '- '* '/ '% 'bitwise-and 'bitwise-ior 'bitwise-xor) #t)
+    (_ #f)))
+
+;; The comparisons, which chain.
+(: (-> Symbol bool))
+(defun (chaining-op? op)
+  (match op
+    ((or '< '> '<= '>= '=) #t)
+    (_ #f)))
+
+;; A reference to the operator `op`, written as `head`: resolved where it is
+;; written when a template wrote it.
+(: (-> Syntax Symbol SrcRange Expr))
+(defun (operator-ref head op r)
+  (if (marked? head) (EResolved op r) (EIdent op r)))
+
+;; An operator used as a value: the lambda it stands for.
+(: (-> Syntax Symbol int SrcRange Expr))
+(defun (operator-lambda s op arity r)
+  (def ps
+    (loop (:for _ (range 0 arity))
+          (:acc out (listing (gensym "op")))
+      => out))
+  (EFun ps (EApp (operator-ref s op r) (list-map #(EIdent & r) ps) r) Ordinary r))
+
+;; `(op args...)` at the arity it was written with, as
+;; `Parser.desugarOperator`.
+;; - No operands: `+` is 0 and `*` is 1.
+;; - One: `-` is `negate` and `/` is `recip`; `+`, `*` and the bitwise
+;;   operators are the operand, checked as an operand of the operator.
+;; - Two: the application.
+;; - Three or more: the prelude's `#fl` or `#ch` hash macro.
+;; - Raises on an arity the operator does not take.
+(: (-> Syntax Symbol (List Syntax) SrcRange Expr))
+(defun (desugar-operator head op args r)
+  (def items (without-commas args))
+  (def folding (folding-op? op))
+  (: (-> string Expr))
+  (defun (arity-error wanted)
+    (fail (str "Syntax error at " (format-pos r) ": '" (text op) "' takes " wanted ", but was given "
+               (int->string (list-length items)) ".")))
+  (def op-ref (operator-ref head op r))
+  (match items
+    (Nil
+     (match op
+       ('+ (EInt "0" r))
+       ('* (EInt "1" r))
+       (_ (arity-error (if folding "at least one argument" "at least two arguments")))))
+    ((List single)
+     (match op
+       ((or '+ '* 'bitwise-and 'bitwise-ior 'bitwise-xor)
+        (def operand (parse-expr single))
+        (def tmp (gensym "operand"))
+        (def x (EIdent tmp r))
+        (ELet tmp #f Nil None operand (EIf (EBool #f r) (EApp op-ref (list x x) r) x r) r))
+       ('- (resolved-call "negate" (list (parse-expr single)) r))
+       ('/ (resolved-call "recip" (list (parse-expr single)) r))
+       (_ (arity-error "at least two arguments"))))
+    ((List a b) (EApp op-ref (list (parse-expr a) (parse-expr b)) r))
+    (_
+     (def macro (if folding "#fl" "#ch"))
+     (def form
+       (list-at (Cons (sym-at (string->symbol macro) r SyntaxOrigin.CallSite) (Cons head items))
+                r
+                SyntaxOrigin.CallSite))
+     (match ((record-ref hooks expand-hash) form)
+       ((Some expansion) (parse-expr expansion))
+       (None
+        (fail (str "'" (text op) "' with " (int->string (list-length items)) " operands at "
+                   (format-pos r) " is spelled out by the prelude's " macro
+                   " hash macro, which is not in scope here. Import (std prelude) or \
+                    (std prelude core), or nest the binary applications by hand.")))))))
+
+;; ---------------------------------------------------------------------------
+;; Expressions
+;; ---------------------------------------------------------------------------
+
+;; The expression `s` is, as `Parser.parseExpr`.
+(: (-> Syntax Expr))
+(defun (parse-expr s)
+  (def r (range-of s))
+  (match s
+    ((SInt n) (EInt n r))
+    ((SStr t) (EString t r))
+    ((SChar c) (EChar (char->int c) r))
+    ((SDatum x) (EQuotedSymbol x r))
+    ((SKey k) (EKeyword (keyword-name k) r))
+    ((SSym n)
+     (cond
+       ((resolved? s) (EResolved n r))
+       ((= n sym-true) (EBool #t r))
+       ((= n sym-false) (EBool #f r))
+       (else
+        (match (operator-arity n)
+          ((Some arity) (operator-lambda s n arity r))
+          (None (EIdent n r))))))
+    ((SList (Cons head args)) (parse-list s r head args))
+    ((SList Nil) (ETuple Nil r))
+    ((SPunct ",") (fail (str "Unexpected comma at " (format-pos r))))
+    ((SPunct "'") (fail (str "Unexpected quote at " (format-pos r))))
+    (_ (fail (str "Unexpected expression at " (format-pos r))))))
+
+;; A list with a head.
+(: (-> Syntax SrcRange Syntax (List Syntax) Expr))
+(defun (parse-list s r head args)
+  (match (ident head)
+    ((Some sym) #:when (string-starts-with? (text sym) "#")
+     (match ((record-ref hooks expand-hash) s)
+       ((Some expansion) (parse-expr expansion))
+       (None
+        (fail
+         (str "Unknown hash macro '" (text sym) "' at " (format-pos r)
+              ". A #name(...) form calls a hash macro, which arrives with the import of the module \
+               that (def/hash-extend ...)s it — the prelude's are #fl, #fr, #ch, #map and #set!.")))))
+    ((Some sym) (parse-headed-checked s r head sym args))
+    (None
+     (match head
+       ;; `(: value Type)`: the value, bound with its type written.
+       ((SPunct ":")
+        (match args
+          ((List value t)
+           (def held (gensym "annotated"))
+           (ELet held #f Nil (Some (parse-type t)) (parse-expr value) (EIdent held r) r))
+          (_
+           (fail (str "Syntax error at " (format-pos r)
+                      ": (: value Type) takes a value and its type.")))))
+       (_ (EApp (parse-expr head) (process-args args) r))))))
+
+;; The arguments of a call, without commas.
+(: (-> (List Syntax) (List Expr)))
+(defun (process-args items)
+  (list-map parse-expr (without-commas items)))
+
+;; The message of what `read` raises, or what it returns.
+(: (-> (-> %a) (Result string %a)))
+(defun (attempt read)
+  (match (try (read) #:catch (System.Exception))
+    ((Ok v) (Ok v))
+    ((Err e) (Err (.-Message e)))))
+
+;; The arguments of a call whose head may be a record type, as
+;; `Parser.processConstructorArgs`.
+;; - `(label value)` is a field or a call. Where both readings are one
+;;   expression, it is that. Otherwise both are kept under `%field-or-call`, and
+;;   a call reading that failed becomes a `%call-error`.
+;; - Raises when neither reading can be read, with the call's message.
+(: (-> (List Syntax) (List Expr)))
+(defun (process-constructor-args items)
+  (loop (:for item items)
+        (:when (not (punct? item ",")))
+        (:acc out (listing (constructor-arg item)))
+    => out))
+
+(: (-> Syntax Expr))
+(defun (constructor-arg item)
+  (match item
+    ((SList (List label-node value)) #:when (some? (ident label-node))
+     (def (Some label) (ident label-node) :panic)
+     (def ar (range-of item))
+     (def as-call (attempt #(parse-expr item)))
+     (match as-call
+       ((Ok (and call (EApp (EIdent name _) (List _) _))) #:when (= name label) call)
+       (_
+        (match (Tuple (attempt #(parse-expr value)) as-call)
+          ((Tuple (Err _) (Ok call)) call)
+          ((Tuple (Err _) (Err message)) (fail message))
+          ((Tuple (Ok field) _)
+           (def call
+             (match as-call
+               ((Ok call) call)
+               ((Err message) (resolved-call "%call-error" (list (EString message ar)) ar))))
+           (resolved-call "%field-or-call"
+                          (list (EQuotedSymbol label (range-of label-node)) field call)
+                          ar))))))
+    (_ (parse-expr item))))
+
+;; A list whose head is a name, as `Parser.parseHeadedChecked`. When a local
+;; binding gives the name and the list is read as a special form or a macro,
+;; raises naming the binding.
+(: (-> Syntax SrcRange Syntax Symbol (List Syntax) Expr))
+(defun (parse-headed-checked s r head sym args)
+  (def reading (Reading (as SpecialForm)))
+  (match (local-binding-at head sym)
+    (None (parse-headed s r head sym args reading))
+    ((Some at)
+     (: (-> bool))
+     (defun (plain?)
+       (match (record-ref reading as)
+         (PlainCall #t)
+         (_ #f)))
+     (def e
+       (match (try (parse-headed s r head sym args reading) #:catch (System.Exception))
+         ((Ok e) e)
+         ((Err ex) (if (plain?) (raise ex) (refuse-shadowed-head sym (record-ref reading as) r at)))))
+     (unless (plain?)
+       (refuse-shadowed-head sym (record-ref reading as) r at))
+     e)))
+
+;; A list read by its head `sym`, with `reading` set to what it was read as,
+;; as `Parser.parseHeaded`.
+(: (-> Syntax SrcRange Syntax Symbol (List Syntax) Reading Expr))
+(defun (parse-headed s r head sym args reading)
+  (def at (format-pos r))
+  (match sym
+    ('cast
+     (match args
+       ((List t v) (ECast (parse-type t) (parse-expr v) r))
+       (_ (fail (str "Invalid cast syntax at " at ". Expected: (cast <type> <expr>)")))))
+    ('dyn
+     (match args
+       ((List trait v) #:when (some? (ident trait))
+        (def (Some name) (ident trait) :panic)
+        (EDynPack name (parse-expr v) r))
+       (_ (fail (str "Invalid dyn syntax at " at ". Expected: (dyn <TraitName> <expr>)")))))
+    ('begin (parse-body args r))
+    ('let (parse-let r args))
+    ('let/mono
+        (match args
+          ((List n value body) #:when (some? (ident n))
+           (def (Some name) (ident n) :panic)
+           (ELetMono name (parse-expr value) (parse-expr body) r))
+          (_ (fail (str "Invalid let/mono syntax at " at ". Expected: (let/mono name value body)")))))
+    ('letrec
+      (match args
+        ((Cons (SList bindings) body-exprs)
+         (def parsed
+           (list-map (fun (b)
+                       (match b
+                         ((SList (List k v)) #:when (some? (ident k))
+                          (def (Some name) (ident k) :panic)
+                          (Tuple name #f Nil None (parse-expr v)))
+                         (_ (fail "Invalid letrec binding"))))
+                     bindings))
+         (def bound (list-map (fun ((Tuple k _ _ _ _)) (Tuple k r)) parsed))
+         (ELetRec parsed (with-locals bound #(parse-body body-exprs r)) r))
+        (_ (fail "Invalid letrec syntax"))))
+    ('set!
+     (match args
+       ((List target v) #:when (some? (ident target))
+        (def (Some name) (ident target) :panic)
+        (ESet name (parse-expr v) r))
+       ((Cons _ (Cons _ (Cons _ _)))
+        (def form
+          (list-at (Cons (sym-at '#set! r SyntaxOrigin.CallSite) args) r SyntaxOrigin.CallSite))
+        (match ((record-ref hooks expand-hash) form)
+          ((Some expansion) (parse-expr expansion))
+          (None
+           (fail (str "set! along a path at " at
+                      " is spelled out by the prelude's #set! hash macro, which is not in scope \
+                       here. Import (std prelude) or (std prelude core).")))))
+       (_
+        (fail (str "Invalid set! syntax at " at
+                   ". Expected (set! name value), which writes a variable, or \
+                    (set! target step ... value), which writes along a path in place.")))))
+    ('->
+     (match args
+       ((Cons init steps)
+        (parse-expr (list-foldl (fun (step prev) (thread-step prev step)) init steps)))
+       (_ (fail (str "-> requires at least one argument at " at)))))
+    ('if
+        (match args
+          ((List c t f) (EIf (parse-expr c) (parse-expr t) (parse-expr f) r))
+          (_ (fail "Invalid if syntax"))))
+    ('by-colour (parse-by-colour r args))
+    ('when
+        (match args
+          ((Cons c (and body (Cons _ _))) (EWhen (parse-expr c) (parse-body body r) #f r))
+          (_ (fail (str "Invalid when syntax at " at ". Expected: (when cond body...)")))))
+    ('unless
+        (match args
+          ((Cons c (and body (Cons _ _))) (EWhen (parse-expr c) (parse-body body r) #t r))
+          (_ (fail (str "Invalid unless syntax at " at ". Expected: (unless cond body...)")))))
+    ('with-return
+        (match args
+          ((Cons n (and body (Cons _ _))) #:when (some? (ident n))
+           (def (Some name) (ident n) :panic)
+           (EWithReturn name (with-locals (list (Tuple name r)) #(parse-body body r)) r))
+          ((List n) #:when (some? (ident n))
+           (def (Some name) (ident n) :panic)
+           (fail (str "Syntax error at " at ": the with-return block named '" (text name)
+                      "' has no body.")))
+          (_
+           (fail (str "Syntax error at " at
+                      ": with-return needs a name for its escape. Expected: (with-return name body...). \
+                       The name is required — there is no implicit `return`.")))))
+    ((or 'def 'def*)
+     (fail (str "Syntax error at " at ": `" (text sym)
+                "` must appear directly in a body, not inside another expression.")))
+    ('current-module
+     (match args
+       (Nil (EString current-module r))
+       (_ (fail (str "Invalid current-module at " at ": it takes no arguments.")))))
+    ('seq
+      (match args
+        (Nil (fail (str "Invalid seq syntax at " at ". Expected: (seq body...)")))
+        (_ (ESeq (parse-body args r) r))))
+    ((or 'bjo 'spawn 'spawn/daemon 'spawn/detached)
+     (def kind
+       (match sym
+         ('bjo SpawnScoped)
+         ('spawn SpawnUnit)
+         ('spawn/daemon SpawnDaemon)
+         (_ SpawnDetached)))
+     (match args
+       ((List (and call (SList (Cons _ _)))) (EBjo (parse-expr call) kind r))
+       (_
+        (def name (text sym))
+        (fail
+         (str "Invalid " name " syntax at " at ". Expected: (" name
+              " (f args...)) — one call, whose operands are evaluated here and whose call happens in \
+               the new fiber, or one other form in parentheses, such as (let () ...), which runs in \
+               the new fiber whole. For a thunk you already have, use spawn-thunk.")))))
+    ('spawn-evt
+     (match args
+       ((List (and call (SList (Cons _ _))))
+        (resolved-call "spawn-evt/start"
+                       (list (EFun Nil (EBjo (parse-expr call) SpawnScoped r) Ordinary r))
+                       r))
+       (_
+        (fail (str "Invalid spawn-evt syntax at " at
+                   ". Expected: (spawn-evt (f args...)) — one call, spawned when the event is synced \
+                    and cancelled if its branch loses. To spawn eagerly and keep listening whatever \
+                    happens, use (promise-join (bjo (f args...))).")))))
+    ('task->event
+     (match args
+       ((List (and call (SList (Cons _ _)))) (ETaskEvent (parse-expr call) r))
+       (_
+        (fail
+         (str "Invalid task->event syntax at " at
+              ". Expected: (task->event (f args...)) — one call to a method imported #:async, whose \
+               arguments are evaluated here and whose call is made when the event is synced.")))))
+    ('loop #:when (loop-form? args) (desugar-loop (loop-fns) args r))
+    ('seql (desugar-seq-loop (loop-fns) args r))
+    ('comprehension (desugar-comprehension (loop-fns) args r))
+    ('yield
+     (match args
+       ((List v) (EYield (parse-expr v) r))
+       (_ (fail (str "Invalid yield syntax at " at ". Expected: (yield value)")))))
+    ('yield-from
+     (match args
+       ((List source) (EYieldFrom (parse-expr source) r))
+       (_ (fail (str "Invalid yield-from syntax at " at ". Expected: (yield-from seq)")))))
+    ('and (build-and args r))
+    ('or (build-or args r))
+    ((or 'fun 'bjoroutine) (parse-fun r sym args))
+    ('match (parse-match r args))
+    ('case (parse-case r args))
+    ((or 'record 'struct)
+     (def shown
+       (string-join (list->vec (list-map (fun (a)
+                                           (match a
+                                             ((SList (Cons k _)) #:when (some? (ident k))
+                                              (def (Some name) (ident k) :panic)
+                                              (str "(" (text name) " ...)"))
+                                             (_ "...")))
+                                         args))
+                    " "))
+     (fail (str "Invalid " (text sym) " at " at
+                ": record and struct construction names its type, so write (TypeName " shown
+                ") instead of (" (text sym) " " shown ").")))
+    ((or 'record-set 'struct-set)
+     (match args
+       ((Cons b fields) #:when (some? (ident b))
+        (def (Some base) (ident b) :panic)
+        (ERecordUpdate base (parse-fields sym fields) r))
+       (_
+        (fail (str "Invalid " (text sym) " syntax at " at ": expected (" (text sym)
+                   " target (field value) ...)")))))
+    ('record-set!
+     (match args
+       ((Cons b (and fields (Cons _ _))) #:when (some? (ident b))
+        (def (Some base) (ident b) :panic)
+        (ERecordSet base (parse-fields sym fields) r))
+       ((List b) #:when (some? (ident b))
+        (fail (str "Invalid " (text sym) " at " at ": it has to write at least one field.")))
+       (_
+        (fail (str "Invalid " (text sym) " syntax at " at ": expected (" (text sym)
+                   " target (field value) ...), where the target is the name of a record. A computed \
+                    target is not supported — bind it first.")))))
+    ('struct-set!
+     (fail (str "Invalid struct-set! at " at
+                ": a Struct may not have a mutable field, so there is nothing for it to write. Use \
+                 record-set! on a Record, or struct-set for a copy.")))
+    ((or 'record-ref 'struct-ref)
+     (match args
+       ((List target f) #:when (some? (ident f))
+        (def (Some field) (ident f) :panic)
+        (EGetField (parse-expr target) field r))
+       (_
+        (fail (str "Invalid " (text sym) " syntax at " at ": expected (" (text sym)
+                   " target field-name)")))))
+    ('try (parse-try r args))
+    ('please-hoist-i-promise-i-am-not-naughty
+     (match args
+       ((List form) (EHoist (parse-expr form) r))
+       (_
+        (fail (str "Invalid please-hoist-i-promise-i-am-not-naughty at " at
+                   ": it takes exactly one form, the one to hoist. Wrap several in (let () ...).")))))
+    ('with-open (parse-with-open r args))
+    ('parameterize (parse-parameterize r args))
+    ('Tuple (ETuple (process-args args) r))
+    ('quoted-list (desugar-quoted-list parse-expr args r))
+    ('syntax-quote
+     (match args
+       ((List template) (desugar-syntax-quote parse-expr template r))
+       (_
+        (fail (str "Invalid syntax-quote at " at
+                   ". Write #'form; the head is not meant to be written by hand.")))))
+    ('vec-literal (EVec (process-args args) r))
+    ('array-literal (EArray (process-args args) r))
+    ('list (EList (process-args args) r))
+    (_ #:when (and (or (folding-op? sym) (chaining-op? sym)) (no-keyword-args? args))
+       (record-set! reading (as PlainCall))
+       (desugar-operator head sym args r))
+    (_
+     (match ((record-ref hooks expand) s)
+       ((Some expansion)
+        (record-set! reading (as MacroCall))
+        (parse-expr expansion))
+       (None
+        (record-set! reading (as PlainCall))
+        (def parsed-args
+          (if (constructor-name? sym) (process-constructor-args args) (process-args args)))
+        (EApp (EIdent sym (range-of head)) parsed-args r))))))
+
+(: (-> Syntax bool))
+(defun (keyword-text-some? s)
+  (some? (keyword-text s)))
+
+;; The parser's functions and hooks, as `(bjoc loop-desugar)` takes them.
+;; Clause and collector macros do not expand yet.
+(: (-> ParseFns))
+(defun (loop-fns)
+  (ParseFns (expr parse-expr)
+            (pattern parse-pattern)
+            (body parse-body)
+            (expand-pattern (record-ref hooks expand-pattern))
+            (expand-clause no-expansion)
+            (expand-acc no-expansion)
+            (clause-macro? (fun (_) #f))
+            (acc-macro? (fun (_) #f))
+            (macro? (record-ref hooks macro?))
+            (warn (fun (_) unit))))
+
+;; `(and ...)` as nested `if`s.
+(: (-> (List Syntax) SrcRange Expr))
+(defun (build-and items r)
+  (match items
+    (Nil (EBool #t r))
+    ((List last) (parse-expr last))
+    ((Cons current rest) (EIf (parse-expr current) (build-and rest r) (EBool #f r) r))))
+
+;; `(or ...)` as nested `if`s.
+(: (-> (List Syntax) SrcRange Expr))
+(defun (build-or items r)
+  (match items
+    (Nil (EBool #f r))
+    ((List last) (parse-expr last))
+    ((Cons current rest) (EIf (parse-expr current) (EBool #t r) (build-or rest r) r))))
+
+;; The `(field value)` pairs of a `record-set` or `record-set!`.
+(: (-> Symbol (List Syntax) (List (Tuple Symbol Expr))))
+(defun (parse-fields sym fields)
+  (list-map (fun (f)
+              (match f
+                ((SList (List k v)) #:when (some? (ident k))
+                 (def (Some name) (ident k) :panic)
+                 (Tuple name (parse-expr v)))
+                (_
+                 (fail (str "Invalid " (text sym) " field at " (format-pos (range-of f))
+                            ": expected (field-name value)")))))
+            fields))
+
+;; `(let ((x a) (y b)) body...)`, whose bindings are simultaneous, and the
+;; named `(let name ((x a) ...) body...)`, as `Parser.parseHeaded` reads them.
+;; - The group is nested single bindings. `simultaneous` renames apart a
+;;   binder that a later init reads, and the body reads the new name.
+;; - Raises on a name bound twice, a boolean binder, and a binding of any
+;;   other shape.
+(: (-> SrcRange (List Syntax) Expr))
+(defun (parse-let r args)
+  (match args
+    ((Cons (SList bindings) body-exprs)
+     (def bound
+       (loop (:for b bindings)
+             (:subloop)
+             (:for name (binding-names b))
+             (:acc out (listing name))
+         => out))
+     (def body (with-locals bound #(parse-body body-exprs r)))
+     ;; Each binding as its names, its init, its range and whether it is a
+     ;; tuple.
+     (def parsed (list-map let-binding bindings))
+     (check-let-repeats parsed)
+     (def (Tuple renamed subst)
+       (simultaneous (list-map (fun ((Tuple names init _ _)) (Tuple names init)) parsed)))
+     (loop (:for names (list-reverse renamed))
+           (:for (Tuple _ init br tuple?) (list-reverse parsed))
+           (:acc e (folding (rename-free subst body)
+                            (if tuple?
+                                (ELetTuple names init e br)
+                                (ELet (list-head names) #f Nil None init e br))))
+       => e))
+    ((Cons n (Cons (SList bindings) body-exprs)) #:when (some? (ident n))
+     (def (Some name) (ident n) :panic)
+     (def parsed
+       (list-map (fun (b)
+                   (match b
+                     ((SList (List k v)) #:when (some? (ident k))
+                      (def (Some key) (ident k) :panic)
+                      (Tuple key (parse-expr v)))
+                     (_ (fail "Invalid named let binding"))))
+                 bindings))
+     (def arg-names (list-map (fun ((Tuple k _)) k) parsed))
+     (def arg-vals (list-map (fun ((Tuple _ v)) v) parsed))
+     (def body (with-locals (list-map #(Tuple & r) (Cons name arg-names)) #(parse-body body-exprs r)))
+     (ELetRec (list (Tuple name #t (list-map #(MandatoryArg & None) arg-names) None body))
+              (EApp (EIdent name r) arg-vals r)
+              r))
+    (_ (fail "Invalid let syntax"))))
+
+;; The names a `let` binding gives the body, each at the binding.
+(: (-> Syntax (List (Tuple Symbol SrcRange))))
+(defun (binding-names b)
+  (def at (range-of b))
+  (match b
+    ((SList (List k _)) #:when (some? (ident k))
+     (def (Some name) (ident k) :panic)
+     (list (Tuple name at)))
+    ((SList (List (SList names) _))
+     (loop (:for item names)
+           (:when-let (Some n) (ident item))
+           (:when (not (= n 'Tuple)))
+           (:acc out (listing (Tuple n at)))
+       => out))
+    (_ Nil)))
+
+;; One `let` binding: its names, its init, its range and whether it binds a
+;; tuple.
+(: (-> Syntax (Tuple (List Symbol) Expr SrcRange bool)))
+(defun (let-binding b)
+  (def br (range-of b))
+  (match b
+    ((SList (List k v)) #:when (some? (ident k))
+     (def (Some name) (ident k) :panic)
+     (Tuple (list name) (parse-expr v) br #f))
+    ((SList (List (SList (and names (Cons _ _))) v)) #:when (names-and-commas? names)
+     (Tuple (tuple-names names) (parse-expr v) br #t))
+    ((SList (List flag _)) #:when (some? (bool-of flag))
+     (def spelling (if (= (bool-of flag) (Some #t)) "#t" "#f"))
+     (fail (str "Cannot bind " spelling " at " (format-pos br)
+                ": it is a boolean literal, not a name.")))
+    (_ (fail "Invalid let binding"))))
+
+;; Raises when a `let` binds a name twice, at the second binding. `_` may
+;; repeat.
+(: (-> (List (Tuple (List Symbol) Expr SrcRange bool)) void))
+(defun (check-let-repeats parsed)
+  (def seen (: (mutablemap) (MutableMap Symbol int)))
+  (def occurrences
+    (loop (:for (Tuple names _ br _) parsed)
+          (:subloop)
+          (:for n names)
+          (:when (not (= n '_)))
+          (:acc out (listing (Tuple n br)))
+      => out))
+  ;; The first name, in order of first appearance, that occurs twice.
+  (loop (:for (Tuple n _) occurrences)
+        (:do (mutablemap-set! seen n (+ (mutablemap-ref-or seen n 0) 1))))
+  (def repeated
+    (loop (:for (Tuple n _) occurrences)
+          (:when (> (mutablemap-ref-or seen n 0) 1))
+          (:acc found (finding n))
+      => found))
+  (match repeated
+    ((Some n)
+     (def second
+       (loop (:for (Tuple m br) occurrences)
+             (:when (= m n))
+             (:acc out (listing br))
+         => (list-ref out 1)))
+     (fail (str "'" (text n) "' is bound twice in the same let at " (format-pos second)
+                ". A let binds simultaneously, so neither binding is in scope for the other's value \
+                 and there is nothing for the second to shadow. Write (let* ...) if the second is \
+                 meant to see the first, or give one of them another name.")))
+    (None unit)))
+
+;; `(by-colour (#:sync body...) (#:bjo body...))`, as the `%by-colour` marker
+;; with the two bodies.
+(: (-> SrcRange (List Syntax) Expr))
+(defun (parse-by-colour r args)
+  (: (-> string (Option Expr)))
+  (defun (clause want)
+    (match (find (fun (a)
+                   (match a
+                     ((SList (Cons k _)) (= (keyword-text k) (Some want)))
+                     (_ #f)))
+                 args)
+      ((Some (and a (SList (Cons _ body)))) (Some (parse-body body (range-of a))))
+      (_ None)))
+  (loop (:for a args)
+        (:do
+         (match a
+           ((SList (Cons k _)) #:when (match (keyword-text k)
+                                        ((Some (or "sync" "bjo")) #t)
+                                        (_ #f))
+            unit)
+           (_
+            (fail
+             (str "Invalid by-colour at " (format-pos r)
+                  ": every clause is (#:sync body...) or (#:bjo body...), and this is neither."))))))
+  (def sync-body (clause "sync"))
+  (def bjo-body (clause "bjo"))
+  (match (Tuple sync-body bjo-body)
+    ((Tuple (Some s) (Some b)) #:when (= (list-length args) 2)
+     (resolved-call "%by-colour" (list s b) r))
+    (_
+     (fail (str "Invalid by-colour at " (format-pos r)
+                ": it takes one (#:sync body...) and one (#:bjo body...).")))))
+
+;; `(fun (params...) body...)` and `(bjoroutine ...)`. A parameter is a name,
+;; or a pattern that cannot fail.
+(: (-> SrcRange Symbol (List Syntax) Expr))
+(defun (parse-fun r sym args)
+  (def colour (if (= sym 'bjoroutine) Suspending Ordinary))
+  (match args
+    ((Cons (SList fargs) body-exprs)
+     (def arg-names
+       (loop (:for a fargs)
+             (:when (not (punct? a ",")))
+             (:acc out (listing (fun-parameter sym a)))
+         => out))
+     (refuse-repeated-names "parameter list" arg-names r)
+     (def body
+       (with-parameters Nil (list-map #(MandatoryArg & None) arg-names) r #(parse-body body-exprs r)))
+     (EFun arg-names body colour r))
+    (_ (fail (str "Invalid " (text sym) " syntax")))))
+
+(: (-> Symbol Syntax Symbol))
+(defun (fun-parameter sym a)
+  (match a
+    ((SSym n) #:when (some? (ident a)) (unused-parameter n))
+    ((SList (Cons h _)) #:when (match (ident h)
+                                 ((Some head) (pattern-head? head))
+                                 (None #f))
+     (pattern-parameter a))
+    (_
+     (fail
+      (str "Syntax error at " (format-pos (range-of a)) ": a parameter of " (text sym)
+           " is a name, or a pattern that cannot fail written as in match, such as (Tuple a b).")))))
+
+;; `(match target (pattern [#:when guard] body...) ...)`.
+(: (-> SrcRange (List Syntax) Expr))
+(defun (parse-match r args)
+  (match args
+    ((Cons target-expr clauses)
+     (def target (parse-expr target-expr))
+     (def parsed
+       (list-map (fun (clause)
+                   (def cr (range-of clause))
+                   (match clause
+                     ((SList (Cons pattern (Cons (SKey kw) (Cons guard body-exprs))))
+                      #:when (= (keyword->string kw) "when")
+                      (def p (parse-pattern pattern))
+                      (with-locals (pattern-locals p)
+                        #(Tuple p (Some (parse-expr guard)) (parse-body body-exprs cr))))
+                     ((SList (Cons pattern body-exprs))
+                      (def p (parse-pattern pattern))
+                      (with-locals (pattern-locals p) #(Tuple p None (parse-body body-exprs cr))))
+                     (_ (fail (str "Invalid match clause at " (format-pos cr))))))
+                 clauses))
+     (EMatch target parsed r))
+    (_ (fail (str "Invalid match syntax at " (format-pos r))))))
+
+;; The hex digits of `n`, in upper case.
+(: (-> int string))
+(defun (hex n)
+  (def digits "0123456789ABCDEF")
+  (if (< n 16)
+      (string-take (string-drop digits n) 1)
+      (str (hex (quotient* n 16)) (hex (% n 16)))))
+
+(: (-> int int int))
+(defun (quotient* a b)
+  (/ (- a (% a b)) b))
+
+;; `(case key ((datum ...) body...) ... (else body...))`, as a `match` over
+;; or-patterns of literals.
+;; - Raises on a name as a datum, a repeated datum, an `else` that is not
+;;   last, a clause with no data or no body, and a `case` that covers neither
+;;   every bool nor has an `else`.
+(: (-> SrcRange (List Syntax) Expr))
+(defun (parse-case r args)
+  (match args
+    ((Cons key-expr (and clauses (Cons _ _)))
+     (def seen (: (mutablemap) (MutableMap string SrcRange)))
+     (: (-> Pattern void))
+     (defun (note-datum p)
+       (def (Tuple key shown dr)
+         (match p
+           ((PInt v dr)
+            (match (string->long v)
+              ((Some n) (Tuple (str "int:" (long->string n)) v dr))
+              (None (Tuple (str "num:" v) v dr))))
+           ((PString v dr) (Tuple (str "str:" v) (str "\"" v "\"") dr))
+           ((PChar c dr) (Tuple (str "char:" (int->string c)) (str "#\\x" (hex c)) dr))
+           ((PBool b dr) (Tuple (if b "bool:true" "bool:false") (if b "#t" "#f") dr))
+           ((PKeyword k dr) (Tuple (str "kw:" (text k)) (str "#:" (text k)) dr))
+           ((PQuotedSymbol q dr) (Tuple (str "sym:" (text q)) (str "'" (text q)) dr))
+           (_ (Tuple "" "" r))))
+       (match (mutablemap-try-ref seen key)
+         ((Some first)
+          (fail (str "Duplicate case datum at " (format-pos dr) ": " shown
+                     " is already covered by the clause at " (format-pos first)
+                     ", so this one can never run.")))
+         (None (mutablemap-set! seen key dr))))
+     (def last-index (- (list-length clauses) 1))
+     (def parsed
+       (loop (:for clause clauses)
+             (:for i (range 0 (list-length clauses)))
+             (:acc out (listing (case-clause clause i last-index note-datum)))
+         => out))
+     (def has-else
+       (match (list-ref clauses last-index)
+         ((SList (Cons e _)) (ident-sym? e 'else))
+         (_ #f)))
+     (def exhausted
+       (and (mutablemap-has-key? seen "bool:true") (mutablemap-has-key? seen "bool:false")))
+     (when (and has-else exhausted)
+       (fail (str "Invalid case at " (format-pos r)
+                  ": the clauses already list both #t and #f, which is the whole of bool, so this \
+                   (else ...) can never run. Remove it.")))
+     (when (and (not has-else) (not exhausted))
+       (fail (str "Invalid case at " (format-pos r)
+                  ": this case has no (else ...), and its data are literals — so a key that is none \
+                   of them reaches no arm at all, and the program fails at runtime naming neither \
+                   the key nor this form. Add (else ...) for the rest. Only bool can be covered by \
+                   listing values instead, since #t and #f are the whole of it.")))
+     (EMatch (parse-expr key-expr) parsed r))
+    ((List _)
+     (fail (str "Invalid case at " (format-pos r)
+                ": there are no clauses, so there is nothing for the key to be.")))
+    (_
+     (fail (str "Invalid case at " (format-pos r)
+                ": case takes a key and then its clauses: \
+                 (case key ((datum ...) body ...) ... (else body ...)).")))))
+
+;; A literal of a `case` clause, as a pattern.
+(: (-> Syntax Pattern))
+(defun (datum-pattern d)
+  (def dr (range-of d))
+  (match d
+    ((SInt n) (PInt n dr))
+    ((SStr t) (PString t dr))
+    ((SChar c) (PChar (char->int c) dr))
+    ((SKey k) (PKeyword (keyword-name k) dr))
+    ((SDatum q) (PQuotedSymbol q dr))
+    ((SSym n) #:when (some? (bool-of d)) (PBool (= n sym-true) dr))
+    ((SSym n) #:when (some? (ident d))
+     (fail (str "Invalid case datum at " (format-pos dr) ": '" (text n)
+                "' is a name, and the data of a clause are literals. Write '" (text n)
+                " for the symbol of that name, or use match to bind.")))
+    (_
+     (fail (str "Invalid case datum at " (format-pos dr)
+                ": the data of a clause are literals — a number, string, character, boolean, keyword \
+                 or quoted symbol.")))))
+
+;; One clause of a `case`, the `i`th.
+(: (-> Syntax int int (-> Pattern void) (Tuple Pattern (Option Expr) Expr)))
+(defun (case-clause clause i last-index note-datum)
+  (def cr (range-of clause))
+  (: (-> (List Syntax) Expr))
+  (defun (clause-body body-exprs)
+    (match body-exprs
+      (Nil (fail (str "Invalid case clause at " (format-pos cr) ": this clause has nothing to do.")))
+      (_ (parse-body body-exprs cr))))
+  (match clause
+    ((SList (Cons _ (Cons arrow _))) #:when (ident-sym? arrow '=>)
+     (fail (str "Invalid case clause at " (format-pos cr)
+                ": (=> proc) is not a Bjolang clause. Write the call out, naming the key: \
+                 (case k ((1 2) (proc k)) ...).")))
+    ((SList (Cons e body-exprs)) #:when (ident-sym? e 'else)
+     (unless (= i last-index)
+       (fail (str "Invalid case at " (format-pos cr)
+                  ": (else ...) answers whatever the clauses before it did not, so nothing may \
+                   follow it.")))
+     (Tuple (PWildcard cr) None (clause-body body-exprs)))
+    ((SList (Cons (SList datums) body-exprs))
+     (when (list-empty? datums)
+       (fail (str "Invalid case clause at " (format-pos cr)
+                  ": this clause lists no data, so nothing reaches it. Remove it, or write \
+                   (else ...) if it was meant to catch the rest.")))
+     (def pats (list-map datum-pattern datums))
+     (list-for-each note-datum pats)
+     (def pat
+       (match pats
+         ((List single) single)
+         (many (POr many cr))))
+     (Tuple pat None (clause-body body-exprs)))
+    ((SList (Cons datum body-exprs))
+     (def pat (datum-pattern datum))
+     (note-datum pat)
+     (Tuple pat None (clause-body body-exprs)))
+    (_
+     (fail (str "Invalid case clause at " (format-pos cr)
+                ": a clause is (datum body ...) or ((datum ...) body ...) for several, or \
+                 (else body ...) for the last one.")))))
+
+;; `(try body... #:catch (Type ...) #:finally cleanup...)`.
+;; - `#:catch` turns the listed exception types into an `Err`. `#:finally`
+;;   runs however the body ends, after the catch.
+;; - Raises on a missing body, a clause given twice, an empty clause,
+;;   `Cancelled` in `#:catch`, and a try with neither clause.
+(: (-> SrcRange (List Syntax) Expr))
+(defun (parse-try r args)
+  (def at (format-pos r))
+  (: (-> Syntax bool))
+  (defun (clause-keyword? s)
+    (match (keyword-text s)
+      ((Some (or "catch" "finally")) #t)
+      (_ #f)))
+  ;; The forms before the next clause keyword, and the rest.
+  (: (-> (List Syntax) (Tuple (List Syntax) (List Syntax))))
+  (defun (split items)
+    (match items
+      ((Cons x rest) #:when (not (clause-keyword? x))
+       (def (Tuple before after) (split rest))
+       (Tuple (Cons x before) after))
+      (_ (Tuple Nil items))))
+  (def (Tuple body-forms clause-forms) (split args))
+  (when (list-empty? body-forms)
+    (fail (str "Invalid try at " at ": it has no body.")))
+  (: (-> (Option (List string)) (List Syntax) (List Syntax)
+         (Tuple (Option (List string)) (List Syntax))))
+  (defun (read-clauses catch-names finally-forms remaining)
+    (match remaining
+      (Nil (Tuple catch-names finally-forms))
+      ((Cons k (Cons (SList names) rest)) #:when (keyword-is? k "catch")
+       (when (some? catch-names)
+         (fail (str "Invalid try at " at ": #:catch is given twice.")))
+       (when (list-empty? names)
+         (fail (str "Invalid try at " at
+                    ": #:catch names no exception types. Leave it off to let everything propagate.")))
+       (def parsed
+         (list-map (fun (n)
+                     (match (ident n)
+                       ((Some name) (text name))
+                       (None
+                        (fail (str "Invalid try at " (format-pos (range-of n))
+                                   ": #:catch takes fully qualified .NET exception type names, as in \
+                                    System.IO.IOException.")))))
+                   names))
+       (loop (:for name parsed)
+             (:when (or (= name "Cancelled") (string-ends-with? name ".Cancelled")))
+             (:do (fail (str "Invalid try at " at
+                             ": #:catch may not name Cancelled.\n  Cancelled is what a sync raises \
+                              once the scope has been cancelled, and catching it here would let this \
+                              fiber carry on after it has been told to stop.\n  To run cleanup after \
+                              a cancellation, put it in (with-shield ...): inside a shield the \
+                              ambient token is a fresh one, so a sync works again."))))
+       (read-clauses (Some parsed) finally-forms rest))
+      ((Cons k _) #:when (keyword-is? k "catch")
+       (fail (str "Invalid try at " at ": #:catch takes a parenthesized list of exception types.")))
+      ((Cons k rest) #:when (keyword-is? k "finally")
+       (unless (list-empty? finally-forms)
+         (fail (str "Invalid try at " at ": #:finally is given twice.")))
+       (def (Tuple cleanup after) (split rest))
+       (when (list-empty? cleanup)
+         (fail (str "Invalid try at " at ": #:finally has no body.")))
+       (read-clauses catch-names cleanup after))
+      ((Cons bad _)
+       (fail (str "Invalid try at " (format-pos (range-of bad))
+                  ": expected #:catch or #:finally.")))))
+  (def (Tuple catch-names finally-forms) (read-clauses None Nil clause-forms))
+  (when (and (none? catch-names) (list-empty? finally-forms))
+    (fail (str "Invalid try at " at ": a try does nothing without #:catch or #:finally.")))
+  (def body (parse-body body-forms r))
+  (def caught
+    (match catch-names
+      ((Some names) (ETryCatch body names r))
+      (None body)))
+  (if (list-empty? finally-forms)
+      caught
+      (ETryFinally caught (parse-body finally-forms r) r)))
+
+;; `(with-open ((name ctor) ...) body...)`: each resource bound in turn, and
+;; released through `close-owned-or-dispose` in a `try/finally` of its own.
+(: (-> SrcRange (List Syntax) Expr))
+(defun (parse-with-open r args)
+  (match args
+    ((Cons (SList bindings) body-forms)
+     (when (list-empty? body-forms)
+       (fail (str "Invalid with-open at " (format-pos r) ": it has no body.")))
+     (def bound
+       (loop (:for b bindings)
+             (:when-let (Some name) (match b
+                                      ((SList (List n _)) (ident n))
+                                      (_ None)))
+             (:acc out (listing (Tuple name (range-of b))))
+         => out))
+     (def body (with-locals bound #(parse-body body-forms r)))
+     (loop (:for b (list-reverse bindings))
+           (:acc e (folding
+                    body
+                    (match b
+                      ((SList (List n value)) #:when (some? (ident n))
+                       (def (Some name) (ident n) :panic)
+                       (def br (range-of b))
+                       (def dispose
+                         (resolved-call "close-owned-or-dispose" (list (EIdent name br)) br))
+                       (ELet name #f Nil None (parse-expr value) (ETryFinally e dispose br) br))
+                      (_
+                       (fail (str "Invalid with-open binding at " (format-pos (range-of b))
+                                  ": expected (name expression)."))))))
+       => e))
+    (_
+     (fail (str "Invalid with-open at " (format-pos r)
+                ": expected (with-open ((name expression) ...) body...)")))))
+
+;; `(parameterize ((param value) ...) body...)`.
+;; - Every parameter and value is evaluated into a temporary first, in source
+;;   order, and only then pushed.
+;; - Each push is undone by a `try/finally` of its own, restoring the saved
+;;   environment.
+(: (-> SrcRange (List Syntax) Expr))
+(defun (parse-parameterize r args)
+  (match args
+    ((Cons (SList bindings) body-forms)
+     (when (list-empty? body-forms)
+       (fail (str "Invalid parameterize at " (format-pos r) ": it has no body.")))
+     (def body (parse-body body-forms r))
+     (def parsed
+       (list-map (fun (b)
+                   (match b
+                     ((SList (List param value))
+                      (def param-temp (gensym "dynparam"))
+                      (def value-temp (gensym "dynvalue"))
+                      (def param-expr (parse-expr param))
+                      (Tuple param-temp value-temp param-expr (parse-expr value) (range-of b)))
+                     (_
+                      (fail (str "Invalid parameterize binding at " (format-pos (range-of b))
+                                 ": expected (parameter expression).")))))
+                 bindings))
+     (def installed
+       (loop (:for (Tuple param-temp value-temp _ _ br) (list-reverse parsed))
+             (:acc e (folding
+                      body
+                      (let ((saved (gensym "dynsaved")))
+                        (ELet
+                         saved
+                         #f
+                         Nil
+                         None
+                         (resolved-call "parameter-push!"
+                                        (list (EIdent param-temp br) (EIdent value-temp br))
+                                        br)
+                         (ETryFinally e (resolved-call "dyn-restore!" (list (EIdent saved br)) br) br)
+                         br))))
+         => e))
+     (loop (:for (Tuple param-temp value-temp param-expr value-expr br) (list-reverse parsed))
+           (:acc e (folding installed
+                            (ELet param-temp
+                                  #f
+                                  Nil
+                                  None
+                                  param-expr
+                                  (ELet value-temp #f Nil None value-expr e br)
+                                  br)))
+       => e))
+    (_
+     (fail (str "Invalid parameterize at " (format-pos r)
+                ": expected (parameterize ((parameter expression) ...) body...)")))))
+
+;; ---------------------------------------------------------------------------
+;; Patterns
+;; ---------------------------------------------------------------------------
+
+;; The pattern `s` is, as `Parser.parsePattern`. Raises when it binds a name
+;; twice.
+(: (-> Syntax Pattern))
+(defun (parse-pattern s)
+  (def p (parse-pattern-shape s))
+  (refuse-repeated-names "pattern" (pattern-binder-sites p) (range-of s))
+  p)
+
+;; The head of a pattern list, as a name.
+(: (-> Syntax (Option Symbol)))
+(defun (head-ident s)
+  (match s
+    ((SList (Cons h _)) (ident h))
+    (_ None)))
+
+(: (-> Syntax Pattern))
+(defun (parse-pattern-shape s)
+  (def r (range-of s))
+  (def at (format-pos r))
+  (match s
+    ((SSym '_) #:when (some? (ident s)) (PWildcard r))
+    ((SList (Cons h _)) #:when (match (ident h)
+                                 ((Some name) (string-starts-with? (text name) "#"))
+                                 (None #f))
+     (def (Some name) (ident h) :panic)
+     (fail (str "'" (text name) "(...)' in a pattern at " at
+                ". A hash macro expands in expression position only; a pattern that is a macro is a \
+                 (def/pattern ...).")))
+    ((SSym n) #:when (some? (bool-of s)) (PBool (= n sym-true) r))
+    ((SSym sym) #:when (some? (ident s))
+     (if (upper-initial? (text sym))
+         (match (expand-pattern-macro s)
+           ((Some expanded) expanded)
+           (None (PConstruct sym Nil r)))
+         (PIdent sym r)))
+    ((SInt n) (PInt n r))
+    ((SStr t) (PString t r))
+    ((SKey k) (PKeyword (keyword-name k) r))
+    ((SChar c) (PChar (char->int c) r))
+    ((SDatum q) (PQuotedSymbol q r))
+    ((SList (Cons (SKey kw) rest)) (parse-keyword-pattern s (keyword->string kw) rest r))
+    ((SList (Cons h args)) #:when (some? (ident h))
+     (def (Some name) (ident h) :panic)
+     (match name
+       ('List
+        (def (Tuple elements tail) (parse-spread-args r args))
+        (PList elements tail r))
+       ((or 'Vec 'vec-literal)
+        (def (Tuple elements tail) (parse-spread-args r args))
+        (PVec elements tail r))
+       ((or 'Array 'array-literal)
+        (def (Tuple elements tail) (parse-spread-args r args))
+        (PArray elements tail r))
+       ('Tuple (PTuple (list-map parse-pattern args) r))
+       ('or (parse-or-pattern r args))
+       ('and (parse-and-pattern r args))
+       (_
+        (match (expand-pattern-macro s)
+          ((Some expanded) expanded)
+          (None
+           (def parse-arg (if (constructor-name? name) parse-constructor-pattern-arg parse-pattern))
+           (PConstruct name (list-map parse-arg args) r))))))
+    ((SList Nil) (PList Nil None r))
+    (_ (fail (str "Invalid pattern at " at)))))
+
+;; A keyword-headed pattern: `(:is ...)`, a comparison, or `(:view ...)`.
+(: (-> Syntax string (List Syntax) SrcRange Pattern))
+(defun (parse-keyword-pattern s kw rest r)
+  (def at (format-pos r))
+  (match kw
+    ("is"
+     (match rest
+       ((List t) #:when (some? (ident t))
+        (def (Some type-name) (ident t) :panic)
+        (PTypeTest (text type-name) None r))
+       ((List t b) #:when (and (some? (ident t)) (some? (ident b)))
+        (def (Some type-name) (ident t) :panic)
+        (def (Some binder) (ident b) :panic)
+        (PTypeTest (text type-name) (Some binder) r))
+       (_
+        (fail
+         (str "Invalid :is pattern at " at
+              ". Expected (:is Fully.Qualified.Type) or (:is Fully.Qualified.Type binding-name).")))))
+    ((or "at-least" "at-most" "greater-than" "less-than" "between") (parse-comparison kw rest r))
+    ("view"
+     (match rest
+       ((List step inner) (PView (parse-view-step step r) (parse-pattern inner) r))
+       (_
+        (fail (str "Invalid :view pattern at " at
+                   ". Expected (:view step pattern), where step is a name, a form with & where the \
+                    value goes, or a (fun ...).")))))
+    (_ (fail (str "Invalid pattern at " at)))))
+
+;; `(or p q ...)`. Raises when an alternative runs a view.
+(: (-> SrcRange (List Syntax) Pattern))
+(defun (parse-or-pattern r args)
+  (match args
+    (Nil
+     (fail (str "Invalid or pattern at " (format-pos r)
+                ". (or ...) needs alternatives to choose between.")))
+    ((List single) (parse-pattern single))
+    (_
+     (def alts (list-map parse-pattern args))
+     (when (any? #(not (list-empty? (pattern-steps &))) alts)
+       (fail (str "Invalid or pattern at " (format-pos r)
+                  ": an alternative cannot run a view. Give the (:view ...) a clause of its own.")))
+     (POr alts r))))
+
+;; `(and p q ...)`. Raises when two of them bind one name.
+(: (-> SrcRange (List Syntax) Pattern))
+(defun (parse-and-pattern r args)
+  (match args
+    (Nil
+     (fail (str "Invalid and pattern at " (format-pos r)
+                ". (and ...) needs patterns to match together.")))
+    ((List single) (parse-pattern single))
+    (_
+     (def alts (list-map parse-pattern args))
+     (def counts (: (mutablemap) (MutableMap Symbol int)))
+     (def binders
+       (loop (:for a alts)
+             (:subloop)
+             (:for n (pattern-binders a))
+             (:acc out (listing n))
+         => out))
+     (list-for-each #(mutablemap-set! counts & (+ (mutablemap-ref-or counts & 0) 1)) binders)
+     (def duplicates
+       (loop (:for n binders)
+             (:acc out (folding Nil
+                                (if (and (> (mutablemap-ref-or counts n 0) 1)
+                                         (not (list-contains? out n)))
+                                    (list-append out (list n))
+                                    out)))
+         => out))
+     (unless (list-empty? duplicates)
+       (fail (str "Invalid and pattern at " (format-pos r) ": "
+                  (string-join (list->vec (list-map text duplicates)) ", ")
+                  " is bound by more than one of these, and each of them matches. Bind it once.")))
+     (PAnd alts r))))
+
+;; `(:at-least lo)`, `(:at-most hi)`, `(:greater-than lo)`, `(:less-than hi)`
+;; and `(:between lo hi)`. A bound is a number or a char literal.
+(: (-> string (List Syntax) SrcRange Pattern))
+(defun (parse-comparison form bounds r)
+  (: (-> Syntax Pattern))
+  (defun (bound s)
+    (match (parse-pattern s)
+      ((and literal (or (PInt _ _) (PChar _ _))) literal)
+      (_
+       (fail (str "Invalid (:" form " ...) at " (format-pos (range-of s))
+                  ": a bound is a number or a char literal, because the comparison is a constant \
+                   pattern. To compare with a value that is computed, use a #:when guard.")))))
+  (match (Tuple form bounds)
+    ((Tuple "at-least" (List lo)) (PCompare (list (Tuple ">=" (bound lo))) r))
+    ((Tuple "at-most" (List hi)) (PCompare (list (Tuple "<=" (bound hi))) r))
+    ((Tuple "greater-than" (List lo)) (PCompare (list (Tuple ">" (bound lo))) r))
+    ((Tuple "less-than" (List hi)) (PCompare (list (Tuple "<" (bound hi))) r))
+    ((Tuple "between" (List lo hi))
+     (def low (bound lo))
+     (PCompare (list (Tuple ">=" low) (Tuple "<=" (bound hi))) r))
+    ((Tuple "between" _)
+     (fail (str "Invalid (:between ...) at " (format-pos r)
+                ": it takes two bounds, (:between lo hi), and matches a value from lo to hi with \
+                 both ends included.")))
+    (_
+     (fail (str "Invalid (:" form " ...) at " (format-pos r) ": it takes one bound, as in (:" form
+                " 10).")))))
+
+;; An argument of a constructor pattern, which is a field if the constructor
+;; is a record type: `(label p)`, or a bare `label`. Where the two readings
+;; differ, both are kept in a `PFieldOr`.
+(: (-> Syntax Pattern))
+(defun (parse-constructor-pattern-arg arg)
+  (match arg
+    ((SList (List l inner)) #:when (some? (ident l))
+     (def (Some label) (ident l) :panic)
+     (def ar (range-of arg))
+     (match (attempt #(parse-pattern arg))
+       ((Ok (and plain (PConstruct name (List _) _))) #:when (= name label) plain)
+       (other
+        (match (Tuple (attempt #(parse-pattern inner)) other)
+          ((Tuple (Err _) (Ok p)) p)
+          ((Tuple (Err _) (Err message)) (fail message))
+          ((Tuple (Ok field-pattern) _) (PFieldOr label field-pattern other ar))))))
+    ((SSym label)
+     #:when (and (some? (ident arg)) (not (= label '_)) (not (upper-initial? (text label))))
+     (def ar (range-of arg))
+     (match (attempt #(parse-pattern arg))
+       ((Ok (and plain (PIdent _ _))) plain)
+       (other (PFieldOr (string->symbol (base-name (text label))) (PIdent label ar) other ar))))
+    (_ (parse-pattern arg))))
+
+;; A pattern macro's expansion, read as a pattern.
+(: (-> Syntax (Option Pattern)))
+(defun (expand-pattern-macro s)
+  (match ((record-ref hooks expand-pattern) s)
+    ((Some expansion) (Some (parse-pattern expansion)))
+    (None None)))
+
+;; The step of a `(:view step p)`, as the function the view applies. A name
+;; and a `(fun ...)` are that function; any other form is threaded over a
+;; fresh name, in a lambda.
+(: (-> Syntax SrcRange Expr))
+(defun (parse-view-step step r)
+  (match step
+    ((SSym _) #:when (some? (ident step)) (parse-expr step))
+    ((SList (Cons h _)) #:when (match (ident h)
+                                 ((Some (or 'fun 'bjoroutine)) #t)
+                                 (_ #f))
+     (parse-expr step))
+    (_
+     (def hole (gensym "view"))
+     (def hole-atom (sym-at hole (range-of step) SyntaxOrigin.CallSite))
+     (EFun (list hole) (parse-expr (thread-step hole-atom step)) Ordinary r))))
+
+;; The fixed elements of a sequence pattern, and the rest pattern after the
+;; last element when `...` follows it.
+(: (-> SrcRange (List Syntax) (Tuple (List Pattern) (Option Pattern))))
+(defun (parse-spread-args r args)
+  (match args
+    (Nil (Tuple Nil None))
+    ((List tail-item (SPunct "...")) (Tuple Nil (Some (parse-pattern tail-item))))
+    ((Cons (SPunct "...") _) (fail (str "Invalid use of spread operator at " (format-pos r))))
+    ((Cons head tail)
+     (def p (parse-pattern head))
+     (def (Tuple rest tail-pattern) (parse-spread-args r tail))
+     (Tuple (Cons p rest) tail-pattern))))
+
+;; ---------------------------------------------------------------------------
+;; Parameter lists
+;; ---------------------------------------------------------------------------
+
+;; The argument list of a `defun`. Raises when it binds a name twice.
+(: (-> (List Syntax) (List DefunArg)))
+(defun (parse-defun-args args)
+  (def parsed (parse-defun-arg-list args))
+  (match args
+    ((Cons first _) (refuse-repeated-names "parameter list" (all-arg-names parsed) (range-of first)))
+    (Nil unit))
+  parsed)
+
+(: (-> (List Syntax) (List DefunArg)))
+(defun (parse-defun-arg-list args)
+  (match args
+    (Nil Nil)
+    ((Cons (SSym n) rest) #:when (some? (ident (list-head args)))
+     (Cons (MandatoryArg (unused-parameter n) None) (parse-defun-arg-list rest)))
+    ((Cons (SList (List (SPunct ":") n t)) rest) #:when (some? (ident n))
+     (def (Some name) (ident n) :panic)
+     (def arg (MandatoryArg (unused-parameter name) (Some (parse-type t))))
+     (Cons arg (parse-defun-arg-list rest)))
+    ((Cons (and form (SList (Cons h _))) rest) #:when (match (ident h)
+                                                        ((Some head) (pattern-head? head))
+                                                        (None #f))
+     (def arg (MandatoryArg (pattern-parameter form) None))
+     (Cons arg (parse-defun-arg-list rest)))
+    ((Cons (SList (List (SPunct ":") (and form (SList _)) t)) rest)
+     (def name (pattern-parameter form))
+     (def arg (MandatoryArg name (Some (parse-type t))))
+     (Cons arg (parse-defun-arg-list rest)))
+    ((Cons (SPunct ",") rest) (parse-defun-arg-list rest))
+    ((Cons (SList (List (SKey name) default-expr)) rest)
+     (def arg (KeywordArg (keyword-name name) (parse-expr default-expr)))
+     (Cons arg (parse-defun-arg-list rest)))
+    ((Cons (SKey k) (Cons n rest)) #:when (and (= (keyword->string k) "rest") (some? (ident n)))
+     (def (Some name) (ident n) :panic)
+     (match rest
+       ((Cons extra _)
+        (fail (str "Rest argument must be the last argument at " (format-pos (range-of extra)))))
+       (Nil (list (RestArg name)))))
+    ((Cons (SKey name) (Cons default-expr rest))
+     (def arg (KeywordArg (keyword-name name) (parse-expr default-expr)))
+     (Cons arg (parse-defun-arg-list rest)))
+    ((Cons bad _) (fail (str "Invalid defun argument at " (format-pos (range-of bad)))))))
+
+;; A parameter written as a pattern: a fresh name for the parameter list,
+;; with the pattern recorded for `with-parameters`.
+(: (-> Syntax Symbol))
+(defun (pattern-parameter form)
+  (def pattern (parse-pattern form))
+  (def name (gensym "param"))
+  (mutablemap-set! parameter-patterns name pattern)
+  name)
+
+;; The optional `: type` between a `defun`'s arguments and its body.
+(: (-> (List Syntax) (Tuple (Option FType) (List Syntax))))
+(defun (parse-defun-return rest)
+  (match rest
+    ((Cons (SPunct ":") (Cons t body)) (Tuple (Some (parse-type t)) body))
+    (body (Tuple None body))))
+
+;; Reads the body after a parameter list, with the parameters in scope, as
+;; `Parser.withParameters`. A parameter written as a pattern becomes a
+;; `def` of the pattern from its fresh name, around the body. `extra` is
+;; what else is in scope.
+(: (-> (List (Tuple Symbol SrcRange)) (List DefunArg) SrcRange (-> Expr) Expr))
+(defun (with-parameters extra args at read)
+  (def patterns
+    (loop (:for n (mandatory-names args))
+          (:when-let (Some p) (mutablemap-try-ref parameter-patterns n))
+          (:acc out (listing (Tuple n p)))
+      => out))
+  (def pattern-names
+    (loop (:for (Tuple _ p) patterns)
+          (:subloop)
+          (:for local (pattern-locals p))
+          (:acc out (listing local))
+      => out))
+  (def plain-names (list-filter #(not (pattern-parameter? &)) (all-arg-names args)))
+  (refuse-repeated-names "parameter list"
+                         (list-append plain-names (list-map (fun ((Tuple n _)) n) pattern-names))
+                         at)
+  (def body (with-locals (list-append extra (list-append (arg-binders args at) pattern-names)) read))
+  (loop (:for (Tuple n p) (list-reverse patterns))
+        (:acc e (folding body
+                         (let ((pr (pattern-range p)))
+                           (EDefMatch p (EIdent n pr) FailNone e pr))))
+    => e))
+
+;; ---------------------------------------------------------------------------
+;; Bodies
+;; ---------------------------------------------------------------------------
+
+;; A definition in a run: its name, whether it is a function, its parameters,
+;; its type and its value.
+(type (: LocalDef (Tuple Symbol bool (List DefunArg) (Option FType) Expr)))
+
+;; A run of definitions that is one recursive group, or a value that reads
+;; its own name.
+(type (: Segment (Union (: Group (List LocalDef))
+                        (: Lone LocalDef))))
+
+;; Whether the parts of a `(: ...)` in a body make it a declaration: a name
+;; and a type, or a signature without a name.
+(: (-> (List Syntax) bool))
+(defun (declaration? parts)
+  (match parts
+    ((List _) #t)
+    ((Cons n _) (some? (ident n)))
+    (_ #f)))
+
+;; Whether `form` is a `(: ...)` that is a declaration.
+(: (-> Syntax bool))
+(defun (declaration-form? form)
+  (match form
+    ((SList (Cons (SPunct ":") parts)) (declaration? parts))
+    (_ #f)))
+
+;; Whether a value reads its own name outside a lambda.
+(: (-> LocalDef bool))
+(defun (reads-itself? d)
+  (def (Tuple name fun? _ _ value) d)
+  (def/mutable found #f)
+  (unless fun?
+    (free-names-with (fun (n _ guarded)
+                       (when (and (= n name) (not guarded))
+                         (set! found #t)))
+                     #f
+                     (hashset-empty)
+                     value))
+  found)
+
+;; A run of definitions in front of `sequel`, as `parseBody`'s `groupDefs`.
+;; - A run is one `ELetRec`, so local functions may call each other.
+;; - A name the run already defines starts a new group.
+;; - A value that reads its own name outside a lambda is a plain `ELet`,
+;;   which reads the name from before it.
+(: (-> (List LocalDef) Expr SrcRange Expr))
+(defun (group-defs defs sequel r)
+  ;; The segments in reverse order, and the open run in reverse order.
+  (: (-> (List LocalDef) (List Segment) (List Segment)))
+  (defun (close run closed)
+    (if (list-empty? run) closed (Cons (Group (list-reverse run)) closed)))
+  (def (Tuple closed run)
+    (loop (:for d defs)
+          (:acc state (folding (Tuple Nil Nil)
+                               (let (((Tuple closed run) state))
+                                 (def (Tuple name _ _ _ _) d)
+                                 (cond
+                                   ((reads-itself? d) (Tuple (Cons (Lone d) (close run closed)) Nil))
+                                   ((any? (fun ((Tuple n _ _ _ _)) (= n name)) run)
+                                    (Tuple (close run closed) (list d)))
+                                   (else (Tuple closed (Cons d run)))))))
+      => state))
+  (loop (:for segment (close run closed))
+        (:acc e (folding sequel
+                         (match segment
+                           ((Group group) (ELetRec group e r))
+                           ((Lone (Tuple name fun? args type-ann value))
+                            (ELet name fun? args type-ann value e r)))))
+    => e))
+
+;; A clause in front of its sequel.
+(: (-> DefTail Expr SrcRange Expr))
+(defun (bind-def-tail tail sequel r)
+  (match tail
+    ((Leaves pattern scrutinee failure) (EDefMatch pattern scrutinee failure sequel r))
+    ((Defaults name bound) (ELet name #f Nil None bound sequel r))))
+
+;; The clauses of a `def*`, in source order, each with what it binds. Raises
+;; when there are none, a clause has the wrong shape, or two clauses bind one
+;; name.
+(: (-> SrcRange (List Syntax) (List (Tuple DefTail (List Symbol) SrcRange))))
+(defun (parse-def-star-clauses r clause-forms)
+  (when (list-empty? clause-forms)
+    (fail (str "Syntax error at " (format-pos r)
+               ": expected (def* (pattern scrutinee ...) ...). A def* clause is always \
+                parenthesised, including when there is only one.")))
+  (def clauses
+    (list-map (fun (c)
+                (match c
+                  ((SList (Cons binder (Cons scrutinee failure)))
+                   (def cr (range-of c))
+                   (def tail (parse-def-tail cr binder scrutinee failure))
+                   (def binders
+                     (match tail
+                       ((Leaves pattern _ _) (pattern-binders pattern))
+                       ((Defaults name _) (list name))))
+                   (Tuple tail binders cr))
+                  (_
+                   (fail (str "Syntax error at " (format-pos (range-of c))
+                              ": a def* clause is written (pattern scrutinee), followed by a failure \
+                               part if the pattern can fail.")))))
+              clause-forms))
+  (loop (:for (Tuple _ mine cr) clauses)
+        (:for i (range 0 (list-length clauses)))
+        (:subloop)
+        (:for earlier (list-map (fun ((Tuple _ binders _)) binders) clauses))
+        (:for j (range 0 i))
+        (:do (def shared (list-filter #(list-contains? mine &) earlier))
+             (unless (list-empty? shared)
+               (fail (str "Syntax error at " (format-pos cr) ": "
+                          (string-join (list->vec (list-map text shared)) ", ")
+                          " is bound by clause " (int->string (+ j 1))
+                          " of this def* as well, and both are in scope in the rest of the body. \
+                           Bind it once.")))))
+  clauses)
+
+;; A declaration in a body, `(: name type)`: its name, its type and its range.
+;; Raises on markers, a nameless signature, a `(where ...)`, and any other
+;; shape.
+(: (-> Syntax (Tuple Symbol Syntax SrcRange)))
+(defun (parse-declaration form)
+  (def (Tuple _ markers) (split-signature-markers form))
+  (match markers
+    ((Cons (Tuple m mr) _)
+     (fail (str "Syntax error at " (format-pos mr)
+                ": a declaration in a body takes no markers, and #:" m
+                " is one. Markers are for the signatures of a module's functions.")))
+    (Nil unit))
+  (match form
+    ((SList (Cons (SPunct ":") (Cons n (Cons (and k (SKey m)) _))))
+     #:when (and (some? (ident n)) (list-contains? signature-markers (keyword->string m)))
+     (fail (str "Syntax error at " (format-pos (range-of k))
+                ": a declaration in a body takes no markers, and #:" (keyword->string m)
+                " is one. Markers are for the signatures of a module's functions.")))
+    (_ #:when (nameless-signature? form) (nameless-signature-error form))
+    ((SList (List (SPunct ":") n t)) #:when (some? (ident n))
+     (def (Some name) (ident n) :panic)
+     (Tuple name t (range-of form)))
+    ((SList (Cons (SPunct ":") (Cons n (Cons _ (Cons (SList (Cons w _)) _)))))
+     #:when (and (some? (ident n)) (ident-sym? w 'where))
+     (def (Some name) (ident n) :panic)
+     (fail (str "Syntax error at " (format-pos (range-of form)) ": the declaration of '" (text name)
+                "' has a (where ...), and a definition in a body cannot have one. A local function \
+                 cannot take trait dictionaries of its own. Move the function to the top level, or \
+                 remove the constraint.")))
+    (_
+     (fail (str "Syntax error at " (format-pos (range-of form))
+                ": a declaration in a body is written (: name type), before the def, def/mutable or \
+                 defun of name.")))))
+
+;; Raises when `t` has a `-?->` arrow, which a local definition cannot have.
+(: (-> Symbol SrcRange FType void))
+(defun (refuse-either-colour name r t)
+  (match t
+    ((TApp '-?-> _ _)
+     (fail (str "Syntax error at " (format-pos r) ": the type of '" (text name)
+                "' has a -?-> arrow, and a definition in a body cannot have one. -?-> makes a copy \
+                 of the function for each colour, and a local definition has one body.")))
+    ((TApp _ args _) (list-for-each #(refuse-either-colour name r &) args))
+    ((TArrow ps kws rest ret _ _)
+     (def parts
+       (list-append ps
+                    (list-append (list-map (fun ((Tuple _ k)) k) kws)
+                                 (list-append (match rest
+                                                ((Some t) (list t))
+                                                (None Nil))
+                                              (list ret)))))
+     (list-for-each #(refuse-either-colour name r &) parts))
+    ((TName _ _) unit)))
+
+;; The type of a declared value.
+(: (-> Symbol Syntax SrcRange FType))
+(defun (declared-value-type name t-type r)
+  (def t (parse-type t-type))
+  (refuse-either-colour name r t)
+  t)
+
+;; The types of a declared arrow moved onto the parameters and the return
+;; type of a local `defun`. Raises on `-bjo->`, keyword or rest parameters, a
+;; count that differs, and a type given in two places.
+;; `n` and `word`, plural when `n` is not 1.
+(: (-> int string string))
+(defun (counted n word)
+  (if (= n 1) (str "1 " word) (str (int->string n) " " word "s")))
+
+;; Raises `why` about the declaration of the local function `name` at `r`.
+(: (-> Symbol SrcRange string %a))
+(defun (refuse-local-signature name r why)
+  (fail (str "Syntax error at " (format-pos r) ": the declaration of the local function '" (text name)
+             "' " why)))
+
+(: (-> Symbol Syntax SrcRange (List DefunArg) (Option FType) (Tuple (List DefunArg) (Option FType))))
+(defun (apply-signature name t-type r args ret-type)
+  (match (parse-type t-type)
+    ((TArrow _ _ _ _ Suspending _)
+     (refuse-local-signature
+      name
+      r
+      "has the arrow -bjo->. A local function has the colour that its body needs: it suspends if its \
+       body calls a bjoroutine. Write the arrow ->."))
+    ((and t (TArrow param-types keywords rest ret Ordinary _))
+     (refuse-either-colour name r t)
+     (def positional
+       (all? (fun (a)
+               (match a
+                 ((MandatoryArg _ _) #t)
+                 (_ #f)))
+             args))
+     (when (or (not (list-empty? keywords)) (some? rest) (not positional))
+       (refuse-local-signature
+        name
+        r
+        "has keyword or rest parameters, and a local declaration cannot give their types. Give the \
+         types in the parameter list, as in (defun (f (: x int) #:by 2) : int ...)."))
+     (unless (= (list-length param-types) (list-length args))
+       (refuse-local-signature name
+                               r
+                               (str "has " (counted (list-length param-types) "parameter type")
+                                    ", and the function has " (counted (list-length args) "parameter")
+                                    ".")))
+     (when (some? ret-type)
+       (refuse-local-signature name
+                               r
+                               "is given, and the function also has a return type after its \
+                                parameters. Give the type in one place."))
+     (def typed
+       (loop (:for a args)
+             (:for t param-types)
+             (:acc out
+                   (listing
+                    (match a
+                      ((MandatoryArg n None) (MandatoryArg n (Some t)))
+                      ((MandatoryArg n (Some _))
+                       (refuse-local-signature
+                        name
+                        r
+                        (str "is given, and the parameter '" (text n)
+                             "' also has a type in the parameter list. Give the type in one place.")))
+                      (other other))))
+         => out))
+     (Tuple typed (Some ret)))
+    (_
+     (refuse-local-signature name
+                             r
+                             "is not an arrow, and a defun is a function. Write its type as \
+                              (-> parameter-types ... return-type)."))))
+
+;; Each declared name with its type and where it was declared, in the order
+;; they were declared.
+(type (: Declared (List (Tuple Symbol Syntax SrcRange))))
+
+(: (-> Declared Symbol (Option (Tuple Syntax SrcRange))))
+(defun (declared-ref declared name)
+  (loop (:for (Tuple n t r) declared)
+        (:when (= n name))
+        (:acc found (finding (Tuple t r)))
+    => found))
+
+(: (-> Declared Symbol Declared))
+(defun (declared-remove declared name)
+  (list-filter (fun ((Tuple n _ _)) (not (= n name))) declared))
+
+;; The first entry by name, as `Name.entriesByText` orders them.
+(: (-> Declared (Option (Tuple Symbol Syntax SrcRange))))
+(defun (first-declared declared)
+  (loop (:for d declared)
+        (:acc best (folding None
+                            (match best
+                              ((Some (Tuple n _ _))
+                               (def (Tuple m _ _) d)
+                               (if (< (text m) (text n)) (Some d) best))
+                              (None (Some d)))))
+    => best))
+
+;; The run of definitions at the start of `remaining`, and what follows it,
+;; as `parseBody`'s `collectDefs`. Raises on a declaration that no
+;; definition in the run uses, a name declared twice, a type given in two
+;; places, and a body-local `defbjo`.
+(: (-> (List LocalDef) Declared (List Syntax) (Tuple (List LocalDef) (List Syntax))))
+(defun (collect-defs acc declared remaining)
+  (: (-> (Tuple (List LocalDef) (List Syntax))))
+  (defun (close)
+    (match (first-declared declared)
+      ((Some (Tuple name _ r))
+       (def n (text name))
+       (fail (str "Syntax error at " (format-pos r) ": '" n "' is declared, but no definition of '" n
+                  "' comes after the declaration in the same run of definitions. In a body, put the \
+                   declaration directly before the def, def/mutable or defun of '"
+                  n "'. A declaration cannot give the type of a tuple or a pattern def.")))
+      (None (Tuple (list-reverse acc) remaining))))
+  (match remaining
+    ((Cons (SList (Cons b (and inner (Cons _ _)))) rest) #:when (ident-sym? b 'begin)
+     (collect-defs acc declared (name-signatures (list-append inner rest))))
+    ((Cons (SList (Cons (SPunct ":") (Cons n _))) (Cons (SList (Cons dm (Cons m _))) _))
+     #:when (and (ident-sym? dm 'def/mutable) (some? (ident n)) (same-ident? n m))
+     (close))
+    ((Cons form rest) #:when (declaration-form? form)
+     (def (Tuple name t-type r) (parse-declaration form))
+     (match (declared-ref declared name)
+       ((Some (Tuple _ earlier))
+        (fail (str "Syntax error at " (format-pos r) ": '" (text name)
+                   "' is declared a second time. The first declaration is at " (format-pos earlier)
+                   ".")))
+       (None (collect-defs acc (list-append declared (list (Tuple name t-type r))) rest))))
+    ((Cons (SList (List d n e)) rest) #:when (and (ident-sym? d 'def) (some? (ident n)))
+     (def (Some name) (ident n) :panic)
+     (def type-ann
+       (match (declared-ref declared name)
+         ((Some (Tuple t r)) (Some (declared-value-type name t r)))
+         (None None)))
+     (def value (parse-expr e))
+     (collect-defs (Cons (Tuple name #f Nil type-ann value) acc)
+                   (declared-remove declared name)
+                   rest))
+    ((Cons (SList (List d (SList (List (SPunct ":") n t-type)) e)) rest)
+     #:when (and (ident-sym? d 'def) (some? (ident n)))
+     (def (Some name) (ident n) :panic)
+     (match (declared-ref declared name)
+       ((Some (Tuple _ r))
+        (fail (str "Syntax error at " (format-pos r) ": '" (text name)
+                   "' is declared, and its def also has a type. Give the type in one place.")))
+       (None
+        (def t (parse-type t-type))
+        (def value (parse-expr e))
+        (collect-defs (Cons (Tuple name #f Nil (Some t) value) acc) declared rest))))
+    ((Cons (and form (SList (Cons d (Cons (SList (Cons n _)) _)))) _)
+     #:when (and (ident-sym? d 'defbjo) (some? (ident n)))
+     (def (Some name) (ident n) :panic)
+     (fail (str "Syntax Error at " (format-pos (range-of form))
+                ": a bjoroutine may only be defined at the top level, and '" (text name)
+                "' is inside a body. Write it (defun ...): a body-local function takes its colour \
+                 from what its body reaches, so it suspends when it needs to and costs nothing when \
+                 it does not.")))
+    ((Cons (and form (SList (Cons d (Cons (SList (Cons n args)) rest)))) rest*)
+     #:when (and (ident-sym? d 'defun) (some? (ident n)))
+     (def (Some name) (ident n) :panic)
+     (def r (range-of form))
+     (def parsed-args (parse-defun-args args))
+     (def (Tuple ret-type body-exprs) (parse-defun-return rest))
+     (def (Tuple typed-args typed-ret)
+       (match (declared-ref declared name)
+         ((Some (Tuple t dr)) (apply-signature name t dr parsed-args ret-type))
+         (None (Tuple parsed-args ret-type))))
+     (def body (with-parameters (list (Tuple name r)) typed-args r #(parse-body body-exprs r)))
+     (collect-defs (Cons (Tuple name #t typed-args typed-ret body) acc)
+                   (declared-remove declared name)
+                   rest*))
+    (_ (close))))
+
+;; The head of `form` if it is a list headed by a name.
+(: (-> Syntax (Option Symbol)))
+(defun (form-head form)
+  (head-ident form))
+
+;; A body: forms where a definition scopes over what follows it, as
+;; `Parser.parseBody`.
+;; - `def`, `def*`, `defun`, `defbjo`, `def/mutable` and `begin` are consumed
+;;   here, and so are reserved in body position.
+;; - A run of definitions is one recursive group (see `group-defs`).
+;; - A macro in body position is expanded here, because it may expand to a
+;;   definition.
+;; - An empty body, and `(begin)`, is `unit`.
+(: (-> (List Syntax) SrcRange Expr))
+(defun (parse-body exprs fallback-range)
+  (: (-> (List Syntax) Expr))
+  (defun (parse-items remaining)
+    (match remaining
+      (Nil (EResolved 'unit fallback-range))
+      ((List (and form (SList (List b)))) #:when (ident-sym? b 'begin)
+       (EResolved 'unit (range-of form)))
+      ((Cons (and form (SList (List b))) rest) #:when (ident-sym? b 'begin)
+       (ELet '_ #f Nil None (EResolved 'unit (range-of form)) (parse-items rest) fallback-range))
+      ((Cons (SList (Cons b inner)) rest) #:when (ident-sym? b 'begin)
+       (parse-items (name-signatures (list-append inner rest))))
+      ((Cons (and form (SList (Cons d clause-forms))) rest) #:when (ident-sym? d 'def*)
+       (def r (range-of form))
+       (def clauses (parse-def-star-clauses r clause-forms))
+       (def bound
+         (loop (:for (Tuple _ binders cr) clauses)
+               (:subloop)
+               (:for n binders)
+               (:acc out (listing (Tuple n cr)))
+           => out))
+       (def sequel (with-locals bound #(parse-items rest)))
+       (loop (:for (Tuple tail _ cr) (list-reverse clauses))
+             (:acc e (folding sequel (bind-def-tail tail e cr)))
+         => e))
+      ((Cons (and form (SList (Cons d (Cons binder (Cons scrutinee failure-forms))))) rest)
+       #:when (and (ident-sym? d 'def)
+                   (or (not (list-empty? failure-forms)) (not (plain-def-binder? binder))))
+       (def r (range-of form))
+       (def tail (parse-def-tail r binder scrutinee failure-forms))
+       (def bound
+         (match tail
+           ((Leaves pattern _ _) (pattern-locals pattern))
+           ((Defaults name _) (list (Tuple name r)))))
+       (bind-def-tail tail (with-locals bound #(parse-items rest)) r))
+      ((Cons (and decl (SList (Cons (SPunct ":") (Cons n _))))
+             (Cons (and form (SList (List dm m e))) rest))
+       #:when (and (ident-sym? dm 'def/mutable) (some? (ident n)) (same-ident? n m))
+       (def (Tuple name t-type dr) (parse-declaration decl))
+       (def r (range-of form))
+       (def value (parse-expr e))
+       (ELetMutable name
+                    (Some (declared-value-type name t-type dr))
+                    value
+                    (with-locals (list (Tuple name r)) #(parse-items rest))
+                    fallback-range))
+      ((Cons (SList (Cons (SPunct ":") (Cons n _)))
+             (Cons (and form (SList (Cons dm (Cons (SList (Cons (SPunct ":") (Cons m _))) _)))) _))
+       #:when (and (ident-sym? dm 'def/mutable) (some? (ident n)) (same-ident? n m))
+       (def (Some name) (ident n) :panic)
+       (fail (str "Syntax error at " (format-pos (range-of form)) ": '" (text name)
+                  "' is declared, and its def/mutable also has a type. Give the type in one place.")))
+      ((Cons (and form (SList (List dm n e))) rest) #:when (and (ident-sym? dm 'def/mutable)
+                                                                (some? (ident n)))
+       (def (Some name) (ident n) :panic)
+       (def value (parse-expr e))
+       (ELetMutable name
+                    None
+                    value
+                    (with-locals (list (Tuple name (range-of form))) #(parse-items rest))
+                    fallback-range))
+      ((Cons (and form (SList (List dm (SList (List (SPunct ":") n t-type)) e))) rest)
+       #:when (and (ident-sym? dm 'def/mutable) (some? (ident n)))
+       (def (Some name) (ident n) :panic)
+       (def value (parse-expr e))
+       (ELetMutable name
+                    (Some (parse-type t-type))
+                    value
+                    (with-locals (list (Tuple name (range-of form))) #(parse-items rest))
+                    fallback-range))
+      ((Cons (and form (SList (List d (SList (and names (Cons _ _))) e))) rest)
+       #:when (and (ident-sym? d 'def) (names-and-commas? names))
+       (def r (range-of form))
+       (def names* (tuple-names names))
+       (refuse-repeated-names "pattern" names* r)
+       (def value (parse-expr e))
+       (ELetTuple names* value (with-locals (list-map #(Tuple & r) names*) #(parse-items rest)) r))
+      ((Cons form _) #:when (match (form-head form)
+                              ((Some (or 'def 'defbjo 'defun)) #t)
+                              (_ (declaration-form? form)))
+       (def (Tuple defs rest) (collect-defs Nil Nil remaining))
+       (when (list-empty? defs)
+         (fail (str "Invalid def form at " (format-pos (range-of form))
+                    ". Expected (def name expr), (def (: name type) expr), (def (a b ...) expr), \
+                     (def pattern scrutinee ...) or (defun (name args...) body).")))
+       (: (-> Symbol SrcRange))
+       (defun (defined-at name)
+         (def found
+           (loop (:for f remaining)
+                 (:when (defines? f name))
+                 (:acc out (finding (range-of f)))
+             => out))
+         (option-ref-or found (range-of form)))
+       (def bound (list-map (fun ((Tuple name _ _ _ _)) (Tuple name (defined-at name))) defs))
+       (group-defs defs (with-locals bound #(parse-items rest)) fallback-range))
+      ((Cons (and form (SList (Cons h _))) rest) #:when (match (ident h)
+                                                          ((Some name)
+                                                           ((record-ref hooks macro?) name))
+                                                          (None #f))
+       (def (Some name) (ident h) :panic)
+       (match (local-binding-at h name)
+         ((Some at) (refuse-shadowed-head name MacroCall (range-of form) at))
+         (None unit))
+       (match ((record-ref hooks expand) form)
+         ((Some expansion) (parse-items (Cons expansion rest)))
+         (None
+          (fail (str "'" (text name) "' is a macro but did not expand at " (format-pos
+                                                                            (range-of form)))))))
+      ((List e) (parse-expr e))
+      ((Cons e rest)
+       (def value (parse-expr e))
+       (ELet '_ #f Nil None value (parse-items rest) fallback-range))))
+  (parse-items (name-signatures exprs)))
+
+;; Whether `f` is the `def` or `defun` of `name`.
+(: (-> Syntax Symbol bool))
+(defun (defines? f name)
+  (match f
+    ((SList (Cons d (Cons binder _))) #:when (or (ident-sym? d 'def) (ident-sym? d 'defun))
+     (match binder
+       ((SSym n) (= (ident binder) (Some name)))
+       ((SList (List (SPunct ":") n _)) (= (ident n) (Some name)))
+       ((SList (Cons n _)) (= (ident n) (Some name)))
+       (_ #f)))
+    (_ #f)))
+
+;; A `def` clause from its binder on, as `Parser.parseDefTail`. The failure
+;; part is nothing, `:propagate`, `:leave-with value`, `:leave arm ...`,
+;; `:default value` or `:panic [message]`. Raises on any other shape.
+(: (-> SrcRange Syntax Syntax (List Syntax) DefTail))
+(defun (parse-def-tail r binder scrutinee forms)
+  (def at (format-pos r))
+  (def pattern (parse-pattern binder))
+  (: (-> DefFailure DefTail))
+  (defun (leaves failure)
+    (Leaves pattern (parse-expr scrutinee) failure))
+  (: (-> Syntax (Tuple Pattern Expr)))
+  (defun (arm form)
+    (match form
+      ((SList (Cons arm-pattern (and body-forms (Cons _ _))))
+       (def p (parse-pattern arm-pattern))
+       (Tuple p (with-locals (pattern-locals p) #(parse-body body-forms (range-of form)))))
+      (_
+       (fail (str "Syntax error at " (format-pos (range-of form))
+                  ": what follows :leave is arms, each written (pattern body ...), and :leave comes \
+                   last in the def.")))))
+  (: (-> Syntax bool))
+  (defun (patternish? s)
+    (match s
+      ((SSym n) #:when (some? (ident s)) (or (= n '_) (upper-initial? (text n))))
+      ((SList (Cons h _)) #:when (some? (ident h))
+       (def (Some n) (ident h) :panic)
+       (upper-initial? (text n)))
+      (_ #f)))
+  (: (-> Syntax bool))
+  (defun (looks-like-arms? form)
+    (match form
+      ((SList (and arms (Cons _ _)))
+       (all? (fun (a)
+               (match a
+                 ((SList (Cons h (Cons _ _))) (patternish? h))
+                 (_ #f)))
+             arms))
+      (_ #f)))
+  (def binders
+    (loop (:for n (pattern-binders pattern))
+          (:acc out (folding Nil (if (list-contains? out n) out (list-append out (list n)))))
+      => out))
+  (def failure-parts
+    "(def pattern scrutinee :leave-with value), (def pattern scrutinee :leave arm ...), \
+     (def pattern scrutinee :default value), (def pattern scrutinee :panic [message]) or \
+     (def pattern scrutinee :propagate)")
+  (def kw
+    (match forms
+      ((Cons first _) (keyword-text first))
+      (Nil None)))
+  (match (Tuple kw forms)
+    ((Tuple _ Nil) (leaves FailNone))
+    ((Tuple (Some "propagate") (List _)) (leaves FailPropagate))
+    ((Tuple (Some "propagate") _)
+     (fail (str "Syntax error at " at
+                ": `:propagate` stands alone — it says the leftover cases are rebuilt at the body's \
+                 type, so there is nothing to write after it.")))
+    ((Tuple (Some "leave-with") (List _ value)) (leaves (FailLeaveWith (parse-expr value))))
+    ((Tuple (Some "leave-with") _)
+     (fail
+      (str "Syntax error at " at
+           ": `:leave-with` takes one value, the body's value when the pattern does not match.")))
+    ((Tuple (Some "leave") (List _))
+     (fail (str "Syntax error at " at
+                ": `:leave` takes at least one arm: \
+                 (def pattern scrutinee :leave (pattern body ...) ...).")))
+    ((Tuple (Some "leave") (Cons _ arm-forms)) (leaves (FailLeave (list-map arm arm-forms))))
+    ((Tuple (Some "panic") (List _))
+     (def unmatched (gensym "unmatched"))
+     (def where (EString (str at ": this def's pattern does not match ") r))
+     (leaves (FailLeave (list (Tuple (PIdent unmatched r)
+                                     (EApp (EResolved def-panic-name r)
+                                           (list where (EIdent unmatched r))
+                                           r))))))
+    ((Tuple (Some "panic") (List _ message))
+     (leaves (FailLeave
+              (list (Tuple (PWildcard r)
+                           (EApp (EResolved def-panic-with-name r) (list (parse-expr message)) r))))))
+    ((Tuple (Some "panic") _)
+     (fail (str "Syntax error at " at
+                ": `:panic` takes the message as its one value, or nothing: \
+                 (def pattern scrutinee :panic) or (def pattern scrutinee :panic message).")))
+    ((Tuple (Some "default") (List _ value))
+     (unless (= (list-length binders) 1)
+       (fail (str "Syntax error at " at
+                  ": `:default` gives the pattern's one name a value, and this pattern binds "
+                  (int->string (list-length binders))
+                  ". Use a match, or :leave to decide the body's value from what did not match.")))
+     (def name (list-head binders))
+     (def scrutinee-expr (parse-expr scrutinee))
+     (def bound
+       (EDefMatch pattern
+                  scrutinee-expr
+                  (FailDefault (parse-expr value))
+                  (EIdent name (range-of binder))
+                  r))
+     (Defaults name bound))
+    ((Tuple (Some "default") _)
+     (fail (str "Syntax error at " at ": `:default` takes one value, the pattern's name's value when \
+                                       the pattern does not match.")))
+    ((Tuple (Some other) _)
+     (fail (str "Syntax error at " at ": `:" other "` is not a failure part. Expected " failure-parts
+                ".")))
+    ((Tuple None (List value)) #:when (looks-like-arms? value)
+     (fail (str "Syntax error at " (format-pos (range-of value))
+                ": this is a list of arms, and arms follow :leave without a list around them: \
+                 (def pattern scrutinee :leave (pattern body ...) ...).")))
+    ((Tuple None (List _))
+     (def as-default
+       (match binders
+         ((List name) (str "\n  :default value      binds " (text name) " to value and carries on"))
+         (_ "")))
+     (fail (str "Syntax error at " at ": a def's failure part starts with a keyword.\n  :leave-with \
+                                       value   leaves the body with value"
+                as-default)))
+    (_ (fail (str "Syntax error at " at ": expected (def pattern scrutinee), " failure-parts ".")))))

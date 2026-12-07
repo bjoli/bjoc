@@ -1,0 +1,2354 @@
+;; (bjoc loop-desugar) — `(loop ...)`, `(seql ...)` and `{...}` as the tree of
+;; `(bjoc ast)`, as `LoopDesugar.fs` in the F# compiler.
+;;
+;; - Every function makes the tree its F# counterpart makes, draws its fresh
+;;   names in the same order and with the same prefixes, and raises the same
+;;   message (through `fail`) where it rejects a form.
+;; - The order of side effects is the F# order, which is not always clause
+;;   order: `List.foldBack` parses from the last element, and a clause's
+;;   expression is often parsed after the clauses that follow it. Each such
+;;   place is kept as it is.
+;; - The parser is not imported. Its functions and its macro hooks arrive as a
+;;   `ParseFns`.
+;; - Not ported:
+;;   - `expansion.Resolve` of clause and collector macros. The F# compiler
+;;     collects each one in `clauseResolves` while it places a loop's clauses
+;;     (nested `:subloop` forms included, a loop inside a clause's expression
+;;     not), and applies them in expansion order, each with `Set.empty`, to
+;;     the finished loop: to the result of `desugarPlaced`, or of
+;;     `fns.Body` when the loop has a prologue. Here an expansion is used as
+;;     the hook returns it.
+;;   - `Gensym.isWritten` in `guardName`. `(bjoc gensym)` does not track the
+;;     names the source wrote, so a guard name is always made from its
+;;     cursor's suffix.
+;;   - `isGuardCell`, `isYieldFlag` and `guardFreeSize`, which later passes
+;;     use.
+
+(export ParseFns loop-form? desugar-loop desugar-seq-loop desugar-comprehension)
+
+(import (std prelude))
+(import (std hashset))
+(import (bjoc ast))
+(import (bjoc ast-util))
+(import (bjoc fail))
+(import (bjoc gensym))
+(import (bjoc parse-forms))
+
+(import/class
+  (SrcRange (: Bjolang.Runtime.SrcRange))
+  (SyntaxOrigin (: Bjolang.Runtime.SyntaxOrigin)))
+
+(import/extern
+  (sym-at (: Bjolang.Runtime.Syntax.SymAt (-> Symbol SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (key-at (: Bjolang.Runtime.Syntax.KeyAt (-> Keyword SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (list-at (: Bjolang.Runtime.Syntax.ListAt (-> (List Syntax) SrcRange SyntaxOrigin Syntax) #:no-raise)))
+
+;; What the desugarers read a clause's parts with, and how they reach macros.
+;; - `expr`, `pattern`, `body`: `parseExpr`, `parsePattern` and `parseBody`.
+;; - `expand-pattern`, `expand-clause`, `expand-acc`: `Hygiene`'s
+;;   `patternExpandHook`, `clauseExpandHook` and `accExpandHook`. Each returns
+;;   the form of the expansion, or `None` when the form is no macro of that
+;;   kind.
+;; - `clause-macro?`, `acc-macro?`, `macro?`: `Hygiene`'s `isClauseMacroName`,
+;;   `isAccMacroName` and `isMacroName`.
+;; - `warn`: `Diagnostics.warn`, for a deprecated clause spelling.
+(type (: ParseFns (Record (: expr (-> Syntax Expr))
+                          (: pattern (-> Syntax Pattern))
+                          (: body (-> (List Syntax) SrcRange Expr))
+                          (: expand-pattern (-> Syntax (Option Syntax)))
+                          (: expand-clause (-> Syntax (Option Syntax)))
+                          (: expand-acc (-> Syntax (Option Syntax)))
+                          (: clause-macro? (-> Symbol bool))
+                          (: acc-macro? (-> Symbol bool))
+                          (: macro? (-> Symbol bool))
+                          (: warn (-> string void)))))
+
+;; ---------------------------------------------------------------------------
+;; Types
+;; ---------------------------------------------------------------------------
+
+;; One clause of a `(loop ...)`, its parts still unparsed. As `LoopClause`:
+;; - `LWith`: the pattern, `start`, `update` and `end`.
+;; - `LTestDriver`: the test, and whether it is `:until`.
+;; - `LRefutableLet`: `:when-let` (#f) or `:finish-let` (#t).
+;; - `LSubloop`: the bare `(:subloop)`. `LSubloopForm`: the clauses of a
+;;   `(:subloop clause ... [=> (name expr)])` and its export.
+;; - `LAcc`: the name if given, the collector form and the `#:when`.
+;; - `LAbandon`: the keyword as written, for the message at level 0.
+(type (: LoopClause (Union (: LFor Syntax Syntax SrcRange)
+                           (: LWith Syntax Syntax (Option Syntax) (Option Syntax) SrcRange)
+                           (: LTestDriver Syntax bool SrcRange)
+                           (: LAs Syntax Syntax SrcRange)
+                           (: LLet Syntax Syntax SrcRange)
+                           (: LRefutableLet Syntax Syntax bool SrcRange)
+                           (: LDo (List Syntax) SrcRange)
+                           (: LWhen Syntax SrcRange)
+                           (: LSubloop SrcRange)
+                           (: LSubloopForm (List LoopClause) (Option (Tuple Symbol Syntax)) SrcRange)
+                           (: LFinishSubloop Syntax SrcRange)
+                           (: LAbandonSubloop Syntax SrcRange)
+                           (: LAcc (Option Symbol) Syntax (Option Syntax) SrcRange)
+                           (: LFinish Syntax (Option Syntax) SrcRange)
+                           (: LAbandon Syntax Symbol SrcRange)
+                           (: LFinal Syntax SrcRange))))
+
+;; A `:for` of a level: the pattern, the sequence and the clause's range.
+(type (: ForSpec (Tuple Syntax Syntax SrcRange)))
+
+;; A `:with` of a level: the pattern, `start`, `update`, `end` and the range.
+(type (: WithSpec (Tuple Syntax Syntax (Option Syntax) (Option Syntax) SrcRange)))
+
+;; A member of a loop's `letrec`, as `ELetRec` holds it.
+(type (: Member (Tuple Symbol bool (List DefunArg) (Option FType) Expr)))
+
+;; The guard of one cursor: the cursor, its cell, and the names the cleanup
+;; binds the cell's sequence and cursor to.
+(type (: Guard (Tuple Symbol Symbol Symbol Symbol)))
+
+;; The guards of a loop and of all its `:subloop` forms, in the order the
+;; levels are made. Shared by every group of the loop.
+(type (: Guards (Record (: items (List Guard) #:mutable))))
+
+;; An accumulator's slot, as `AccSlot`.
+;; - `collector`: the prologue binding holding the collector value.
+;; - `name`: the author's name, or a fresh one for `:final` and an `:acc`
+;;   that gave none (`named` is #f then).
+;; - `hidden`: `:final`'s slot, which the finish block does not deliver.
+;; - `level`: the level whose body steps it.
+(type (: AccSlot (Record (: collector Symbol)
+                         (: name Symbol)
+                         (: collector-expr Expr)
+                         (: step-form Syntax)
+                         (: modifier (Option Syntax))
+                         (: hidden bool)
+                         (: named bool)
+                         (: level int)
+                         (: range SrcRange))))
+
+;; One driver of a level, in clause order, as `Driver`.
+;; - `DFor`, `DWith`: an index into the level's `:for`s or `:with`s.
+;; - `DTest`: the test, whether it is `:until`, how many `:for`s precede it.
+;; - `DAs`: the pattern, the value, how many `:for`s precede it.
+(type (: Driver (Union (: DFor int)
+                       (: DWith int)
+                       (: DTest Syntax bool int SrcRange)
+                       (: DAs Syntax Syntax int SrcRange))))
+
+;; One level of a group, as the anonymous record `buildGroup` makes.
+(type (: Level (Record (: index int)
+                       (: fors (List ForSpec))
+                       (: withs (List WithSpec))
+                       (: iter-order (List Driver))
+                       (: others (List LoopClause))
+                       (: bound (List Symbol))
+                       (: seq-names (List Symbol))
+                       (: cur-names (List Symbol))
+                       (: with-names (List Symbol))
+                       (: member Symbol))))
+
+;; Where a group of loop members sits, as `GroupCtx`.
+;; - `carried`: the slots every member carries ahead of its own. A `nested`
+;;   form rejects these names but does not carry them.
+;; - `nested`: the form is a loop of its own in value position.
+;; - `outer-finish`: `:finish` without a value. `None` for a `(loop ...)`.
+;; - `abandon-subloop`: the next iteration of the level holding the form.
+;; - `resume`: the member running the clauses after the form.
+;; - `export`: the form's `=> (name expr)`.
+;; - `live`: the enclosing loop's live cursors, as (sequence, cursor).
+(type (: GroupCtx (Record (: carried (List Symbol))
+                          (: nested bool)
+                          (: outer-finish (Option (-> (Map Symbol Symbol) SrcRange Expr)))
+                          (: abandon-subloop (Option (-> SrcRange Expr)))
+                          (: resume (Option (-> SrcRange Expr)))
+                          (: export (Option (Tuple Symbol Syntax)))
+                          (: live (List (Tuple Symbol Symbol)))
+                          (: guards Guards))))
+
+;; A group's members, its entering expression, and the bindings to hoist
+;; ahead of the whole loop.
+(type (: GroupResult (Record (: members (List Member))
+                             (: entry Expr)
+                             (: hoisted (List (Tuple Symbol Expr SrcRange))))))
+
+;; A loop clause to ask a macro about: a `:for` or an `:acc`, with the form
+;; the macro returned.
+(type (: MacroClause (Union (: ForClause Syntax)
+                            (: AccClause Syntax))))
+
+;; ---------------------------------------------------------------------------
+;; Small helpers
+;; ---------------------------------------------------------------------------
+
+;; A symbol node, a keyword node (`name` without `#:`) and a list node, as
+;; the F# `SAtom` and `SList` the desugarers make.
+(: (-> Symbol SrcRange Syntax))
+(defun (sym-node name r)
+  (sym-at name r SyntaxOrigin.CallSite))
+
+(: (-> string SrcRange Syntax))
+(defun (key-node name r)
+  (key-at (string->keyword name) r SyntaxOrigin.CallSite))
+
+(: (-> (List Syntax) SrcRange Syntax))
+(defun (list-node items r)
+  (list-at items r SyntaxOrigin.CallSite))
+
+;; The text of a keyword node, without `#:`. Not inlined, and `key?` neither:
+;; a `match` inlined into a `#:when` guard does not compile to C#.
+(: key-text (-> Syntax (Option string)) #:no-inline)
+(defun (key-text s)
+  (match s
+    ((SKey k) (Some (keyword->string k)))
+    (_ None)))
+
+;; Whether `s` is the keyword `name`, written without `#:`.
+(: key? (-> Syntax string bool) #:no-inline)
+(defun (key? s name)
+  (match s
+    ((SKey k) (= (keyword->string k) name))
+    (_ #f)))
+
+;; Whether `s` is a list headed by the keyword `name`.
+(: (-> Syntax string bool))
+(defun (headed-by? s name)
+  (match s
+    ((SList (Cons h _)) (= (key-text h) (Some name)))
+    (_ #f)))
+
+;; Whether `s` is the bare `(:subloop)`.
+(: (-> Syntax bool))
+(defun (bare-subloop? s)
+  (match s
+    ((SList (List h)) (key? h "subloop"))
+    (_ #f)))
+
+(: (-> Syntax bool))
+(defun (arrow? s)
+  (ident-sym? s '=>))
+
+;; Where `s` starts, as `Lexer.formatPos`.
+(: (-> Syntax string))
+(defun (pos s)
+  (format-pos (.-Range s)))
+
+;; `(name args...)`, with `name` resolved where it is written.
+(: (-> Symbol (List Expr) SrcRange Expr))
+(defun (call name args r)
+  (EApp (EResolved name r) args r))
+
+;; `(when #f ())`: the void-typed expression that does nothing.
+(: (-> SrcRange Expr))
+(defun (void-expr r)
+  (EWhen (EBool #f r) (ETuple Nil r) #f r))
+
+;; `value` for its effect, then `rest`.
+(: (-> Expr Expr SrcRange Expr))
+(defun (seq-let value rest r)
+  (ELet '_ #f Nil None value rest r))
+
+(: (-> (List Symbol) (List DefunArg)))
+(defun (as-args names)
+  (list-map #(MandatoryArg & None) names))
+
+;; The symbols of the nodes that stand for `Symbol` tokens.
+(: (-> (List Syntax) (List Symbol)))
+(defun (idents items)
+  (loop (:for item items)
+        (:when-let (Some n) (ident item))
+        (:acc out (listing n))
+    => out))
+
+;; The first `n` items of `xs`, and the items after them.
+(: (-> int (List %a) (List %a)))
+(defun (first-n n xs)
+  (loop (:for x xs)
+        (:with i 0 (+ i 1))
+        (:finish (>= i n))
+        (:acc out (listing x))
+    => out))
+
+(: (-> int (List %a) (List %a)))
+(defun (after-n n xs)
+  (if (or (<= n 0) (list-empty? xs)) xs (after-n (- n 1) (list-tail xs))))
+
+;; The last item of a non-empty list.
+(: (-> (List %a) %a))
+(defun (last-item xs)
+  (list-ref xs (- (list-length xs) 1)))
+
+;; The index of the first item that `p` holds for.
+(: (-> (-> Syntax bool) (List Syntax) (Option int)))
+(defun (index-where p xs)
+  (loop (:for x xs)
+        (:with i 0 (+ i 1))
+        (:when (p x))
+        (:acc found (finding i))
+    => found))
+
+;; `xs` without its repeats, each kept where it first occurs.
+(: (-> (List Symbol) (List Symbol)))
+(defun (distinct-names xs)
+  (loop (:for x xs)
+        (:acc seen (folding Nil (if (list-contains? seen x) seen (Cons x seen))))
+    => (list-reverse seen)))
+
+;; `names` sorted by their text, as `Name.sortByText`.
+(: (-> (List Symbol) (List Symbol)))
+(defun (sort-by-text names)
+  (list-map string->symbol (list-sort (list-map symbol->string names))))
+
+;; Pairs of the items of `xs` and `ys`, as far as both go.
+(: (-> (List %a) (List %b) (List (Tuple %a %b))))
+(defun (pair-up xs ys)
+  (match (Tuple xs ys)
+    ((Tuple (Cons x xt) (Cons y yt)) (Cons (Tuple x y) (pair-up xt yt)))
+    (_ Nil)))
+
+;; ---------------------------------------------------------------------------
+;; Expressions
+;; ---------------------------------------------------------------------------
+
+;; The expressions held directly in `e`, as `Ast.exprChildren`.
+(: (-> Expr (List Expr)))
+(defun (expr-children e)
+  (: (-> (Option Expr) (List Expr)))
+  (defun (opt o)
+    (match o
+      ((Some x) (list x))
+      (None Nil)))
+  (match e
+    ((ECast _ x _) (list x))
+    ((EDynPack _ x _) (list x))
+    ((EGetField x _ _) (list x))
+    ((ESeq x _) (list x))
+    ((EBjo x _ _) (list x))
+    ((ETaskEvent x _) (list x))
+    ((EYield x _) (list x))
+    ((EYieldFrom x _) (list x))
+    ((ESet _ x _) (list x))
+    ((ETuple xs _) xs)
+    ((EList xs _) xs)
+    ((EVec xs _) xs)
+    ((EArray xs _) xs)
+    ((ESplice x _) (list x))
+    ((EApp f args _) (Cons f args))
+    ((ELet _ _ _ _ v b _) (list v b))
+    ((ELetMono _ v b _) (list v b))
+    ((ELetTuple _ v b _) (list v b))
+    ((ELetMutable _ _ v b _) (list v b))
+    ((ELetRec bindings b _) (list-append (list-map (fun ((Tuple _ _ _ _ v)) v) bindings) (list b)))
+    ((EIf c t f _) (list c t f))
+    ((EWhen c b _ _) (list c b))
+    ((EFun _ b _ _) (list b))
+    ((ERecordUpdate _ fields _) (list-map (fun ((Tuple _ v)) v) fields))
+    ((ERecordSet _ fields _) (list-map (fun ((Tuple _ v)) v) fields))
+    ((ETryFinally b c _) (list b c))
+    ((ETryCatch b _ _) (list b))
+    ((EHoist b _) (list b))
+    ((EMatch target clauses _)
+     (Cons target
+           (loop (:for (Tuple pat guard body) clauses)
+                 (:subloop)
+                 (:for x (list-append (pattern-steps pat) (opt guard) (list body)))
+                 (:acc out (listing x))
+             => out)))
+    ((EWithReturn _ b _) (list b))
+    ((EDefMatch binder scrutinee failure sequel _)
+     (list-append (pattern-steps binder)
+                  (list scrutinee sequel)
+                  (match failure
+                    ((FailLeaveWith value) (list value))
+                    ((FailDefault value) (list value))
+                    ((FailLeave arms)
+                     (loop (:for (Tuple pat body) arms)
+                           (:subloop)
+                           (:for x (list-append (pattern-steps pat) (list body)))
+                           (:acc out (listing x))
+                       => out))
+                    (_ Nil))))
+    (_ Nil)))
+
+;; Whether `e` yields to the sequence that holds it: a yield outside any
+;; nested `seq` or lambda.
+(: (-> Expr bool))
+(defun (yields-in? e)
+  (match e
+    ((EYield _ _) #t)
+    ((EYieldFrom _ _) #t)
+    ((ESeq _ _) #f)
+    ((EFun _ _ _ _) #f)
+    (_ (any? yields-in? (expr-children e)))))
+
+;; The names bound on the way to the tail positions of `e`: where
+;; `continue-edge` looks for a named loop's jump.
+(: (-> Expr (List Symbol)))
+(defun (edge-binders e)
+  (match e
+    ((EIf _ t f _) (list-append (edge-binders t) (edge-binders f)))
+    ((ELet n _ _ _ _ body _) (Cons n (edge-binders body)))
+    ((ELetTuple names _ body _) (list-append names (edge-binders body)))
+    ((ELetRec bindings body _)
+     (list-append (list-map (fun ((Tuple n _ _ _ _)) n) bindings) (edge-binders body)))
+    ((ELetMutable n _ _ body _) (Cons n (edge-binders body)))
+    (_ Nil)))
+
+;; ---------------------------------------------------------------------------
+;; Clauses
+;; ---------------------------------------------------------------------------
+
+;; The names a `:subloop` form binds for the clauses after it: the name of
+;; its `=> (name expr)`, or else every accumulator it names.
+(: (-> (List LoopClause) (Option (Tuple Symbol Syntax)) (List Symbol)))
+(defun (subloop-exports clauses export)
+  (match export
+    ((Some (Tuple name _)) (list name))
+    (None
+     (loop (:for c clauses)
+           (:when-let (LAcc (Some n) _ _ _) c)
+           (:acc out (listing n))
+       => out))))
+
+;; A clause's own range, for messages.
+(: (-> LoopClause SrcRange))
+(defun (loop-clause-range c)
+  (match c
+    ((LFor _ _ r) r)
+    ((LWith _ _ _ _ r) r)
+    ((LTestDriver _ _ r) r)
+    ((LAs _ _ r) r)
+    ((LLet _ _ r) r)
+    ((LRefutableLet _ _ _ r) r)
+    ((LDo _ r) r)
+    ((LWhen _ r) r)
+    ((LSubloop r) r)
+    ((LSubloopForm _ _ r) r)
+    ((LFinishSubloop _ r) r)
+    ((LAbandonSubloop _ r) r)
+    ((LAcc _ _ _ r) r)
+    ((LFinish _ _ r) r)
+    ((LAbandon _ _ r) r)
+    ((LFinal _ r) r)))
+
+;; Every symbol in a form, at any depth, with repeats. Over-approximates the
+;; names the form reads.
+(: (-> Syntax (List Symbol)))
+(defun (sexpr-symbols s)
+  (match (ident s)
+    ((Some n) (list n))
+    (None
+     (match s
+       ((SList items)
+        (loop (:for item items)
+              (:subloop)
+              (:for n (sexpr-symbols item))
+              (:acc out (listing n))
+          => out))
+       (_ Nil)))))
+
+;; Whether a form mentions `yield` or `yield-from`.
+(: (-> Syntax bool))
+(defun (mentions-yield? f)
+  (def names (sexpr-symbols f))
+  (or (list-contains? names 'yield) (list-contains? names 'yield-from)))
+
+;; Whether any clause ends the whole loop: a `:finish`, `:final` or stopping
+;; `:finish-let`, also in a nested form.
+(: (-> (List LoopClause) bool))
+(defun (ends-loop? clauses)
+  (any? (fun (c)
+          (match c
+            ((LFinish _ _ _) #t)
+            ((LFinal _ _) #t)
+            ((LRefutableLet _ _ stops _) stops)
+            ((LSubloopForm inner _ _) (ends-loop? inner))
+            (_ #f)))
+        clauses))
+
+;; Whether any clause yields, also in a nested form.
+(: (-> (List LoopClause) bool))
+(defun (clauses-yield? clauses)
+  (any? (fun (c)
+          (match c
+            ((LDo es _) (any? mentions-yield? es))
+            ((LLet _ v _) (mentions-yield? v))
+            ((LRefutableLet _ v _ _) (mentions-yield? v))
+            ((LSubloopForm inner _ _) (clauses-yield? inner))
+            (_ #f)))
+        clauses))
+
+;; Whether a `:subloop` form must stay in the group of the level holding it,
+;; as `staysInGroup`. Returns #t for a form that:
+;; - ends the whole loop (`ends-loop?`);
+;; - has its own `:abandon-subloop`;
+;; - yields, also in a form nested in it.
+(: (-> (List LoopClause) bool))
+(defun (stays-in-group? clauses)
+  (or (ends-loop? clauses)
+      (clauses-yield? clauses)
+      (any? (fun (c)
+              (match c
+                ((LAbandonSubloop _ _) #t)
+                (_ #f)))
+            clauses)))
+
+;; Whether a clause is a driver: `:for`, `:with`, `:while`, `:until`, `:as`.
+(: (-> Syntax bool))
+(defun (driver-form? s)
+  (match s
+    ((SList (Cons h _))
+     (match (key-text h)
+       ((Some (or "for" "with" "while" "until" "as")) #t)
+       (_ #f)))
+    (_ #f)))
+
+;; The clauses of one expansion: a `(begin ...)` spliced, nested ones too,
+;; and any other form as one clause.
+(: (-> Syntax (List Syntax)))
+(defun (splice-begin s)
+  (match s
+    ((SList (Cons h inner)) #:when (ident-sym? h 'begin)
+     (loop (:for item inner)
+           (:subloop)
+           (:for c (splice-begin item))
+           (:acc out (listing c))
+       => out))
+    (_ (list s))))
+
+;; A prologue binding as the `:let` that makes it.
+;; - Raises on a `(:prologue ...)` of any other shape.
+(: (-> Syntax Syntax))
+(defun (prologue-as-let s)
+  (match s
+    ((SList (List k pat value)) #:when (key? k "prologue")
+     (list-node (list (key-node "let" (.-Range k)) pat value) (.-Range s)))
+    (_ (fail (str "Invalid (:prologue ...) at " (pos s) ". Expected: (:prologue pattern expr)")))))
+
+;; The head of a clause macro's `(:for pat (head ...))`, or `?`.
+(: (-> Syntax Symbol))
+(defun (macro-name form)
+  (match form
+    ((SList (List _ _ (SList (Cons h _)))) #:when (some? (ident h)) (option-ref (ident h)))
+    (_ '?)))
+
+;; The head of a collector macro's `(:acc [name] (head ...) ...)`, or `?`.
+(: (-> Syntax Symbol))
+(defun (acc-macro-name form)
+  (match form
+    ((SList (Cons _ (Cons n (Cons (SList (Cons h _)) _)))) #:when (and (some? (ident n))
+                                                                       (some? (ident h)))
+     (option-ref (ident h)))
+    ((SList (Cons _ (Cons (SList (Cons h _)) _))) #:when (some? (ident h)) (option-ref (ident h)))
+    (_ '?)))
+
+;; Whether a clause, as written, opens a level: a driver or a bare
+;; `(:subloop)`.
+(: (-> Syntax bool))
+(defun (opens-level? c)
+  (or (driver-form? c) (bare-subloop? c)))
+
+;; Expands the clause macros of a clause list, and places what they return,
+;; as `placeClauses`.
+;; - A clause macro's drivers go where it stood. Its clauses from the first
+;;   non-driver on move to the end of the driver group it stands in.
+;; - A collector macro's clauses go where its `:acc` stood.
+;; - A group's `(:prologue pat expr)` clauses become `:let`s before its first
+;;   driver. Those of the first group, and in an expansion (`in-expansion`)
+;;   all of them, are returned instead, with the placed clauses.
+;; - Raises on a macro in the other kind's clause, a collector macro that
+;;   returns a driver, a `(:subloop)` or a prologue, a clause macro whose
+;;   moved clauses open a level, and a `(:prologue ...)` outside an
+;;   expansion.
+(: (-> ParseFns bool (List Syntax) (Tuple (List Syntax) (List Syntax))))
+(defun (place-clauses fns in-expansion forms)
+  (def/mutable out (: Nil (List Syntax)))
+  (def/mutable moved (: Nil (List Syntax)))
+  ;; The prologue of the group being read, and where in `out` its first
+  ;; driver is.
+  (def/mutable group-prologue (: Nil (List Syntax)))
+  (def/mutable group-start (: None (Option int)))
+  (def/mutable answered (: Nil (List Syntax)))
+  (: (-> void))
+  (defun (start-group)
+    (when (none? group-start)
+      (set! group-start (Some (list-length out)))))
+  (: (-> void))
+  (defun (flush)
+    (set! out (list-append out moved))
+    (set! moved Nil)
+    (unless (list-empty? group-prologue)
+      (match group-start
+        ((Some k) #:when (> k 0)
+         (def lets (list-map prologue-as-let group-prologue))
+         (set! out (list-append (first-n k out) lets (after-n k out))))
+        (_ (set! answered (list-append answered group-prologue))))
+      (set! group-prologue Nil))
+    (set! group-start None))
+  (loop (:for form forms)
+        (:do
+         (def expansion
+           (match form
+             ((SList (List k _ (SList (Cons h _)))) #:when (and (key? k "for") (some? (ident h)))
+              (option-map ForClause ((record-ref fns expand-clause) form)))
+             (_ #:when (headed-by? form "acc")
+                (option-map AccClause ((record-ref fns expand-acc) form)))
+             (_ None)))
+         ;; Each kind is asked in its own clause only.
+         (when (none? expansion)
+           (match form
+             ((SList (List k _ (SList (Cons h _)))) #:when (and (key? k "for")
+                                                                (some? (ident h))
+                                                                ((record-ref fns acc-macro?)
+                                                                 (option-ref (ident h))))
+              (def name (symbol->string (option-ref (ident h))))
+              (fail (str "'" name "' at " (pos form)
+                         " is a collector macro, and goes in an (:acc ...): (:acc name (" name
+                         " ...)).")))
+             (_ #:when (and (headed-by? form "acc")
+                            (not (= (acc-macro-name form) '?))
+                            ((record-ref fns clause-macro?) (acc-macro-name form)))
+                (def name (symbol->string (acc-macro-name form)))
+                (fail (str "'" name "' at " (pos form)
+                           " is a clause macro, and goes in a (:for ...): (:for x (" name " ...)).")))
+             (_ unit)))
+         (match expansion
+           ((Some (AccClause expanded))
+            (def (Tuple prologue placed) (place-clauses fns #t (splice-begin expanded)))
+            (when (or (any? opens-level? placed) (not (list-empty? prologue)))
+              (fail
+               (str "The collector macro '" (symbol->string (acc-macro-name form)) "' at " (pos form)
+                    " returns a driver, a (:subloop) or a (:prologue ...). Its clauses go where the \
+                     (:acc ...) was, which is in no driver group: a collector macro returns \
+                     accumulators and the clauses that act on them, such as (:let ...), (:when ...) \
+                     and (:finish ...).")))
+            (flush)
+            (set! out (list-append out placed)))
+           ((Some (ForClause expanded))
+            (def (Tuple prologue placed) (place-clauses fns #t (splice-begin expanded)))
+            (def drivers
+              (loop (:for c placed)
+                    (:finish (not (driver-form? c)))
+                    (:acc ds (listing c))
+                => ds))
+            (def rest (after-n (list-length drivers) placed))
+            (when (any? opens-level? rest)
+              (fail (str "The clause macro '" (symbol->string (macro-name form)) "' at " (pos form)
+                         " answers a driver or a (:subloop) after a clause that is not a driver. \
+                          That would open a level of the loop inside the level the macro stands in, \
+                          and the drivers beside the macro would no longer step once for each of its \
+                          elements. A clause macro's drivers come first, and its other clauses after \
+                          them; for a nested loop, answer a (:subloop ...) form.")))
+            (start-group)
+            (if in-expansion
+                (set! answered (list-append answered prologue))
+                (set! group-prologue (list-append group-prologue prologue)))
+            (set! out (list-append out drivers))
+            (set! moved (list-append moved rest)))
+           (None
+            (match form
+              (_ #:when (headed-by? form "prologue")
+                 (unless in-expansion
+                   (fail (str "(:prologue ...) at " (pos form)
+                              " is for a clause macro to answer: it binds what the macro's drivers \
+                               start from. In a loop, write a (:let ...) before the drivers, or a \
+                               def before the loop.")))
+                 (ignore (prologue-as-let form))
+                 (set! answered (list-append answered (list form))))
+              ;; A `(:subloop ...)` form's clauses are placed here, so that the
+              ;; prologue of its first group goes before it.
+              ((SList (Cons head (and inner (Cons _ _)))) #:when (key? head "subloop")
+               (flush)
+               (def (Tuple clauses export)
+                 (match (index-where arrow? inner)
+                   ((Some i) (Tuple (first-n i inner) (after-n i inner)))
+                   (None (Tuple inner Nil))))
+               (def (Tuple prologue placed) (place-clauses fns #f clauses))
+               (if in-expansion
+                   (set! answered (list-append answered prologue))
+                   (set! out (list-append out (list-map prologue-as-let prologue))))
+               (set! out
+                     (list-append out
+                                  (list (list-node (Cons head (list-append placed export))
+                                                   (.-Range form))))))
+              (_ #:when (driver-form? form)
+                 (start-group)
+                 (set! out (list-append out (list form))))
+              (_
+               (flush)
+               (set! out (list-append out (list form)))))))))
+  (flush)
+  (Tuple answered out))
+
+;; Whether `(loop ...)` with `args` is the loop facility rather than a call
+;; to something named `loop`: a keyword-headed list first, or after the
+;; loop's name.
+(: (-> (List Syntax) bool))
+(defun (loop-form? args)
+  (: (-> Syntax bool))
+  (defun (keyword-headed? s)
+    (match s
+      ((SList (Cons h _)) (some? (key-text h)))
+      (_ #f)))
+  (match args
+    ((Cons first _) #:when (keyword-headed? first) #t)
+    ((Cons n (Cons second _)) #:when (and (some? (ident n)) (keyword-headed? second)) #t)
+    (_ #f)))
+
+;; An `:acc` clause's trailing `#:when`.
+;; - Raises on anything else after the collector.
+(: (-> (List Syntax) SrcRange (Option Syntax)))
+(defun (acc-modifier rest r)
+  (match rest
+    (Nil None)
+    ((List k cond) #:when (key? k "when") (Some cond))
+    (_
+     (fail (str "Invalid (:acc ...) at " (format-pos r)
+                ". Expected: (:acc [name] (collector ...) [#:when cond])")))))
+
+;; A `(:subloop clause ... [=> (name expr)])` form's clauses, parsed.
+;; - Raises on a misplaced `=>`, a form with no clauses, and a `:final`.
+(: (-> ParseFns (List Syntax) SrcRange LoopClause))
+(defun (parse-subloop-form fns forms r)
+  (def (Tuple clause-forms export)
+    (match (index-where arrow? forms)
+      (None (Tuple forms None))
+      ((Some i) #:when (= i (- (list-length forms) 2))
+       (match (last-item forms)
+         ((SList (List n e)) #:when (some? (ident n))
+          (Tuple (first-n i forms) (Some (Tuple (option-ref (ident n)) e))))
+         (other
+          (fail (str "'=>' in a (:subloop ...) at " (pos other)
+                     " must be followed by (name expr): the name the clauses after the form see, and \
+                      the expression it is bound to.")))))
+      ((Some i)
+       (fail (str "'=>' in a (:subloop ...) at " (pos (list-ref forms i))
+                  " must be followed by exactly one (name expr), at the end of the form.")))))
+  (when (list-empty? clause-forms)
+    (fail (str "Invalid (:subloop ...) at " (format-pos r) ": it has no clauses.")))
+  ;; Placed already, with the loop's clauses: see `place-clauses`.
+  (def clauses (list-map #(parse-loop-clause fns &) (expand-until-cancelled clause-forms)))
+  (match (find (fun (c)
+                 (match c
+                   ((LFinal _ _) #t)
+                   (_ #f)))
+               clauses)
+    ((Some (LFinal _ fr))
+     (fail (str "(:final ...) at " (format-pos fr)
+                " is not supported inside a (:subloop ...) form. Use (:finish-subloop test) to end \
+                 the form, or (:finish test) to end the whole loop.")))
+    (_ (LSubloopForm clauses export r))))
+
+;; Reads one clause, as `parseLoopClause`. Nothing is desugared here.
+;; - Warns on the deprecated `:break-let`, `:end-subloop-if` and `:break`.
+;; - Raises on a clause of the wrong shape, an unknown keyword, and a form
+;;   that is not a keyword-headed list.
+(: (-> ParseFns Syntax LoopClause))
+(defun (parse-loop-clause fns s)
+  (: (-> string void))
+  (defun (deprecated message)
+    ((record-ref fns warn) message))
+  (match s
+    ((SList (Cons (SKey key) rest))
+     (def r (.-Range s))
+     (def at (format-pos r))
+     (def k (keyword->string key))
+     (match k
+       ("for"
+        (match rest
+          ((List pat sq) (LFor pat sq r))
+          (_ (fail (str "Invalid (:for ...) at " at ". Expected: (:for pattern sequence)")))))
+       ;; Two expressions are a loop-invariant binding, three the usual
+       ;; recurrence, four one that ends the level on its own.
+       ("with"
+        (match rest
+          ((List pat start) (LWith pat start None None r))
+          ((List pat start update) (LWith pat start (Some update) None r))
+          ((List pat start update end) (LWith pat start (Some update) (Some end) r))
+          (_
+           (fail (str "Invalid (:with ...) at " at
+                      ". Expected: (:with pattern start [update [end]])")))))
+       ((or "while" "until")
+        (match rest
+          ((List test) (LTestDriver test (= k "until") r))
+          (_ (fail (str "Invalid (:" k " ...) at " at ". Expected: (:" k " test)")))))
+       ("as"
+        (match rest
+          ((List pat value) (LAs pat value r))
+          (_ (fail (str "Invalid (:as ...) at " at ". Expected: (:as pattern expr)")))))
+       ("let"
+        (match rest
+          ((List pat value) (LLet pat value r))
+          (_ (fail (str "Invalid (:let ...) at " at ". Expected: (:let pattern expr)")))))
+       ("when-let"
+        (match rest
+          ((List pat value) (LRefutableLet pat value #f r))
+          (_ (fail (str "Invalid (:when-let ...) at " at ". Expected: (:when-let pattern expr)")))))
+       ((or "finish-let" "break-let")
+        (when (= k "break-let")
+          (deprecated (str "`:break-let` at " at " is deprecated, use `:finish-let`.")))
+        (match rest
+          ((List pat value) (LRefutableLet pat value #t r))
+          (_ (fail (str "Invalid (:" k " ...) at " at ". Expected: (:" k " pattern expr)")))))
+       ("do"
+        (when (list-empty? rest)
+          (fail (str "Invalid (:do ...) at " at ". Expected: (:do expr ...)")))
+        (LDo rest r))
+       ("when"
+        (match rest
+          ((List cond) (LWhen cond r))
+          (_ (fail (str "Invalid (:when ...) at " at ". Expected: (:when cond)")))))
+       ("subloop"
+        (match rest
+          (Nil (LSubloop r))
+          (forms (parse-subloop-form fns forms r))))
+       ((or "finish-subloop" "abandon-subloop")
+        (match rest
+          ((List cond) (if (= k "finish-subloop") (LFinishSubloop cond r) (LAbandonSubloop cond r)))
+          (_ (fail (str "Invalid (:" k " ...) at " at ". Expected: (:" k " test)")))))
+       ((or "abandon" "end-subloop-if")
+        (when (= k "end-subloop-if")
+          (deprecated (str "`:end-subloop-if` at " at " is deprecated, use `:abandon`.")))
+        (match rest
+          ((List cond) (LAbandon cond (string->symbol k) r))
+          (_ (fail (str "Invalid (:" k " ...) at " at ". Expected: (:" k " test)")))))
+       ;; The name may be left out: a collector form is a list and a name is
+       ;; a symbol, so what follows `:acc` tells the two shapes apart.
+       ("acc"
+        (match rest
+          ((Cons n (Cons collector more)) #:when (some? (ident n))
+           (LAcc (ident n) collector (acc-modifier more r) r))
+          ((Cons (and collector (SList _)) more) (LAcc None collector (acc-modifier more r) r))
+          (_
+           (fail (str "Invalid (:acc ...) at " at
+                      ". Expected: (:acc [name] (collector ...) [#:when cond]). The name is optional \
+                       and only worth giving when a later clause, a => or a named loop reads the \
+                       accumulator back.")))))
+       ((or "finish" "break")
+        (when (= k "break")
+          (deprecated (str "`:break` at " at " is deprecated, use `:finish`.")))
+        (match rest
+          ((List cond) (LFinish cond None r))
+          ((List cond value) (LFinish cond (Some value) r))
+          (_
+           (fail (str "Invalid (:" k " ...) at " at ". Expected: (:" k " test) or (:" k
+                      " test value)")))))
+       ("final"
+        (match rest
+          ((List cond) (LFinal cond r))
+          (_ (fail (str "Invalid (:final ...) at " at ". Expected: (:final cond)")))))
+       (_ (fail (str "Unknown (loop ...) clause ':" k "' at " at)))))
+    (_
+     (fail (str "Expected a (loop ...) clause at " (pos s)
+                ", which is a keyword-headed list like (:for x xs)")))))
+
+;; Whether a pattern's parts are all names or commas, for `(Tuple a b ...)`.
+(: (-> (List Syntax) bool))
+(defun (tuple-parts? parts)
+  (and (not (list-empty? parts)) (all? (fun (p) (or (some? (ident p)) (punct? p ","))) parts)))
+
+;; Binds a `:for`, `:let` or `:as` pattern around `body`, as
+;; `bindLoopPattern`.
+;; - A pattern macro is expanded first.
+;; - `_` binds a fresh `unused` name. A name binds itself. `(Tuple a b ...)`
+;;   destructures.
+;; - Raises on any other pattern, and on a tuple that binds a name twice.
+(: (-> ParseFns Syntax Expr Expr SrcRange Expr))
+(defun (bind-loop-pattern fns pat value body r)
+  (match ((record-ref fns expand-pattern) pat)
+    ((Some form) (bind-loop-pattern fns form value body r))
+    (None
+     (match pat
+       (_ #:when (ident-sym? pat '_) (ELet (gensym "unused") #f Nil None value body r))
+       (_ #:when (some? (ident pat)) (ELet (option-ref (ident pat)) #f Nil None value body r))
+       ((SList (Cons t parts)) #:when (and (ident-sym? t 'Tuple) (tuple-parts? parts))
+        (def names (idents parts))
+        (refuse-repeated-names "pattern" names (.-Range pat))
+        (ELetTuple names value body (.-Range pat)))
+       (_
+        (fail (str "Invalid pattern at " (pos pat)
+                   ": a (loop ...) pattern only destructures and must always match, so it has to be \
+                    a name or (Tuple a b ...).")))))))
+
+;; The names a `:for`, `:let`, `:as` or `:with` pattern binds: a name, or the
+;; names of a `(Tuple ...)`. Nothing for any other shape.
+(: (-> Syntax (List Symbol)))
+(defun (pattern-names pat)
+  (match pat
+    (_ #:when (some? (ident pat)) (list (option-ref (ident pat))))
+    ((SList (Cons t parts)) #:when (ident-sym? t 'Tuple) (idents parts))
+    (_ Nil)))
+
+;; The names a `:when-let` or `:finish-let` pattern binds, read through the
+;; pattern parser.
+(: (-> ParseFns Syntax (List Symbol)))
+(defun (refutable-names fns pat)
+  (pattern-binders ((record-ref fns pattern) pat)))
+
+;; The arguments of a collector form `(head args...)`, as `split` in
+;; `splitCollector`: the positional ones, and each keyword with its value.
+;; - Commas are skipped.
+;; - Raises on a keyword with no value after it.
+(: (-> (List Syntax) SrcRange (Tuple (List Syntax) (List (Tuple Syntax Syntax)))))
+(defun (collector-args args r)
+  (: (-> (List Syntax) (List (Tuple Syntax Syntax)) (List Syntax)
+         (Tuple (List Syntax) (List (Tuple Syntax Syntax)))))
+  (defun (go positional keywords rest)
+    (match rest
+      (Nil (Tuple (list-reverse positional) (list-reverse keywords)))
+      ((Cons (and k (SKey _)) (Cons value tl)) (go positional (Cons (Tuple k value) keywords) tl))
+      ((List (SKey k))
+       (fail (str "Keyword argument '#:" (keyword->string k) "' at " (format-pos r) " has no value")))
+      ((Cons (SPunct ",") tl) (go positional keywords tl))
+      ((Cons x tl) (go (Cons x positional) keywords tl))))
+  (go Nil Nil args))
+
+;; A collector form split into the collector value and the step form, as
+;; `splitCollector`.
+;; - The last positional argument is the step. The arguments before it and
+;;   every keyword argument construct the collector.
+;; - `#:into seed` makes the collector `(collector-into collector seed)`.
+;; - Raises on a form that is not `(head args...)`, a keyword with no value,
+;;   a second `#:into`, and a form with no step.
+(: (-> ParseFns Syntax (Tuple Expr Syntax)))
+(defun (split-collector fns s)
+  (def parse (record-ref fns expr))
+  (match s
+    ((SList (Cons h args)) #:when (some? (ident h))
+     (def head (option-ref (ident h)))
+     (def r (.-Range s))
+     (def (Tuple positional all-keywords) (collector-args args r))
+     (: (-> (Tuple Syntax Syntax) bool))
+     (defun (into? kv)
+       (match kv
+         ((Tuple k _) (key? k "into"))))
+     (def into
+       (match (list-filter into? all-keywords)
+         (Nil None)
+         ((List (Tuple _ seed)) (Some seed))
+         (_
+          (fail (str "Collector at " (format-pos r)
+                     " has #:into twice. It starts from one collection.")))))
+     (def keywords (list-filter #(not (into? &)) all-keywords))
+     (match (list-reverse positional)
+       (Nil
+        (fail (str "Collector at " (format-pos r)
+                   " has no step expression. The last positional argument is what is accumulated \
+                    each iteration, as in (listing x).")))
+       ((Cons step-form rev-construction)
+        (def construction (list-reverse rev-construction))
+        (def collector
+          (if (and (list-empty? construction) (list-empty? keywords))
+              (EIdent head r)
+              (begin
+                (def kw-args
+                  (loop (:for (Tuple k v) keywords)
+                        (:subloop)
+                        (:for x (list (parse k) (parse v)))
+                        (:acc out (listing x))
+                    => out))
+                (EApp (EIdent head r) (list-append (list-map parse construction) kw-args) r))))
+        (def seeded
+          (match into
+            ((Some seed) (EApp (EIdent 'collector-into r) (list collector (parse seed)) r))
+            (None collector)))
+        (Tuple seeded step-form))))
+    (_ (fail (str "Expected a collector at " (pos s) ", as in (listing x) or (folding seed expr)")))))
+
+;; Rewrites `(:until-cancelled)` and `(:until-cancelled token)` into the
+;; clauses the loop already has, as `expandUntilCancelled`.
+;; - The bare form becomes `(:finish (cancelled? t))` where it stood, and
+;;   `(:with t (parameter-ref current-cancel))` at the front of the list.
+;; - `(:until-cancelled token)` becomes `(:finish (cancelled? token))`.
+;; - Raises on more than one argument.
+(: (-> (List Syntax) (List Syntax)))
+(defun (expand-until-cancelled clause-forms)
+  (def/mutable entry-bindings (: Nil (List Syntax)))
+  (: (-> Syntax Syntax))
+  (defun (rewrite s)
+    (match s
+      ((SList (Cons k rest)) #:when (key? k "until-cancelled")
+       (def r (.-Range s))
+       (def token
+         (match rest
+           (Nil
+            (def name (gensym "untilcancel"))
+            (def binding
+              (list-node
+               (list (key-node "with" r)
+                     (sym-node name r)
+                     (list-node (list (sym-node 'parameter-ref r) (sym-node 'current-cancel r)) r))
+               r))
+            (set! entry-bindings (list-append entry-bindings (list binding)))
+            (sym-node name r))
+           ((List token) token)
+           (_
+            (fail (str "Invalid (:until-cancelled ...) at " (format-pos r)
+                       ". Expected: (:until-cancelled) for the ambient token, or \
+                        (:until-cancelled token) for a named one.")))))
+       (list-node (list (key-node "finish" r) (list-node (list (sym-node 'cancelled? r) token) r)) r))
+      (_ s)))
+  (def rewritten (list-map rewrite clause-forms))
+  (list-append entry-bindings rewritten))
+
+;; ---------------------------------------------------------------------------
+;; The guard that ends live cursors when the loop is left abnormally
+;; ---------------------------------------------------------------------------
+
+;; `prefix` with the `__N` suffix of `cursor`, or with `__cursor` when it has
+;; none.
+(: (-> Symbol string Symbol))
+(defun (guard-name cursor prefix)
+  (def text (symbol->string cursor))
+  (def suffix
+    (match (string-search-backward text "__")
+      ((Some at) (substring text at (string-cursor-end text)))
+      (None (str "__" text))))
+  (string->symbol (str prefix suffix)))
+
+;; The guard of `cursor`. Its names are made from the cursor's suffix.
+(: (-> Symbol Guard))
+(defun (guard-of cursor)
+  (Tuple cursor
+         (guard-name cursor "looplive")
+         (guard-name cursor "looplivseq")
+         (guard-name cursor "looplivcur")))
+
+;; Wraps a loop in the guard of its cursors, as `guardLoop`.
+;; - A `try` whose `finally` calls `iterable-cleanup` on each cursor its cell
+;;   shows live, inner levels first. The cells are bound outside the `try`.
+;; - A loop that yields has a yield flag too, and its `finally` calls
+;;   `iterable-end` instead when `seq-stopped-at-yield?` holds.
+;; - No guards: the loop as it is.
+(: (-> (List Guard) Expr SrcRange Expr))
+(defun (guard-loop guards loop-expr r)
+  (: (-> Symbol Guard Expr))
+  (defun (end-if-live method guard)
+    (def (Tuple _ cell s c) guard)
+    (EMatch (EIdent cell r)
+            (list (Tuple (PConstruct 'Some (list (PTuple (list (PIdent s r) (PIdent c r)) r)) r)
+                         None
+                         (EApp (EResolved method r) (list (EIdent s r) (EIdent c r)) r))
+                  (Tuple (PConstruct 'None Nil r) None (void-expr r)))
+            r))
+  (: (-> Symbol Expr))
+  (defun (ending method)
+    (match (list-map #(end-if-live method &) (list-reverse guards))
+      (Nil (void-expr r))
+      (ends
+       (def (Tuple init before) (Tuple (last-item ends) (first-n (- (list-length ends) 1) ends)))
+       (list-foldr (fun (e acc) (seq-let e acc r)) init before))))
+  (if (list-empty? guards)
+      loop-expr
+      (begin
+        (def guarded
+          (if (yields-in? loop-expr)
+              (begin
+                (def (Tuple cursor _ _ _) (list-head guards))
+                (def flag (guard-name cursor "loopatyield"))
+                (def stopped (EApp (EResolved 'seq-stopped-at-yield? r) (list (EIdent flag r)) r))
+                (def cleanup (EIf stopped (ending 'iterable-end) (ending 'iterable-cleanup) r))
+                (ELetMutable flag None (EBool #f r) (ETryFinally loop-expr cleanup r) r))
+              (ETryFinally loop-expr (ending 'iterable-cleanup) r)))
+        (list-foldr (fun ((Tuple _ cell _ _) acc) (ELetMutable cell None (EResolved 'None r) acc r))
+                    guarded
+                    guards))))
+
+;; ---------------------------------------------------------------------------
+;; seql and comprehensions
+;; ---------------------------------------------------------------------------
+
+;; `(seql clause... [=> e])`, as `desugarSeqLoop`: `(seq (loop clause'...))`,
+;; with `(yield e)` after the loop.
+;; - `(:yield e)` becomes `(:do (yield e))`.
+;; - Raises on an `:acc` outside a `:subloop` form, on `(:finish test value)`,
+;;   on a misplaced `=>` and on a seql with no clauses.
+(: (-> ParseFns (List Syntax) SrcRange Expr))
+(defun (desugar-seq-loop fns all-forms r)
+  (def (Tuple clause-forms finish-form)
+    (match (index-where arrow? all-forms)
+      (None (Tuple all-forms None))
+      ((Some i) #:when (= i (- (list-length all-forms) 2))
+       (Tuple (first-n i all-forms) (Some (last-item all-forms))))
+      ((Some i)
+       (fail (str "'=>' at " (pos (list-ref all-forms i))
+                  " must be followed by exactly one expression, at the end of the seql.")))))
+  ;; Recurses into `:subloop` forms, whose accumulators are their own.
+  (: (-> bool Syntax Syntax))
+  (defun (rewrite-clause in-form s)
+    (def cr (.-Range s))
+    (match s
+      ((SList (Cons head (and inner (Cons _ _)))) #:when (key? head "subloop")
+       (list-node (Cons head (list-map #(rewrite-clause #t &) inner)) cr))
+      (_ #:when (and in-form (headed-by? s "acc")) s)
+      ((SList (Cons k rest)) #:when (key? k "yield")
+       (match rest
+         ((List value)
+          (list-node (list (key-node "do" cr) (list-node (list (sym-node 'yield cr) value) cr)) cr))
+         (_ (fail (str "Invalid (:yield ...) at " (format-pos cr) ". Expected: (:yield expr)")))))
+      (_ #:when (headed-by? s "acc")
+         (fail (str "(:acc ...) at " (format-pos cr)
+                    " has no meaning in a (seql ...): a seql yields its elements one at a time \
+                     rather than accumulating a result. Use (:yield expr), or write a (loop ...) if \
+                     you wanted the fold.")))
+      ((SList (List k _ _)) #:when (or (key? k "finish") (key? k "break"))
+       (def name (option-ref (key-text k)))
+       (fail
+        (str "(:" name " test value) at " (format-pos cr)
+             " has no meaning in a (seql ...): a seql has no result to return the value as. Use (:"
+             name " test).")))
+      (_ s)))
+  (when (list-empty? clause-forms)
+    (fail (str "Invalid seql at " (format-pos r) ": it has no clauses")))
+  (def loop-expr (desugar-loop fns (list-map #(rewrite-clause #f &) clause-forms) r))
+  (def body
+    (match finish-form
+      (None loop-expr)
+      ((Some e) (seq-let loop-expr (EYield ((record-ref fns expr) e) (.-Range e)) r))))
+  (ESeq body r))
+
+;; Whether a comprehension item is a loose keyword.
+(: (-> Syntax bool))
+(defun (loose-keyword? s)
+  (some? (key-text s)))
+
+;; Whether a comprehension item starts the clauses: a keyword-headed list or
+;; a loose keyword.
+(: (-> Syntax bool))
+(defun (opens-clauses? s)
+  (match s
+    ((SList (Cons h _)) #:when (some? (key-text h)) #t)
+    (_ (loose-keyword? s))))
+
+;; Where a comprehension's clauses start: the index of the first item that
+;; opens them, skipping `#:into value`.
+(: (-> int (List Syntax) (Option int)))
+(defun (first-clause i forms)
+  (match forms
+    (Nil None)
+    ((Cons k (Cons value rest)) #:when (and (key? k "into") (not (opens-clauses? value)))
+     (first-clause (+ i 2) rest))
+    ((Cons f rest) (if (opens-clauses? f) (Some i) (first-clause (+ i 1) rest)))))
+
+;; `{collector expr [:when guard] clause...}`, which the reader hands over as
+;; `(comprehension ...)`, as `desugarComprehension`.
+;; - Everything before the first clause is the accumulator form, verbatim:
+;;   `(loop clause... (:acc G (collector expr) [#:when guard]) => G)`.
+;; - A head that names a macro is a call of it with the head's arguments,
+;;   the clauses and the loose `:when` as a last `(:when ...)`.
+;; - `{seqing e clause...}` is a seql that yields `e`.
+;; - Raises on a missing collector or expression, a `:when` with no
+;;   condition, a loose keyword among the clauses, an `(:acc ...)` or `=>`
+;;   among them, and a `seqing` with more than one expression.
+(: (-> ParseFns (List Syntax) SrcRange Expr))
+(defun (desugar-comprehension fns all-forms r)
+  (def (Tuple acc-parts tail)
+    (match (first-clause 0 all-forms)
+      ((Some i) (Tuple (first-n i all-forms) (after-n i all-forms)))
+      (None (Tuple all-forms Nil))))
+  (when (< (list-length acc-parts) 2)
+    (fail
+     (str "Invalid comprehension at " (format-pos r)
+          ". Expected {collector expr clause...}, as in {listing (* a a) (:for a (range 0 100))}.")))
+  (def (Tuple clauses acc-when)
+    (match tail
+      ((Cons k rest) #:when (key? k "when")
+       (match rest
+         ((Cons guard more) #:when (not (opens-clauses? guard)) (Tuple more (Some guard)))
+         (_ (fail (str "':when' at " (pos k) " has no condition.")))))
+      (_ (Tuple tail None))))
+  (loop (:for form clauses)
+        (:do
+         (match (key-text form)
+           ((Some "when")
+            (fail (str "':when' at " (pos form)
+                       " must be written (:when ...) here. The loose ':when' gates the accumulation \
+                        and goes before the first clause: {listing a :when (even? a) (:for a xs)}.")))
+           ((Some k)
+            (fail (str "':" k "' at " (pos form) " must be written (:" k
+                       " ...). Only ':when' may be loose, and only before the first clause.")))
+           (None unit))))
+  (loop (:for form clauses)
+        (:do (when (or (headed-by? form "acc") (arrow? form))
+               (fail (str "A comprehension at " (pos form)
+                          " has one result, and its collector names it: (:acc ...) and => mean \
+                           nothing here. Write a (loop ...) for more than one.")))))
+  (: (-> (List Syntax)))
+  (defun (when-clause)
+    (match acc-when
+      ((Some c) (list (list-node (list (key-node "when" r) c) r)))
+      (None Nil)))
+  (match acc-parts
+    ((Cons h _) #:when (and (some? (ident h)) ((record-ref fns macro?) (option-ref (ident h))))
+     ((record-ref fns expr) (list-node (list-append acc-parts clauses (when-clause)) r)))
+    ((List h expr) #:when (ident-sym? h 'seqing)
+     (desugar-seq-loop fns
+                       (list-append clauses
+                                    (when-clause)
+                                    (list (list-node (list (key-node "yield" r) expr)
+                                                     (.-Range expr))))
+                       r))
+    ((Cons h _) #:when (ident-sym? h 'seqing)
+     (fail (str "{seqing ...} at " (format-pos r) " takes exactly one expression to yield.")))
+    (_
+     (def name (gensym "comp"))
+     (def guard
+       (match acc-when
+         ((Some c) (list (key-node "when" r) c))
+         (None Nil)))
+     (def acc
+       (list-node (list-append (list (key-node "acc" r) (sym-node name r) (list-node acc-parts r))
+                               guard)
+                  r))
+     (desugar-loop fns (list-append clauses (list acc (sym-node '=> r) (sym-node name r))) r))))
+
+;; ---------------------------------------------------------------------------
+;; loop
+;; ---------------------------------------------------------------------------
+
+;; `(loop [name] clause... [=> expr])`, as `desugarLoop`.
+;; - Clause macros are expanded first (`place-clauses`).
+;; - A prologue that the first group's macros return binds before the loop:
+;;   the result is the body `(def pat expr)... (loop ...)`, read again with
+;;   `body`.
+;; - Raises on a misplaced `=>` and a loop with no clauses, and as
+;;   `place-clauses`, `parse-loop-clause` and `build-group` raise.
+(: (-> ParseFns (List Syntax) SrcRange Expr))
+(defun (desugar-loop fns all-forms r)
+  (def (Tuple user-loop-name forms)
+    (match all-forms
+      ((Cons n rest) #:when (some? (ident n)) (Tuple (ident n) rest))
+      (_ (Tuple None all-forms))))
+  (def (Tuple clause-forms finish-form)
+    (match (index-where arrow? forms)
+      (None (Tuple forms None))
+      ((Some i) #:when (= i (- (list-length forms) 2))
+       (Tuple (first-n i forms) (Some (last-item forms))))
+      ((Some i)
+       (fail (str "'=>' at " (pos (list-ref forms i))
+                  " must be followed by exactly one result expression, at the end of the loop.")))))
+  (when (list-empty? clause-forms)
+    (fail (str "Invalid loop at " (format-pos r) ": it has no clauses")))
+  (def (Tuple prologue placed) (place-clauses fns #f clause-forms))
+  (match prologue
+    (Nil (desugar-placed fns user-loop-name finish-form placed r))
+    (_
+     (def defs
+       (list-map (fun (p)
+                   (match p
+                     ((SList (List _ pat value))
+                      (list-node (list (sym-node 'def r) pat value) (.-Range p)))
+                     (_ (prologue-as-let p))))
+                 prologue))
+     (def name-part
+       (match user-loop-name
+         ((Some n) (list (sym-node n r)))
+         (None Nil)))
+     (def finish-part
+       (match finish-form
+         ((Some f) (list (sym-node '=> r) f))
+         (None Nil)))
+     (def loop-form
+       (list-node (Cons (sym-node 'loop r) (list-append name-part placed finish-part)) r))
+     ((record-ref fns body) (list-append defs (list loop-form)) r))))
+
+;; The loop of `desugar-loop`, its clauses placed, as `desugarPlaced`: the
+;; group's members in a `letrec`, in the guard of its cursors, with the
+;; loop-invariant bindings around it.
+(: (-> ParseFns (Option Symbol) (Option Syntax) (List Syntax) SrcRange Expr))
+(defun (desugar-placed fns user-loop-name finish-form placed r)
+  (def clauses (list-map #(parse-loop-clause fns &) (expand-until-cancelled placed)))
+  (def guards (Guards (items Nil)))
+  (def top
+    (build-group fns
+                 r
+                 user-loop-name
+                 finish-form
+                 (GroupCtx (carried Nil)
+                           (nested #f)
+                           (outer-finish None)
+                           (abandon-subloop None)
+                           (resume None)
+                           (export None)
+                           (live Nil)
+                           (guards guards))
+                 clauses))
+  (def letrec (ELetRec (record-ref top members) (record-ref top entry) r))
+  (list-foldr (fun ((Tuple n e hr) acc) (ELetMono n e acc hr))
+              (guard-loop (record-ref guards items) letrec r)
+              (record-ref top hoisted)))
+
+;; The level of each clause, in one left-to-right pass. A driver after a
+;; clause that is not one opens a level. Every other clause belongs to the
+;; level open at its position.
+;; - Raises on an `(:as ...)` with no driver before it.
+(: (-> (List LoopClause) (List int)))
+(defun (clause-levels clauses)
+  (: (-> (List LoopClause) int bool (List int)))
+  (defun (go cs current prev-iter)
+    (match cs
+      (Nil Nil)
+      ((Cons c tl)
+       (match c
+         ((or (LFor _ _ _) (LWith _ _ _ _ _) (LTestDriver _ _ _))
+          (def level (if prev-iter current (+ current 1)))
+          (Cons level (go tl level #t)))
+         ((LAs _ _ ar)
+          (unless prev-iter
+            (fail (str "(:as ...) at " (format-pos ar)
+                       " binds in a group of drivers, after a (:for ...), (:with ...), (:while ...), \
+                        (:until ...) or another (:as ...). Here there is none before it: use \
+                        (:let ...).")))
+          (Cons current (go tl current prev-iter)))
+         (_ (Cons current (go tl current #f)))))))
+  (go clauses -1 #f))
+
+;; The drivers of a level's clauses, in clause order.
+(: (-> (List LoopClause) (List Driver)))
+(defun (drivers-of mine)
+  (: (-> (List LoopClause) int int (List Driver)))
+  (defun (go cs fi wi)
+    (match cs
+      (Nil Nil)
+      ((Cons (LFor _ _ _) tl) (Cons (DFor (+ fi 1)) (go tl (+ fi 1) wi)))
+      ((Cons (LWith _ _ _ _ _) tl) (Cons (DWith (+ wi 1)) (go tl fi (+ wi 1))))
+      ((Cons (LTestDriver test until cr) tl) (Cons (DTest test until (+ fi 1) cr) (go tl fi wi)))
+      ((Cons (LAs pat value cr) tl) (Cons (DAs pat value (+ fi 1) cr) (go tl fi wi)))
+      ((Cons _ tl) (go tl fi wi))))
+  (go mine -1 -1))
+
+;; Level `i` of a group: its clauses, the names they bind, and the fresh
+;; names of its sequences, cursors, `:with` slots and member.
+(: (-> ParseFns int (List (Tuple int LoopClause)) Level))
+(defun (make-level fns i pairs)
+  (def mine
+    (loop (:for (Tuple level c) pairs)
+          (:when (= level i))
+          (:acc out (listing c))
+      => out))
+  (def fors
+    (loop (:for c mine)
+          (:when-let (LFor p sq cr) c)
+          (:acc out (listing (Tuple p sq cr)))
+      => out))
+  (def withs
+    (loop (:for c mine)
+          (:when-let (LWith p st up en cr) c)
+          (:acc out (listing (Tuple p st up en cr)))
+      => out))
+  ;; `:subloop` emits nothing: it only ends a driver group.
+  (def others
+    (list-filter (fun (c)
+                   (match c
+                     ((or (LFor _ _ _) (LWith _ _ _ _ _) (LTestDriver _ _ _) (LAs _ _ _) (LSubloop _))
+                      #f)
+                     (_ #t)))
+                 mine))
+  ;; A `:with` binds nothing here: its value travels as a slot.
+  (def bound
+    (loop (:for c mine)
+          (:subloop)
+          (:for n (match c
+                    ((LFor p _ _) (pattern-names p))
+                    ((LAs p _ _) (pattern-names p))
+                    ((LLet p _ _) (pattern-names p))
+                    ((LRefutableLet p _ _ _) (refutable-names fns p))
+                    ((LSubloopForm cs export _) (subloop-exports cs export))
+                    (_ Nil)))
+          (:acc out (listing n))
+      => out))
+  (def seq-names (list-map (fun (_) (gensym "loopseq")) fors))
+  (def cur-names (list-map (fun (_) (gensym "loopcur")) fors))
+  ;; A plain name is its own slot. A tuple pattern gets a fresh one.
+  (def with-names
+    (list-map (fun ((Tuple p _ _ _ _))
+                (match (ident p)
+                  ((Some n) n)
+                  (None (gensym "loopwith"))))
+              withs))
+  (def member (gensym "looplevel"))
+  (Level (index i)
+         (fors fors)
+         (withs withs)
+         (iter-order (drivers-of mine))
+         (others others)
+         (bound bound)
+         (seq-names seq-names)
+         (cur-names cur-names)
+         (with-names with-names)
+         (member member)))
+
+;; The accumulator slots of a group, in clause order across every level.
+;; `:final` has one of its own: a `folding` seeded with #f, whose step is
+;; the test.
+(: (-> ParseFns (List (Tuple int LoopClause)) (List AccSlot)))
+(defun (acc-slots fns pairs)
+  (loop (:for (Tuple level clause) pairs)
+        (:acc out (listing (match clause
+                             ((LAcc name collector modifier cr)
+                              (def (Tuple collector-expr step-form) (split-collector fns collector))
+                              (def col (gensym "loopcol"))
+                              (def slot-name
+                                (match name
+                                  ((Some n) n)
+                                  (None (gensym "loopacc"))))
+                              (Some (AccSlot (collector col)
+                                             (name slot-name)
+                                             (collector-expr collector-expr)
+                                             (step-form step-form)
+                                             (modifier modifier)
+                                             (hidden #f)
+                                             (named (some? name))
+                                             (level level)
+                                             (range cr))))
+                             ((LFinal cond cr)
+                              (def col (gensym "loopcol"))
+                              (def slot-name (gensym "loopfinal"))
+                              (Some (AccSlot (collector col)
+                                             (name slot-name)
+                                             (collector-expr (call 'folding (list (EBool #f cr)) cr))
+                                             (step-form cond)
+                                             (modifier None)
+                                             (hidden #t)
+                                             (named #f)
+                                             (level level)
+                                             (range cr))))
+                             (_ None))))
+    => (loop (:for o out)
+             (:when-let (Some slot) o)
+             (:acc slots (listing slot))
+         => slots)))
+
+;; Raises for a clause that binds a name the loop carries between members.
+(: (-> Symbol SrcRange string void))
+(defun (refuse-carried n cr what)
+  (fail (str "'" (symbol->string n) "' at " (format-pos cr) " is already " what
+             " of this loop. Binding it again inside the loop is not supported: the loop carries \
+              that variable from one iteration to the next by its name, and the new binding would be \
+              carried in its place. Use another name.")))
+
+;; Rejects a clause binding a name that is carried between members under
+;; that name: an accumulator, a `:with` variable of this or an enclosing
+;; level, or a variable bound in an enclosing level or around a `:subloop`
+;; form (`carried`).
+(: (-> ParseFns (List Symbol) (List Level) (List (Tuple int LoopClause)) (List AccSlot) void))
+(defun (check-rebinding fns carried levels pairs acc-info)
+  (def named
+    (loop (:for slot acc-info)
+          (:when (record-ref slot named))
+          (:acc out (listing (record-ref slot name)))
+      => out))
+  (: (-> int (List Symbol)))
+  (defun (with-names-of j)
+    (loop (:for (Tuple p _ _ _ _) (record-ref (list-ref levels j) withs))
+          (:subloop)
+          (:for n (pattern-names p))
+          (:acc out (listing n))
+      => out))
+  (loop (:for slot acc-info)
+        (:do (when (and (record-ref slot named) (list-contains? carried (record-ref slot name)))
+               (refuse-carried (record-ref slot name)
+                               (record-ref slot range)
+                               "a variable of an enclosing level"))))
+  (def/mutable withs-seen (: Nil (List Symbol)))
+  (loop (:for (Tuple level clause) pairs)
+        (:do (def enclosing-bound
+               (list-append (loop (:for j (range 0 level))
+                                  (:subloop)
+                                  (:for n (record-ref (list-ref levels j) bound))
+                                  (:acc out (listing n))
+                              => out)
+                            carried))
+             (def withs-here
+               (loop (:for j (range 0 (+ level 1)))
+                     (:subloop)
+                     (:for n (with-names-of j))
+                     (:acc out (listing n))
+                 => out))
+             (: (-> (List Symbol) SrcRange bool void))
+             (defun (check names cr with)
+               (loop (:for n names)
+                     (:do (cond
+                            ((list-contains? named n) (refuse-carried n cr "an accumulator"))
+                            ((and with (list-contains? withs-seen n))
+                             (refuse-carried n cr "a (:with ...) variable"))
+                            ((and (not with) (list-contains? withs-here n))
+                             (refuse-carried n cr "a (:with ...) variable"))
+                            ((list-contains? enclosing-bound n)
+                             (refuse-carried n cr "a variable of an enclosing level"))
+                            (else unit)))))
+             (match clause
+               ((LFor p _ cr) (check (pattern-names p) cr #f))
+               ((LLet p _ cr) (check (pattern-names p) cr #f))
+               ((LRefutableLet p _ _ cr) (check (refutable-names fns p) cr #f))
+               ((LWith p _ _ _ cr)
+                (check (pattern-names p) cr #t)
+                (set! withs-seen (list-append withs-seen (pattern-names p))))
+               ((LSubloopForm cs export cr) (check (subloop-exports cs export) cr #f))
+               (_ unit)))))
+
+;; Whether no exit of a `(loop ...)` reaches its finish block and one leaves
+;; it with a value, as `finishUnreachable`.
+(: (-> bool (Option Syntax) (List (Tuple int LoopClause)) (List LoopClause) bool))
+(defun (finish-unreachable? sub finish-form pairs clauses)
+  (: (-> (List LoopClause) bool))
+  (defun (reaches-finish? cls)
+    (any? (fun (c)
+            (match c
+              ((LFinish _ None _) #t)
+              ((LFinal _ _) #t)
+              ((LRefutableLet _ _ stops _) stops)
+              ((LSubloopForm inner _ _) (reaches-finish? inner))
+              (_ #f)))
+          cls))
+  (: (-> (List LoopClause) bool))
+  (defun (leaves-with-value? cls)
+    (any? (fun (c)
+            (match c
+              ((LFinish _ (Some _) _) #t)
+              ((LSubloopForm inner _ _) (leaves-with-value? inner))
+              (_ #f)))
+          cls))
+  (def first-level-ends
+    (any? (fun ((Tuple level c))
+            (and (= level 0)
+                 (match c
+                   ((LFor _ _ _) #t)
+                   ((LTestDriver _ _ _) #t)
+                   ((LWith _ _ _ None _) #f)
+                   ((LWith _ _ _ (Some e) _) (not (= (bool-of e) (Some #f))))
+                   (_ #f))))
+          pairs))
+  (and (not sub)
+       (none? finish-form)
+       (not first-level-ends)
+       (not (reaches-finish? clauses))
+       (leaves-with-value? clauses)))
+
+;; Rejects a `:with` variable that a finish expression reads.
+(: (-> (List Symbol) Expr void))
+(defun (reject-with-in-finish with-var-names e)
+  (free-names-with
+   (fun (n ir _)
+     (when (list-contains? with-var-names n)
+       (fail (str "'" (symbol->string n) "' at " (format-pos ir)
+                  " is a (:with ...) variable, and a loop variable is not in scope after the loop: \
+                   the finish block is reached from every exit, and an inner level's variables do \
+                   not exist at an exit taken from an outer one. Carry it out with an accumulator — \
+                   (:acc last (folding 0 "
+                  (symbol->string n) ")) — and name that in the '=>' instead."))))
+   #f
+   (hashset-empty)
+   e))
+
+;; Raises for a named loop's jump that overrides `#:k`, which is not among
+;; the slots it can override, `known`.
+(: (-> Symbol Symbol SrcRange (List Symbol) void))
+(defun (unknown-slot name k kr known-names)
+  (def joined (string-join (list->vec (list-map symbol->string known-names)) ", "))
+  (def known (if (= joined "") "(none)" joined))
+  (fail (str "'" (symbol->string name) "' at " (format-pos kr) " has no slot called '#:"
+             (symbol->string k) "'. A named loop can override the slots it carries — " known
+             " — but not a (:for ...) variable, which is derived from its cursor rather than \
+              carried. A variable you want to jump ahead is a (:with ...), not a (:for ...).")))
+
+;; Raises for an `:abandon` (spelled `spelled`) at level 0 of a group.
+(: (-> Symbol bool SrcRange void))
+(defun (no-level-above spelled sub cr)
+  (def instead (if sub "`:abandon-subloop`" "`:finish`"))
+  (fail (str "`:" (symbol->string spelled) "` has no level above here; use " instead ".\n  at "
+             (format-pos cr))))
+
+;; Rejects the loop name anywhere in `e`: it may only be tail called from the
+;; loop's last `(:do ...)`.
+(: (-> Symbol Expr void))
+(defun (reject-loop-name name e)
+  (match e
+    ((EIdent n ir) #:when (= n name)
+     (fail (str "'" (symbol->string name) "' at " (format-pos ir)
+                " is a loop name, which may only be tail called from the loop's last (:do ...). It \
+                 is a jump, so it cannot be used as a value or called from anywhere else.")))
+    (_
+     (loop (:for child (expr-children e))
+           (:do (reject-loop-name name child))))))
+
+;; The members of one group, as `buildGroup`: a `(loop ...)`'s, or a
+;; `:subloop` form's, which its loop merges into its own.
+;; - One member per level, each a loop of its own, nested in the member of
+;;   the level around it. A level's slots are its sequences (not level 0's
+;;   in a loop), cursors and `:with` slots, then every accumulator.
+;; - A finish member, which every exit reaches.
+;; - For each `:subloop` form that stays in the group, its members and a
+;;   member resuming after it. Any other form is a loop in value position.
+;; - Raises on a group that does not start with a driver, a rebound carried
+;;   name, a misplaced `:finish-subloop`, `:abandon-subloop` or `:abandon`, a
+;;   `:with` variable read in the finish, a misused loop name and an unknown
+;;   `#:slot` of a named loop's jump.
+(: (-> ParseFns SrcRange (Option Symbol) (Option Syntax) GroupCtx (List LoopClause) GroupResult))
+(defun (build-group fns r user-loop-name finish-form ctx clauses)
+  (def parse (record-ref fns expr))
+  (def sub (some? (record-ref ctx outer-finish)))
+  (def nested (record-ref ctx nested))
+  (match clauses
+    ((Cons (or (LFor _ _ _) (LWith _ _ _ _ _) (LTestDriver _ _ _)) _) unit)
+    ((Cons c _)
+     (fail (str "A loop must begin with a (:for ...), (:with ...), (:while ...) or (:until ...) at "
+                (format-pos (loop-clause-range c))
+                ": every other clause belongs to the level open at its position, and before the \
+                 first one there is none.")))
+    (Nil unit))
+  (def level-of (clause-levels clauses))
+  (def pairs (pair-up level-of clauses))
+  (def max-level
+    (loop (:for l level-of)
+          (:acc m (folding 0 (if (> l m) l m)))
+      => m))
+  (def levels
+    (loop (:for i (range 0 (+ max-level 1)))
+          (:acc out (listing (make-level fns i pairs)))
+      => out))
+  (: (-> int Level))
+  (defun (lvl i)
+    (list-ref levels i))
+  (def guards (record-ref ctx guards))
+  (loop (:for l levels)
+        (:subloop)
+        (:for cn (record-ref l cur-names))
+        (:do (record-set! guards (items (list-append (record-ref guards items)
+                                                     (list (guard-of cn)))))))
+  (def acc-info (acc-slots fns pairs))
+  (def acc-names (list-map #(record-ref & name) acc-info))
+  ;; A form's collectors, made on each entry to the form and carried beside
+  ;; the accumulators. A loop's are made once, before it starts.
+  (def sub-collectors (if (and sub (not nested)) (list-map #(record-ref & collector) acc-info) Nil))
+  (def carried-slots (if nested Nil (record-ref ctx carried)))
+  ;; The slots a named loop may override: named accumulators, and `:with`
+  ;; variables that are plain names.
+  (def overridable-acc-names
+    (loop (:for slot acc-info)
+          (:when (record-ref slot named))
+          (:acc out (listing (record-ref slot name)))
+      => out))
+  (def with-var-names
+    (loop (:for l levels)
+          (:subloop)
+          (:for (Tuple p _ _ _ _) (record-ref l withs))
+          (:subloop)
+          (:for n (pattern-names p))
+          (:acc out (listing n))
+      => out))
+  (def overridable-with-names
+    (loop (:for l levels)
+          (:subloop)
+          (:for (Tuple p _ _ _ _) (record-ref l withs))
+          (:when-let (Some n) (ident p))
+          (:acc out (listing n))
+      => out))
+  (check-rebinding fns (record-ref ctx carried) levels pairs acc-info)
+  ;; The slot vector of level `i`, in emission order.
+  (: (-> int (List Symbol)))
+  (defun (slot-names i)
+    (list-append (if (= i 0) carried-slots Nil)
+                 (if (or (> i 0) sub) (record-ref (lvl i) seq-names) Nil)
+                 (record-ref (lvl i) cur-names)
+                 (record-ref (lvl i) with-names)
+                 acc-names
+                 sub-collectors))
+  ;; A jump to level `target`, filling every slot: from `overrides`, else
+  ;; with the slot's value, read through `aliases` where it names one.
+  (: (-> (Map Symbol Symbol) int (Map Symbol Expr) SrcRange Expr))
+  (defun (jump-with aliases target overrides cr)
+    (def args
+      (list-map (fun (n)
+                  (match (map-try-ref overrides n)
+                    ((Some e) e)
+                    (None (EIdent (map-ref-or aliases n n) cr))))
+                (slot-names target)))
+    (EApp (EIdent (record-ref (lvl target) member) cr) args cr))
+  (: (-> int (Map Symbol Expr) SrcRange Expr))
+  (defun (jump target overrides cr)
+    (jump-with (map-empty) target overrides cr))
+  ;; Level `i`'s cursors, as (sequence, cursor) pairs, and those of every
+  ;; level of the group around it too.
+  (: (-> int (List (Tuple Symbol Symbol))))
+  (defun (level-cursors i)
+    (pair-up (record-ref (lvl i) seq-names) (record-ref (lvl i) cur-names)))
+  (: (-> int (List (Tuple Symbol Symbol))))
+  (defun (group-cursors i)
+    (loop (:for j (range 0 (+ i 1)))
+          (:subloop)
+          (:for c (level-cursors j))
+          (:acc out (listing c))
+      => out))
+  (: (-> Symbol Symbol))
+  (defun (cell-of cn)
+    (def (Some (Tuple _ cell _ _)) (find (fun ((Tuple c _ _ _)) (= c cn)) (record-ref guards items))
+      :panic)
+    cell)
+  ;; Clears the guard cell of `cn`, then `rest`.
+  (: (-> Symbol SrcRange Expr Expr))
+  (defun (released cn cr rest)
+    (seq-let (ESet (cell-of cn) (EResolved 'None cr) cr) rest cr))
+  ;; `iterable-end` on each of `cursors` (outer levels first), inner levels
+  ;; first, then `rest`. Each cell is cleared before its call.
+  (: (-> (List (Tuple Symbol Symbol)) SrcRange Expr Expr))
+  (defun (ending cursors cr rest)
+    (list-foldr
+     (fun ((Tuple sn cn) acc)
+       (released cn cr (seq-let (call 'iterable-end (list (EIdent sn cr) (EIdent cn cr)) cr) acc cr)))
+     rest
+     (list-reverse cursors)))
+  ;; Level `i` one step on: its cursors advanced and its `:with` slots
+  ;; updated, as one override map, so the updates are simultaneous.
+  (: (-> (Map Symbol Symbol) int SrcRange (Map Symbol Expr)))
+  (defun (advanced aliases i cr)
+    (def cursors
+      (list-map (fun ((Tuple sn cn))
+                  (Tuple cn (call 'iterable-next (list (EIdent sn cr) (EIdent cn cr)) cr)))
+                (level-cursors i)))
+    (def withs
+      (loop (:for (Tuple slot spec) (pair-up (record-ref (lvl i) with-names)
+                                             (record-ref (lvl i) withs)))
+            (:let (Tuple _ _ update _ _) spec)
+            (:when-let (Some u) update)
+            (:acc out (listing (Tuple slot (rename-free aliases (parse u)))))
+        => out))
+    (list->map (list-append cursors withs)))
+  (: (-> (Map Symbol Symbol) int (Map Symbol Expr) SrcRange Expr))
+  (defun (advance-level-aliased aliases i extra cr)
+    (jump-with aliases i (map-merge (advanced aliases i cr) extra) cr))
+  (: (-> int SrcRange Expr))
+  (defun (advance-level i cr)
+    (advance-level-aliased (map-empty) i (map-empty) cr))
+  ;; The `:for` variables of level `i` that `form` names, among the first
+  ;; `fors-before`, bound around `inner` from `iterable-current`. A pattern
+  ;; whose names are not known (a pattern macro) is always bound.
+  (: (-> int int Syntax Expr Expr))
+  (defun (bind-fors-named i fors-before form inner)
+    (def mentioned (sexpr-symbols form))
+    (def l (lvl i))
+    (def named
+      (loop (:for (Tuple pat _ fr) (first-n fors-before (record-ref l fors)))
+            (:for sn (record-ref l seq-names))
+            (:for cn (record-ref l cur-names))
+            (:when (match (pattern-names pat)
+                     (Nil #t)
+                     (names (any? #(list-contains? mentioned &) names))))
+            (:acc out (listing (Tuple pat fr sn cn)))
+        => out))
+    (list-foldr (fun ((Tuple pat fr sn cn) acc)
+                  (bind-loop-pattern fns
+                                     pat
+                                     (call 'iterable-current (list (EIdent sn fr) (EIdent cn fr)) fr)
+                                     acc
+                                     fr))
+                inner
+                named))
+  ;; Whether a driver ends level `i`, and where: `None` for a `:with` with
+  ;; no `end`, and for an `:as`.
+  (: (-> int Driver (Option (Tuple Expr SrcRange))))
+  (defun (driver-ends i d)
+    (def l (lvl i))
+    (match d
+      ((DFor fi)
+       (Some (Tuple (call 'iterable-done?
+                          (list (EIdent (list-ref (record-ref l seq-names) fi) r)
+                                (EIdent (list-ref (record-ref l cur-names) fi) r))
+                          r)
+                    r)))
+      ((DWith wi)
+       (def (Tuple _ _ _ end-cond wr) (list-ref (record-ref l withs) wi))
+       (option-map #(Tuple (parse &) wr) end-cond))
+      ((DTest test until fors-before cr)
+       (def t (parse test))
+       (def ends (if until t (EIf t (EBool #f cr) (EBool #t cr) cr)))
+       (Some (Tuple (bind-fors-named i fors-before test ends) cr)))
+      ((DAs _ _ _ _) None)))
+  ;; The level's termination tests in clause order, short-circuiting.
+  (: (-> int Expr))
+  (defun (exhausted i)
+    (def tests
+      (loop (:for d (record-ref (lvl i) iter-order))
+            (:when-let (Some t) (driver-ends i d))
+            (:acc out (listing t))
+        => out))
+    (: (-> (List (Tuple Expr SrcRange)) Expr))
+    (defun (any-of ts)
+      (match ts
+        ((List (Tuple last _)) last)
+        ((Cons (Tuple t tr) tl) (EIf t (EBool #t tr) (any-of tl) tr))
+        (Nil (EBool #f r))))
+    (any-of tests))
+  ;; The finish member's name. A form's finish is a `looplevel` member.
+  (def exit-name (gensym (if sub "looplevel" "loopexit")))
+  (: (-> (List AccSlot) Expr Expr))
+  (defun (finish-accs slots inner)
+    (list-foldr (fun (slot acc)
+                  (def sr (record-ref slot range))
+                  (ELet (record-ref slot name)
+                        #f
+                        Nil
+                        None
+                        (call 'collector-finish
+                              (list (EIdent (record-ref slot collector) sr)
+                                    (EIdent (record-ref slot name) sr))
+                              sr)
+                        acc
+                        sr))
+                inner
+                slots))
+  ;; A loop's finish block: each declared accumulator finished, then the
+  ;; `=>` expression, or the accumulators.
+  (def finish-block-body
+    (begin
+      (def declared (list-filter #(not (record-ref & hidden)) acc-info))
+      (def result
+        (match finish-form
+          ((Some e)
+           (def parsed (parse e))
+           (reject-with-in-finish with-var-names parsed)
+           parsed)
+          (None
+           (match declared
+             (Nil #:when (finish-unreachable? sub finish-form pairs clauses)
+                  (call def-panic-with-name
+                        (list (EString "a loop reached its end, which no exit of it leads to" r))
+                        r))
+             (Nil (void-expr r))
+             ((List slot) (EIdent (record-ref slot name) (record-ref slot range)))
+             (_ (ETuple (list-map #(EIdent (record-ref & name) (record-ref & range)) declared) r))))))
+      (finish-accs declared result)))
+  ;; Ending this group normally: the accumulators as they stand, handed to
+  ;; the finish member.
+  (: (-> (Map Symbol Symbol) SrcRange Expr))
+  (defun (own-finish-aliased aliases cr)
+    (EApp (EIdent exit-name cr)
+          (list-map #(EIdent (map-ref-or aliases & &) cr)
+                    (list-append carried-slots acc-names sub-collectors))
+          cr))
+  (: (-> SrcRange Expr))
+  (defun (own-finish cr)
+    (own-finish-aliased (map-empty) cr))
+  ;; Leaving the whole loop from `level`, ending every live cursor on the
+  ;; way. Inside a form, the enclosing loop's finish.
+  (: (-> (Map Symbol Symbol) int SrcRange Expr))
+  (defun (finish-block-aliased aliases level cr)
+    (ending (group-cursors level)
+            cr
+            (match (record-ref ctx outer-finish)
+              ((Some outer) (outer aliases cr))
+              (None (own-finish-aliased aliases cr)))))
+  (: (-> int SrcRange Expr))
+  (defun (finish-block level cr)
+    (finish-block-aliased (map-empty) level cr))
+  ;; A form's finish member: its named accumulators finished, its export
+  ;; bound, then the clauses after the form.
+  (def sub-exit-body
+    (begin
+      (def named (list-filter #(record-ref & named) acc-info))
+      (def resume
+        (match (record-ref ctx resume)
+          ((Some f) (f r))
+          (None (EBool #f r))))
+      (def exported
+        (match (record-ref ctx export)
+          ((Some (Tuple name e))
+           (def parsed (parse e))
+           (reject-with-in-finish with-var-names parsed)
+           (ELet name #f Nil None parsed resume (.-Range e)))
+          (None resume)))
+      (finish-accs named exported)))
+  ;; Steps one accumulator, then `rest`. The step form is parsed after
+  ;; `rest` is built.
+  (: (-> AccSlot Expr Expr))
+  (defun (step-acc slot rest)
+    (def cr (record-ref slot range))
+    (def stepped
+      (call 'collector-step
+            (list (EIdent (record-ref slot collector) cr)
+                  (EIdent (record-ref slot name) cr)
+                  (parse (record-ref slot step-form)))
+            cr))
+    (def value
+      (match (record-ref slot modifier)
+        (None stepped)
+        ((Some cond) (EIf (parse cond) stepped (EIdent (record-ref slot name) cr) cr))))
+    (ELet (record-ref slot name) #f Nil None value rest cr))
+  (def exit-member
+    (Tuple exit-name
+           #t
+           (as-args (list-append carried-slots acc-names sub-collectors))
+           (: None (Option FType))
+           (if sub sub-exit-body finish-block-body)))
+  ;; The members `:subloop` forms add to the level being built, and the
+  ;; bindings their groups hoist.
+  (def/mutable extra-members (: Nil (List Member)))
+  (def/mutable extra-hoisted (: Nil (List (Tuple Symbol Expr SrcRange))))
+  ;; `level-group-of`, which entering a level calls. Set once it is defined.
+  (def/mutable level-group
+    (: (fun (_) (fail "internal error: a loop level was entered before the levels were built"))
+       (-> int (List Member))))
+  ;; The names a member body binds ahead of level `i`'s clauses: its `:for`
+  ;; and `:as` variables, and the parts of every tuple-pattern `:with` up to
+  ;; it.
+  (: (-> int (List Symbol)))
+  (defun (level-locals i)
+    (list-append (loop (:for (Tuple p _ _) (record-ref (lvl i) fors))
+                       (:subloop)
+                       (:for n (pattern-names p))
+                       (:acc out (listing n))
+                   => out)
+                 (loop (:for d (record-ref (lvl i) iter-order))
+                       (:when-let (DAs p _ _ _) d)
+                       (:subloop)
+                       (:for n (pattern-names p))
+                       (:acc out (listing n))
+                   => out)
+                 (loop (:for j (range 0 (+ i 1)))
+                       (:subloop)
+                       (:for (Tuple p _ _ _ _) (record-ref (lvl j) withs))
+                       (:when (none? (ident p)))
+                       (:subloop)
+                       (:for n (pattern-names p))
+                       (:acc out (listing n))
+                   => out)))
+  ;; Entering level `i` from its parent: its sequences evaluated here, its
+  ;; cursors started and its `:with`s at `start`. `extra` fills more slots.
+  ;; - Level 0 of a group that is not `nested` is entered by a jump.
+  ;; - Any other level is a loop of its own: its group in a `letrec`, each
+  ;;   value of the entering call bound to a temporary first.
+  (: (-> int (Map Symbol Expr) SrcRange Expr))
+  (defun (enter-level-with i extra cr)
+    (def l (lvl i))
+    (def temps (list-map (fun (_) (gensym "loopenter")) (record-ref l fors)))
+    (def overrides
+      (list->map (list-append (list-map (fun ((Tuple sn t)) (Tuple sn (EIdent t cr)))
+                                        (pair-up (record-ref l seq-names) temps))
+                              (list-map (fun ((Tuple cn t))
+                                          (Tuple cn (call 'iterable-start (list (EIdent t cr)) cr)))
+                                        (pair-up (record-ref l cur-names) temps))
+                              (list-map (fun ((Tuple slot (Tuple _ start _ _ _)))
+                                          (Tuple slot (parse start)))
+                                        (pair-up (record-ref l with-names) (record-ref l withs)))
+                              (map->list extra))))
+    (def entry
+      (if (and (= i 0) (not nested))
+          (jump i overrides cr)
+          (begin
+            (def group (list-append (level-group i) (if (= i 0) (list exit-member) Nil)))
+            (def inits
+              (loop (:for n (slot-names i))
+                    (:when-let (Some e) (map-try-ref overrides n))
+                    (:acc out (listing (match e
+                                         ((EIdent _ _) (Tuple n None e))
+                                         (_ (Tuple n (Some (gensym "loopinit")) e)))))
+                => out))
+            (def named
+              (list->map (list-map (fun ((Tuple n t e))
+                                     (match t
+                                       ((Some t) (Tuple n (EIdent t cr)))
+                                       (None (Tuple n e))))
+                                   inits)))
+            (list-foldr (fun ((Tuple _ t e) acc)
+                          (match t
+                            ((Some t) (ELetMono t e acc cr))
+                            (None acc)))
+                        (ELetRec group (jump i named cr) cr)
+                        inits))))
+    (list-foldr (fun ((Tuple t (Tuple _ sq fr)) acc) (ELetMono t (parse sq) acc fr))
+                entry
+                (pair-up temps (record-ref l fors))))
+  (: (-> int SrcRange Expr))
+  (defun (enter-level i cr)
+    (enter-level-with i (map-empty) cr))
+  ;; Leaving level `i`: level 0 ends the group, any other level goes on
+  ;; with its parent's next iteration.
+  (: (-> int SrcRange Expr))
+  (defun (exit-level i cr)
+    (if (= i 0) (own-finish cr) (advance-level (- i 1) cr)))
+  ;; The clauses of one level, in order. The last falls into the next level
+  ;; if there is one, and otherwise into this level's next iteration.
+  ;; `locals` are the names bound so far in the iteration.
+  (: (-> int (List LoopClause) (List AccSlot) (List Symbol) Expr))
+  (defun (build-clauses level cs accs-left locals)
+    (: (-> SrcRange Expr))
+    (defun (continue-edge-of cr)
+      (if (< level max-level) (enter-level (+ level 1) cr) (advance-level level cr)))
+    (: (-> (List LoopClause) Expr))
+    (defun (next tl)
+      (build-clauses level tl accs-left locals))
+    (match cs
+      (Nil (continue-edge-of r))
+      ((Cons (LLet pat value cr) tl)
+       (def v (parse value))
+       (def rest (build-clauses level tl accs-left (list-append locals (pattern-names pat))))
+       (bind-loop-pattern fns pat v rest cr))
+      ;; A `:let` whose pattern may fail: the next iteration, or the finish.
+      ((Cons (LRefutableLet pat value stops cr) tl)
+       (def missed (if stops (finish-block level cr) (advance-level level cr)))
+       (def scrutinee (parse value))
+       (def p ((record-ref fns pattern) pat))
+       (def names (refutable-names fns pat))
+       (def matched (build-clauses level tl accs-left (list-append locals names)))
+       (EMatch scrutinee (list (Tuple p None matched) (Tuple (PWildcard cr) None missed)) cr))
+      ;; A form that no exit leaves outward and that does not yield: a loop
+      ;; of its own in value position, bound to its exports.
+      ((Cons (LSubloopForm sub-clauses export cr) tl) #:when (not (stays-in-group? sub-clauses))
+       (def exports (subloop-exports sub-clauses export))
+       (: (-> SrcRange Expr))
+       (defun (value vr)
+         (match exports
+           ((List n) (EIdent n vr))
+           (ns (ETuple (list-map #(EIdent & vr) ns) vr))))
+       (def inner
+         (build-group
+          fns
+          cr
+          None
+          None
+          (GroupCtx (carried (distinct-names (list-append (slot-names level) locals)))
+                    (nested #t)
+                    (outer-finish
+                     (Some (fun (_ _) (fail "internal error: a nested :subloop form left the loop"))))
+                    (abandon-subloop None)
+                    (resume (Some value))
+                    (export export)
+                    (live (list-append (record-ref ctx live) (group-cursors level)))
+                    (guards guards))
+          sub-clauses))
+       (set! extra-hoisted (list-append extra-hoisted (record-ref inner hoisted)))
+       (def rest (build-clauses level tl accs-left (distinct-names (list-append locals exports))))
+       (match exports
+         ((List n) (ELetMono n (record-ref inner entry) rest cr))
+         (Nil (seq-let (record-ref inner entry) rest cr))
+         (ns (ELetTuple ns (record-ref inner entry) rest cr))))
+      ;; A form whose levels are members of this group. Entering it is a
+      ;; jump to its level 0, and its finish jumps to a member running the
+      ;; clauses after it, with the exports bound.
+      ((Cons (LSubloopForm sub-clauses export cr) tl)
+       (def exports (subloop-exports sub-clauses export))
+       (def carried (distinct-names (list-append (slot-names level) locals)))
+       (def resume-params
+         (list-append (list-filter #(not (list-contains? exports &)) carried) exports))
+       (def resume-name (gensym "looplevel"))
+       (def inner
+         (build-group fns
+                      cr
+                      None
+                      None
+                      (GroupCtx (carried carried)
+                                (nested #f)
+                                (outer-finish (Some (fun (aliases fr)
+                                                      (finish-block-aliased aliases level fr))))
+                                (abandon-subloop (Some (fun (ar) (advance-level level ar))))
+                                (resume (Some (fun (rr)
+                                                (EApp (EIdent resume-name rr)
+                                                      (list-map #(EIdent & rr) resume-params)
+                                                      rr))))
+                                (export export)
+                                (live (list-append (record-ref ctx live) (group-cursors level)))
+                                (guards guards))
+                      sub-clauses))
+       ;; The form's members follow the member entering the form, and the
+       ;; resume member precedes the members of any form after this one.
+       (set! extra-members (list-append extra-members (record-ref inner members)))
+       (set! extra-hoisted (list-append extra-hoisted (record-ref inner hoisted)))
+       (def at (list-length extra-members))
+       (def resume-body
+         (build-clauses level tl accs-left (distinct-names (list-append locals exports))))
+       (def resume-member
+         (Tuple resume-name #t (as-args resume-params) (: None (Option FType)) resume-body))
+       (set! extra-members
+             (list-append (first-n at extra-members) (list resume-member) (after-n at extra-members)))
+       (record-ref inner entry))
+      ;; Ends the nearest form as if it had run out.
+      ((Cons (LFinishSubloop cond cr) tl)
+       (unless sub
+         (fail (str "(:finish-subloop ...) at " (format-pos cr)
+                    " is only allowed inside a (:subloop ...) form. Use (:finish test) to end the \
+                     loop, or (:abandon test) to end the current level.")))
+       (def c (parse cond))
+       (def leave (ending (group-cursors level) cr (own-finish cr)))
+       (EIf c leave (next tl) cr))
+      ;; Drops the nearest form and goes on with the level holding it.
+      ((Cons (LAbandonSubloop cond cr) tl)
+       (match (record-ref ctx abandon-subloop)
+         ((Some abandon)
+          (def c (parse cond))
+          (def leave (ending (group-cursors level) cr (abandon cr)))
+          (EIf c leave (next tl) cr))
+         (None
+          (fail (str "(:abandon-subloop ...) at " (format-pos cr)
+                     " is only allowed inside a (:subloop ...) form. Use (:abandon test) to end the \
+                      current level, or (:when test) to skip an iteration.")))))
+      ;; In a named loop the final `:do` owns the continue edge. A slot name
+      ;; that the `:do` binds on the way to a jump is read through an alias.
+      ((List (LDo exprs cr)) #:when (and (some? user-loop-name) (= level max-level))
+       (def name (option-ref user-loop-name))
+       (def body ((record-ref fns body) exprs cr))
+       (def slots (slot-names level))
+       ;; In the order of the slots' text, which is the order the fresh
+       ;; names are drawn and the bindings nested in.
+       (def alias-list
+         (list-map #(Tuple & (gensym (symbol->string &)))
+                   (sort-by-text (distinct-names (list-filter #(list-contains? slots &)
+                                                              (edge-binders body))))))
+       (def aliases (list->map alias-list))
+       (list-foldr (fun ((Tuple slot alias) acc) (ELet alias #f Nil None (EIdent slot cr) acc cr))
+                   (continue-edge aliases level name body cr)
+                   alias-list))
+      ((Cons (LDo Nil _) tl) (next tl))
+      ((Cons (LDo exprs cr) tl)
+       (def b ((record-ref fns body) exprs cr))
+       (seq-let b (next tl) cr))
+      ;; Skips the rest of this iteration of this level.
+      ((Cons (LWhen cond cr) tl)
+       (def c (parse cond))
+       (def rest (next tl))
+       (EIf c rest (advance-level level cr) cr))
+      ;; Ends this level and resumes the enclosing one.
+      ((Cons (LAbandon cond spelled cr) tl)
+       (when (= level 0)
+         (no-level-above spelled sub cr))
+       (def c (parse cond))
+       (def leave (ending (level-cursors level) cr (exit-level level cr)))
+       (EIf c leave (next tl) cr))
+      ;; Leaves the whole loop. With a value, the value is the result, under
+      ;; an `if (%finish-value)` whose other arm is the finish block. The
+      ;; value is parsed before the test.
+      ((Cons (LFinish cond value cr) tl)
+       (def leave
+         (match value
+           (None (finish-block level cr))
+           ((Some v)
+            (EIf (EApp (EResolved '%finish-value cr) Nil cr)
+                 (finish-block level cr)
+                 (ending (list-append (record-ref ctx live) (group-cursors level)) cr (parse v))
+                 cr))))
+       (def c (parse cond))
+       (EIf c leave (next tl) cr))
+      ;; Records the verdict in the hidden accumulator, read at the head of
+      ;; the next iteration.
+      ((Cons (LFinal _ _) tl)
+       (match accs-left
+         ((Cons slot rest-acc) (step-acc slot (build-clauses level tl rest-acc locals)))
+         (Nil (fail "internal error: :final without its accumulator"))))
+      ((Cons (LAcc _ _ _ _) tl)
+       (match accs-left
+         ((Cons slot rest-acc) (step-acc slot (build-clauses level tl rest-acc locals)))
+         (Nil (fail "internal error: accumulator clause without its info"))))
+      (_ (fail "internal error: clause should have been rejected"))))
+  ;; The tail positions of a named loop's final `:do`: a call of the loop is
+  ;; the jump, and anything else runs and then leaves through the finish.
+  (: (-> (Map Symbol Symbol) int Symbol Expr SrcRange Expr))
+  (defun (continue-edge aliases level name e cr)
+    (match e
+      ((EApp (EIdent n ir) args ar) #:when (= n name)
+       (loop (:for a args)
+             (:do (reject-loop-name name a)))
+       (advance-level-aliased aliases level (parse-overrides name args ir) ar))
+      ((EIf c t f ir)
+       (reject-loop-name name c)
+       (def t* (continue-edge aliases level name t cr))
+       (def f* (continue-edge aliases level name f cr))
+       (EIf c t* f* ir))
+      ((ELet n fun-flag args ann value body ir)
+       (reject-loop-name name value)
+       (ELet n fun-flag args ann value (continue-edge aliases level name body cr) ir))
+      ((ELetTuple names value body ir)
+       (reject-loop-name name value)
+       (ELetTuple names value (continue-edge aliases level name body cr) ir))
+      ;; The definitions of a body in the `:do`.
+      ((ELetRec bindings body ir)
+       (loop (:for (Tuple _ _ _ _ value) bindings)
+             (:do (reject-loop-name name value)))
+       (ELetRec bindings (continue-edge aliases level name body cr) ir))
+      ((ELetMutable n ann value body ir)
+       (reject-loop-name name value)
+       (ELetMutable n ann value (continue-edge aliases level name body cr) ir))
+      (other
+       (reject-loop-name name other)
+       (seq-let other (finish-block-aliased aliases level cr) cr))))
+  ;; `(lp #:slot expr ...)`: the slots the jump overrides.
+  ;; - Raises on a slot the loop cannot override, a keyword with no value,
+  ;;   and an argument that is not a keyword.
+  (: (-> Symbol (List Expr) SrcRange (Map Symbol Expr)))
+  (defun (parse-overrides name args cr)
+    (def known-names (list-append overridable-acc-names overridable-with-names))
+    (: (-> (Map Symbol Expr) (List Expr) (Map Symbol Expr)))
+    (defun (go acc rest)
+      (match rest
+        (Nil acc)
+        ((Cons (EKeyword k kr) (Cons value tl))
+         (unless (list-contains? known-names k)
+           (unknown-slot name k kr known-names))
+         (go (map-set acc k value) tl))
+        ((List (EKeyword k kr))
+         (fail (str "'#:" (symbol->string k) "' at " (format-pos kr) " has no value")))
+        ((Cons other _)
+         (def n (symbol->string name))
+         (fail (str "'" n "' at " (format-pos (expr-range other))
+                    " takes only keyword arguments: write ('" n "') to advance everything, or ('" n
+                    "' #:acc expr) to override one accumulator.")))))
+    (go (map-empty) args))
+  ;; Level `i`'s `:for` variables, bound around `inner` from
+  ;; `iterable-current`.
+  (: (-> int Expr Expr))
+  (defun (bind-currents i inner)
+    (def l (lvl i))
+    (list-foldr (fun ((Tuple (Tuple pat _ cr) (Tuple sn cn)) acc)
+                  (bind-loop-pattern fns
+                                     pat
+                                     (call 'iterable-current (list (EIdent sn cr) (EIdent cn cr)) cr)
+                                     acc
+                                     cr))
+                inner
+                (pair-up (record-ref l fors) (level-cursors i))))
+  ;; Level `i`'s tuple-pattern `:with` slots, destructured around `inner`.
+  (: (-> int Expr Expr))
+  (defun (bind-withs i inner)
+    (def l (lvl i))
+    (def tuple-patterned
+      (list-filter (fun ((Tuple _ (Tuple p _ _ _ _))) (none? (ident p)))
+                   (pair-up (record-ref l with-names) (record-ref l withs))))
+    (list-foldr (fun ((Tuple slot (Tuple pat _ _ _ wr)) acc)
+                  (bind-loop-pattern fns pat (EIdent slot wr) acc wr))
+                inner
+                tuple-patterned))
+  ;; The members of level `i`'s group: the level's member, then the members
+  ;; its `:subloop` forms add.
+  (: (-> int (List Member)))
+  (defun (level-group-of i)
+    (def l (lvl i))
+    (def saved extra-members)
+    (set! extra-members Nil)
+    (try
+      (begin
+        (def accs-here (list-filter #(= (record-ref & level) i) acc-info))
+        (def enders
+          (loop (:for d (record-ref l iter-order))
+                (:when (match d
+                         ((DWith wi)
+                          (def (Tuple _ _ _ end-cond _) (list-ref (record-ref l withs) wi))
+                          (some? end-cond))
+                         ((DAs _ _ _ _) #f)
+                         (_ #t)))
+                (:acc n (counting d))
+            => n))
+        ;; With one driver, its cursor is exhausted and only its cell is
+        ;; cleared. With several, every cursor is ended.
+        (def exhausted-exit
+          (if (> enders 1)
+              (ending (level-cursors i) r (exit-level i r))
+              (list-foldr (fun (cn acc) (released cn r acc))
+                          (exit-level i r)
+                          (record-ref l cur-names))))
+        (def built (build-clauses i (record-ref l others) accs-here (level-locals i)))
+        (def body (bind-currents i built))
+        ;; With an `(:as ...)`, the drivers are a chain in clause order.
+        (: (-> (List Driver) Expr))
+        (defun (chain ds)
+          (match ds
+            (Nil body)
+            ((Cons (DAs pat value fors-before ar) rest)
+             (def v (parse value))
+             (def inner (chain rest))
+             (bind-fors-named i fors-before value (bind-loop-pattern fns pat v inner ar)))
+            ((Cons d rest)
+             (match (driver-ends i d)
+               ((Some (Tuple ends er))
+                (def inner (chain rest))
+                (EIf ends exhausted-exit inner er))
+               (None (chain rest))))))
+        (def iteration
+          (if (any? (fun (d)
+                      (match d
+                        ((DAs _ _ _ _) #t)
+                        (_ #f)))
+                    (record-ref l iter-order))
+              (chain (record-ref l iter-order))
+              (begin
+                (def ex (exhausted i))
+                (EIf ex exhausted-exit body r))))
+        ;; `(:final test)`'s verdict, read at the head of the next
+        ;; iteration.
+        (def finals (list-filter #(and (record-ref & hidden) (>= (record-ref & level) i)) acc-info))
+        (def headed
+          (list-foldr (fun (slot rest)
+                        (def sr (record-ref slot range))
+                        (EIf (EIdent (record-ref slot name) sr) (finish-block i sr) rest sr))
+                      iteration
+                      finals))
+        ;; The level's cursors are live from here, for the guard.
+        (def live
+          (list-foldr (fun ((Tuple sn cn) acc)
+                        (def value
+                          (call 'Some (list (ETuple (list (EIdent sn r) (EIdent cn r)) r)) r))
+                        (seq-let (ESet (cell-of cn) value r) acc r))
+                      headed
+                      (level-cursors i)))
+        (def withs-bound (bind-withs i live))
+        ;; A member that yields gets a local `loopends` that ends its live
+        ;; cursors, for `SeqFusion`.
+        (def yields
+          (any? (fun (c)
+                  (match c
+                    ((LDo es _) (any? mentions-yield? es))
+                    ((LLet _ v _) (mentions-yield? v))
+                    ((LRefutableLet _ v _ _) (mentions-yield? v))
+                    (_ #f)))
+                (record-ref l others)))
+        (def member-body
+          (if yields
+              (begin
+                (def ends
+                  (ending (list-append (record-ref ctx live) (group-cursors i)) r (void-expr r)))
+                (ELet (gensym "loopends") #t Nil None ends withs-bound r))
+              withs-bound))
+        (Cons
+         (Tuple (record-ref l member) #t (as-args (slot-names i)) (: None (Option FType)) member-body)
+         extra-members))
+      #:finally (set! extra-members saved)))
+  (set! level-group level-group-of)
+  ;; A `nested` form's entry builds its group; see `enter-level-with`.
+  (def members (if nested Nil (list-append (level-group-of 0) (list exit-member))))
+  (def collectors
+    (list-map #(Tuple (record-ref & collector) (record-ref & collector-expr) (record-ref & range))
+              acc-info))
+  (if sub
+      ;; A form's level 0 is entered on every entry to the form, and its
+      ;; accumulators start over from collectors made there.
+      (begin
+        (def inits
+          (list->map (list-map #(Tuple (record-ref & name)
+                                       (call 'collector-init
+                                             (list (EIdent (record-ref & collector)
+                                                           (record-ref & range)))
+                                             (record-ref & range)))
+                               acc-info)))
+        (def entry
+          (list-foldr (fun (slot acc)
+                        (ELetMono (record-ref slot collector)
+                                  (record-ref slot collector-expr)
+                                  acc
+                                  (record-ref slot range)))
+                      (enter-level-with 0 inits r)
+                      acc-info))
+        (GroupResult (members members) (entry entry) (hoisted extra-hoisted)))
+      ;; Level 0's sequences and the collectors are loop-invariant, and
+      ;; hoisted ahead of the loop.
+      (begin
+        (def l0 (lvl 0))
+        (def starts
+          (list-map #(call 'iterable-start (list (EIdent & r)) r) (record-ref l0 seq-names)))
+        (def with-starts (list-map (fun ((Tuple _ start _ _ _)) (parse start)) (record-ref l0 withs)))
+        (def acc-inits
+          (list-map #(call 'collector-init
+                           (list (EIdent (record-ref & collector) (record-ref & range)))
+                           (record-ref & range))
+                    acc-info))
+        (def sequences
+          (list-map (fun ((Tuple sn (Tuple _ sq cr))) (Tuple sn (parse sq) cr))
+                    (pair-up (record-ref l0 seq-names) (record-ref l0 fors))))
+        (GroupResult
+         (members members)
+         (entry (EApp (EIdent (record-ref l0 member) r) (list-append starts with-starts acc-inits) r))
+         (hoisted (list-append sequences collectors extra-hoisted))))))

@@ -1,0 +1,441 @@
+;; (bjoc parse-forms) — the parts of `Parser.fs` in the F# compiler that do
+;; not call `parseExpr` themselves: reading a node's shape, threading a `->`
+;; step, signature markers, `def` binder shapes, and the table of local
+;; bindings.
+;;
+;; - A node is the runtime's `Syntax`, as `(bjoc syntax-reader)` makes it. The
+;;   F# token each node stands for:
+;;   - `SSym` with the origin `Resolved` is a `ResolvedSymbol`; `SSym` named
+;;     `#t` or `#f` is a `BoolLit`; any other `SSym` is a `Symbol`.
+;;   - `SPunct` is `,` `,@` `:` `.` `...` `#` `'` or `#'`.
+;; - `desugar-syntax-quote` and `desugar-quoted-list` take the expression
+;;   parser as an argument, as their F# counterparts do.
+
+(export
+  sym-true
+  sym-false
+  resolved?
+  ident
+  ident-sym?
+  bool-of
+  keyword-name
+  upper-initial?
+  punct?
+  thread-step
+  desugar-syntax-quote
+  desugar-quoted-list
+  plain-def-binder?
+  signature-markers
+  split-signature-markers
+  marker-after-name-error
+  nameless-signature?
+  name-signatures
+  nameless-signature-error
+  with-locals
+  local-binding-of
+  locals-reset!)
+
+(import (std prelude))
+(import (std mutable map))
+(import (bjoc ast))
+(import (bjoc fail))
+(import (bjoc gensym))
+
+(import/class
+  (SrcRange (: Bjolang.Runtime.SrcRange))
+  (SyntaxOrigin (: Bjolang.Runtime.SyntaxOrigin)))
+
+(import/extern
+  (sym-at (: Bjolang.Runtime.Syntax.SymAt (-> Symbol SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (list-at (: Bjolang.Runtime.Syntax.ListAt (-> (List Syntax) SrcRange SyntaxOrigin Syntax) #:no-raise)))
+
+;; ---------------------------------------------------------------------------
+;; Shapes
+;; ---------------------------------------------------------------------------
+
+;; The symbols an `SSym` for `#t` and `#f` holds.
+(: Symbol)
+(def sym-true (string->symbol "#t"))
+(: Symbol)
+(def sym-false (string->symbol "#f"))
+
+;; Whether `s` is an `SSym` with the origin `Resolved`.
+(: (-> Syntax bool))
+(defun (resolved? s)
+  (= (.-Origin s) SyntaxOrigin.Resolved))
+
+;; The symbol of `s` if it stands for a `Symbol` token, as the F# `Ident`
+;; pattern matches it.
+(: (-> Syntax (Option Symbol)))
+(defun (ident s)
+  (match s
+    ((SSym n) #:when (not (or (resolved? s) (= n sym-true) (= n sym-false))) (Some n))
+    (_ None)))
+
+;; Whether `s` stands for the `Symbol` token `name`.
+(: (-> Syntax Symbol bool))
+(defun (ident-sym? s name)
+  (match (ident s)
+    ((Some n) (= n name))
+    (None #f)))
+
+;; The value of `s` if it stands for a `BoolLit`.
+(: (-> Syntax (Option bool)))
+(defun (bool-of s)
+  (match s
+    ((SSym n) #:when (and (not (resolved? s)) (= n sym-true)) (Some #t))
+    ((SSym n) #:when (and (not (resolved? s)) (= n sym-false)) (Some #f))
+    (_ None)))
+
+;; A keyword as the AST holds it: its name, without `#:`.
+(: (-> Keyword Symbol))
+(defun (keyword-name k)
+  (string->symbol (keyword->string k)))
+
+;; Whether `text` starts with an upper-case letter, as `Char.IsUpper` reads
+;; its first UTF-16 unit.
+(: (-> string bool))
+(defun (upper-initial? text)
+  (match (string->list (string-take text 1))
+    ((List c) (char-upper-case? c))
+    (_ #f)))
+
+;; Whether `s` is the punctuation `text`.
+(: (-> Syntax string bool))
+(defun (punct? s text)
+  (match s
+    ((SPunct t) (= t text))
+    (_ #f)))
+
+;; ---------------------------------------------------------------------------
+;; `->`
+;; ---------------------------------------------------------------------------
+
+(def amp (string->symbol "&"))
+(def arrow (string->symbol "->"))
+
+;; `items` with `value` at each `&`, and how many there were.
+;; - A `#` followed by a list is a `#(...)`, whose `&` is its own.
+;; - The steps of a nested `->` are its own; its first form is not.
+(: (-> Syntax (List Syntax) (Tuple (List Syntax) int)))
+(defun (replace-items value items)
+  (match items
+    (Nil (Tuple Nil 0))
+    ((Cons (and h (SPunct "#")) (Cons (and sub (SList _)) tail))
+     (def (Tuple rest n) (replace-items value tail))
+     (Tuple (Cons h (Cons sub rest)) n))
+    ((Cons head tail)
+     (def (Tuple new-head n1) (replace-amp value head))
+     (def (Tuple new-tail n2) (replace-items value tail))
+     (Tuple (Cons new-head new-tail) (+ n1 n2)))))
+
+(: (-> Syntax Syntax (Tuple Syntax int)))
+(defun (replace-amp value e)
+  (match e
+    (_ #:when (ident-sym? e amp) (Tuple value 1))
+    ((SList (Cons a (Cons init steps))) #:when (ident-sym? a arrow)
+     (def (Tuple new-init n) (replace-amp value init))
+     (Tuple (list-at (Cons a (Cons new-init steps)) (.-Range e) SyntaxOrigin.CallSite) n))
+    ((SList items)
+     (def (Tuple new-items n) (replace-items value items))
+     (Tuple (list-at new-items (.-Range e) SyntaxOrigin.CallSite) n))
+    (_ (Tuple e 0))))
+
+;; One `->` step, threaded over `prev`, as `Parser.threadStep`.
+;; - A name `f` becomes `(f prev)`.
+;; - A list with `&` in it has `prev` at each `&`. With two or more, `prev`
+;;   is bound to a fresh name first, unless it is an atom.
+;; - Any other list takes `prev` as its first argument.
+;; - Raises on an empty list or a step that is neither.
+(: (-> Syntax Syntax Syntax))
+(defun (thread-step prev step)
+  (def sr (.-Range step))
+  (match step
+    ((SSym _) #:when (some? (ident step)) (list-at (list step prev) sr SyntaxOrigin.CallSite))
+    ((SList items)
+     (def (Tuple replaced count) (replace-items prev items))
+     (def atom?
+       (match prev
+         ((SList _) #f)
+         (_ #t)))
+     (cond
+       ((and (> count 1) (not atom?))
+        (def held (sym-at (gensym "threaded") (.-Range prev) SyntaxOrigin.CallSite))
+        (def (Tuple held-items _) (replace-items held items))
+        (list-at (list (sym-at 'let sr SyntaxOrigin.CallSite)
+                       (list-at (list (list-at (list held prev) sr SyntaxOrigin.CallSite))
+                                sr
+                                SyntaxOrigin.CallSite)
+                       (list-at held-items sr SyntaxOrigin.CallSite))
+                 sr
+                 SyntaxOrigin.CallSite))
+       ((> count 0) (list-at replaced sr SyntaxOrigin.CallSite))
+       (else
+        (match items
+          ((Cons head tail) (list-at (Cons head (Cons prev tail)) sr SyntaxOrigin.CallSite))
+          (Nil (fail (str "Invalid empty list in -> macro at " (format-pos sr))))))))
+    (_ (fail (str "Invalid step in -> macro at " (format-pos sr))))))
+
+;; ---------------------------------------------------------------------------
+;; `#'(...)`
+;; ---------------------------------------------------------------------------
+
+;; `(name args...)`, with `name` resolved where it is written.
+(: (-> string (List Expr) SrcRange Expr))
+(defun (call name args r)
+  (EApp (EResolved (string->symbol name) r) args r))
+
+;; The `Syntax` value a template `#'form` describes, as
+;; `Parser.desugarSyntaxQuote`.
+;; - A symbol becomes `SSym`, and a quoted symbol `SDatum`.
+;; - `,x` puts the value of `x` in; `,@xs` splices the elements of `xs`.
+;; - Raises on a `,` or `,@` with nothing after it, and on punctuation that
+;;   has no `SPunct` spelling.
+(: (-> (-> Syntax Expr) Syntax SrcRange Expr))
+(defun (desugar-syntax-quote parse template r)
+  (: (-> Syntax Expr))
+  (defun (go s)
+    (def ir (.-Range s))
+    (match s
+      ((SInt n) (call "SInt" (list (EString n ir)) ir))
+      ((SStr t) (call "SStr" (list (EString t ir)) ir))
+      ((SChar c) (call "SChar" (list (EChar (char->int c) ir)) ir))
+      ((SKey k) (call "SKey" (list (EKeyword (keyword-name k) ir)) ir))
+      ((SDatum x) (call "SDatum" (list (EQuotedSymbol x ir)) ir))
+      ((SSym x) #:when (resolved? s) (call "syntax-resolved" (list (EQuotedSymbol x ir)) ir))
+      ((SSym x) (call "SSym" (list (EQuotedSymbol x ir)) ir))
+      ((SPunct ",") (fail (str "Unexpected , at " (format-pos ir) ": nothing to unquote.")))
+      ((SPunct ",@") (fail (str "Unexpected ,@ at " (format-pos ir) ": nothing to splice.")))
+      ((SPunct (and p (or ":" "." "..."))) (call "SPunct" (list (EString p ir)) ir))
+      ((SList items) (call "SList" (list (items-of items ir)) ir))
+      (_ (fail (str "Unsupported item in a syntax template at " (format-pos ir))))))
+  ;; The children of one form, as a `(List Syntax)`. A splice contributes a
+  ;; whole list, so the result appends runs of single elements and splices.
+  (: (-> (List Syntax) SrcRange Expr))
+  (defun (items-of items lr)
+    (: (-> (List Syntax) (List Expr) Expr))
+    (defun (go* remaining pending)
+      (: (-> Expr Expr))
+      (defun (flush tail)
+        (if (list-empty? pending)
+            tail
+            (call "syntax-splice" (list (EList (list-reverse pending) lr) tail) lr)))
+      (match remaining
+        (Nil (EList (list-reverse pending) lr))
+        ((Cons (SPunct ",") (Cons inner rest)) (go* rest (Cons (parse inner) pending)))
+        ((List (SPunct ","))
+         (fail (str "Unexpected , at end of a syntax template at " (format-pos lr))))
+        ((Cons (SPunct ",@") (Cons inner rest))
+         (flush (call "syntax-splice" (list (parse inner) (go* rest Nil)) lr)))
+        ((List (SPunct ",@"))
+         (fail (str "Unexpected ,@ at end of a syntax template at " (format-pos lr))))
+        ((Cons item rest) (go* rest (Cons (go item) pending)))))
+    (go* items Nil))
+  (go template))
+
+;; ---------------------------------------------------------------------------
+;; `'(...)`
+;; ---------------------------------------------------------------------------
+
+;; The `EList` a quoted list `'(a ,x ,@ys b)` describes, as
+;; `Parser.desugarQuotedList`.
+;; - A symbol is a `Symbol` value. `,x` places the value of `x`; `,@xs`
+;;   places the elements of `xs`.
+;; - `[...]` and `#[...]` inside it are a vec and an array. `#[...]` takes no
+;;   `,@`.
+;; - Raises on a comprehension, a hash macro, and anything that is no datum.
+(: (-> (-> Syntax Expr) (List Syntax) SrcRange Expr))
+(defun (desugar-quoted-list parse items r)
+  (: (-> Syntax Expr))
+  (defun (quote-item s)
+    (def ir (.-Range s))
+    (match s
+      ((SInt n) (EInt n ir))
+      ((SStr t) (EString t ir))
+      ((SChar c) (EChar (char->int c) ir))
+      ((SKey k) (EKeyword (keyword-name k) ir))
+      ((SSym n) #:when (some? (bool-of s)) (EBool (= n sym-true) ir))
+      ((SSym n) #:when (not (resolved? s)) (EQuotedSymbol n ir))
+      ((SDatum n) (EQuotedSymbol n ir))
+      ((SList (Cons (SSym 'Tuple) tuple-items)) (ETuple (list-map quote-item tuple-items) ir))
+      ((SList (Cons (SSym 'vec-literal) vec-items))
+       (collect "a quoted vec" #(EVec & ir) #t vec-items ir))
+      ((SList (Cons (SSym 'array-literal) array-items))
+       (collect "a quoted array" #(EArray & ir) #f array-items ir))
+      ((SList (Cons (SSym 'comprehension) _))
+       (fail (str "A comprehension inside a quoted list at " (format-pos ir)
+                  ". Quoting builds data, and a comprehension is a loop that produces a value: write \
+                   ,{...} to splice what it produces.")))
+      ((SList (Cons (SSym name) _)) #:when (string-starts-with? (symbol->string name) "#")
+       (def text (symbol->string name))
+       (fail (str "'" text "(...)' inside a quoted list at " (format-pos ir)
+                  ". Quoting builds data, and a hash macro expands to an expression: write ," text
+                  "(...) to splice what it produces.")))
+      ((SList inner) (collect "a quoted list" #(EList & ir) #t inner ir))
+      ((SPunct ",@")
+       (fail (str "Unexpected ,@ at " (format-pos ir)
+                  ". A splice puts the elements of a list where it stands, so it needs an enclosing \
+                   list or vec literal to put them in, and a dotted pair has two fixed halves rather \
+                   than a run of elements. Write ,x to place one value.")))
+      (_ (fail (str "Unsupported item in quoted list at " (format-pos ir))))))
+  ;; The elements of one literal, made with `mk`. `what` names the literal in
+  ;; a message.
+  (: (-> string (-> (List Expr) Expr) bool (List Syntax) SrcRange Expr))
+  (defun (collect what mk splice? items r)
+    (: (-> (List Expr) (List Syntax) Expr))
+    (defun (go acc remaining)
+      (match remaining
+        (Nil (mk (list-reverse acc)))
+        ((Cons (SPunct ",") (Cons inner rest)) (go (Cons (parse inner) acc) rest))
+        ((List (SPunct ",")) (fail (str "Unexpected , at end of " what " at " (format-pos r))))
+        ((Cons (and marker (SPunct ",@")) (Cons inner rest))
+         (unless splice?
+           (fail
+            (str "Splicing with ,@ into " what " at " (format-pos (.-Range marker))
+                 ". An array's length is fixed when it is allocated and a spliced list's is not \
+                  known until the program runs, so there is nowhere for the elements to go. Build a \
+                  list with ,@ and convert it with list->array, or write ,x to place one element.")))
+         (go (Cons (ESplice (parse inner) (.-Range marker)) acc) rest))
+        ((List (SPunct ",@")) (fail (str "Unexpected ,@ at end of " what " at " (format-pos r))))
+        ((Cons item rest) (go (Cons (quote-item item) acc) rest))))
+    (go Nil items))
+  (collect "a quoted list" #(EList & r) #t items r))
+
+;; ---------------------------------------------------------------------------
+;; `def` binders and signatures
+;; ---------------------------------------------------------------------------
+
+;; Whether `binder` binds names outright, as `Parser.isPlainDefBinder`: a
+;; name, `(: name type)`, or a list of names whose head is `Tuple` or not
+;; capitalized. Anything else is a pattern.
+(: (-> Syntax bool))
+(defun (plain-def-binder? binder)
+  (: (-> Syntax bool))
+  (defun (name-or-comma? s)
+    (or (some? (ident s)) (punct? s ",")))
+  (match binder
+    ((SSym _) #:when (some? (ident binder)) #t)
+    ((SList (List (SPunct ":") n _)) (some? (ident n)))
+    ((SList (and names (Cons h _)))
+     (match (ident h)
+       ((Some head)
+        (and (all? name-or-comma? names)
+             (or (= head 'Tuple) (not (upper-initial? (symbol->string head))))))
+       (None #f)))
+    (_ #f)))
+
+;; The markers a signature can end with: `(: name type #:sync)`.
+(: (List string))
+(def signature-markers (list "sync" "inline" "no-inline" "non-blocking" "elsewhere"))
+
+;; A `(: ...)` form without the markers at its end, and the markers in order,
+;; as `Parser.splitSignatureMarkers`. `#:elsewhere param` is the one text
+;; `elsewhere param`. Any other form comes back as it is, with no markers.
+(: (-> Syntax (Tuple Syntax (List (Tuple string SrcRange)))))
+(defun (split-signature-markers form)
+  (: (-> (List Syntax) (List (Tuple string SrcRange))
+         (Tuple (List Syntax) (List (Tuple string SrcRange)))))
+  (defun (take reversed found)
+    (match reversed
+      ((Cons p (Cons (and k (SKey kw)) before)) #:when (and (= (keyword->string kw) "elsewhere")
+                                                            (some? (ident p)))
+       (def (Some param) (ident p) :panic)
+       (take before (Cons (Tuple (str "elsewhere " (symbol->string param)) (.-Range k)) found)))
+      ((Cons (and k (SKey kw)) before) #:when (list-contains? signature-markers (keyword->string kw))
+       (take before (Cons (Tuple (keyword->string kw) (.-Range k)) found)))
+      (_ (Tuple reversed found))))
+  (match form
+    ((SList (and items (Cons (SPunct ":") _)))
+     (match (take (list-reverse items) Nil)
+       ((Tuple _ Nil) (Tuple form Nil))
+       ((Tuple before markers)
+        (Tuple (list-at (list-reverse before) (.-Range form) SyntaxOrigin.CallSite) markers))))
+    (_ (Tuple form Nil))))
+
+;; Raises for a marker straight after the name, as in `(: name #:sync type)`.
+(: (-> Symbol string SrcRange %a))
+(defun (marker-after-name-error name marker r)
+  (fail (str "Syntax error at " (format-pos r) ": #:" marker
+             " goes at the end of the signature, after the type: (: " (symbol->string name) " type #:"
+             marker ").")))
+
+;; Whether `form` is a signature without a name: `(: type)` or
+;; `(: type (where ...))`, with any markers at its end.
+(: (-> Syntax bool))
+(defun (nameless-signature? form)
+  (def (Tuple bare _) (split-signature-markers form))
+  (match bare
+    ((SList (List (SPunct ":") _)) #t)
+    ((SList (List (SPunct ":") _ (SList (Cons w _)))) (ident-sym? w 'where))
+    (_ #f)))
+
+;; The name a definition binds, for a nameless signature above it: a `defun`,
+;; `defbjo` or `defbjouble` of `(name args...)`, or a `def` or `def/mutable`
+;; of `name`.
+(: (-> Syntax (Option Symbol)))
+(defun (defined-name form)
+  (match form
+    ((SList (Cons (SSym (or 'defun 'defbjo 'defbjouble)) (Cons (SList (Cons n _)) _))) (ident n))
+    ((SList (Cons (SSym (or 'def 'def/mutable)) (Cons n _))) (ident n))
+    (_ None)))
+
+;; Each nameless signature given the name of the definition directly after
+;; it, as `Parser.nameSignatures`. One with no definition after it is left as
+;; it is.
+(: (-> (List Syntax) (List Syntax)))
+(defun (name-signatures forms)
+  (match forms
+    ((Cons (and sig (SList (Cons colon rest))) (Cons next tail)) #:when (nameless-signature? sig)
+     (match (defined-name next)
+       ((Some name)
+        (Cons (list-at (Cons colon (Cons (sym-at name (.-Range next) SyntaxOrigin.CallSite) rest))
+                       (.-Range sig)
+                       SyntaxOrigin.CallSite)
+              (Cons next (name-signatures tail))))
+       (None (Cons sig (name-signatures (Cons next tail))))))
+    ((Cons form tail) (Cons form (name-signatures tail)))
+    (Nil Nil)))
+
+;; Raises for a nameless signature that no definition follows.
+(: (-> Syntax %a))
+(defun (nameless-signature-error form)
+  (fail
+   (str "Syntax error at " (format-pos (.-Range form))
+        ": a signature without a name, (: type), goes directly above the defun, defbjo, defbjouble, \
+         def or def/mutable it gives the type of, and takes its name. Nothing it can name comes \
+         directly after this one. Write the definition after it, or the name in it: (: name type).")))
+
+;; ---------------------------------------------------------------------------
+;; Local bindings
+;; ---------------------------------------------------------------------------
+
+;; Each name bound around the code being read, with where, innermost first.
+;; Empty between top-level forms.
+(def locals (: (mutablemap) (MutableMap Symbol (List SrcRange))))
+
+;; Reads `read` with `names` bound around it, as `Parser.withLocals`. `_`
+;; binds nothing. The names are taken off again however `read` ends.
+(: (-> (List (Tuple Symbol SrcRange)) (-> %a) %a))
+(defun (with-locals names read)
+  (def kept (list-filter (fun ((Tuple n _)) (not (= n '_))) names))
+  (loop (:for (Tuple n at) kept)
+        (:do (mutablemap-set! locals n (Cons at (mutablemap-ref-or locals n Nil)))))
+  (try
+    (read)
+    #:finally (loop (:for (Tuple n _) kept)
+                    (:do (match (mutablemap-ref-or locals n Nil)
+                           ((List _) (ignore (mutablemap-remove! locals n)))
+                           ((Cons _ outer) (mutablemap-set! locals n outer))
+                           (Nil unit))))))
+
+;; Where a local binding gives `name`, if one does.
+(: (-> Symbol (Option SrcRange)))
+(defun (local-binding-of name)
+  (match (mutablemap-ref-or locals name Nil)
+    ((Cons at _) (Some at))
+    (Nil None)))
+
+;; Forgets every local binding, for a new compilation.
+(: (-> void))
+(defun (locals-reset!)
+  (mutablemap-clear! locals))

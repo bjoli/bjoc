@@ -560,6 +560,12 @@ let main args =
         | "parse" :: paths ->
             parsed out paths
             0
+        // Each file's module key, `path key` on a line: what `bjoc parse` reads
+        // until bjoc computes keys itself.
+        | "keys" :: paths ->
+            for p in paths do
+                out.WriteLine(p + " " + Naming.moduleKeyOfPath (Path.GetFullPath p))
+            0
         | "expansions" :: paths ->
             expansions out paths
             0

@@ -1,0 +1,243 @@
+;; (bjoc front) — a source file to its module declaration, as
+;; `Pipeline.loadModuleGraph` in the F# compiler makes the `DModule` of the
+;; file being compiled.
+;;
+;; - The steps, in order:
+;;   - read the file into `Syntax`, its ranges carrying the module key;
+;;   - add `(import (std prelude))` unless the file imports it or is in the
+;;     standard library;
+;;   - take out the `(:doc ...)` forms;
+;;   - parse the declarations (`DeclParser.parseModule`);
+;;   - give `main` its parameter and type (`shapeEntryPoint`);
+;;   - add the `Written` impls when the prelude is imported
+;;     (`TypeSyntax.withWrittenImpls`);
+;;   - wrap the declarations in a `DModule` named by the key.
+;; - Not done yet: `include`, `everything-from`, macro exports, and imports,
+;;   which the F# compiler loads before it parses.
+;; - The module key is given by the caller, as `Naming.moduleKeyOfPath`
+;;   computes it.
+
+(export parse-file)
+
+(import (std prelude))
+(import (bjoc ast))
+(import (bjoc ast-util))
+(import (bjoc fail))
+(import (bjoc gensym))
+(import (bjoc lexer))
+(import (bjoc syntax-reader))
+(import (bjoc text))
+(import (bjoc parse-forms))
+(import (bjoc parser))
+(import (bjoc decl-parser))
+(import (bjoc type-syntax))
+
+(import/class
+  (ClrString (: System.String))
+  (SrcRange (: Bjolang.Runtime.SrcRange (-> ClrString int int int int ClrString int int SrcRange) #:no-raise))
+  (SyntaxOrigin (: Bjolang.Runtime.SyntaxOrigin)))
+
+(import/extern
+  (clr-string (: BjolangRuntime.StringToClr (-> string ClrString) #:no-raise))
+  (sym-at (: Bjolang.Runtime.Syntax.SymAt (-> Symbol SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (list-at (: Bjolang.Runtime.Syntax.ListAt (-> (List Syntax) SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (full-path (: System.IO.Path.GetFullPath (-> string string))))
+
+;; The range of a declaration.
+(: (-> Decl SrcRange))
+(defun (decl-range d)
+  (match d
+    ((DDerived inner) (decl-range inner))
+    ((DSignature _ _ _ r) r)
+    ((DImport _ r) r)
+    ((DAlias _ _ r) r)
+    ((DExport _ r) r)
+    ((DReExport _ r) r)
+    ((DModule _ _ r) r)
+    ((DDef _ _ r) r)
+    ((DDefTuple _ _ r) r)
+    ((DDefPattern _ _ r) r)
+    ((DDefMutable _ _ r) r)
+    ((DDefun _ _ _ _ r) r)
+    ((DDefDouble _ _ _ _ r) r)
+    ((DType _ r) r)
+    ((DTypeRec _ r) r)
+    ((DGrammar _ r) r)
+    ((DTrait _ _ _ _ _ _ _ _ r) r)
+    ((DImportExtern _ r) r)
+    ((DImportClass _ r) r)
+    ((DMacro _ r) r)
+    ((DPatternMacro _ r) r)
+    ((DClauseMacro _ r) r)
+    ((DAccMacro _ r) r)
+    ((DUnitDecl _ r) r)
+    ((DHashMacro _ r) r)
+    ((DSyncOnly _ r) r)
+    ((DNoInline _ r) r)
+    ((DInline _ r) r)
+    ((DNonBlocking _ r) r)
+    ((DElsewhere _ _ r) r)
+    ((DDeprecated _ _ r) r)
+    ((DImpl _ _ _ _ _ _ r) r)
+    ((DImplVia _ _ _ _ r) r)))
+
+;; A range from the start of `a` to the end of `b`, in `a`'s file.
+(: (-> SrcRange SrcRange SrcRange))
+(defun (union-ranges a b)
+  (SrcRange. (.-File a)
+             (.-StartLine a)
+             (.-StartColumn a)
+             (.-EndLine b)
+             (.-EndColumn b)
+             (.-Module a)
+             -1
+             -1))
+
+;; The range `1:1-1:1` of a file, for what the compiler adds to it.
+(: (-> string string SrcRange))
+(defun (file-start path key)
+  (SrcRange. (clr-string path) 1 1 1 1 (clr-string key) -1 -1))
+
+;; Whether `form` is an `(import ...)` that imports `(std prelude)`, under any
+;; modifier.
+(: (-> Syntax bool))
+(defun (imports-prelude? form)
+  (match form
+    ((SList (Cons h _)) #:when (ident-sym? h 'import)
+     (match (parse-decl form)
+       ((DImport specs _)
+        (any? (fun (spec)
+                (match (record-ref spec path)
+                  ((ModulePath (List "std" "prelude")) #t)
+                  (_ #f)))
+              specs))
+       (_ #f)))
+    (_ #f)))
+
+;; Whether `form` imports `(std prelude)` or `(std prelude core)`.
+(: (-> Syntax bool))
+(defun (imports-a-prelude? form)
+  (match form
+    ((SList (Cons h _)) #:when (ident-sym? h 'import)
+     (match (parse-decl form)
+       ((DImport specs _)
+        (any? (fun (spec)
+                (match (record-ref spec path)
+                  ((ModulePath (List "std" "prelude")) #t)
+                  ((ModulePath (List "std" "prelude" "core")) #t)
+                  (_ #f)))
+              specs))
+       (_ #f)))
+    (_ #f)))
+
+;; Whether `path` is in the standard library: under `lib/std` of the
+;; installation `home`.
+(: (-> string string bool))
+(defun (standard-library? home path)
+  (string-starts-with? path (str home "/lib/std/")))
+
+;; Whether `path` is the prelude itself: `std/prelude.bjo` or
+;; `std/prelude/core.bjo`.
+(: (-> string string bool))
+(defun (prelude-file? home path)
+  (or (= path (str home "/lib/std/prelude.bjo")) (= path (str home "/lib/std/prelude/core.bjo"))))
+
+;; `forms` with `(import (std prelude))` in front, as
+;; `Pipeline.withImplicitPrelude`.
+(: (-> string string string (List Syntax) (List Syntax)))
+(defun (with-implicit-prelude home path key forms)
+  (if (or (any? imports-prelude? forms) (standard-library? home path))
+      forms
+      (let ((r (file-start path key)))
+        (: (-> Symbol Syntax))
+        (defun (sym name)
+          (sym-at name r SyntaxOrigin.CallSite))
+        (Cons (list-at (list (sym 'import)
+                             (list-at (list (sym 'std) (sym 'prelude)) r SyntaxOrigin.CallSite))
+                       r
+                       SyntaxOrigin.CallSite)
+              forms))))
+
+;; Whether `form` is a `(:doc ...)`.
+(: (-> Syntax bool))
+(defun (doc-form? form)
+  (match form
+    ((SList (Cons (SKey k) _)) (= (keyword->string k) "doc"))
+    (_ #f)))
+
+;; `main` given a parameter if it has none, and its parameter the type
+;; `(Vec string)` unless a signature of `main` is written, as
+;; `Pipeline.shapeEntryPoint`.
+(: (-> (List Decl) (List Decl)))
+(defun (shape-entry-point decls)
+  (def entry
+    (find (fun (d)
+            (match d
+              ((DDefun 'main _ _ _ _) #t)
+              (_ #f)))
+          decls))
+  (match entry
+    ((Some (DDefun _ args _ _ r))
+     (def with-parameter
+       (if (not (list-empty? (mandatory-names args)))
+           decls
+           (let ((received (MandatoryArg (gensym "args") None)))
+             (list-map (fun (d)
+                         (match d
+                           ((DDefun 'main args body colour r)
+                            (DDefun 'main (Cons received args) body colour r))
+                           (d d)))
+                       decls))))
+     (def signed
+       (any? (fun (d)
+               (match d
+                 ((DSignature 'main _ _ _) #t)
+                 (_ #f)))
+             decls))
+     (if signed
+         with-parameter
+         (let ((args-type (TApp 'Vec (list (TName 'string r)) r)))
+           (list-map (fun (d)
+                       (match d
+                         ((DDefun 'main (Cons (MandatoryArg n None) rest) body colour r)
+                          (DDefun 'main (Cons (MandatoryArg n (Some args-type)) rest) body colour r))
+                         (d d)))
+                     with-parameter))))
+    (_ decls)))
+
+;; The declarations in a `DModule` named `key`, its range from the first
+;; declaration to the last, as `Pipeline.wrapInModule`.
+(: (-> string string (List Decl) Decl))
+(defun (wrap-in-module path key decls)
+  (def r
+    (match decls
+      (Nil (file-start path key))
+      ((Cons first _)
+       (union-ranges (decl-range first) (decl-range (list-ref decls (- (list-length decls) 1)))))))
+  (DModule (string->symbol key) decls r))
+
+;; The `DModule` of the file at `path`, whose module key is `key`, or the
+;; first line of the message of the error that stopped it. `home` is the
+;; installation's directory, for telling the standard library apart.
+(: (-> string string string (Result string Decl)))
+(defun (parse-file home path key)
+  (def full (full-path path))
+  (def (Tuple b start) (source-bytes full))
+  (def (Ok toks) (tokenize full b start (array-length b))
+    :leave ((Err message) (Err message)))
+  (def (Ok read) (read-syntax full key toks)
+    :leave ((Err message) (Err message)))
+  (parser-reset!)
+  (set-current-module! key)
+  (: (-> Decl))
+  (defun (parse-forms)
+    (def forms (list-filter #(not (doc-form? &)) (with-implicit-prelude home full key read)))
+    (def shaped (shape-entry-point (parse-module forms)))
+    (def written
+      (if (or (prelude-file? home full) (any? imports-a-prelude? forms))
+          (with-written-impls shaped)
+          shaped))
+    (wrap-in-module full key written))
+  (match (try (parse-forms) #:catch (System.Exception))
+    ((Ok d) (Ok d))
+    ((Err e) (Err (.-Message e)))))

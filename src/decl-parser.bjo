@@ -1,0 +1,1401 @@
+;; (bjoc decl-parser) — declarations from `Syntax`, as `DeclParser.fs` in the
+;; F# compiler.
+;;
+;; - Every function reads what its F# counterpart reads, makes the same
+;;   declarations in the same order, and raises the same message (through
+;;   `fail`) where it rejects a form.
+;; - Heads are dispatched on their symbol. Marks do not change symbols, so
+;;   `stripHeadMark`, `StrippedSymbol` and `stripMethodName` are left out.
+;; - Macros are reached through the hooks of `(bjoc parser)`.
+;; - Not ported yet, and raising "not ported" where reached:
+;;   - `def/grammar`, which needs `Grammar`;
+;;   - `impl/extern` without `#:via`, which makes a `DImplExtern`.
+;; - Not ported, and left out:
+;;   - resolving the names a macro expansion introduces
+;;     (`expansion.Resolve`): an expansion is parsed as it comes back;
+;;   - reporting the errors `parse-module` recovers from: `parse-errors`
+;;     returns them, and the caller reports them.
+
+(export
+  ForeignImportOptions
+  parse-foreign-import-clause
+  flatten-begins
+  decl-kind-name
+  reject-spliced-imports
+  try-parse-decl
+  parse-decl
+  try-parse-decl-group
+  parse-decl-forms
+  parse-module
+  parse-errors)
+
+(import (std prelude))
+(import (bjoc ast))
+(import (bjoc ast-util))
+(import (bjoc fail))
+(import (bjoc parse-forms))
+(import (bjoc parser))
+(import (bjoc type-syntax))
+
+(import/class
+  (SrcRange (: Bjolang.Runtime.SrcRange))
+  (SyntaxOrigin (: Bjolang.Runtime.SyntaxOrigin)))
+
+(import/extern
+  (sym-at (: Bjolang.Runtime.Syntax.SymAt (-> Symbol SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (list-at (: Bjolang.Runtime.Syntax.ListAt (-> (List Syntax) SrcRange SyntaxOrigin Syntax) #:no-raise)))
+
+;; ---------------------------------------------------------------------------
+;; Small helpers
+;; ---------------------------------------------------------------------------
+
+(: (-> Symbol string))
+(defun (text n)
+  (symbol->string n))
+
+;; Whether `s` is the keyword `name`, written without `#:`.
+(: (-> Syntax string bool))
+(defun (key? s name)
+  (match s
+    ((SKey k) (= (keyword->string k) name))
+    (_ #f)))
+
+;; Whether `s` is a list headed by the identifier `name`.
+(: (-> Syntax Symbol bool))
+(defun (headed? s name)
+  (match s
+    ((SList (Cons h _)) (ident-sym? h name))
+    (_ #f)))
+
+;; The results of `f` on each element, appended in order.
+(: (-> (-> %a (List %b)) (List %a) (List %b)))
+(defun (concat-map f xs)
+  (loop (:for x xs)
+        (:subloop)
+        (:for y (f x))
+        (:acc out (listing y))
+    => out))
+
+;; `xs` without repeats, each where it first occurs, as `List.distinct`.
+(: (-> (List %a) (List %a)))
+(defun (distinct xs)
+  (loop (:for x xs)
+        (:acc out (folding Nil (if (list-contains? out x) out (list-append out (list x)))))
+    => out))
+
+;; The elements of `xs` that occur more than once, each where it first
+;; occurs, as `List.countBy` and a filter on the count.
+(: (-> (List %a) (List %a)))
+(defun (repeated xs)
+  (list-filter (fun (x) (> (list-length (list-filter #(= & x) xs)) 1)) (distinct xs)))
+
+;; ---------------------------------------------------------------------------
+;; Foreign imports
+;; ---------------------------------------------------------------------------
+
+;; What one `import/extern` or `import/class` clause says beyond its alias
+;; and target.
+;; - `explicit-type`: the signature after the target, if written.
+;; - `exceptions`: `#:exceptions (T ...)`.
+;; - The flags: `#:async`, `#:uncancellable`, `#:cancellable`, `#:blocking`,
+;;   `#:uses-type`, `#:copy`, `#:get`, `#:set`, `#:event`, `#:event-remove`,
+;;   `#:defect`.
+;; - `raises`: `#:raises (T ...)` or `#:no-raise`.
+(type (: ForeignImportOptions (Record (: explicit-type (Option FType))
+                                      (: exceptions (List string))
+                                      (: async bool)
+                                      (: uncancellable bool)
+                                      (: cancellable bool)
+                                      (: blocking bool)
+                                      (: uses-type bool)
+                                      (: copy bool)
+                                      (: get bool)
+                                      (: set bool)
+                                      (: event bool)
+                                      (: event-remove bool)
+                                      (: defect bool)
+                                      (: raises RaisesDecl))))
+
+;; Raises for a foreign import clause of the wrong shape.
+(: (-> string SrcRange %a))
+(defun (malformed-import form-name r)
+  (fail
+   (str "Syntax error in " form-name " at " (format-pos r)
+        ": expected (alias (: Fully.Qualified.Target type)), the type optionally followed by \
+         #:exceptions (ExceptionType ...), #:async, #:blocking, #:uses-type, #:uncancellable, \
+         #:copy, #:get, #:set, #:raises (ExceptionType ...), #:no-raise or, on a class, #:defect.")))
+
+(: (-> RaisesDecl bool))
+(defun (raises-declared? d)
+  (match d
+    (Undeclared #f)
+    (_ #t)))
+
+;; The .NET type names of `#:exceptions` or `#:raises`. Raises at a name that
+;; is no identifier, with `what` saying which option it is.
+(: (-> string string (List Syntax) (List string)))
+(defun (clr-type-names form-name what names)
+  (list-map
+   (fun (n)
+     (match (ident n)
+       ((Some x) (text x))
+       (None
+        (fail
+         (str "Syntax error in " form-name " at " (format-pos (.-Range n)) ": " what
+              " takes fully qualified .NET exception type names, as in System.IO.IOException.")))))
+   names))
+
+;; The options after a clause's signature, in any order, added to `opts`.
+(: (-> string SrcRange ForeignImportOptions (List Syntax) ForeignImportOptions))
+(defun (read-import-options form-name r opts forms)
+  (: (-> string void))
+  (defun (once-error what)
+    (fail (str "Syntax error in " form-name " at " (format-pos r) ": " what)))
+  (: (-> ForeignImportOptions (List Syntax) ForeignImportOptions))
+  (defun (next o tail)
+    (read-import-options form-name r o tail))
+  (match forms
+    (Nil opts)
+    ((Cons (SKey k) tail)
+     (match (Tuple (keyword->string k) tail)
+       ((Tuple "exceptions" (Cons (SList names) rest))
+        (when (list-empty? names)
+          (once-error "#:exceptions names no exception types. Leave it off entirely to let \
+                       everything propagate."))
+        (next (record-set opts (exceptions (clr-type-names form-name "#:exceptions" names))) rest))
+       ((Tuple "async" _) (next (record-set opts (async #t)) tail))
+       ((Tuple "uncancellable" _) (next (record-set opts (uncancellable #t)) tail))
+       ((Tuple "cancellable" _) (next (record-set opts (cancellable #t)) tail))
+       ((Tuple "blocking" _) (next (record-set opts (blocking #t)) tail))
+       ((Tuple "uses-type" _) (next (record-set opts (uses-type #t)) tail))
+       ((Tuple "copy" _) (next (record-set opts (copy #t)) tail))
+       ((Tuple "get" _) (next (record-set opts (get #t)) tail))
+       ((Tuple "set" _) (next (record-set opts (set #t)) tail))
+       ((Tuple "event" _) (next (record-set opts (event #t)) tail))
+       ((Tuple "event-remove" _) (next (record-set opts (event-remove #t)) tail))
+       ((Tuple "defect" _) (next (record-set opts (defect #t)) tail))
+       ((Tuple "raises" (Cons (SList names) rest))
+        (when (raises-declared? (record-ref opts raises))
+          (once-error "#:raises and #:no-raise are written once, and not both: one says what the \
+                       call can raise."))
+        (when (list-empty? names)
+          (once-error
+           "#:raises names no exception types. A call that raises none is written #:no-raise."))
+        (next (record-set opts (raises (Raises (clr-type-names form-name "#:raises" names)))) rest))
+       ((Tuple "no-raise" _)
+        (when (raises-declared? (record-ref opts raises))
+          (once-error "#:raises and #:no-raise are written once, and not both: one says what the \
+                       call can raise."))
+        (next (record-set opts (raises NoRaise)) tail))
+       (_ (malformed-import form-name r))))
+    (_ (malformed-import form-name r))))
+
+;; One clause of `import/extern` or `import/class`, as
+;; `DeclParser.parseForeignImportClause`: `(alias (: Target type option ...))`.
+;; - Returns the alias, its type parameters, the .NET target, the options and
+;;   the clause's range.
+;; - The alias may be written applied, `(Set %a)`, for a generic type.
+;; - The type is optional, and the options come in any order.
+;; - Raises on any other shape, an empty `#:exceptions` or `#:raises`, and
+;;   `#:raises` with `#:no-raise` or twice.
+(: (-> string Syntax (Tuple Symbol (List Symbol) string ForeignImportOptions SrcRange)))
+(defun (parse-foreign-import-clause form-name s)
+  (def r (.-Range s))
+  (match s
+    ((SList (List head (SList (Cons (SPunct ":") (Cons target rest))))) #:when (some? (ident target))
+     (def (Some clr-target) (ident target) :panic)
+     (def (Tuple alias type-params)
+       (match head
+         ((:view ident (Some name)) (Tuple name Nil))
+         ((SList _) (parse-type-def-head head))
+         (_ (malformed-import form-name r))))
+     (def (Tuple explicit-type option-forms)
+       (match rest
+         ((Cons (SKey _) _) (Tuple None rest))
+         (Nil (Tuple None Nil))
+         ((Cons t tail) (Tuple (Some (parse-type t)) tail))))
+     (def options
+       (read-import-options form-name
+                            r
+                            (ForeignImportOptions (explicit-type explicit-type)
+                                                  (exceptions Nil)
+                                                  (async #f)
+                                                  (uncancellable #f)
+                                                  (cancellable #f)
+                                                  (blocking #f)
+                                                  (uses-type #f)
+                                                  (copy #f)
+                                                  (get #f)
+                                                  (set #f)
+                                                  (event #f)
+                                                  (event-remove #f)
+                                                  (defect #f)
+                                                  (raises Undeclared))
+                            option-forms))
+     (Tuple alias type-params (text clr-target) options r))
+    (_ (malformed-import form-name r))))
+
+;; Raises for the option combinations an accessor clause (`#:get`, `#:set`,
+;; `#:event`, `#:event-remove`) cannot mean.
+(: (-> string ForeignImportOptions SrcRange void))
+(defun (check-accessor-options form-name opts r)
+  (def where (format-pos r))
+  (: (-> string void))
+  (defun (reject what)
+    (fail (str "Syntax error in " form-name " at " where ": " what)))
+  (def get? (record-ref opts get))
+  (def set? (record-ref opts set))
+  (def event? (record-ref opts event))
+  (def event-remove? (record-ref opts event-remove))
+  (def async? (record-ref opts async))
+  (def cancellable? (record-ref opts cancellable))
+  (def uncancellable? (record-ref opts uncancellable))
+  (def blocking? (record-ref opts blocking))
+  (def uses-type? (record-ref opts uses-type))
+  (def copy? (record-ref opts copy))
+  (def exceptions? (not (list-empty? (record-ref opts exceptions))))
+  (def accessors (list-length (list-filter #(= & #t) (list get? set? event? event-remove?))))
+  (when (and get? set?)
+    (reject "a clause is one accessor. Write the read and the write as two clauses under two names — \
+             that is also what lets a module import only the read."))
+  (when (> accessors 1)
+    (reject "a clause is one accessor, and #:get, #:set, #:event and #:event-remove are four. Write \
+             each as a clause of its own, under its own name."))
+  (when (or event? event-remove?)
+    (when (or async? cancellable? uncancellable? blocking?)
+      (reject "#:async, #:cancellable, #:uncancellable and #:blocking describe how a *call* is made, \
+               and adding or removing an event handler is not one."))
+    (when (or uses-type? copy? exceptions?)
+      (reject "#:uses-type, #:copy and #:exceptions describe a method, and #:event and \
+               #:event-remove name an event.")))
+  (when (or get? set?)
+    (when (or async? cancellable? uncancellable?)
+      (reject
+       "#:async, #:cancellable and #:uncancellable describe how a *call* is made, and reading or \
+        writing a property is not a call. Nothing about a property can be awaited or cancelled."))
+    (when blocking?
+      (reject "#:blocking says a *call* parks the thread it runs on, and reading or writing a \
+               property is not a call. A property that does real work behind an accessor is better \
+               imported as the method it is."))
+    (when uses-type?
+      (reject
+       "#:uses-type says a generic method acts on its type arguments, and a property has none."))
+    (when (and set? copy?)
+      (reject "#:copy turns a span *result* into an array, and a write answers nothing."))
+    (when exceptions?
+      (reject "#:exceptions decorates a call, and a property access is not one. An accessor that can \
+               fail is guarded with (try ... #:catch (...)) at the place it is read or written."))))
+
+;; `(import/extern clause ...)`. Raises when it imports nothing, and on a
+;; clause written applied or with `#:defect`.
+(: (-> (List Syntax) SrcRange Decl))
+(defun (parse-import-extern clauses r)
+  (when (list-empty? clauses)
+    (fail (str "Syntax error in import/extern at " (format-pos r) ": it imports nothing.")))
+  (: (-> Syntax ExternImportSpec))
+  (defun (spec c)
+    (def (Tuple alias type-params target opts cr) (parse-foreign-import-clause "import/extern" c))
+    (check-accessor-options "import/extern" opts cr)
+    (unless (list-empty? type-params)
+      (fail (str "Syntax error in import/extern at " (format-pos cr) ": '" (text alias)
+                 "' is written applied to type parameters, and an extern alias is a function rather \
+                  than a type. A generic method's type arguments come from its declared signature — \
+                  write them there, as in (-> (Set %a) %a (Set %a)).")))
+    (when (record-ref opts defect)
+      (fail (str "Syntax error in import/extern at " (format-pos cr)
+                 ": #:defect says an exception type is a mistake in the program, and this form \
+                  imports a member. Put it on the import/class clause of the exception type.")))
+    (ExternImportSpec (alias alias)
+                      (clr-target target)
+                      (explicit-type (record-ref opts explicit-type))
+                      (exceptions (record-ref opts exceptions))
+                      (raises (record-ref opts raises))
+                      (async (record-ref opts async))
+                      (uncancellable (record-ref opts uncancellable))
+                      (cancellable (record-ref opts cancellable))
+                      (blocking (record-ref opts blocking))
+                      (uses-type (record-ref opts uses-type))
+                      (copy (record-ref opts copy))
+                      (get (record-ref opts get))
+                      (set (record-ref opts set))
+                      (event (record-ref opts event))
+                      (event-remove (record-ref opts event-remove))
+                      (range cr)))
+  (DImportExtern (list-map spec clauses) r))
+
+;; `(import/class clause ...)`. Raises when it imports nothing, and on any
+;; option that describes a call or an accessor.
+(: (-> (List Syntax) SrcRange Decl))
+(defun (parse-import-class clauses r)
+  (when (list-empty? clauses)
+    (fail (str "Syntax error in import/class at " (format-pos r) ": it imports nothing.")))
+  (: (-> Syntax ClassImportSpec))
+  (defun (spec c)
+    (def (Tuple alias type-params target opts cr) (parse-foreign-import-clause "import/class" c))
+    (check-accessor-options "import/class" opts cr)
+    (def at (format-pos cr))
+    (when (or (record-ref opts async) (record-ref opts uncancellable) (record-ref opts cancellable))
+      (fail (str "Syntax error in import/class at " at
+                 ": #:async, #:cancellable and #:uncancellable describe how a call is made, and a \
+                  constructor is not made that way. They belong on an import/extern clause.")))
+    (when (record-ref opts blocking)
+      (fail (str "Syntax error in import/class at " at
+                 ": #:blocking marks a call that parks the thread it runs on, and this form declares \
+                  a type and its constructor. Put it on the import/extern clause for the method that \
+                  does the waiting.")))
+    (when (record-ref opts uses-type)
+      (fail (str "Syntax error in import/class at " at
+                 ": #:uses-type says a generic method acts on its type arguments. Put it on the \
+                  import/extern clause of such a method.")))
+    (when (record-ref opts copy)
+      (fail (str "Syntax error in import/class at " at
+                 ": #:copy turns a span result into an array, and a constructor answers its object. \
+                  Put it on the import/extern clause for the member that answers the span.")))
+    (when (or (record-ref opts get)
+              (record-ref opts set)
+              (record-ref opts event)
+              (record-ref opts event-remove))
+      (fail
+       (str "Syntax error in import/class at " at
+            ": #:get, #:set, #:event and #:event-remove name an accessor of a member, and this form \
+             declares a type and its constructor. Write the accessor as an import/extern clause.")))
+    (ClassImportSpec (alias alias)
+                     (type-params type-params)
+                     (clr-class target)
+                     (constructor-type (record-ref opts explicit-type))
+                     (exceptions (record-ref opts exceptions))
+                     (defect (record-ref opts defect))
+                     (raises (record-ref opts raises))
+                     (range cr)))
+  (DImportClass (list-map spec clauses) r))
+
+;; ---------------------------------------------------------------------------
+;; Imports
+;; ---------------------------------------------------------------------------
+
+;; Whether `c` can be part of a symbol, as `Lexer.isSymbolChar`.
+(: (-> char bool))
+(defun (symbol-char? c)
+  (not (or (char-whitespace? c) (string-contains? "()[]{},:\";'" (char->string c)))))
+
+;; `affix` if it can be a prefix or postfix: non-empty, and every character a
+;; symbol character other than `.`. Raises otherwise.
+(: (-> string string SrcRange string))
+(defun (check-affix form affix r)
+  (when (= affix "")
+    (fail (str "Empty string in (" form " ...) at " (format-pos r)
+               ". A prefix or postfix has to be a non-empty string.")))
+  (match (find #(or (not (symbol-char? &)) (= (char->string &) ".")) (string->list affix))
+    ((Some bad)
+     (def described
+       (cond
+         ((char-whitespace? bad) "whitespace, which cannot appear inside a symbol")
+         ((= (char->string bad) ".") "'.', which is how a .NET member is spelled")
+         (else (str "'" (char->string bad) "', which cannot appear inside a symbol"))))
+     (fail (str "Invalid prefix \"" affix "\" in (" form " ...) at " (format-pos r) ": it contains "
+                described
+                ". A prefix has to lex as part of the name it builds — '/' is the usual separator.")))
+    (None affix)))
+
+;; The heads of the forms that wrap an import and change what it brings in.
+(: (List string))
+(def import-modifier-heads
+  (list "only"
+        "except"
+        "prefix"
+        "postfix"
+        "prefix-defs"
+        "postfix-defs"
+        "prefix-types"
+        "postfix-types"
+        "rename"))
+
+;; The names of a module path or a modifier's list. Raises on a list or any
+;; other non-name.
+(: (-> (List Syntax) (List Symbol)))
+(defun (import-names nodes)
+  (list-map (fun (n)
+              (match n
+                ((:view ident (Some x)) x)
+                ((SList _)
+                 (fail (str "Invalid module path at " (format-pos (.-Range n))
+                            ": a module path is a list of names. Several modules under one path are \
+                             written (under (std) hashset fmt).")))
+                (_ (fail (str "Expected a name at " (format-pos (.-Range n)))))))
+            nodes))
+
+;; The imports one item of an `(import ...)` names, as
+;; `DeclParser.parseImportForm`.
+;; - An item is a file, a module path, a modifier around an item, or
+;;   `(under path item ...)`.
+;; - Modifiers are listed in the order they apply, innermost first.
+;; - Inside an `under`, a name stands for a module path.
+;; - Raises on an `under` with no items, a file inside an `under`, a malformed
+;;   modifier or affix, and `only`, `except` or `rename` around an `under` of
+;;   several modules.
+(: (-> Syntax (List ImportSpec)))
+(defun (parse-import-form s)
+  (def r (.-Range s))
+  ;; `prefix` is the module path of the `under`s around `s`.
+  (: (-> (List string) Syntax (List ImportModifier) (List ImportSpec)))
+  (defun (go prefix s acc)
+    (match s
+      ((SStr p)
+       (unless (list-empty? prefix)
+         (fail (str "Invalid (under ...) at " (format-pos (.-Range s)) ": \"" p
+                    "\" is a file, and the items of an (under ...) are modules. Import the file on \
+                     its own.")))
+       (list (ImportSpec (path (RelativePath p)) (modifiers acc))))
+      ((:view ident (Some n)) #:when (not (list-empty? prefix))
+       (list (ImportSpec (path (ModulePath (list-append prefix (list (text n))))) (modifiers acc))))
+      ((SList (Cons h rest)) #:when (ident-sym? h 'under)
+       (def ur (.-Range s))
+       (match rest
+         (Nil
+          (fail (str "Invalid (under ...) at " (format-pos ur)
+                     ". Expected: (under module-path module ...), as in (under (std) hashset fmt).")))
+         ((List _)
+          (fail (str "Invalid (under ...) at " (format-pos ur)
+                     ": it imports nothing. Name the modules after the path, as in \
+                      (under (std) hashset fmt).")))
+         ((Cons path items)
+          (def shared
+            (match path
+              ((:view ident (Some n)) (list (text n)))
+              ((SList (and nodes (Cons _ _))) (list-map text (import-names nodes)))
+              (_
+               (fail (str "Invalid (under ...) at " (format-pos (.-Range path))
+                          ": it starts with the module path its modules share, as in \
+                           (under (std) hashset fmt).")))))
+          (concat-map #(go (list-append prefix shared) & acc) items))))
+      ((SList (Cons (:view ident (Some head)) (Cons inner rest)))
+       #:when (list-contains? import-modifier-heads (text head))
+       (def mr (.-Range s))
+       (def head-text (text head))
+       (def modifier
+         (match (Tuple head-text rest)
+           ((Tuple "only" args) (Only (import-names args)))
+           ((Tuple "except" args) (Except (import-names args)))
+           ((Tuple "rename" pairs)
+            (Rename (list-map
+                     (fun (p)
+                       (match p
+                         ((SList (List (:view ident (Some from)) (:view ident (Some to))))
+                          (Tuple from to))
+                         (_
+                          (fail (str "Invalid (rename ...) clause at " (format-pos (.-Range p))
+                                     ". Expected: (old-name new-name)")))))
+                     pairs)))
+           ((Tuple affix-form (List (SStr affix)))
+            (def a (check-affix affix-form affix mr))
+            (match affix-form
+              ("prefix" (Prefix a))
+              ("postfix" (Postfix a))
+              ("prefix-defs" (PrefixDefs a))
+              ("postfix-defs" (PostfixDefs a))
+              ("prefix-types" (PrefixTypes a))
+              (_ (PostfixTypes a))))
+           ((Tuple affix-form _)
+            (fail (str "Invalid (" affix-form " ...) at " (format-pos mr) ". Expected: (" affix-form
+                       " import \"affix\")")))))
+       (def specs (go prefix inner (Cons modifier acc)))
+       (def name-list?
+         (match modifier
+           ((or (Only _) (Except _) (Rename _)) #t)
+           (_ #f)))
+       (when (and name-list? (> (list-length specs) 1))
+         (fail (str "Invalid (" head-text " ...) at " (format-pos mr)
+                    ": it is written around an (under ...) of several modules, and each name it \
+                     lists would have to be exported by every one of them. Write it on the module it \
+                     applies to, as in (under (std) ("
+                    head-text " hashset ...) fmt).")))
+       specs)
+      ;; A bare list of names is a module path. Checked after `under` and the
+      ;; modifier heads, which are lists of the same shape.
+      ((SList (and path-nodes (Cons _ _)))
+       (list (ImportSpec (path (ModulePath (list-append prefix
+                                                        (list-map text (import-names path-nodes)))))
+                         (modifiers acc))))
+      (_ (fail (str "Invalid import syntax at " (format-pos r))))))
+  (go Nil s Nil))
+
+;; ---------------------------------------------------------------------------
+;; Declaration lists
+;; ---------------------------------------------------------------------------
+
+;; `forms` with each `(begin ...)` replaced by its contents, nested ones
+;; included. For the bodies of `def/trait` and `impl`.
+(: (-> (List Syntax) (List Syntax)))
+(defun (flatten-begins forms)
+  (concat-map (fun (form)
+                (match form
+                  ((SList (Cons h inner)) #:when (ident-sym? h 'begin) (flatten-begins inner))
+                  (_ (list form))))
+              forms))
+
+;; What a declaration is, for a message about what a macro produced.
+(: (-> Decl string))
+(defun (decl-kind-name d)
+  (match d
+    ((DSignature _ _ _ _) "a signature")
+    ((DImport _ _) "an import")
+    ((DAlias _ _ _) "an alias")
+    ((DExport _ _) "an export")
+    ((DReExport _ _) "a re-export")
+    ((DModule _ _ _) "a module")
+    ((DDef _ _ _) "a definition")
+    ((DDefTuple _ _ _) "a tuple definition")
+    ((DDefPattern _ _ _) "a destructuring definition")
+    ((DDefMutable _ _ _) "a mutable definition")
+    ((DDefun _ _ _ _ _) "a function")
+    ((DDefDouble _ _ _ _ _) "a function with a body per colour")
+    ((or (DType _ _) (DTypeRec _ _)) "a type declaration")
+    ((DGrammar _ _) "a grammar")
+    ((DTrait _ _ _ _ _ _ _ _ _) "a trait")
+    ((DImportExtern _ _) "a foreign import")
+    ((DImportClass _ _) "a class import")
+    ((DMacro _ _) "a macro")
+    ((DPatternMacro _ _) "a pattern macro")
+    ((DClauseMacro _ _) "a clause macro")
+    ((DAccMacro _ _) "a collector macro")
+    ((DUnitDecl _ _) "a unit declaration")
+    ((DHashMacro _ _) "a hash macro")
+    ((DSyncOnly _ _) "a #:sync marker")
+    ((DNoInline _ _) "a #:no-inline marker")
+    ((DInline _ _) "an #:inline marker")
+    ((DNonBlocking _ _) "a #:non-blocking marker")
+    ((DElsewhere _ _ _) "an #:elsewhere marker")
+    ((DDeprecated _ _ _) "a (:deprecated ...) declaration")
+    ((DImpl _ _ _ _ _ _ _) "an implementation")
+    ((DImplVia _ _ _ _ _) "an implementation via another type")
+    ((DDerived _) "an implementation the compiler derives")))
+
+;; Raises when a macro expansion at `call-site` made an import. The module
+;; graph is built from the source forms before any macro runs, so such an
+;; import would never be linked.
+(: (-> (List Decl) SrcRange void))
+(defun (reject-spliced-imports decls call-site)
+  (loop (:for d decls)
+        (:do
+         (match d
+           ((DImport _ _)
+            (fail (str "Macro Error at " (format-pos call-site)
+                       ": a macro cannot introduce an import. The import graph is built from the \
+                        source forms before any macro runs, because parsing a macro call requires \
+                        that macro's module to be compiled already — so an import a macro produces \
+                        is never linked. Write the import in the file that uses the macro.")))
+           (_ unit)))))
+
+;; ---------------------------------------------------------------------------
+;; Functions
+;; ---------------------------------------------------------------------------
+
+;; A `defun` or `defbjo`, and the signature it writes for itself.
+;; - Without a return type: the `DDefun` alone.
+;; - With one: a `DSignature` of the parameter and return types, then the
+;;   `DDefun`. The arrow is `Ordinary` for either definer.
+;; - Raises when a return type is written and a parameter has no type, or is
+;;   a keyword or rest parameter.
+(: (-> Symbol Symbol (List Syntax) (List Syntax) SrcRange (List Decl)))
+(defun (parse-defun-decl definer name args rest r)
+  (def colour (if (= definer 'defbjo) Suspending Ordinary))
+  (def parsed-args (parse-defun-args args))
+  (def (Tuple ret-ann body-exprs) (parse-defun-return rest))
+  (def defun
+    (DDefun name parsed-args (with-parameters Nil parsed-args r #(parse-body body-exprs r)) colour r))
+  (match ret-ann
+    (None (list defun))
+    ((Some ret)
+     (def where (format-pos r))
+     (: (-> string void))
+     (defun (reject what)
+       (fail
+        (str "Invalid signature on '" (text name) "' at " where ": " what " Write a (: " (text name)
+             " ...) beside the definition instead.")))
+     (loop (:for a parsed-args)
+           (:do (match a
+                  ((MandatoryArg _ _) unit)
+                  ((KeywordArg kw _)
+                   (reject (str "the keyword parameter '#:" (text kw)
+                                "' has nowhere to write its type.")))
+                  ((RestArg rest-name)
+                   (reject (str "the rest parameter '" (text rest-name)
+                                "' has nowhere to write its type."))))))
+     (def mandatory
+       (loop (:for a parsed-args)
+             (:when-let (MandatoryArg arg-name ann) a)
+             (:acc out (listing (Tuple arg-name ann)))
+         => out))
+     (def bare
+       (loop (:for (Tuple arg-name ann) mandatory)
+             (:when (none? ann))
+             (:acc out (finding arg-name))
+         => out))
+     (match bare
+       ((Some b)
+        (fail (str "Invalid signature on '" (text name) "' at " where
+                   ": the return type is written here but the parameter '" (text b)
+                   "' has no type. Give every parameter one — (: " (text b)
+                   " <type>) — or drop the return type and write a (: " (text name)
+                   " ...) beside the definition.")))
+       (None
+        (def arg-types
+          (loop (:for (Tuple _ ann) mandatory)
+                (:when-let (Some t) ann)
+                (:acc out (listing t))
+            => out))
+        (list (DSignature name (TArrow arg-types Nil None ret Ordinary r) Nil r) defun))))))
+
+;; `(defbjouble (name args...) (#:sync body...) (#:bjo body...))`. Raises on
+;; a clause that is neither, and when either body is missing.
+(: (-> Symbol (List Syntax) (List Syntax) SrcRange Decl))
+(defun (parse-defbjouble name args clauses r)
+  (def where (format-pos r))
+  (def parsed-args (parse-defun-args args))
+  (: (-> string (Option Expr)))
+  (defun (clause-named want)
+    (def found
+      (loop (:for c clauses)
+            (:when-let (SList (Cons k body)) c)
+            (:when (key? k want))
+            (:acc out (finding (Tuple body (.-Range c))))
+        => out))
+    (match found
+      ((Some (Tuple body cr)) (Some (with-parameters Nil parsed-args r #(parse-body body cr))))
+      (None None)))
+  (loop (:for c clauses)
+        (:do
+         (match c
+           ((SList (Cons k _)) #:when (or (key? k "sync") (key? k "bjo")) unit)
+           (_
+            (fail
+             (str "Syntax error in defbjouble '" (text name) "' at " where
+                  ": every clause is (#:sync body...) or (#:bjo body...), and this is neither."))))))
+  (def sync-body (clause-named "sync"))
+  (def bjo-body (clause-named "bjo"))
+  (match (Tuple sync-body bjo-body)
+    ((Tuple (Some s) (Some b)) (DDefDouble name parsed-args s b r))
+    ((Tuple None _)
+     (fail (str "Syntax error in defbjouble '" (text name) "' at " where
+                ": it has no (#:sync ...) body. A defbjouble is written when the two colours call \
+                 *different* .NET methods, so both halves have to be here. If there is only one \
+                 implementation, this is a defun.")))
+    (_
+     (fail (str "Syntax error in defbjouble '" (text name) "' at " where
+                ": it has no (#:bjo ...) body. A defbjouble is written when the two colours call \
+                 *different* .NET methods, so both halves have to be here. If there is only one \
+                 implementation, this is a defun.")))))
+
+;; ---------------------------------------------------------------------------
+;; Constraints and units
+;; ---------------------------------------------------------------------------
+
+;; Raises for a `(where ...)` constraint of the wrong shape at `at`. `what`
+;; names the declaration.
+(: (-> string SrcRange %a))
+(defun (where-error what at)
+  (fail (str "Syntax error in " what " at " (format-pos at)
+             ": a where clause holds (TraitName %var) constraints, and each may pin associated types \
+              of the trait, as in (where (Iterable %s #:elem %e)).")))
+
+;; The `(TraitName %var #:assoc type ...)` constraints of a `(where ...)` at
+;; `wr`. `what` names the declaration in a message. Raises on a constraint of
+;; any other shape.
+(: (-> string (List Syntax) SrcRange (List MemberConstraint)))
+(defun (parse-where-constraints what constraint-exprs wr)
+  (: (-> Syntax MemberConstraint))
+  (defun (constraint c)
+    (def cr (.-Range c))
+    (match c
+      ((SList (Cons (:view ident (Some trait-name)) (Cons var-expr pin-items)))
+       (def var-name
+         (match var-expr
+           ((SDatum v) (string->symbol (str "'" (text v))))
+           ((:view ident (Some v)) v)
+           (_ (where-error what cr))))
+       (: (-> (List Syntax) (List (Tuple Symbol FType))))
+       (defun (pins items)
+         (match items
+           (Nil Nil)
+           ((Cons (SKey k) (Cons type-expr rest))
+            (def pin (Tuple (keyword-name k) (parse-type type-expr)))
+            (Cons pin (pins rest)))
+           (_ (where-error what cr))))
+       (MemberConstraint (trait trait-name) (var var-name) (pins (pins pin-items)) (range cr)))
+      ((SList _) (where-error what cr))
+      (_ (where-error what wr))))
+  (list-map constraint constraint-exprs))
+
+;; Raises "Syntax error at" `r`, followed by `what`.
+(: (-> SrcRange string %a))
+(defun (syntax-error-at r what)
+  (fail (str "Syntax error at " (format-pos r) ": " what)))
+
+;; `(def/dimension name #:base unit [#:carrier type])`, `(def/unit name def)`
+;; or `(def/prefix name value)`. A definition or value is a string, a number
+;; or `(quantity "1000" "m")`. Raises on any other shape.
+(: (-> string (List Syntax) SrcRange UnitDecl))
+(defun (parse-unit-decl form rest r)
+  (: (-> Syntax string))
+  (defun (value-text s)
+    (match s
+      ((SStr t) t)
+      ((SInt t) t)
+      ((SList (List q (SStr n) (SStr u))) #:when (ident-sym? q 'quantity) (str n " " u))
+      (_
+       (syntax-error-at r (str "(" form " ...) takes a string or a quantity literal, as <1000 m>")))))
+  (match (Tuple form rest)
+    ((Tuple "def/dimension" (Cons (:view ident (Some name)) options))
+     (: (-> (Option Symbol) (Option Symbol) (List Syntax) (Tuple (Option Symbol) (Option Symbol))))
+     (defun (read base-unit carrier options)
+       (match options
+         (Nil (Tuple base-unit carrier))
+         ((Cons k (Cons (:view ident (Some b)) tail)) #:when (key? k "base")
+          (read (Some b) carrier tail))
+         ((Cons k (Cons (:view ident (Some c)) tail)) #:when (key? k "carrier")
+          (read base-unit (Some c) tail))
+         (_
+          (syntax-error-at r
+                           (str "(def/dimension " (text name)
+                                " ...) takes #:base unit and, optionally, #:carrier type")))))
+     (match (read None None options)
+       ((Tuple (Some b) carrier) (UDimension (text name) (text b) (option-map text carrier)))
+       ((Tuple None _)
+        (syntax-error-at
+         r
+         (str "(def/dimension " (text name)
+              " ...) has no #:base: write the base unit, as (def/dimension length #:base m)")))))
+    ((Tuple "def/unit" (List (:view ident (Some name)) definition))
+     (UUnit (text name) (value-text definition)))
+    ((Tuple "def/prefix" (List (:view ident (Some name)) value))
+     (UPrefix (text name) (value-text value)))
+    ((Tuple "def/dimension" _)
+     (syntax-error-at r "(def/dimension name #:base unit) names the dimension and its base unit"))
+    ((Tuple "def/unit" _)
+     (syntax-error-at
+      r
+      "(def/unit name <value unit>) names the unit and what it is, as (def/unit km <1000 m>)"))
+    (_
+     (syntax-error-at
+      r
+      "(def/prefix name number) names the prefix and its value, as (def/prefix k 1000)"))))
+
+;; ---------------------------------------------------------------------------
+;; `def`
+;; ---------------------------------------------------------------------------
+
+;; `(def ...)` at the top level, its parts after the head.
+;; - `(def name value)` and `(def (: name type) value)`: a `DDef`. The type
+;;   is `try-parse-decl-group`'s to read.
+;; - `(def pattern value)`: a `DDefPattern`.
+;; - `:default value`: a `DDef` of the pattern's one name.
+;; - `:panic`: a `DDef` of the one name the pattern binds, a `DDefTuple` of
+;;   several, or a `DDefPattern` of `_` for none. The scrutinee is evaluated
+;;   once.
+;; - `(def (a b) value)`, `(def (Tuple a b) value)`: a `DDefTuple`.
+;; - Raises on any other failure part: the top level has no body to leave.
+(: (-> (List Syntax) SrcRange (Option Decl)))
+(defun (parse-def parts r)
+  (match parts
+    ((List (:view ident (Some name)) expr) (Some (DDef name (parse-expr expr) r)))
+    ((List (SList (List (SPunct ":") (:view ident (Some name)) _)) expr)
+     (Some (DDef name (parse-expr expr) r)))
+    ((List binder scrutinee) #:when (not (plain-def-binder? binder))
+     (def pattern (parse-pattern binder))
+     (Some (DDefPattern pattern (parse-expr scrutinee) r)))
+    ((Cons binder (Cons scrutinee (and forms (List k _)))) #:when (key? k "default")
+     (match (parse-def-tail r binder scrutinee forms)
+       ((Defaults name bound) (Some (DDef name bound r)))
+       ((Leaves _ _ _) (fail "internal error: :default read as a failure part that leaves"))))
+    ((Cons binder (Cons scrutinee (and forms (Cons k _)))) #:when (key? k "panic")
+     (match (parse-def-tail r binder scrutinee forms)
+       ((Leaves pattern scrut failure)
+        (: (-> Expr Expr))
+        (defun (matched sequel)
+          (EDefMatch pattern scrut failure sequel r))
+        (match (distinct (pattern-binders pattern))
+          ((List name) (Some (DDef name (matched (EIdent name r)) r)))
+          (Nil (Some (DDefPattern (PWildcard r) (matched (EBool #t r)) r)))
+          (names (Some (DDefTuple names (matched (ETuple (list-map #(EIdent & r) names) r)) r)))))
+       ((Defaults _ _) (fail "internal error: :panic read as :default"))))
+    ((Cons _ (Cons _ (Cons _ _)))
+     (fail
+      (str "Syntax error at " (format-pos r)
+           ": a failure part that leaves gives the value of the body the `def` stands in, and the \
+            top level is not a body. Here a pattern has to match every value, take `:default value` \
+            for its one name, or take `:panic`. A REPL entry is a top level as well.")))
+    ((List (SList names) expr)
+     (def raw
+       (list-map (fun (n)
+                   (match (ident n)
+                     ((Some x) x)
+                     (None (fail "Invalid tuple def"))))
+                 (list-filter #(not (punct? & ",")) names)))
+     (def tuple-names
+       (match raw
+         ((Cons 'Tuple rest-names) rest-names)
+         (_ raw)))
+     (Some (DDefTuple tuple-names (parse-expr expr) r)))
+    (_ None)))
+
+;; `(def/mutable name value)` or `(def/mutable (: name type) value)`.
+(: (-> (List Syntax) SrcRange (Option Decl)))
+(defun (parse-def-mutable parts r)
+  (match parts
+    ((List (:view ident (Some name)) expr) (Some (DDefMutable name (parse-expr expr) r)))
+    ((List (SList (List (SPunct ":") (:view ident (Some name)) _)) expr)
+     (Some (DDefMutable name (parse-expr expr) r)))
+    (_ None)))
+
+;; ---------------------------------------------------------------------------
+;; Traits and implementations
+;; ---------------------------------------------------------------------------
+
+;; `(def/trait (Name implementor) item ...)`.
+;; - The implementor is `%c`, or `(%m %a ...)` applied to type variables.
+;; - Items: one `(where ...)`, at most one `(#:clr-constraint ...)`,
+;;   `(type 'item)`, `(: method type)` with an optional `#:clr-member Name`
+;;   or `(where ...)`, default bodies by `defun` or `defbjo`, `(begin ...)`
+;;   of those, and macros that produce default bodies.
+;; - Raises on any other item, and on a malformed implementor.
+(: (-> Symbol Syntax (List Syntax) SrcRange Decl))
+(defun (parse-trait trait-name implementor-spec body r)
+  (def trait-text (text trait-name))
+  (def (Tuple implementor-var hole-arity)
+    (match implementor-spec
+      ((SDatum v) (Tuple v 0))
+      ((SList (Cons (SDatum v) hole-args))
+       (def hr (.-Range implementor-spec))
+       (when (list-empty? hole-args)
+         (fail (str "Syntax error in def/trait '" trait-text "' at " (format-pos hr) ": (%" (text v)
+                    ") applies the implementor to nothing. Write %" (text v) " instead.")))
+       (loop (:for a hole-args)
+             (:do (match a
+                    ((SDatum _) unit)
+                    (_
+                     (fail (str "Syntax error in def/trait '" trait-text "' at " (format-pos hr)
+                                ": the implementor may only be applied to type variables."))))))
+       (Tuple v (list-length hole-args)))
+      (_
+       (fail (str "Syntax error in def/trait '" trait-text "': expected (" trait-text " %c) or ("
+                  trait-text " (%m %a)).")))))
+  (def/mutable assoc-types Nil)
+  (def/mutable signatures Nil)
+  (def/mutable defaults Nil)
+  (def/mutable clr-constraint None)
+  (def/mutable clr-members Nil)
+  (def/mutable superclasses Nil)
+  (loop (:for item (flatten-begins body))
+        (:do
+         (match item
+           ((SList (Cons h constraint-exprs)) #:when (ident-sym? h 'where)
+            (def wr (.-Range item))
+            (unless (list-empty? superclasses)
+              (fail (str "Syntax error in def/trait '" trait-text "' at " (format-pos wr)
+                         ": a trait has one where clause. Write every trait it requires in it.")))
+            (set! superclasses
+                  (parse-where-constraints (str "def/trait '" trait-text "'") constraint-exprs wr)))
+           ((SList (Cons k rest)) #:when (key? k "clr-constraint")
+            (def cr (.-Range item))
+            (when (some? clr-constraint)
+              (fail (str "Syntax error in def/trait '" trait-text "' at " (format-pos cr)
+                         ": a trait stands for at most one .NET interface.")))
+            (match rest
+              ((List (SList (Cons (:view ident (Some iface-name)) iface-args)))
+               (set! clr-constraint
+                     (Some (Tuple (text iface-name) (list-map parse-type iface-args)))))
+              ((List (:view ident (Some iface-name)))
+               (set! clr-constraint (Some (Tuple (text iface-name) Nil))))
+              (_
+               (fail (str "Syntax error in def/trait '" trait-text "' at " (format-pos cr)
+                          ": #:clr-constraint takes one fully qualified .NET interface, applied to \
+                           the arguments it is implemented at, as in \
+                           (#:clr-constraint (System.Numerics.INumber %"
+                          (text implementor-var) ")).")))))
+           ((SList (List h (SDatum assoc-name))) #:when (ident-sym? h 'type)
+            (set! assoc-types (Cons assoc-name assoc-types)))
+           ((SList (List (SPunct ":")
+                         (:view ident (Some method-name))
+                         type-expr
+                         k
+                         (:view ident (Some member-name))))
+            #:when (key? k "clr-member")
+            (set! signatures (Cons (Tuple method-name (parse-type type-expr) Nil) signatures))
+            (set! clr-members (Cons (Tuple method-name (text member-name)) clr-members)))
+           ((SList (List (SPunct ":")
+                         (:view ident (Some method-name))
+                         type-expr
+                         (and w (SList (Cons wh constraint-exprs)))))
+            #:when (ident-sym? wh 'where)
+            (def t (parse-type type-expr))
+            (set! signatures
+                  (Cons
+                   (Tuple method-name t (parse-member-where trait-name constraint-exprs (.-Range w)))
+                   signatures)))
+           ((SList (List (SPunct ":") (:view ident (Some method-name)) type-expr))
+            (set! signatures (Cons (Tuple method-name (parse-type type-expr) Nil) signatures)))
+           (_ #:when (or (headed? item 'defun) (headed? item 'defbjo))
+              (set! defaults (Cons (parse-decl item) defaults)))
+           ((SList (Cons (:view ident (Some h)) _)) #:when ((record-ref hooks macro?) h)
+            (def mr (.-Range item))
+            (loop (:for d (parse-decl-forms item))
+                  (:do
+                   (match d
+                     ((DDefun _ _ _ _ _) (set! defaults (Cons d defaults)))
+                     (other
+                      (fail
+                       (str "Syntax error in def/trait '" trait-text "' at " (format-pos mr)
+                            ": the macro '" (text h) "' produced " (decl-kind-name other)
+                            ", and a trait body holds (type ...), (: ...) and (defun ...) — a \
+                             default method body is the only one of those a macro can write.")))))))
+           (_
+            (fail
+             (str "Syntax error in def/trait '" trait-text "' at " (format-pos (.-Range item))
+                  ": Expected (where ...), (type ...), (: ...), (defun ...), (#:clr-constraint ...), \
+                   a (begin ...) of those, or a macro producing default method bodies."))))))
+  (def clr-spec
+    (match clr-constraint
+      ((Some (Tuple iface-name iface-args))
+       (Some (Tuple iface-name iface-args (list-reverse clr-members))))
+      (None None)))
+  (DTrait trait-name
+          implementor-var
+          hole-arity
+          (list-reverse assoc-types)
+          (list-reverse signatures)
+          (list-reverse defaults)
+          clr-spec
+          superclasses
+          r))
+
+;; `(impl (Trait Target) item ...)`.
+;; - Items: `(type 'item T)`, `(where ...)`, `(: method (where ...))`,
+;;   methods by `defun` or `defbjo`, `(begin ...)` of those, and macros that
+;;   produce methods.
+;; - Raises on any other item.
+(: (-> Symbol Syntax (List Syntax) SrcRange Decl))
+(defun (parse-impl trait-name target-type-expr body r)
+  (def trait-text (text trait-name))
+  (def target-type (parse-type target-type-expr))
+  (def/mutable assoc-bindings Nil)
+  (def/mutable constraints Nil)
+  (def/mutable method-wheres Nil)
+  (def/mutable methods Nil)
+  (loop (:for item (flatten-begins body))
+        (:do (match item
+               ((SList (List h (SDatum assoc-name) bound-type-expr)) #:when (ident-sym? h 'type)
+                (set! assoc-bindings
+                      (Cons (Tuple assoc-name (parse-type bound-type-expr)) assoc-bindings)))
+               ((SList (Cons h constraint-exprs)) #:when (ident-sym? h 'where)
+                (loop (:for c (parse-where-constraints (str "the impl for '" trait-text "'")
+                                                       constraint-exprs
+                                                       (.-Range item)))
+                      (:do (set! constraints (Cons c constraints)))))
+               ((SList (List (SPunct ":")
+                             (:view ident (Some method-name))
+                             (and w (SList (Cons wh constraint-exprs)))))
+                #:when (ident-sym? wh 'where)
+                (set! method-wheres
+                      (Cons (Tuple method-name
+                                   (parse-member-where trait-name constraint-exprs (.-Range w)))
+                            method-wheres)))
+               (_ #:when (or (headed? item 'defun) (headed? item 'defbjo))
+                  (set! methods (Cons (parse-decl item) methods)))
+               ((SList (Cons (:view ident (Some h)) _)) #:when ((record-ref hooks macro?) h)
+                (def mr (.-Range item))
+                (loop (:for d (parse-decl-forms item))
+                      (:do (match d
+                             ((DDefun _ _ _ _ _) (set! methods (Cons d methods)))
+                             (other
+                              (fail (str "Syntax error in impl for '" trait-text "' at "
+                                         (format-pos mr) ": the macro '" (text h) "' produced "
+                                         (decl-kind-name other)
+                                         ", and an implementation holds methods.")))))))
+               (_
+                (fail (str "Syntax error in impl for '" trait-text "' at " (format-pos (.-Range item))
+                           ": Expected (type ...), (where ...), (defun ...), a (begin ...) of those, \
+                            or a macro producing methods."))))))
+  (DImpl trait-name
+         target-type
+         (list-reverse assoc-bindings)
+         (list-reverse constraints)
+         (list-reverse method-wheres)
+         (list-reverse methods)
+         r))
+
+;; `(impl/extern (Trait Target) (type 'item T) (where ...) ...)`, as module
+;; metadata writes it. Reads and checks the items, then raises: `DImplExtern`
+;; is not ported.
+(: (-> Symbol Syntax (List Syntax) SrcRange Decl))
+(defun (parse-impl-extern trait-name target-type-expr body r)
+  (def trait-text (text trait-name))
+  (loop (:for item body)
+        (:do (match item
+               ((SList (List h (SDatum _) bound-type-expr)) #:when (ident-sym? h 'type)
+                (ignore (parse-type bound-type-expr)))
+               (_ #:when (headed? item 'where) unit)
+               (_
+                (fail (str "Syntax error in impl/extern for '" trait-text
+                           "': Expected (type ...) or (where ...)."))))))
+  (loop (:for item body)
+        (:when-let (SList (Cons h constraint-exprs)) item)
+        (:when (ident-sym? h 'where))
+        (:do (ignore (parse-where-constraints (str "impl/extern for '" trait-text "'")
+                                              constraint-exprs
+                                              (.-Range item)))))
+  (ignore (parse-type target-type-expr))
+  (fail (str "impl/extern at " (format-pos r) " is not ported: DImplExtern is not in (bjoc ast).")))
+
+;; ---------------------------------------------------------------------------
+;; Declarations
+;; ---------------------------------------------------------------------------
+
+;; A `(: ...)` form, its parts after the colon: `(: name type)` or
+;; `(: name type (where ...) ...)`.
+(: (-> (List Syntax) SrcRange (Option Decl)))
+(defun (parse-signature parts r)
+  (match parts
+    ((List (:view ident (Some name)) t) (Some (DSignature name (parse-type t) Nil r)))
+    ((Cons (:view ident (Some name)) (Cons t (Cons (SList (Cons w constraint-exprs)) _)))
+     #:when (ident-sym? w 'where)
+     (def parsed (parse-type t))
+     (def constraints
+       (parse-where-constraints (str "the signature of '" (text name) "'") constraint-exprs r))
+     (Some (DSignature name parsed constraints r)))
+    (_ None)))
+
+;; A form headed by an identifier, `head` its text and `rest` what follows.
+(: (-> string (List Syntax) SrcRange (Option Decl)))
+(defun (parse-headed-decl head rest r)
+  (match (Tuple head rest)
+    ((Tuple "import" imports) (Some (DImport (concat-map parse-import-form imports) r)))
+    ((Tuple "import/extern" clauses) (Some (parse-import-extern clauses r)))
+    ((Tuple "import/class" clauses) (Some (parse-import-class clauses r)))
+    ((Tuple "export" items)
+     (def names
+       (list-map (fun (e)
+                   (match (ident e)
+                     ((Some n) n)
+                     (None (fail (str "Invalid export item at " (format-pos r))))))
+                 items))
+     (Some (DExport names r)))
+    ((Tuple "re-export" items)
+     (def names
+       (list-map (fun (e)
+                   (match (ident e)
+                     ((Some n) n)
+                     (None (fail (str "Invalid re-export item at " (format-pos r))))))
+                 items))
+     (Some (DReExport names r)))
+    ((Tuple "module" (Cons (:view ident (Some name)) body))
+     (Some (DModule name (concat-map parse-decl-forms body) r)))
+    ((Tuple "def" parts) (parse-def parts r))
+    ((Tuple "def/mutable" parts) (parse-def-mutable parts r))
+    ((Tuple (and definer (or "defun" "defbjo"))
+            (Cons (SList (Cons (:view ident (Some name)) args)) body))
+     (loop (:for d (parse-defun-decl (string->symbol definer) name args body r))
+           (:when-let (DDefun _ _ _ _ _) d)
+           (:acc out (finding d))
+       => out))
+    ((Tuple "defbjouble" (Cons (SList (Cons (:view ident (Some name)) args)) clauses))
+     (Some (parse-defbjouble name args clauses r)))
+    ((Tuple "type" type-defs) (Some (DType (list-map parse-type-def type-defs) r)))
+    ((Tuple (and form (or "def/dimension" "def/unit" "def/prefix")) parts)
+     (Some (DUnitDecl (parse-unit-decl form parts r) r)))
+    ((Tuple "type-rec" type-defs) (Some (DTypeRec (list-map parse-type-def type-defs) r)))
+    ((Tuple "def/trait" (Cons (SList (List (:view ident (Some trait-name)) implementor-spec)) body))
+     (Some (parse-trait trait-name implementor-spec body r)))
+    ((Tuple (and impl-head (or "impl" "impl/extern"))
+            (Cons (SList (List (:view ident (Some trait-name)) target-type-expr)) (Cons k via-rest)))
+     #:when (key? k "via")
+     (match via-rest
+       ((List via-type-expr)
+        (def target (parse-type target-type-expr))
+        (Some (DImplVia trait-name target (parse-type via-type-expr) (= impl-head "impl/extern") r)))
+       (_
+        (fail (str "Syntax error in impl for '" (text trait-name) "' at " (format-pos r)
+                   ": an implementation #:via a type is all there is to it, as in (impl ("
+                   (text trait-name) " Banana) #:via int).")))))
+    ((Tuple "impl" (Cons (SList (List (:view ident (Some trait-name)) target-type-expr)) body))
+     (Some (parse-impl trait-name target-type-expr body r)))
+    ((Tuple "impl/extern" (Cons (SList (List (:view ident (Some trait-name)) target-type-expr)) body))
+     (Some (parse-impl-extern trait-name target-type-expr body r)))
+    (_ None)))
+
+;; One declaration form, as `DeclParser.tryParseDecl`, or `None` when no
+;; declaration form matches it: the caller decides whether that makes it a
+;; macro call or an error.
+;; - A `defun` that writes its own types makes a signature as well, which is
+;;   left out here. `try-parse-decl-group` returns both.
+;; - Raises on a nameless signature, which no definition followed.
+(: (-> Syntax (Option Decl)))
+(defun (try-parse-decl s)
+  (def r (.-Range s))
+  (match s
+    (_ #:when (nameless-signature? s) (nameless-signature-error s))
+    ((SList (Cons (SPunct ":") parts)) (parse-signature parts r))
+    ((SList (Cons k rest)) #:when (key? k "alias")
+     (match rest
+       ((List (:view ident (Some new-name)) (:view ident (Some old-name)))
+        (Some (DAlias new-name old-name r)))
+       (_
+        (fail (str "Invalid (:alias ...) at " (format-pos r)
+                   ". Expected: (:alias new-name existing-name)")))))
+    ((SList (Cons k rest)) #:when (key? k "deprecated")
+     (match rest
+       ((List (:view ident (Some name)) (SStr instead)) (Some (DDeprecated name instead r)))
+       (_
+        (fail (str "Invalid (:deprecated ...) at " (format-pos r)
+                   ". Expected: (:deprecated name \"what to use instead\")")))))
+    ((SList (Cons (:view ident (Some head)) rest)) (parse-headed-decl (text head) rest r))
+    (_ None)))
+
+;; One declaration, where there has to be exactly one. Raises "Unknown
+;; declaration" when no declaration form matches.
+(: (-> Syntax Decl))
+(defun (parse-decl s)
+  (match (try-parse-decl s)
+    ((Some d) d)
+    (None (fail (str "Unknown declaration at " (format-pos (.-Range s)))))))
+
+;; The declarations of a signature that ends with markers, `(: name type
+;; marker ...)`: the signature, then a declaration per marker.
+;; - Raises on a marker given twice, `#:inline` with `#:no-inline`, a bare
+;;   `#:elsewhere`, and a signature with no name.
+(: (-> Syntax SrcRange (List Decl)))
+(defun (parse-marked-signature form r)
+  (def (Tuple bare markers) (split-signature-markers form))
+  (def shape-error
+    (str "Syntax error at " (format-pos r)
+         ": a signature with markers is written (: name type marker ...), or (: type marker ...) \
+          directly above the definition."))
+  (def name
+    (match bare
+      ((SList (Cons _ (Cons (:view ident (Some n)) (Cons _ _)))) n)
+      (_ (fail shape-error))))
+  (def names (list-map (fun ((Tuple m _)) m) markers))
+  (match (repeated names)
+    ((Cons m _)
+     (fail (str "Syntax error at " (format-pos r) ": the signature of '" (text name) "' has #:" m
+                " more than one time.")))
+    (Nil unit))
+  (when (and (list-contains? names "inline") (list-contains? names "no-inline"))
+    (fail (str "Syntax error at " (format-pos r) ": the signature of '" (text name)
+               "' has #:inline and #:no-inline. A function is one or the other.")))
+  (def marker-decls
+    (list-map
+     (fun ((Tuple m mr))
+       (match m
+         ("sync" (DSyncOnly name mr))
+         ("inline" (DInline name mr))
+         ("non-blocking" (DNonBlocking name mr))
+         ("elsewhere"
+          (fail (str "Syntax error at " (format-pos mr) ": #:elsewhere names a parameter of '"
+                     (text name) "', the one that is run on another thread: (: " (text name)
+                     " type #:elsewhere parameter).")))
+         (_ #:when (string-starts-with? m "elsewhere ")
+            (DElsewhere name (string->symbol (string-drop m (string-length "elsewhere "))) mr))
+         (_ (DNoInline name mr))))
+     markers))
+  (match (try-parse-decl bare)
+    ((Some signature) (Cons signature marker-decls))
+    (None (fail shape-error))))
+
+;; `(def* (pattern scrutinee) ...)` at the top level: each clause as the
+;; `def` it would be. Raises when there are no clauses, on a clause that is
+;; not a list of two or more forms, and on a name two clauses bind.
+(: (-> (List Syntax) SrcRange (List Decl)))
+(defun (parse-def-star clause-forms r)
+  (when (list-empty? clause-forms)
+    (fail (str "Syntax error at " (format-pos r)
+               ": expected (def* (pattern scrutinee) ...). A def* clause is always parenthesised, \
+                including when there is only one.")))
+  (: (-> Syntax (List Decl)))
+  (defun (clause-decls clause)
+    (def cr (.-Range clause))
+    (def clause-error
+      (str "Syntax error at " (format-pos cr) ": a def* clause is written (pattern scrutinee)."))
+    (match clause
+      ((SList (and clause-parts (Cons _ (Cons _ _))))
+       (def as-def
+         (list-at (Cons (sym-at 'def cr SyntaxOrigin.CallSite) clause-parts)
+                  cr
+                  SyntaxOrigin.CallSite))
+       (match (try-parse-decl-group as-def)
+         ((Some ds) ds)
+         (None (fail clause-error))))
+      (_ (fail clause-error))))
+  (def decls (concat-map clause-decls clause-forms))
+  (: (-> Decl (List Symbol)))
+  (defun (bound d)
+    (match d
+      ((DDef n _ _) (list n))
+      ((DDefTuple ns _ _) ns)
+      ((DDefPattern pattern _ _) (pattern-binders pattern))
+      (_ Nil)))
+  (match (repeated (concat-map bound decls))
+    (Nil unit)
+    (names
+     (fail (str "Syntax error at " (format-pos r) ": " (string-join (list->vec (list-map text names))
+                                                                    ", ")
+                " is bound by more than one clause of this def*, and all of them are in scope below \
+                 it. Bind it once."))))
+  decls)
+
+;; Every declaration one form makes, as `DeclParser.tryParseDeclGroup`, or
+;; `None` when no declaration form matches it.
+;; - A `defun` or `defbjo` that writes its own types: the signature, then the
+;;   function.
+;; - `(def (: name type) value)`: the signature, then the definition.
+;; - `(: name type marker ...)`: the signature, then a declaration per marker.
+;; - `(def* clause ...)`: the declarations of its clauses, in order.
+;; - Raises on a marker on a definition or straight after a signature's name.
+(: (-> Syntax (Option (List Decl))))
+(defun (try-parse-decl-group s)
+  (def r (.-Range s))
+  (match s
+    ((SList (Cons d (Cons (SList (Cons (:view ident (Some name)) _)) (Cons (and m (SKey marker)) _))))
+     #:when (and (or (ident-sym? d 'defun) (ident-sym? d 'defbjo) (ident-sym? d 'defbjouble))
+                 (list-contains? signature-markers (keyword->string marker)))
+     (def mt (keyword->string marker))
+     (def nt (text name))
+     (fail (str "Syntax error at " (format-pos (.-Range m)) ": #:" mt
+                " goes at the end of the signature of '" nt "', not on its definition: (: " nt
+                " type #:" mt "), or (: type #:" mt ") directly above the definition.")))
+    ((SList (Cons (SPunct ":") _)) #:when (match (split-signature-markers s)
+                                            ((Tuple _ Nil) #f)
+                                            (_ #t))
+     (Some (parse-marked-signature s r)))
+    ((SList (Cons d (Cons (SList (Cons (:view ident (Some name)) args)) rest)))
+     #:when (or (ident-sym? d 'defun) (ident-sym? d 'defbjo))
+     (def (Some definer) (ident d) :panic)
+     (Some (parse-defun-decl definer name args rest r)))
+    ((SList (Cons d (Cons (and sig-form (SList (Cons (SPunct ":") _))) _)))
+     #:when (and (or (ident-sym? d 'def) (ident-sym? d 'def/mutable))
+                 (match (split-signature-markers sig-form)
+                   ((Tuple _ Nil) #f)
+                   (_ #t)))
+     (def (Tuple _ (Cons (Tuple m mr) _)) (split-signature-markers sig-form) :panic)
+     (def (Some definer) (ident d) :panic)
+     (fail (str "Syntax error at " (format-pos mr) ": a " (text definer) " takes no markers, and #:" m
+                " is one. Markers are for the signature of a function.")))
+    ((SList (List d (SList (List (SPunct ":") (:view ident (Some name)) t)) expr))
+     #:when (or (ident-sym? d 'def) (ident-sym? d 'def/mutable))
+     (def definition
+       (if (ident-sym? d 'def)
+           (DDef name (parse-expr expr) r)
+           (DDefMutable name (parse-expr expr) r)))
+     (Some (list (DSignature name (parse-type t) Nil r) definition)))
+    ((SList (Cons d clause-forms)) #:when (ident-sym? d 'def*) (Some (parse-def-star clause-forms r)))
+    ((SList (Cons (SPunct ":") (Cons (:view ident (Some name)) (Cons (and m (SKey marker)) _))))
+     #:when (list-contains? signature-markers (keyword->string marker))
+     (marker-after-name-error name (keyword->string marker) (.-Range m)))
+    (_ (option-map #(list &) (try-parse-decl s)))))
+
+;; The heads of the forms that define a macro transformer.
+(: (List string))
+(def macro-definers
+  (list "def/macro" "def/pattern" "def/loop-clause" "def/acc-clause" "def/hash-extend"))
+
+;; `(def/macro (name form inject compare) body...)` and the other macro
+;; definers: the transformer's signature, its `defun`, and the declaration
+;; that registers it. A `def/hash-extend` transformer is named `#name`.
+;; Raises unless it takes exactly three plain parameters and has a body.
+(: (-> string Syntax (List Syntax) SrcRange (List Decl)))
+(defun (parse-macro-definition definer head body r)
+  (def shape-error
+    (str "Invalid " definer " at " (format-pos r) ". Expected (" definer
+         " (name form inject compare) body...)"))
+  (def (Tuple name arg-names)
+    (match head
+      ((SList (Cons (:view ident (Some name)) rest))
+       (def args
+         (list-map (fun (a)
+                     (match (ident a)
+                       ((Some x) x)
+                       (None
+                        (fail (str "Invalid " definer " parameter at " (format-pos (.-Range a))
+                                   ". A transformer takes exactly three plain parameters: the form, \
+                                    inject and compare.")))))
+                   rest))
+       (Tuple name args))
+      (_ (fail shape-error))))
+  (def arity (list-length arg-names))
+  (unless (= arity 3)
+    (fail (str "Invalid " definer " '" (text name) "' at " (format-pos r)
+               ": a transformer takes exactly three parameters — the form, inject and compare — and \
+                this one takes "
+               (int->string arity) ".")))
+  (when (list-empty? body)
+    (fail (str "Invalid " definer " '" (text name) "' at " (format-pos r) ": it has no body.")))
+  (def (Tuple transformer-name marker)
+    (match definer
+      ("def/macro" (Tuple name (DMacro name r)))
+      ("def/pattern" (Tuple name (DPatternMacro name r)))
+      ("def/loop-clause" (Tuple name (DClauseMacro name r)))
+      ("def/acc-clause" (Tuple name (DAccMacro name r)))
+      (_ (Tuple (string->symbol (str "#" (text name))) (DHashMacro name r)))))
+  (def body-expr (with-locals (list-map #(Tuple & r) arg-names) #(parse-body body r)))
+  (list (DSignature transformer-name (macro-transformer-type r) Nil r)
+        (DDefun transformer-name (list-map #(MandatoryArg & None) arg-names) body-expr Ordinary r)
+        marker))
+
+;; The declarations one top-level form makes, as `DeclParser.parseDeclForms`.
+;; - `(begin ...)` splices its contents. An empty one makes nothing.
+;; - A macro definer makes a signature, a `defun` and a registration.
+;; - A macro call makes what its expansion makes. The expansion may not make
+;;   an import.
+;; - Raises "Unknown declaration" on a form that is none of these, and "not
+;;   ported" on `def/grammar`.
+(: (-> Syntax (List Decl)))
+(defun (parse-decl-forms s)
+  (def r (.-Range s))
+  (match s
+    ((SList (List d)) #:when (ident-sym? d 'def/grammar)
+     (fail (str "Grammar Error at " (format-pos r)
+                ": def/grammar needs a name and its productions.")))
+    ((SList (Cons d _)) #:when (ident-sym? d 'def/grammar)
+     (fail (str "def/grammar at " (format-pos r) " is not ported: (bjoc) has no Grammar.")))
+    ((SList (Cons (:view ident (Some d)) (Cons (and head (SList _)) body)))
+     #:when (list-contains? macro-definers (text d))
+     (parse-macro-definition (text d) head body r))
+    ((SList (Cons (:view ident (Some d)) _)) #:when (list-contains? macro-definers (text d))
+     (fail (str "Invalid " (text d) " at " (format-pos r) ". Expected (" (text d)
+                " (name form inject compare) body...)")))
+    ((SList (Cons d inner)) #:when (ident-sym? d 'begin)
+     (concat-map parse-decl-forms (name-signatures inner)))
+    (_
+     (match (try-parse-decl-group s)
+       ((Some decls) decls)
+       (None
+        (match ((record-ref hooks expand) s)
+          ((Some expansion)
+           (def decls (parse-decl-forms expansion))
+           (reject-spliced-imports decls r)
+           decls)
+          (None (fail (str "Unknown declaration at " (format-pos r))))))))))
+
+;; The messages of the forms the last `parse-module` dropped, newest first.
+(: (List string))
+(def/mutable dropped Nil)
+
+;; A module's top-level forms, as `DeclParser.parseModule`: each nameless
+;; signature named, then each form's declarations in order.
+;; - A form that raises a `System.Exception` makes no declarations, and the
+;;   rest are still parsed, as `Diagnostics.recover` does it.
+;; - `parse-errors` returns the messages of the forms dropped.
+(: (-> (List Syntax) (List Decl)))
+(defun (parse-module exprs)
+  (set! dropped Nil)
+  (concat-map (fun (form)
+                (match (try (parse-decl-forms form) #:catch (System.Exception))
+                  ((Ok decls) decls)
+                  ((Err e)
+                   (set! dropped (Cons (.-Message e) dropped))
+                   Nil)))
+              (name-signatures exprs)))
+
+;; The message of each form the last `parse-module` dropped, in source order.
+(: (-> (List string)))
+(defun (parse-errors)
+  (list-reverse dropped))
