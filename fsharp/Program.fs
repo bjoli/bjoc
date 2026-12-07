@@ -366,7 +366,11 @@ let private expansions (out: TextWriter) (paths: string list) =
 ///   KIND one of `macro`, `pattern`, `hash`, `clause` and `acc`;
 /// - `exports MODULE NAME QUALIFIED...` the first time a module is named:
 ///   what the module exports, each followed by the name rule 2 of
-///   `Macro.resolveIntroduced` qualifies it to. A name may hold `=`.
+///   `Macro.resolveIntroduced` qualifies it to. A name may hold `=`;
+/// - `offered file PATH NAME...` or `offered module A/B NAME...` per import
+///   edge: the names `(everything-from ...)` re-exports from it;
+/// - `plain NAME...`: the names the imports bind as something other than a
+///   macro, which `takeMacroExports` keeps in an `(export ...)`.
 ///
 /// A file whose imports are not built is written `ERROR`.
 let private macros (out: TextWriter) (paths: string list) =
@@ -376,6 +380,14 @@ let private macros (out: TextWriter) (paths: string list) =
         out.WriteLine("== " + path)
 
         try
+            let full = Path.GetFullPath path
+            let mutable imports = []
+
+            Pipeline.importNamesProbe.Value <-
+                fun file offered plain ->
+                    if file = full then
+                        imports <- [ offered, List.ofSeq plain ]
+
             let state =
                 Compilation.inNew (fun () ->
                     Paths.compilerAssembly.Value <- Path.Combine(Paths.root, "bin", "compiler", "Bjolang.dll")
@@ -401,6 +413,20 @@ let private macros (out: TextWriter) (paths: string list) =
             write "hash" state.HashBindings
             write "clause" state.ClauseBindings
             write "acc" state.AccBindings
+
+            let names (ns: Name list) =
+                ns |> List.map (fun n -> " " + Name.text n) |> String.concat ""
+
+            for offered, plain in imports do
+                for importPath, ns in offered do
+                    let spelled =
+                        match importPath with
+                        | RelativePath file -> "file " + file
+                        | ModulePath parts -> "module " + String.concat "/" parts
+
+                    out.WriteLine("offered " + spelled + names ns)
+
+                out.WriteLine("plain" + names plain)
 
         with e ->
             let first = e.Message.Split('\n')[0]

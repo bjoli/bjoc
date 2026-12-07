@@ -4,22 +4,31 @@
 ;;
 ;; - The steps, in order:
 ;;   - read the file into `Syntax`, its ranges carrying the module key;
+;;   - splice in the forms of each `(include "file")` and
+;;     `(:doc #:file "file")`, and rewrite each `(include-bytes ...)`
+;;     (`Pipeline.expandIncludes`);
 ;;   - add `(import (std prelude))` unless the file imports it or is in the
 ;;     standard library;
 ;;   - take out the `(:doc ...)` forms;
+;;   - replace each `(everything-from path)` in a `(re-export ...)`
+;;     (`Pipeline.expandEverythingFrom`);
 ;;   - parse the declarations (`DeclParser.parseModule`);
+;;   - take the imported macros out of `(export ...)` and `(re-export ...)`
+;;     (`Pipeline.takeMacroExports`);
 ;;   - give `main` its parameter and type (`shapeEntryPoint`);
 ;;   - add the `Written` impls when the prelude is imported
 ;;     (`TypeSyntax.withWrittenImpls`);
 ;;   - wrap the declarations in a `DModule` named by the key.
-;; - Not done yet: `include`, `everything-from`, macro exports, and imports,
-;;   which the F# compiler loads before it parses.
+;; - What the imports bring in comes from the macro table, as `prepare`
+;;   returns it: bjoc does not load imports yet. An include is not checked
+;;   against `Paths.importRefusal`.
 ;; - The module key is given by the caller, as `Naming.moduleKeyOfPath`
 ;;   computes it.
 
 (export parse-file)
 
 (import (std prelude))
+(import (std hashset))
 (import (bjoc ast))
 (import (bjoc ast-util))
 (import (bjoc fail))
@@ -31,6 +40,7 @@
 (import (bjoc parser))
 (import (bjoc decl-parser))
 (import (bjoc type-syntax))
+(import (bjoc macro-env))
 
 (import/class
   (ClrString (: System.String))
@@ -40,6 +50,14 @@
 (import/extern
   (clr-string (: BjolangRuntime.StringToClr (-> string ClrString) #:no-raise))
   (sym-at (: Bjolang.Runtime.Syntax.SymAt (-> Symbol SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (datum-at (: Bjolang.Runtime.Syntax.DatumAt (-> Symbol SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (str-at (: Bjolang.Runtime.Syntax.StrAt (-> string SrcRange SyntaxOrigin Syntax) #:no-raise))
+  (directory-of (: System.IO.Path.GetDirectoryName (-> string string)))
+  (path-combine (: System.IO.Path.Combine (-> string string string)))
+  (file-name-of (: System.IO.Path.GetFileName (-> string string)))
+  (file-exists? (: System.IO.File.Exists (-> string bool)))
+  (read-all-bytes (: System.IO.File.ReadAllBytes (-> string (Array byte))))
+  (base64 (: System.Convert.ToBase64String (-> (Array byte) string)))
   (list-at (: Bjolang.Runtime.Syntax.ListAt (-> (List Syntax) SrcRange SyntaxOrigin Syntax) #:no-raise))
   (full-path (: System.IO.Path.GetFullPath (-> string string))))
 
@@ -158,6 +176,287 @@
                        SyntaxOrigin.CallSite)
               forms))))
 
+;; ---------------------------------------------------------------------------
+;; Includes
+;; ---------------------------------------------------------------------------
+
+;; The element types `(include-bytes "path" #:of t)` takes, and their size in
+;; bytes. `byte` is the default. `Pipeline.includeBytesElements`.
+(: (List (Tuple string int)))
+(def include-bytes-elements (list (Tuple "byte" 1) (Tuple "int" 4) (Tuple "long" 8)))
+
+;; The full path of `rel`, from the directory of the file at `from`.
+(: (-> string string string))
+(defun (relative-to from rel)
+  (full-path (path-combine (directory-of from) rel)))
+
+;; The forms of the file at `path`, read in the module `key`. Raises when it
+;; does not lex or read.
+(: (-> string string (List Syntax)))
+(defun (read-forms path key)
+  (def (Tuple b start) (source-bytes path))
+  (def (Ok toks) (tokenize path b start (array-length b))
+    :leave ((Err message) (fail message)))
+  (def (Ok forms) (read-syntax path key toks)
+    :leave ((Err message) (fail message)))
+  forms)
+
+;; `(include-bytes "path" [#:of t])` as `(%include-bytes-t "<base64>")`, as
+;; `Pipeline.expandIncludeBytes` rewrites it. `path` is from the directory of
+;; the file at `from`. Raises when the form is malformed, the file is missing
+;; or its length is not a whole number of elements.
+(: (-> string Syntax Syntax (List Syntax) Syntax))
+(defun (include-bytes-form from s head args)
+  (def r (.-Range s))
+  (def where (format-pos r))
+  (def (Tuple rel elem)
+    (match args
+      ((List (SStr p)) (Tuple p "byte"))
+      ((List (SStr p) (SKey #:of) t) #:when (some? (ident t))
+       (Tuple p (symbol->string (option-ref (head-symbol t)))))
+      (_
+       (fail (str "Syntax error in include-bytes at " where
+                  ": expected (include-bytes \"path\") or (include-bytes \"path\" #:of type), the \
+                   path a string literal.")))))
+  (def size
+    (loop (:for (Tuple name size) include-bytes-elements)
+          (:finish (= name elem) (Some size))
+      => None))
+  (def (Some element-size) size
+    :leave (None
+            (fail (str "Syntax error in include-bytes at " where ": #:of " elem
+                       " is not one of byte, int, long."))))
+  (def target (relative-to from rel))
+  (unless (file-exists? target)
+    (fail (str "Include Error: cannot find '" rel "' of include-bytes at " where " (looked for "
+               target ")")))
+  (def bytes (read-all-bytes target))
+  (unless (= (% (array-length bytes) element-size) 0)
+    (fail (str "Include Error: '" rel "' of include-bytes at " where " is "
+               (int->string (array-length bytes)) " bytes, which is not a whole number of " elem
+               " elements of " (int->string element-size) " bytes.")))
+  (list-at
+   (list (datum-at (string->symbol (str "include-bytes-" elem)) (.-Range head) SyntaxOrigin.CallSite)
+         (str-at (base64 bytes) r SyntaxOrigin.CallSite))
+   r
+   SyntaxOrigin.CallSite))
+
+;; `form` with each `(include-bytes ...)` in it, at any depth, rewritten.
+;; Returns `None` when it has none.
+(: (-> string Syntax (Option Syntax)))
+(defun (rewrite-include-bytes from form)
+  (match form
+    ((SList (Cons head args)) #:when (ident-sym? head 'include-bytes)
+     (Some (include-bytes-form from form head args)))
+    ((SList items)
+     (def rewritten (list-map #(rewrite-include-bytes from &) items))
+     (if (any? some? rewritten)
+         (Some (list-at (loop (:for item items)
+                              (:for new rewritten)
+                              (:acc out (listing (option-ref-or new item))))
+                        (.-Range form)
+                        (.-Origin form)))
+         None))
+    (_ None)))
+
+;; `(:doc #:file "path")`: the path as written. `Docs.fileForm`.
+(: (-> Syntax (Option string)))
+(defun (doc-file-form form)
+  (match form
+    ((SList (List (SKey #:doc) (SKey #:file) (SStr rel))) (Some rel))
+    (_ None)))
+
+;; The full path of the file `(include "rel")` at `r` names, in the file at
+;; `path`. Raises when it is one of `active`, the files being included, or
+;; when it does not exist.
+(: (-> string string SrcRange (List string) string))
+(defun (include-target path rel r active)
+  (def target (relative-to path rel))
+  (when (list-contains? active target)
+    (fail (str "Include Error: '" (file-name-of target) "' includes itself at " (format-pos r)
+               ". Include chain: "
+               (string-join (list->vec (list-map file-name-of (list-reverse (Cons target active))))
+                            " -> "))))
+  (unless (file-exists? target)
+    (fail (str "Include Error: cannot find '" rel "' included at " (format-pos r) " (looked for "
+               target ")")))
+  target)
+
+;; `forms` of the file at `path` with the forms of each file they include
+;; spliced in, as `Pipeline.expandIncludes`.
+;; - `(include "file")` is replaced by the forms of `file`, read in the module
+;;   `key`, their includes spliced in as well.
+;; - `(:doc #:file "file")` is replaced by the `(:doc ...)` forms of `file`.
+;; - `(include-bytes ...)` is rewritten anywhere else (`rewrite-include-bytes`).
+;; - `active`: the files being included, for rejecting a cycle.
+;; - Raises on a cycle, a missing file and a malformed include.
+(: (-> (List string) string string (List Syntax) (List Syntax)))
+(defun (expand-includes active path key forms)
+  (loop (:for form forms)
+        (:subloop)
+        (:for out (match form
+                    ((SList (List h (SStr rel))) #:when (ident-sym? h 'include)
+                     (def target (include-target path rel (.-Range form) active))
+                     (expand-includes (Cons target active) target key (read-forms target key)))
+                    ((SList (Cons h _)) #:when (ident-sym? h 'include)
+                     (fail (str "Include Error: malformed include at " (format-pos (.-Range form))
+                                ". Expected (include \"path\")")))
+                    ((:view doc-file-form (Some rel))
+                     (def r (.-Range form))
+                     (def target (relative-to path rel))
+                     (unless (file-exists? target)
+                       (fail (str "Syntax error in (:doc #:file ...) at " (format-pos r)
+                                  ": cannot find '" rel "' (looked for " target ").")))
+                     (def inner (read-forms target key))
+                     (loop (:for f inner)
+                           (:when (or (not (doc-form? f)) (some? (doc-file-form f))))
+                           (:do (fail (str "Syntax error at " (format-pos (.-Range f))
+                                           ": a .bjodoc file holds (:doc name ...) and \
+                                            (:doc #:module ...) forms, and nothing else."))))
+                     inner)
+                    (_ (list (option-ref-or (rewrite-include-bytes path form) form)))))
+        (:acc spliced (listing out))))
+
+;; ---------------------------------------------------------------------------
+;; Re-exports
+;; ---------------------------------------------------------------------------
+
+;; `path` as the macro table spells it: `file PATH` or `module A/B`.
+(: (-> ImportPath string))
+(defun (spell-import-path path)
+  (match path
+    ((RelativePath file) (str "file " file))
+    ((ModulePath parts) (str "module " (string-join (list->vec parts) "/")))))
+
+;; `names` without repeats, each where it first occurs.
+(: (-> (List Symbol) (List Symbol)))
+(defun (distinct-names names)
+  (def/mutable seen (hashset-empty))
+  (loop (:for n names)
+        (:when (not (hashset-contains? seen n)))
+        (:do (set! seen (hashset-add seen n)))
+        (:acc out (listing n))))
+
+;; The import path of `(everything-from path)` at `r`, as the table spells it.
+;; Raises when `path` has modifiers or is not a module path.
+(: (-> Syntax Syntax SrcRange string))
+(defun (everything-from-path head path-form r)
+  (def import-form
+    (list-at (list (sym-at 'import (.-Range head) (.-Origin head)) path-form)
+             r
+             SyntaxOrigin.CallSite))
+  (def specs
+    (match (parse-decl import-form)
+      ((DImport specs _) specs)
+      (_ Nil)))
+  (match specs
+    ((List spec) #:when (list-empty? (record-ref spec modifiers))
+     (spell-import-path (record-ref spec path)))
+    (_
+     (fail (str "Invalid (everything-from ...) at " (format-pos r)
+                ": it takes a module path, such as (std http client) or \"util.bjo\", with no import \
+                 modifiers. Put the modifiers on the (import ...) instead.")))))
+
+;; One item of a `(re-export ...)`: the names `(everything-from path)` stands
+;; for, or the item itself. `offered` is each import edge's path and the names
+;; it re-exports. Raises when the item is malformed or the path is not
+;; imported.
+(: (-> (List (Tuple string (List Symbol))) Syntax (List Syntax)))
+(defun (re-export-item offered item)
+  (def r (.-Range item))
+  (match item
+    ((SList (List h path-form)) #:when (ident-sym? h 'everything-from)
+     (def spelled (everything-from-path h path-form r))
+     (def edges (list-filter (fun ((Tuple p _)) (= p spelled)) offered))
+     (when (list-empty? edges)
+       (fail (str "Invalid (everything-from ...) at " (format-pos r)
+                  ": this module does not import that module. Import it, and (everything-from ...) \
+                   re-exports what the import brings into scope.")))
+     (loop (:for (Tuple _ names) edges)
+           (:subloop)
+           (:for n names)
+           (:acc all (listing n))
+       => (list-map #(sym-at & r SyntaxOrigin.CallSite) (distinct-names all))))
+    ((SList (Cons h _)) #:when (ident-sym? h 'everything-from)
+     (fail (str "Invalid (everything-from ...) at " (format-pos r)
+                ": it takes exactly one module path.")))
+    (_ (list item))))
+
+;; `forms` with each `(everything-from path)` in a top-level `(re-export ...)`
+;; replaced by the names the imports of `path` offer, as
+;; `Pipeline.expandEverythingFrom`.
+(: (-> (List (Tuple string (List Symbol))) (List Syntax) (List Syntax)))
+(defun (expand-everything-from offered forms)
+  (loop (:for form forms)
+        (:acc out (listing (match form
+                             ((SList (Cons h items)) #:when (ident-sym? h 're-export)
+                              (list-at (Cons h
+                                             (loop (:for item items)
+                                                   (:subloop)
+                                                   (:for x (re-export-item offered item))
+                                                   (:acc xs (listing x))))
+                                       (.-Range form)
+                                       (.-Origin form)))
+                             (_ form))))))
+
+;; The names `decls` give at the top level, which win over an import's, as
+;; `Pipeline.ownNames`.
+(: (-> (List Decl) (HashSet Symbol)))
+(defun (own-names decls)
+  (: (-> (List TypeDef) (List Symbol)))
+  (defun (type-names defs)
+    (loop (:for td defs)
+          (:subloop)
+          (:for n (Cons (record-ref td name)
+                        (match (record-ref td kind)
+                          ((Union cases)
+                           (list-map (fun (c)
+                                       (match c
+                                         ((SimpleCase n _) n)
+                                         ((DataCase n _ _) n)))
+                                     cases))
+                          (_ Nil))))
+          (:acc out (listing n))))
+  (: (-> Decl (List Symbol)))
+  (defun (of-decl d)
+    (match d
+      ((DDef n _ _) (list n))
+      ((DDefMutable n _ _) (list n))
+      ((DDefun n _ _ _ _) (list n))
+      ((DDefDouble n _ _ _ _) (list n))
+      ((DDefTuple ns _ _) ns)
+      ((DDefPattern pattern _ _) (pattern-binders pattern))
+      ((DType defs _) (type-names defs))
+      ((DTypeRec defs _) (type-names defs))
+      ((DTrait n _ _ _ signatures _ _ _ _) (Cons n (list-map (fun ((Tuple m _ _)) m) signatures)))
+      ((DAlias visible _ _) (list visible))
+      ((DImportExtern specs _) (list-map #(record-ref & alias) specs))
+      ((DImportClass specs _) (list-map #(record-ref & alias) specs))
+      (_ Nil)))
+  (loop (:for d decls)
+        (:subloop)
+        (:for n (of-decl d))
+        (:acc out (folding (hashset-empty) (hashset-add out n)))))
+
+;; `decls` without the imported macros their `(export ...)` and
+;; `(re-export ...)` name, as `Pipeline.takeMacroExports` takes them out. A
+;; name stays when the module defines it, or an import binds it as something
+;; other than a macro too.
+(: (-> ImportNames (List Decl) (List Decl)))
+(defun (take-macro-exports imports decls)
+  (def own (own-names decls))
+  (: (-> Symbol bool))
+  (defun (kept? n)
+    (or (not (hashset-contains? (record-ref imports macros) n))
+        (hashset-contains? own n)
+        (hashset-contains? (record-ref imports plain) n)))
+  (list-map (fun (d)
+              (match d
+                ((DExport names r) (DExport (list-filter kept? names) r))
+                ((DReExport names r) (DReExport (list-filter kept? names) r))
+                (_ d)))
+            decls))
+
 ;; Whether `form` is a `(:doc ...)`.
 (: (-> Syntax bool))
 (defun (doc-form? form)
@@ -221,8 +520,9 @@
 ;; - `home`: the installation's directory, for telling the standard library
 ;;   apart.
 ;; - `prepare`: called with the file's forms right before they are parsed,
-;;   for setting up the macros they can use.
-(: (-> string string string (-> (List Syntax) void) (Result string Decl)))
+;;   for setting up the macros they can use. Returns what the file's imports
+;;   bring in beside them.
+(: (-> string string string (-> (List Syntax) ImportNames) (Result string Decl)))
 (defun (parse-file home path key prepare)
   (def full (full-path path))
   (def (Tuple b start) (source-bytes full))
@@ -234,9 +534,12 @@
   (set-current-module! key)
   (: (-> Decl))
   (defun (parse-forms)
-    (def forms (list-filter #(not (doc-form? &)) (with-implicit-prelude home full key read)))
-    (prepare forms)
-    (def shaped (shape-entry-point (parse-module forms)))
+    (def included (expand-includes (list full) full key read))
+    (def forms (list-filter #(not (doc-form? &)) (with-implicit-prelude home full key included)))
+    (def imports (prepare forms))
+    (def expanded (expand-everything-from (record-ref imports offered) forms))
+    (def parsed (take-macro-exports imports (parse-module expanded)))
+    (def shaped (shape-entry-point parsed))
     (def written
       (if (or (prelude-file? home full) (any? imports-a-prelude? forms))
           (with-written-impls shaped)
