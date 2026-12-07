@@ -56,11 +56,24 @@
 ;; - `plain`: the names the imports bind as something other than a macro;
 ;; - `ambiguous`: each value name two imports offer as different things, the
 ;;   modules that offer it, and whether it arrives with its module
-;;   (`Diagnostics.ambiguousImports`).
+;;   (`Diagnostics.ambiguousImports`);
+;; - `lines`: the binding lines, last first, and `signature`: the same in
+;;   order, joined. Files with the same signature reach the same macros.
 (type (: FileMacros (Record (: entries (List Entry) #:mutable)
                             (: offered (List (Tuple string (List Symbol))) #:mutable)
                             (: plain (HashSet Symbol) #:mutable)
-                            (: ambiguous (Map Symbol (Tuple (List string) bool)) #:mutable))))
+                            (: ambiguous (Map Symbol (Tuple (List string) bool)) #:mutable)
+                            (: lines (List string) #:mutable)
+                            (: signature string #:mutable))))
+
+;; The macros of one signature, registered once and shared by every file
+;; with that signature:
+;; - `template`: an expander whose tables each file's expander shares;
+;; - `modules`: the module of each binding, by `kind-index` and name;
+;; - `names`: the names bound, a hash macro's without its `#`.
+(type (: Prepared (Record (: template Expander)
+                          (: modules (MutableMap (Tuple int Symbol) string))
+                          (: names (HashSet Symbol)))))
 
 ;; What a file's imports bring in beside the macros the hooks expand, for
 ;; `(everything-from ...)` and `Pipeline.takeMacroExports`:
@@ -74,14 +87,21 @@
 ;; A file with nothing in it yet.
 (: (-> FileMacros))
 (defun (empty-file)
-  (FileMacros (entries Nil) (offered Nil) (plain (hashset-empty)) (ambiguous (map-empty))))
+  (FileMacros (entries Nil)
+              (offered Nil)
+              (plain (hashset-empty))
+              (ambiguous (map-empty))
+              (lines Nil)
+              (signature "")))
 
 ;; - `files`: by the path the table names each by.
 ;; - `exports`: what each module exports, each to its qualified name.
 ;; - `transformers`: each loaded so far, by assembly, class and method.
+;; - `prepared`: the macros of each signature registered so far.
 (type (: MacroTable (Record (: files (MutableMap string FileMacros))
                             (: exports (MutableMap string (Map Symbol Symbol)))
-                            (: transformers (MutableMap string Transformer)))
+                            (: transformers (MutableMap string Transformer))
+                            (: prepared (MutableMap string Prepared)))
          #:opaque))
 
 ;; How many times a form may expand at one call site. `Macro.maxDepth`.
@@ -111,6 +131,16 @@
     (ClauseKind "clause macro")
     (AccKind "collector macro")))
 
+;; The position of `kind` among the five, for keying a map by kind.
+(: (-> Kind int))
+(defun (kind-index kind)
+  (match kind
+    (MacroKind 0)
+    (PatternKind 1)
+    (HashKind 2)
+    (ClauseKind 3)
+    (AccKind 4)))
+
 ;; The fields of `line`, split at spaces.
 (: (-> string (List string)))
 (defun (fields line)
@@ -131,7 +161,11 @@
 (: (-> string MacroTable))
 (defun (read-macro-table path)
   (def (Ok lines) (file-read-lines path) :panic)
-  (def table (MacroTable (files (mutablemap)) (exports (mutablemap)) (transformers (mutablemap))))
+  (def table
+    (MacroTable (files (mutablemap))
+                (exports (mutablemap))
+                (transformers (mutablemap))
+                (prepared (mutablemap))))
   (def/mutable current (empty-file))
   (loop (:for line lines)
         (:do (match (fields line)
@@ -162,8 +196,13 @@
                                                            (class class)
                                                            (method method)
                                                            (assembly assembly))
-                                                    (record-ref current entries)))))
+                                                    (record-ref current entries))))
+                (record-set! current (lines (Cons line (record-ref current lines)))))
                (_ unit))))
+  (loop (:for file (mutablemap-values (record-ref table files)))
+        (:do (record-set! file
+                          (signature (string-join (list->vec (list-reverse (record-ref file lines)))
+                                                  "\n")))))
   table)
 
 ;; The transformer of `e`, loaded once.
@@ -247,6 +286,41 @@
                 (string-join (list->vec modules) " and ") ", and they are two different things. "
                 advice)))))
 
+;; The macros of `file`, registered the first time a file with its
+;; signature asks. Loads their transformers.
+(: (-> MacroTable FileMacros Prepared))
+(defun (prepared-of table file)
+  (def cache (record-ref table prepared))
+  (def signature (record-ref file signature))
+  (match (mutablemap-try-ref cache signature)
+    ((Some p) p)
+    (None
+     (def ex (make-expander #t))
+     (def modules (: (mutablemap) (MutableMap (Tuple int Symbol) string)))
+     (loop (:for e (list-reverse (record-ref file entries)))
+           (:do (def kind (record-ref e kind))
+                (def name
+                  (match kind
+                    (HashKind (string->symbol (str "#" (symbol->string (record-ref e name)))))
+                    (_ (record-ref e name))))
+                (add-macro! ex
+                            kind
+                            name
+                            (Binding (name (record-ref e name))
+                                     (module (clr-string (record-ref e module)))
+                                     (transformer (transformer-of table e))))
+                (mutablemap-set! modules
+                                 (Tuple (kind-index kind) (record-ref e name))
+                                 (record-ref e module))))
+     (def p
+       (Prepared (template ex)
+                 (modules modules)
+                 (names (loop (:for e (record-ref file entries))
+                              (:acc out (folding (hashset-empty)
+                                                 (hashset-add out (record-ref e name))))))))
+     (mutablemap-set! cache signature p)
+     p)))
+
 ;; Sets the parser's hooks to the macros the table holds for the file at
 ;; `path`, whose forms are `forms`, and returns the rest of what its imports
 ;; bring in. A file the table does not name has no imports.
@@ -256,25 +330,9 @@
 (defun (install-macros! table path forms)
   (def file (mutablemap-ref-or (record-ref table files) path (empty-file)))
   (def locals (macros-defined forms))
-  (def ex (make-expander #t))
-  ;; The module of each binding, by kind and name.
-  (def modules (: (mutablemap) (MutableMap string string)))
-  (: (-> Kind Symbol string))
-  (defun (table-key kind name)
-    (str (kind-name kind) " " (symbol->string name)))
-  (loop (:for e (list-reverse (record-ref file entries)))
-        (:do (def kind (record-ref e kind))
-             (def name
-               (match kind
-                 (HashKind (string->symbol (str "#" (symbol->string (record-ref e name)))))
-                 (_ (record-ref e name))))
-             (add-macro! ex
-                         kind
-                         name
-                         (Binding (name (record-ref e name))
-                                  (module (clr-string (record-ref e module)))
-                                  (transformer (transformer-of table e))))
-             (mutablemap-set! modules (table-key kind (record-ref e name)) (record-ref e module))))
+  (def prepared (prepared-of table file))
+  (def ex (expander-sharing (record-ref prepared template)))
+  (def modules (record-ref prepared modules))
   (def counts (: (mutablemap) (MutableMap string int)))
   (: (-> Kind Symbol bool))
   (defun (local? kind name)
@@ -309,7 +367,7 @@
        (mutablemap-set! counts site (+ seen 1))
        (match (expand-once ex b form)
          ((Ok e)
-          (def module (mutablemap-ref-or modules (table-key kind key) ""))
+          (def module (mutablemap-ref-or modules (Tuple (kind-index kind) key) ""))
           (def exports (mutablemap-ref-or (record-ref table exports) module (map-empty)))
           (Some (Expanded (form (record-ref e form))
                           (resolve (resolver exports (record-ref e mark))))))
@@ -355,7 +413,7 @@
       (_ None)))
   (: (-> Kind (-> Symbol bool)))
   (defun (named? kind)
-    (fun (name) (mutablemap-has-key? modules (table-key kind name))))
+    (fun (name) (mutablemap-has-key? modules (Tuple (kind-index kind) name))))
   (set-hooks! (Hooks (expand expand)
                      (expand-pattern expand-pattern)
                      (expand-hash expand-hash)
@@ -366,7 +424,8 @@
                      (acc-macro? (named? AccKind))))
   (ImportNames (offered (list-reverse (record-ref file offered)))
                (plain (record-ref file plain))
-               (macros (loop (:for e (record-ref file entries))
-                             (:when (not (any? (fun ((Tuple _ n)) (= n (record-ref e name))) locals)))
-                             (:acc out (folding (hashset-empty)
-                                                (hashset-add out (record-ref e name))))))))
+               (macros (if (list-empty? locals)
+                           (record-ref prepared names)
+                           (loop (:for n (hashset->list (record-ref prepared names)))
+                                 (:when (not (any? (fun ((Tuple _ l)) (= l n)) locals)))
+                                 (:acc out (folding (hashset-empty) (hashset-add out n))))))))
