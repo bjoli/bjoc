@@ -21,6 +21,7 @@
 ///   ../src/main.bjo `parse` reads them.
 /// - `prelude`: the environment the type checker starts from, raw.
 /// - `prelude-schemes`: its bindings' schemes, as `typed` writes schemes.
+/// - `unify-pairs`: unification of each pair of them.
 /// - `imports FILE...`: the declarations and facts each file's imports carry
 ///   into its compilation, raw, for bjoc to read until it loads imports.
 /// - `typed FILE...`: each file's module as the type checker returns it, the
@@ -712,14 +713,15 @@ type private Dumper(out: TextWriter, key: string, opts: DumpOptions) =
         | TypedAST.EMeta cell -> "-" + numbered effects "?e" cell.EId + "->"
 
     /// A unit: `[atom^exp ...]`, the atoms sorted by their text. An atom is a
-    /// unit's key, `'v` for a variable, and `?uK` for an unsolved cell.
+    /// unit's key, `'v` for a variable, a made one as any made name, and
+    /// `?uK` for an unsolved cell.
     member this.Unit(u: Units.UnitTerm) =
         let u = Units.prune u
 
         let atom (a: Units.UnitAtom) =
             match a with
             | Units.UName s -> s
-            | Units.UVar s -> "'" + s
+            | Units.UVar s -> "'" + this.Name(Name.ofString s)
             | Units.UMeta c -> numbered unitCells "?u" c.UId
 
         let exp (r: Units.Rational) =
@@ -736,7 +738,7 @@ type private Dumper(out: TextWriter, key: string, opts: DumpOptions) =
     ///   `(name arg...)` with them.
     /// - `(ARROW arg... ret)` for a function, ARROW as `Arrow` writes it.
     /// - `(Tuple t...)`, `(assoc Trait name implementor)`, and `(num carrier
-    ///   unit)` for a number with a unit.
+    ///   unit)` for a number with a unit; with the unit 1, the carrier.
     /// - `?K` for an unsolved variable, K by first appearance in the file.
     member this.Type(t: TypedAST.HMType) : string =
         let all (ts: TypedAST.HMType list) = ts |> List.map (fun t -> " " + this.Type t) |> String.concat ""
@@ -750,6 +752,9 @@ type private Dumper(out: TextWriter, key: string, opts: DumpOptions) =
         | TypedAST.TTuple args -> $"(Tuple%s{all args})"
         | TypedAST.TVar n -> this.Name n
         | TypedAST.TAssoc(tr, a, impl) -> $"(assoc %s{this.Name tr} %s{this.Name a} %s{this.Type impl})"
+        // A unit solved to 1 is no unit, as `tnum` makes it: which of the
+        // two a type holds depends on when it was last pruned.
+        | TypedAST.TNum(carrier, u) when Units.isOne (Units.prune u) -> this.Type carrier
         | TypedAST.TNum(carrier, u) -> $"(num %s{this.Type carrier} %s{this.Unit u})"
 
     /// The text of `v` if it is a leaf.
@@ -1133,6 +1138,45 @@ let main args =
                 for n, b in NameMap.toList Prelude.prelude.Bindings |> List.sortWith (fun (a, _) (b, _) -> String.CompareOrdinal(Name.text a, Name.text b)) do
                     let m = if b.IsMutable then " mutable" else ""
                     out.WriteLine $"%s{dumper.Name n}: %s{schemeText dumper b.Scheme}%s{m}")
+            0
+        // For each pair of the prelude's bindings, `a` up to `b` in name
+        // order: both instantiated a level in, unified, and the first
+        // generalized again at the level out. A line `a ~ b: RESULT ::
+        // scheme | constraints`, RESULT `OK` or the error, its lines joined
+        // by ` | `. What bjoc's unification is checked against.
+        | [ "unify-pairs" ] ->
+            inCompilation (fun () ->
+                let env = Prelude.prelude
+                let registry = env.Registry
+
+                let bindings =
+                    NameMap.toList env.Bindings
+                    |> List.sortWith (fun (a, _) (b, _) -> String.CompareOrdinal(Name.text a, Name.text b))
+                    |> Array.ofList
+
+                for i in 0 .. bindings.Length - 1 do
+                    for j in i .. bindings.Length - 1 do
+                        let n1, b1 = bindings[i]
+                        let n2, b2 = bindings[j]
+                        let dumper = Dumper(out, "", { Raw = false })
+                        Unification.enterLevel ()
+                        let t1, _, cs = Unification.instantiate registry b1.Scheme
+                        let t2, _, _ = Unification.instantiate registry b2.Scheme
+
+                        let result =
+                            try
+                                Unification.unify registry t1 t2
+                                "OK"
+                            with e ->
+                                e.Message.Replace("\n", " | ")
+
+                        Unification.exitLevel ()
+                        let constraints =
+                            cs
+                            |> List.map (fun c -> $"(%s{dumper.Name c.TraitName} %s{dumper.Type c.TargetType})")
+                            |> String.concat " "
+                        let scheme = Unification.generalize env t1
+                        out.WriteLine $"%s{Name.text n1} ~ %s{Name.text n2}: %s{result} :: %s{schemeText dumper scheme} | %s{constraints}")
             0
         | [ "builtins" ] ->
             for n in Prelude.builtinNames |> Seq.map Name.text |> Seq.sort do
