@@ -1,0 +1,223 @@
+;; (bjoc check-env) — what the checker carries through a module, and the
+;; environment's bindings: the F# compiler's `Unification.addBinding` and its
+;; siblings, the spellings of `TypeEnv`, and the per-compilation state of
+;; `TypeEnv` and `Traits` gathered into one value (`Ctx`).
+;;
+;; A pending obligation holds the cells its type reaches back from
+;; generalization while it waits (`hold-type!`): an open literal holds them
+;; and its unit cells when it is noted, and lets go when it is settled.
+
+(export Ctx
+        OpenLiteral
+        make-ctx
+        ctx-checker
+        ctx-cells
+        ctx-diags
+        at-level
+        try-find-binding
+        contains-binding?
+        lookup
+        add-binding
+        add-local-binding
+        remove-local-binding
+        add-fun-meta
+        colour-effect
+        recolour
+        original-name
+        original-type-name
+        original-trait-name
+        note-open-literal!
+        open-literals
+        settle-open-literal!)
+
+(import (std prelude))
+(import (bjoc ast))
+(import (bjoc fail))
+(import (bjoc types))
+(import (bjoc registry))
+(import (bjoc unify))
+(import (bjoc env))
+(import (bjoc diagnostics))
+(import (bjoc type-show))
+
+;; ---------------------------------------------------------------------------
+;; The checker's state
+;; ---------------------------------------------------------------------------
+
+;; A numeric literal whose type is still open: its type, its text, where it
+;; is (`TypeEnv.openLiterals`).
+(type (: OpenLiteral (Record (: type HMType)
+                             (: text string)
+                             (: range SrcRange))))
+
+;; - `checker`: the cells, and where inference is.
+;; - `diags`: what the check has found.
+;; - `literals`: the open numeric literals, the latest first.
+(type (: Ctx (Record (: checker Checker)
+                     (: diags Diags)
+                     (: literals (List OpenLiteral) #:mutable))))
+
+(: (-> Ctx))
+(defun (make-ctx)
+  (Ctx (checker (make-checker (make-cells)))
+       (diags (make-diags))
+       (literals '())))
+
+(: (-> Ctx Checker))
+(defun (ctx-checker cx)
+  (record-ref cx checker))
+
+(: (-> Ctx Cells))
+(defun (ctx-cells cx)
+  (checker-cells (record-ref cx checker)))
+
+(: (-> Ctx Diags))
+(defun (ctx-diags cx)
+  (record-ref cx diags))
+
+;; Runs `f` a level in, and comes out again however it ends.
+(: (-> Ctx (-> %a) %a))
+(defun (at-level cx f)
+  (def c (ctx-cells cx))
+  (def level (cells-level c))
+  (cells-enter-level! c)
+  (match (try (f) #:catch (System.Exception))
+    ((Ok v) (cells-set-level! c level) v)
+    ((Err e) (cells-set-level! c level) (raise e))))
+
+;; Notes a literal whose type is open, and holds its cells.
+(: (-> Ctx HMType string SrcRange void))
+(defun (note-open-literal! cx t text r)
+  (def c (ctx-cells cx))
+  (hold-type! c HoldGeneral t 1)
+  (hold-type! c HoldUnits t 1)
+  (record-set! cx (literals (Cons (OpenLiteral (type t) (text text) (range r)) (record-ref cx literals)))))
+
+;; The open literals in the order they were noted.
+(: (-> Ctx (List OpenLiteral)))
+(defun (open-literals cx)
+  (list-reverse (record-ref cx literals)))
+
+;; Takes `lit` out of the open literals, and lets go of its cells.
+(: (-> Ctx OpenLiteral void))
+(defun (settle-open-literal! cx lit)
+  (def c (ctx-cells cx))
+  (hold-type! c HoldGeneral (record-ref lit type) -1)
+  (hold-type! c HoldUnits (record-ref lit type) -1)
+  (record-set! cx (literals (list-filter #(not (eq? & lit)) (record-ref cx literals)))))
+
+;; ---------------------------------------------------------------------------
+;; Bindings
+;; ---------------------------------------------------------------------------
+
+;; `name`'s binding, a local one before one at module level.
+(: (-> Env Symbol (Option Binding)))
+(defun (try-find-binding env name)
+  (def locals (record-ref env local-bindings))
+  (if (map-empty? locals)
+      (map-try-ref (record-ref env bindings) name)
+      (match (map-try-ref locals name)
+        ((Some b) b)
+        (None (map-try-ref (record-ref env bindings) name)))))
+
+(: (-> Env Symbol bool))
+(defun (contains-binding? env name)
+  (some? (try-find-binding env name)))
+
+;; `name`'s binding, or the error that it has none.
+;;
+;; Not here yet: the notes for an opaque record's key, a spelling the
+;; imports hide and a name withheld by `only` or `except`.
+(: (-> Env Symbol Binding))
+(defun (lookup env name)
+  (match (try-find-binding env name)
+    ((Some b) b)
+    (None
+     (def text (symbol->string name))
+     (def shown (if (module-key? text) (substring-after-last text ".") text))
+     (fail (str "Unbound variable: " shown)))))
+
+(: (-> string string string))
+(defun (substring-after-last s sep)
+  (match (string-search-backward s sep)
+    ((Some at) (substring s (string-cursor-forward s at (string-length sep)) (string-cursor-end s)))
+    (None s)))
+
+;; What binding a name drops beside its binding: the shape of a call to what
+;; it named, that it was a trait's method, deprecated, or an escape.
+(: (-> Env Symbol Env))
+(defun (shadowing env name)
+  (def metas (record-ref env fun-metas))
+  (def methods (record-ref env trait-method-names))
+  (def deprecated (record-ref env deprecated-names))
+  (def escapes (record-ref env escapes))
+  (record-set env
+              (fun-metas (if (map-has-key? metas name) (map-remove metas name) metas))
+              (trait-method-names (if (in-set? methods name) (map-remove methods name) methods))
+              (deprecated-names (if (map-has-key? deprecated name) (map-remove deprecated name) deprecated))
+              (escapes (if (map-has-key? escapes name) (map-remove escapes name) escapes))))
+
+;; Binds `name` at module level, over whatever it named.
+(: (-> Symbol Binding Env Env))
+(defun (add-binding name b env)
+  (def bound (record-set env (bindings (map-set (record-ref env bindings) name b))))
+  (shadowing bound name))
+
+;; Binds `name` in the local overlay, leaving the module's bindings alone.
+(: (-> Symbol Binding Env Env))
+(defun (add-local-binding name b env)
+  (def bound (record-set env (local-bindings (map-set (record-ref env local-bindings) name (Some b)))))
+  (shadowing bound name))
+
+;; Hides `name` in local scope.
+(: (-> Symbol Env Env))
+(defun (remove-local-binding name env)
+  (cond
+    ((map-has-key? (record-ref env bindings) name)
+     (record-set env (local-bindings (map-set (record-ref env local-bindings) name None))))
+    ((map-has-key? (record-ref env local-bindings) name)
+     (record-set env (local-bindings (map-remove (record-ref env local-bindings) name))))
+    (else env)))
+
+(: (-> Symbol FunMeta Env Env))
+(defun (add-fun-meta name m env)
+  (record-set env (fun-metas (map-set (record-ref env fun-metas) name m))))
+
+;; ---------------------------------------------------------------------------
+;; Colours and spellings
+;; ---------------------------------------------------------------------------
+
+(: (-> Colour Effect))
+(defun (colour-effect c)
+  (match c
+    (Ordinary ESync)
+    (Suspending EAsync)))
+
+;; `t` with its outermost arrow painted `eff`.
+(: (-> Effect HMType HMType))
+(defun (recolour eff t)
+  (match t
+    ((TFun args ret _ _) (tfun args ret eff))
+    (other other)))
+
+;; The name an import alias stands for, but a def's or a macro's.
+(: (-> Registry Symbol Symbol))
+(defun (original-name reg name)
+  (match (map-try-ref (record-ref reg import-aliases) name)
+    ((Some a)
+     (match (record-ref a kind)
+       ((or AliasDef AliasMacro) name)
+       (_ (record-ref a original-name))))
+    (None name)))
+
+(: (-> Registry Symbol Symbol))
+(defun (original-type-name reg name)
+  (match (map-try-ref (record-ref reg type-spellings) name)
+    ((Some a) (record-ref a original-name))
+    (None name)))
+
+(: (-> Registry Symbol Symbol))
+(defun (original-trait-name reg name)
+  (match (map-try-ref (record-ref reg trait-spellings) name)
+    ((Some a) (record-ref a original-name))
+    (None name)))
