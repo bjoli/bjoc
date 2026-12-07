@@ -388,7 +388,8 @@ let private expansions (out: TextWriter) (paths: string list) =
 ///   macro, which `takeMacroExports` keeps in an `(export ...)`;
 /// - `ambiguous NAME module|alone MODULE...` per value name two imports offer
 ///   as different things (`Diagnostics.ambiguousImports`): whether it arrives
-///   with its module, and the modules that offer it.
+///   with its module, and the modules that offer it; `ambiguous-trait ...`
+///   the same per trait name.
 ///
 /// A file whose imports are not built is written `ERROR`.
 let private macros (out: TextWriter) (paths: string list) =
@@ -411,7 +412,8 @@ let private macros (out: TextWriter) (paths: string list) =
                             |> Map.toList
                             |> List.choose (fun ((space, name), entry) ->
                                 match space with
-                                | Diagnostics.ValueName -> Some(name, entry)
+                                | Diagnostics.ValueName -> Some("ambiguous", name, entry)
+                                | Diagnostics.TraitName -> Some("ambiguous-trait", name, entry)
                                 | _ -> None)
 
                         imports <- [ offered, List.ofSeq plain, ambiguous ]
@@ -456,9 +458,9 @@ let private macros (out: TextWriter) (paths: string list) =
 
                 out.WriteLine("plain" + names plain)
 
-                for name, (modules, withModule) in ambiguous do
+                for space, name, (modules, withModule) in ambiguous do
                     let arrives = if withModule then "module" else "alone"
-                    out.WriteLine($"ambiguous %s{name} %s{arrives} " + String.concat " " modules)
+                    out.WriteLine($"%s{space} %s{name} %s{arrives} " + String.concat " " modules)
 
         with e ->
             let first = e.Message.Split('\n')[0]
