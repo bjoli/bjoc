@@ -36,6 +36,8 @@
 (import (bjoc check-pattern))
 (import (only (bjoc type-show) show-types-together))
 (import (only (bjoc clr-reflect) try-resolve-type))
+(import (only (bjoc trait-decl) type-key module-name-of-key))
+(import (only (bjoc type-show) show-type-name type-key-parts))
 
 (: (-> string SrcRange %a))
 (defun (not-ported what r)
@@ -234,13 +236,18 @@
     ((EApp (EIdent name _) args r)
      #:when (in-set? (record-ref env trait-method-names) name)
      (infer-trait-method-call cx env name args r))
-    ((EApp (EIdent name _) _ r) #:when (map-has-key? (record-ref reg records) name) (not-ported "a record constructor" r))
+    ((EApp (EIdent name hr) args r)
+     #:when (map-has-key? (record-ref reg records) name)
+     (unless (representation-visible? reg (code-module env hr) name)
+       (fail! (str "Type Error at " (format-pos r) ": '" (show-type-name (text name)) "' cannot be constructed here. "
+                   (opaque-type-note reg name))))
+     (infer-record-construct cx env name args r))
     ((EApp (EIdent name _) _ r) #:when (and (string-starts-with? (text name) ".") (> (string-length (text name)) 1))
      (not-ported "a .NET member call" r))
     ((EApp (EIdent name _) _ r) #:when (class-construct-name? env name) (not-ported "a .NET constructor" r))
     ((EApp (EIdent name _) _ r)
      #:when (and (map-has-key? (record-ref reg clr-externs) name) (not (contains-binding? env name)))
-     (not-ported "an extern call" r))
+     (not-ported (str "an extern call (" (text name) ")") r))
     ((EApp (EIdent name _) _ r) #:when (and (= (text name) "apply") (not (contains-binding? env name)))
      (not-ported "apply" r))
     ((EApp target args r) (infer-general-app cx env target args r))
@@ -267,12 +274,262 @@
      (typed-as body-type r (THoist t-body)))
     ((ESet name value r) (infer-set cx env name value r))
     ((EFun args body colour r) (infer-lambda cx None env args body colour r))
+    ((EGetField target field r)
+     (def (Tuple target-type typed-target) (infer cx env target))
+     (infer-field-read cx env target-type typed-target field r))
+    ((ERecordUpdate target fields r) (infer-record-update cx env target fields r))
+    ((ERecordSet target fields r) (infer-record-set cx env target fields r))
     (form
      #:when (tail-form? form)
      (match (infer-tail-form cx (fun (e x) (infer cx e x)) env form)
        ((Some answer) answer)
        (None (not-ported "this form" (expr-range form)))))
     (other (not-ported (str "this expression (" (expr-kind other) ")") (expr-range other)))))
+
+;; ---------------------------------------------------------------------------
+;; Records
+;; ---------------------------------------------------------------------------
+
+;; The module whose code a range is: its own, or the one being checked
+;; (`codeModule`).
+(: (-> Env SrcRange string))
+(defun (code-module env r)
+  (def m (range-module r))
+  (if (= m "") (record-ref env current-module) m))
+
+(: (-> string AccessScope bool))
+(defun (scope-covers? module scope)
+  (match scope
+    ((ScopeModule k) (= module k))
+    ((ScopeTree k) (or (= module k) (string-starts-with? module (str k "."))))))
+
+;; Whether the code of `module` may see how the type `key` is made
+;; (`representationVisible`).
+(: (-> Registry string Symbol bool))
+(defun (representation-visible? reg module key)
+  (match (map-try-ref (record-ref reg opaque-types) key)
+    ((Some scopes) (any? #(scope-covers? module &) scopes))
+    (None #t)))
+
+;; Why the representation of `key` is not visible here (`opaqueTypeNote`).
+(: (-> Registry Symbol string))
+(defun (opaque-type-note reg key)
+  (def whose
+    (match (match (map-try-ref (record-ref reg opaque-types) key) ((Some s) s) (None '()))
+      (Nil "its own module")
+      (scopes (string-join (list->vec (list-map #(match &
+                                                   ((ScopeModule k) (module-name-of-key k))
+                                                   ((ScopeTree k) (str "every module under " k)))
+                                                scopes))
+                           " and "))))
+  (str (show-type-name (text key)) " is exported #:opaque, so its representation is visible only to the code of " whose
+       ". A value of it can be held and passed on here, and built and taken apart through the functions that module exports."))
+
+;; A record's type at fresh variables, its fields as declared, and its
+;; fields at those variables (`instantiateRecord`).
+(: (-> Checker Registry Symbol (Tuple HMType (List (Tuple Symbol HMType)) (List (Tuple Symbol HMType)))))
+(defun (instantiate-record ch reg name)
+  (def (Tuple t-args fields) (match (map-try-ref (record-ref reg records) name) ((Some x) x) (None (Tuple '() '()))))
+  (def (Tuple t fresh _) (instantiate ch reg (make-scheme t-args '() (tcon name (list-map TVar t-args)))))
+  (def subst (zip-pairs t-args fresh))
+  (Tuple t fields (list-map #(match & ((Tuple n ft) (Tuple n (subst-type-vars subst ft)))) fields)))
+
+(: (-> (List %a) (List %b) (List (Tuple %a %b))))
+(defun (zip-pairs xs ys)
+  (match (Tuple xs ys)
+    ((Tuple (Cons x xr) (Cons y yr)) (Cons (Tuple x y) (zip-pairs xr yr)))
+    (_ '())))
+
+(: (-> (List (Tuple Symbol HMType)) Symbol (Option HMType)))
+(defun (field-type-in fields name)
+  (match (find #(= (fst &) name) fields) ((Some (Tuple _ t)) (Some t)) (None None)))
+
+;; Which record a `record-ref` or `record-set` is about: the target's type
+;; when it is known, else the one visible record with the field
+;; (`recordTypeOfField`).
+(: (-> Checker Registry string string HMType Symbol SrcRange Symbol))
+(defun (record-type-of-field ch reg module verb target-type field r)
+  (defun (refuse key)
+    (fail (str "Type Error at " (format-pos r) ": '" (text field) "' cannot be " verb " here. " (opaque-type-note reg key))))
+  (def known
+    (match (prune ch reg target-type)
+      ((TCon name _ _) (if (map-has-key? (record-ref reg records) name) (Some name) None))
+      (_ None)))
+  (match known
+    ((Some name) (if (representation-visible? reg module name) name (refuse name)))
+    (None
+     (def owners (match (map-try-ref (record-ref reg record-fields) field) ((Some os) os) (None '())))
+     (match (list-filter #(representation-visible? reg module &) owners)
+       ((Cons only Nil) only)
+       (Nil
+        (match owners
+          ((Cons hidden _) (refuse hidden))
+          (Nil (fail (str "Type Error at " (format-pos r) ": no record or struct type has a field named '" (text field) "'.")))))
+       (many
+        (fail (str "Type Error at " (format-pos r) ": '" (text field) "' is a field of "
+                   (string-join (list->vec (list-map text many)) ", ")
+                   ", and the type of the value here is not known yet. Annotate it, or give the enclosing function a signature.")))))))
+
+;; `name` as written: without a module's qualification, a key's module, or
+;; a fresh name's number.
+(: (-> Symbol Symbol))
+(defun (original-field-name name)
+  (def t (text name))
+  (def unkeyed
+    (match (if (string-contains? t ".") (type-key-parts t) None)
+      ((Some (Tuple _ bare)) bare)
+      (None t)))
+  (def stripped (string->symbol (base-name (written-name unkeyed))))
+  (if (= stripped name) name (original-field-name stripped)))
+
+;; A name qualified `Module_Module::name`, without its qualifier
+;; (`Naming.writtenName`).
+(: (-> string string))
+(defun (written-name name)
+  (match (string-search-backward name "::")
+    ((Some at)
+     (def qualifier (substring name (string-cursor-start name) at))
+     (if (string-ends-with? qualifier "_Module")
+         (substring name (string-cursor-forward name at 2) (string-cursor-end name))
+         name))
+    (None name)))
+
+(: (-> Symbol Expr (Tuple Symbol Expr)))
+(defun (record-argument record-name arg)
+  (match arg
+    ((EApp (EIdent f _) (Cons v Nil) _) (Tuple f v))
+    ((EApp (EResolved f _) (Cons v Nil) _) (Tuple f v))
+    ((EApp (EResolved marker _) (Cons (EQuotedSymbol f _) (Cons v (Cons _ Nil))) _)
+     #:when (= (text marker) "%field-or-call")
+     (Tuple f v))
+    (bad
+     (fail (str "Type Error at " (format-pos (expr-range bad)) ": '" (text record-name)
+                "' is a record type, so each argument is one of its fields, written (field-name value).")))))
+
+;; A field's value checked against the field's type at this use.
+(: (-> Ctx Env Symbol Symbol HMType Expr TypedExpr))
+(defun (field-value cx env record-name name expected value)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (def (Tuple value-type typed-value) (infer cx env value))
+  (located-at (expr-range value)
+              #(unify-expecting ch reg expected value-type
+                                (str "the field '" (text name) "' of '" (show-type-name (text record-name)) "'")))
+  (bridge-to-suspending cx env expected typed-value))
+
+;; `(Record (field value) ...)` (`inferRecordConstruct`).
+(: (-> Ctx Env Symbol (List Expr) SrcRange (Tuple HMType TypedExpr)))
+(defun (infer-record-construct cx env record-name args r)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (def written (list-map #(record-argument record-name &) args))
+  (def (Tuple record-type expected-fields fields) (instantiate-record ch reg record-name))
+  (def renamed
+    (list-map #(match &
+                 ((Tuple n v)
+                  (if (some? (field-type-in fields n))
+                      (Tuple n v)
+                      (let ((b (original-field-name n)))
+                        (if (some? (field-type-in fields b)) (Tuple b v) (Tuple n v))))))
+              written))
+  (def field-list (string-join (list->vec (list-map #(text (fst &)) expected-fields)) ", "))
+  (def provided
+    (list-foldl (fun (entry acc)
+                  (match entry
+                    ((Tuple n v)
+                     (when (any? #(= (fst &) n) acc)
+                       (fail! (str "Type Error at " (format-pos r) ": field '" (text n) "' of '" (text record-name) "' is given twice.")))
+                     (match (field-type-in fields n)
+                       ((Some expected) (list-append acc (list (Tuple n (field-value cx env record-name n expected v)))))
+                       (None
+                        (fail (str "Type Error at " (format-pos (expr-range v)) ": '" (text record-name) "' has no field '" (text n)
+                                   "'. Its fields are: " field-list ".")))))))
+                '()
+                renamed))
+  (def ordered
+    (list-map #(match &
+                 ((Tuple n _)
+                  (match (find (fun (p) (= (fst p) n)) provided)
+                    ((Some (Tuple _ te)) (Tuple n te))
+                    (None (fail (str "Type Error at " (format-pos r) ": '" (text record-name) "' is missing field '" (text n)
+                                     "'. Every field has to be given."))))))
+              expected-fields))
+  (typed-as record-type r (TRecordMake ordered)))
+
+;; `(record-ref target field)` (`inferFieldRead`).
+(: (-> Ctx Env HMType TypedExpr Symbol SrcRange (Tuple HMType TypedExpr)))
+(defun (infer-field-read cx env target-type typed-target field r)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (def record-name (record-type-of-field ch reg (code-module env r) "read" target-type field r))
+  (def (Tuple record-type _ fields) (instantiate-record ch reg record-name))
+  (unify ch reg target-type record-type)
+  (match (field-type-in fields field)
+    ((Some t) (typed-as t r (TGetField typed-target field)))
+    (None (fail (str "Type Error: Field '" (text field) "' does not belong to record '" (text record-name) "' at " (format-pos r))))))
+
+;; `(record-set target (field value) ...)`, a copy (`inferRecordUpdate`).
+(: (-> Ctx Env Symbol (List (Tuple Symbol Expr)) SrcRange (Tuple HMType TypedExpr)))
+(defun (infer-record-update cx env target fields r)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (def (Tuple target-type _ _) (instantiate ch reg (record-ref (lookup env target) scheme)))
+  (when (list-empty? fields)
+    (fail! (str "Type Error at " (format-pos r) ": a record-set has to update at least one field.")))
+  (def record-name (record-type-of-field ch reg (code-module env r) "updated" target-type (fst (list-head fields)) r))
+  (def (Tuple record-type _ expected) (instantiate-record ch reg record-name))
+  (unify ch reg target-type record-type)
+  (def typed-fields
+    (list-map #(match &
+                 ((Tuple n v)
+                  (def (Tuple value-type typed-value) (infer cx env v))
+                  (match (field-type-in expected n)
+                    ((Some t)
+                     (located-at (expr-range v)
+                                 (fun () (unify-expecting ch reg t value-type
+                                                          (str "the field '" (text n) "' of '" (show-type-name (text record-name)) "'"))))
+                     (Tuple n (bridge-to-suspending cx env t typed-value)))
+                    (None (fail (str "Type Error: Field '" (text n) "' does not belong to record '" (text record-name) "' at " (format-pos r)))))))
+              fields))
+  (typed-as target-type r (TRecordUpdate target typed-fields)))
+
+;; `(record-set! target (field value) ...)`, in place (`inferRecordSet`).
+(: (-> Ctx Env Symbol (List (Tuple Symbol Expr)) SrcRange (Tuple HMType TypedExpr)))
+(defun (infer-record-set cx env target fields r)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (def (Tuple target-type _ _) (instantiate ch reg (record-ref (lookup env target) scheme)))
+  (def record-name (record-type-of-field ch reg (code-module env r) "written" target-type (fst (list-head fields)) r))
+  (def (Tuple record-type _ expected) (instantiate-record ch reg record-name))
+  (unify ch reg target-type record-type)
+  (def module (code-module env r))
+  (unless (= (type-key module (text record-name)) (text record-name))
+    (fail! (str "Type Error at " (format-pos r) ": '" (show-type-name (text record-name))
+                "' was declared in another module, so this one may not write its fields. A module that means its state to be written from outside exports functions that write it.")))
+  (def mutable-fields (match (map-try-ref (record-ref reg mutable-record-fields) record-name) ((Some fs) fs) (None '())))
+  (def shown (show-type-name (text record-name)))
+  (def typed-fields
+    (list-map #(match &
+                 ((Tuple n v)
+                  (def (Tuple value-type typed-value) (infer cx env v))
+                  (def typed*
+                    (match (field-type-in expected n)
+                      ((Some t)
+                       (located-at (expr-range v)
+                                   (fun () (unify-expecting ch reg t value-type (str "the field '" (text n) "' of '" shown "'"))))
+                       (bridge-to-suspending cx env t typed-value))
+                      (None (fail (str "Type Error at " (format-pos r) ": field '" (text n) "' does not belong to record '" shown "'.")))))
+                  (unless (list-contains? mutable-fields n)
+                    (def writable
+                      (if (list-empty? mutable-fields)
+                          "It has no mutable fields."
+                          (str "Its mutable fields are: " (string-join (list->vec (list-map text mutable-fields)) ", ") ".")))
+                    (fail! (str "Type Error at " (format-pos r) ": field '" (text n) "' of '" shown
+                                "' is not mutable, so it cannot be written in place. Declare it (: " (text n)
+                                " <type> #:mutable), or use record-set for a copy. " writable)))
+                  (Tuple n typed*)))
+              fields))
+  (typed-as unit-type r (TRecordSet target typed-fields)))
 
 ;; The constructor of `e`, for a refusal.
 (: (-> Expr string))
