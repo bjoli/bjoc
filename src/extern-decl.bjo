@@ -4,7 +4,9 @@
 ;; Not here yet: out parameters, generic methods, and members of a generic
 ;; type.
 
-(export check-import-extern)
+(export check-import-extern
+        check-import-class
+        pre-register-classes)
 
 (import (std prelude))
 (import (bjoc fail))
@@ -18,7 +20,9 @@
 (import (bjoc typed-ast))
 (import (bjoc clr-reflect))
 (import (bjoc dotnet-interop))
+(import (only (bjoc foreign-typing) newtype-test))
 (import (only (bjoc type-show) show-type))
+(import (only (bjoc trait-decl) bare-type-name))
 
 (: (-> string SrcRange %a))
 (defun (refuse what r)
@@ -240,3 +244,156 @@
                 shadowed
                 failed))
   (Tuple placeholders (if (list-empty? infos) '() (list (TImportExtern infos r)))))
+
+;; ---------------------------------------------------------------------------
+;; import/class
+;; ---------------------------------------------------------------------------
+
+;; What a clause declares, checked against .NET, without its constructor
+;; (`classInfoOfSpec`).
+(: (-> ClassImportSpec ClrClassInfo))
+(defun (class-info-of-spec spec)
+  (def where (format-pos (record-ref spec range)))
+  (def clr-class (record-ref spec clr-class))
+  (def params (record-ref spec type-params))
+  (def n (list-length params))
+  (def alias (symbol->string (record-ref spec alias)))
+  (def t (resolve-class-type where clr-class n))
+  (def generic (.-IsGenericTypeDefinition t))
+  (def arity (array-length (.GetGenericArguments t)))
+  (when (and generic (= n 0))
+    (def written (string-join (list->vec (loop (:for i (range 0 arity))
+                                               (:acc out (listing (str "%" (list-head (list-drop-n (list "a" "b" "c" "d" "e" "f" "g" "h") i)))))
+                                           => out))
+                              " "))
+    (fail! (str "Type Error at " where ": '" clr-class "' is a generic type taking " (int->string arity)
+                " argument(s), so it is a type constructor rather than a type. Import it applied to its parameters: (("
+                alias " " written ") (: " clr-class "))).")))
+  (when (and (not generic) (> n 0))
+    (fail! (str "Type Error at " where ": '" clr-class "' is not a generic type, so '" alias "' takes no type parameters. Write the alias bare.")))
+  (when (and generic (not (= arity n)))
+    (fail! (str "Type Error at " where ": '" clr-class "' takes " (int->string arity) " type argument(s), but '" alias
+                "' was declared with " (int->string n) ".")))
+  (when (and generic (not (list-empty? (record-ref spec exceptions))))
+    (fail! (str "Type Error at " where ": #:exceptions is not supported on the constructor of a generic class yet. Catch the exception with try, or import a static factory with import/extern and #:exceptions.")))
+  (check-exception-names where "#:exceptions" (record-ref spec exceptions))
+  (match (record-ref spec raises)
+    ((Raises names) (check-exception-names where "#:raises" names))
+    (_ unit))
+  (when (and (record-ref spec defect) (not (exception-type? t)))
+    (fail! (str "Type Error at " where ": #:defect says an exception type is a mistake in the program, and '" clr-class
+                "' does not derive from System.Exception.")))
+  (ClrClassInfo (alias (record-ref spec alias))
+                (clr-name (clr-type-name t))
+                (type-params params)
+                (ctor-type None)
+                (ctor-exceptions (record-ref spec exceptions))
+                (defect (record-ref spec defect))
+                (raises (record-ref spec raises))))
+
+;; The type an imported class's alias expands to (`classAliasTarget`).
+(: (-> ClrClassInfo HMType))
+(defun (class-alias-target info)
+  (tcon (string->symbol (record-ref info clr-name))
+        (list-map #(TVar (string->symbol (str "'" (symbol->string &)))) (record-ref info type-params))))
+
+;; An imported spelling of `alias` gives way to the class (`dropImportedTypeSpelling`).
+(: (-> string Symbol Registry Registry))
+(defun (drop-imported-type-spelling module alias reg)
+  (: (-> ImportAlias bool))
+  (defun (imported? a)
+    (def original (symbol->string (record-ref a original-name)))
+    (= (bare-type-name module original) original))
+  (def spellings (record-ref reg type-spellings))
+  (def types
+    (match (map-try-ref spellings alias)
+      ((Some a) (if (imported? a) (map-remove spellings alias) spellings))
+      (None spellings)))
+  (def aliases (record-ref reg import-aliases))
+  (def values
+    (match (map-try-ref aliases alias)
+      ((Some a) (if (and (match (record-ref a kind) (AliasConstructor #t) (_ #f)) (imported? a)) (map-remove aliases alias) aliases))
+      (None aliases)))
+  (def case-table (record-ref reg case-spellings))
+  (def cases
+    (match (map-try-ref case-table alias)
+      ((Some keys)
+       (match (list-filter #(not (= (bare-type-name module (symbol->string &)) (symbol->string &))) keys)
+         (Nil (map-remove case-table alias))
+         (own (map-set case-table alias own))))
+      (None case-table)))
+  (record-set reg (type-spellings types) (import-aliases values) (case-spellings cases)))
+
+;; The aliases of a group's classes, for its signatures (the pre-pass of
+;; `checkModule`). A clause that fails is left to its declaration.
+(: (-> Diags Env (List ClassImportSpec) Env))
+(defun (pre-register-classes d env specs)
+  (list-foldl (fun (spec acc)
+                (match (attempt d #(class-info-of-spec spec))
+                  ((Some info)
+                   (def reg (drop-imported-type-spelling (record-ref acc current-module) (record-ref info alias) (record-ref acc registry)))
+                   (record-set acc (registry (record-set reg (aliases (map-set (record-ref reg aliases) (record-ref info alias)
+                                                                                (Tuple (record-ref info type-params) (class-alias-target info))))))))
+                  (None acc)))
+              env
+              specs))
+
+;; `(import/class clause ...)` (`checkImportClass`).
+(: (-> Ctx Env (List ClassImportSpec) SrcRange (Tuple Env (List TDecl))))
+(defun (check-import-class cx env specs r)
+  (def module (record-ref env current-module))
+  (def base-infos (list-map class-info-of-spec specs))
+  (def with-aliases
+    (list-foldl (fun (info reg)
+                  (def alias (record-ref info alias))
+                  (def reg* (drop-imported-type-spelling module alias reg))
+                  (record-set reg*
+                              (clr-classes (map-set (record-ref reg* clr-classes) alias info))
+                              (aliases (map-set (record-ref reg* aliases) alias (Tuple (record-ref info type-params) (class-alias-target info))))
+                              (local-types (set-add (set-add (record-ref reg* local-types) alias)
+                                                    (string->symbol (record-ref info clr-name))))))
+                (record-ref env registry)
+                base-infos))
+  (loop (:for spec specs)
+        (:do (match (record-ref spec constructor-type)
+               ((Some (TArrow mandatory _ _ _ _ _))
+                (when (any? out-param? mandatory)
+                  (fail! (str "Type Error at " (format-pos (record-ref spec range))
+                              ": constructors with out parameters are not supported. '" (record-ref spec clr-class)
+                              "' is imported with (out T) in its constructor signature; wrap the constructor in a C# factory method that returns the outs, or import such a method with import/extern."))))
+               (_ unit))))
+  (def infos
+    (loop (:for info base-infos)
+          (:for spec specs)
+          (:acc out (listing (record-set info (ctor-type (match (record-ref spec constructor-type)
+                                                            ((Some ft) (Some (resolve-type-annotation with-aliases ft)))
+                                                            (None None))))))
+      => out))
+  (loop (:for info infos)
+        (:for spec specs)
+        (:do (check-declared-constructor cx with-aliases info spec)))
+  (def final (list-foldl (fun (info reg) (record-set reg (clr-classes (map-set (record-ref reg clr-classes) (record-ref info alias) info))))
+                         with-aliases
+                         infos))
+  (Tuple (record-set env (registry final)) (list (TImportClass infos r))))
+
+;; A declared constructor signature names a constructor of the class.
+(: (-> Ctx Registry ClrClassInfo ClassImportSpec void))
+(defun (check-declared-constructor cx reg info spec)
+  (def where (format-pos (record-ref spec range)))
+  (def c (ctx-cells cx))
+  (def alias (symbol->string (record-ref info alias)))
+  (match (record-ref info ctor-type)
+    ((Some (TFun params result _ _))
+     (match result
+       ((TCon name _ _) #:when (= (symbol->string name) (record-ref info clr-name)) unit)
+       (other
+        (fail! (str "Type Error at " where ": the constructor signature of '" alias "' returns " (show-type c other)
+                    ". A constructor returns the class, " (show-type c (class-alias-target info)) "."))))
+     (if (list-empty? (record-ref info type-params))
+         (ignore (resolve-constructor c (newtype-test reg) where (resolve-type-or-fail where (record-ref info clr-name)) params))
+         (refuse "a generic class's declared constructor" (record-ref spec range))))
+    ((Some other)
+     (fail! (str "Type Error at " where ": the constructor signature of '" alias "' is " (show-type c other)
+                 ", which is not a function type.")))
+    (None unit)))
