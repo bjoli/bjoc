@@ -559,6 +559,140 @@
                                   (syntax (record-ref base syntax))))
   (typed-as ret-type r (foreign-call-node (record-ref resolved rc-declaring) member receiver coerced (Some meta))))
 
+;; The result type of the lambda an import used as a value becomes: a .NET
+;; void is the Bjolang unit, as the lambda is a `Func<..., Unit>`.
+(: (-> HMType HMType))
+(defun (lambda-result t)
+  (if (= t void-type) unit-type t))
+
+;; An import named as a value rather than applied (`inferExternValue`).
+;; - A method becomes a lambda that calls it, at its declared signature:
+;;   without one it is a method group, which is not a value.
+;; - A static `#:get` is the value itself, read wherever the name stands.
+;; - An instance `#:get` and a `#:set` become functions of the receiver.
+;; - An async method raises: the lambda could not suspend.
+(: (-> Ctx Env Symbol SrcRange (Tuple HMType TypedExpr)))
+(defun (infer-extern-value cx env name r)
+  (def reg (reg-of env))
+  (def ch (ctx-checker cx))
+  (def c (ctx-cells cx))
+  (def info (map-ref (record-ref reg clr-externs) name))
+  (def where (format-pos r))
+  (def member (record-ref info member-name))
+  (def instance (record-ref info instance))
+  (def (Tuple clr-type receiver-type) (extern-target where info))
+  (defun (ident-of n t) (typed t r (TIdent n '())))
+  (defun (lambda-of names params body result)
+    (def fun-type (tfun-sync params result))
+    (typed-as fun-type r (TLambda names body)))
+  (defun (fresh-name) (gensym "__foreign"))
+  (match (record-ref info kind)
+    ((or ExternGet ExternSet)
+     #:when (some? (record-ref info generic-type-args))
+     (def (Tuple param-types ret-type _ _) (instantiate-generic-extern cx env name info where))
+     (def arg-names (loop (:for _ param-types) (:acc out (listing (fresh-name))) => out))
+     (def arg-exprs (loop (:for n arg-names) (:for t param-types) (:acc out (listing (ident-of n t))) => out))
+     (def get? (match (record-ref info kind) (ExternGet #t) (_ #f)))
+     (def body
+       (match (Tuple get? arg-exprs)
+         ((Tuple #t (Cons recv Nil)) (typed ret-type r (TDotPropertyGet recv member ret-type)))
+         ((Tuple _ (Cons recv (Cons value Nil))) (typed void-type r (TDotPropertySet recv member value)))
+         (_ (fail (str "Type Error at " where ": '" (text name) "' names a member of the generic type '"
+                       (record-ref info clr-type) "', which is used through its receiver.")))))
+     (lambda-of arg-names param-types body (if get? (record-ref body type) (lambda-result void-type))))
+    (ExternGet
+     #:when (not instance)
+     (def member-type (resolve-member-read where clr-type member #t))
+     (def read (marshal-extern-result info (typed member-type r (TForeignStaticGet (record-ref info clr-type) member member-type))))
+     (Tuple (record-ref read type) read))
+    (ExternGet
+     (def member-type (resolve-member-read where clr-type member #f))
+     (def recv (fresh-name))
+     (def body (marshal-extern-result info (typed member-type r (TDotPropertyGet (ident-of recv receiver-type) member member-type))))
+     (lambda-of (list recv) (list receiver-type) body (record-ref body type)))
+    (ExternSet
+     (def (Tuple clr-member-type _) (resolve-member-write-clr where clr-type member (not instance)))
+     (def value (fresh-name))
+     ;; A .NET string member is set from a Bjolang string.
+     (def (Tuple member-type value-expr)
+       (match (clr-string-view-of clr-member-type)
+         ((Some seen) (Tuple seen (to-clr-string (ident-of value seen) clr-member-type)))
+         (None (Tuple clr-member-type (ident-of value clr-member-type)))))
+     (def (Tuple names params node)
+       (if instance
+           (let ((recv (fresh-name)))
+             (Tuple (list recv value) (list receiver-type member-type)
+                    (TDotPropertySet (ident-of recv receiver-type) member value-expr)))
+           (Tuple (list value) (list member-type) (TForeignStaticSet (record-ref info clr-type) member value-expr))))
+     (lambda-of names params (typed void-type r node) (lambda-result void-type)))
+    ((ExternEvent _) (not-ported "an event import as a value" r))
+    (ExternMethod
+     (when (record-ref info async)
+       (fail! (str "Type Error at " where ": '" (text name) "' names the async .NET method '" (record-ref info clr-type) "."
+                   member "', and calling it is a yield point, so it cannot be used as a value — the (fun ...) it would become may not suspend. Call it directly, or wrap the call in a bjoroutine of your own and pass that.")))
+     (when (some? (record-ref info outs)) (not-ported "an import/extern with out parameters" r))
+     (match (Tuple (record-ref info generic-type-args) (record-ref info declared-type))
+       ((Tuple (Some _) _)
+        (def (Tuple param-types ret-type targs owner-args) (instantiate-generic-extern cx env name info where))
+        (def method-params (if instance (list-tail param-types) param-types))
+        (def arg-names (loop (:for _ param-types) (:acc out (listing (fresh-name))) => out))
+        (def arg-exprs (loop (:for n arg-names) (:for t param-types) (:acc out (listing (ident-of n t))) => out))
+        (def meta (Some (generic-extern-meta info targs owner-args method-params ret-type)))
+        (def string-ins (record-ref info string-ins))
+        (def node
+          (if instance
+              (foreign-call-node (record-ref info clr-type) member (Some (list-head arg-exprs))
+                                 (convert-string-ins string-ins (list-tail arg-exprs)) meta)
+              (foreign-call-node (record-ref info clr-type) member None (convert-string-ins string-ins arg-exprs) meta)))
+        (def result-type (wrap-foreign-exceptions (record-ref info exceptions) ret-type))
+        (lambda-of arg-names param-types (typed result-type r node) (lambda-result result-type)))
+       ((Tuple None (Some (TFun declared-params declared-ret _ _)))
+        ;; The receiver of an instance member is the alias's first parameter
+        ;; and none of the method's.
+        (def (Tuple declared-receiver method-param-types)
+          (if instance
+              (match declared-params
+                ((Cons recv rest) (Tuple (Some recv) rest))
+                (Nil (fail (str "Type Error at " where ": '" (text name) "' names the instance method '" (record-ref info clr-type) "."
+                                member "', whose receiver is its first argument, but its declared type takes none."))))
+              (Tuple None declared-params)))
+        (settle-literals cx method-param-types)
+        (def resolved
+          (resolve-method-returning c (newtype-test reg) where (not instance) clr-type member method-param-types (Some declared-ret)))
+        (def resolved-params (record-ref resolved rc-params))
+        (loop (:for a method-param-types)
+              (:for p resolved-params)
+              (:do (unify ch reg a (if (= (prune ch reg a) p) p (seen-param-type p)))))
+        (match declared-receiver
+          ((Some t) (unify ch reg t (seen-type receiver-type)))
+          (None unit))
+        (def exceptions (record-ref info exceptions))
+        (def ret-type (wrap-foreign-exceptions exceptions (extern-result-type info (record-ref resolved rc-return))))
+        (def arg-names (loop (:for _ resolved-params) (:acc out (listing (fresh-name))) => out))
+        ;; The lambda takes Bjolang strings where the method takes .NET ones,
+        ;; and arrays where it takes spans.
+        (defun (passed n t)
+          (match (Tuple (clr-string-view-of t) (span-array-view-of t))
+            ((Tuple (Some seen) _) (to-clr-string (ident-of n seen) t))
+            ((Tuple None (Some array)) (let ((arg (ident-of n array))) (typed t r (TCast arg t))))
+            (_ (ident-of n t))))
+        (def arg-exprs (loop (:for n arg-names) (:for t resolved-params) (:acc out (listing (passed n t))) => out))
+        (def seen-params (loop (:for t resolved-params) (:acc out (listing (seen-param-type t))) => out))
+        (def base-meta (metadata-of resolved exceptions))
+        (def meta (Some (record-set base-meta (raises (record-ref info raises)))))
+        (def (Tuple names params node)
+          (if instance
+              (let ((recv (fresh-name)))
+                (Tuple (Cons recv arg-names)
+                       (Cons (seen-type receiver-type) seen-params)
+                       (TDotMethodCall (passed recv receiver-type) member arg-exprs meta)))
+              (Tuple arg-names seen-params
+                     (TForeignStaticCall (record-ref resolved rc-declaring) member arg-exprs meta))))
+        (lambda-of names params (typed ret-type r node) (lambda-result ret-type)))
+       (_
+        (fail (str "Type Error at " where ": '" (text name) "' names the .NET method '" (record-ref info clr-type) "."
+                   member "', and a method group is not a value. To use it as one, give it a signature in its import/extern clause; otherwise call it directly.")))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Inference
 ;; ---------------------------------------------------------------------------
@@ -623,7 +757,7 @@
     ((EIdent name r) #:when (static-member-name? env name) (infer-static-member cx env name r))
     ((EIdent name r)
      #:when (and (map-has-key? (record-ref reg clr-externs) name) (not (contains-binding? env name)))
-     (not-ported "an extern as a value" r))
+     (infer-extern-value cx env name r))
     ((EIdent name r)
      #:when (and (= (text name) "apply") (not (contains-binding? env name)))
      (fail (str "Type Error at " (format-pos r)
