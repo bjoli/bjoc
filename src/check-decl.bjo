@@ -40,6 +40,7 @@
 (import (bjoc infer))
 (import (only (bjoc type-show) show-type show-type-name))
 (import (bjoc trait-decl))
+(import (bjoc naming))
 (import (bjoc type-decl))
 (import (bjoc extern-decl))
 (import (bjoc colour-twins))
@@ -394,6 +395,11 @@
      (check-impl cx #t env sigs trait target assocs where-clause method-wheres methods r))
     ((DImpl trait target assocs where-clause method-wheres methods r)
      (check-impl cx #f env sigs trait target assocs where-clause method-wheres methods r))
+    ;; One read back from metadata waits for its trait, which F# defers.
+    ((DImplVia trait _ _ #t r)
+     #:when (not (map-has-key? (record-ref reg traits) trait))
+     (not-ported "an imported implementation whose trait is not known yet" r))
+    ((DImplVia trait target via extern? r) (check-impl-via cx env sigs trait target via extern? r))
     (other (not-ported (str "this declaration (" (decl-kind other) ")") (decl-range other)))))
 
 (: (-> Ctx Env (Map Symbol Signature) Symbol Expr SrcRange (Tuple Env (Map Symbol Signature) (List TDecl))))
@@ -1544,6 +1550,95 @@
      (TDefun n (distinct-syms (list-append type-args extra-vars)) (list-append settled args) kw-args rest ret effect body mr))
     (other other)))
 
+;; Implements `trait` for a newtype through the implementation of the type it
+;; wraps, whose dictionary is the newtype's (`checkImplVia`). Returns the
+;; environment with the implementation added.
+;; - Rejects an inline-only trait, a target that is not a newtype, an
+;;   orphan, a type via itself, two types different at run time, a via type
+;;   without the implementation, and an overlap.
+;; - `extern?`: read back from metadata, which names the trait by its key,
+;;   and neither an orphan nor an overlap.
+(: (-> Ctx Env (Map Symbol Signature) Symbol FType FType bool SrcRange (Tuple Env (Map Symbol Signature) (List TDecl))))
+(defun (check-impl-via cx env sigs written target-expr via-expr extern? r)
+  (def ch (ctx-checker cx))
+  (def c (ctx-cells cx))
+  (def reg (reg-of env))
+  (def trait (if extern? written (original-trait-name reg written)))
+  (def target-type (resolve-type-annotation reg target-expr))
+  (def via-type (resolve-type-annotation reg via-expr))
+  (def shown-trait (bare-trait-name (text trait)))
+  (: (-> string string))
+  (defun (refusal why)
+    (str "Type Error at " (format-pos r) ": '" shown-trait "' cannot be implemented for " (show-type c target-type)
+         " via " (show-type c via-type) ": " why))
+  (def info
+    (match (map-try-ref (record-ref reg traits) trait)
+      ((Some i) i)
+      (None (fail (str "Type Error at " (format-pos r) ": there is no trait named '" (text trait) "'.")))))
+  (when (> (record-ref info hole-arity) 0)
+    (fail! (refusal "the trait is inline-only, and only a first-order trait is implemented via another type.")))
+  (def (Tuple newtype-key newtype-args)
+    (match target-type
+      ((TCon name args _) #:when (map-has-key? (record-ref reg newtypes) name) (Tuple name args))
+      (_ (fail (refusal "only a newtype is implemented via another type, because only a newtype is that type at run time.")))))
+  (unless extern? (refuse-orphan env trait newtype-key r))
+  ;; The via type's dictionary is used as this one's, so the two have to be
+  ;; one type at run time.
+  (when (= via-type target-type)
+    (fail! (refusal "a type is not implemented via itself.")))
+  (def erased-target (erase-newtypes reg target-type))
+  (def erased-via (erase-newtypes reg via-type))
+  (unless (= erased-target erased-via)
+    (fail! (refusal (str "the two are different at run time: " (show-type c target-type) " is " (show-type c erased-target)
+                         ", and " (show-type c via-type) " is " (show-type c erased-via) "."))))
+  ;; What the via type's implementation requires, at the newtype's
+  ;; variables, and its associated types.
+  (def (Tuple constraints assocs)
+    (match (Tuple via-type (record-ref info clr-constraint))
+      ((Tuple (TVar _) _)
+       (Tuple (list (TraitConstraint (trait trait) (target via-type) (pins '())))
+              (loop (:for a (record-ref info associated-types))
+                    (:acc out (listing (Tuple a (tassoc trait a via-type))))
+                => out)))
+      ((Tuple _ (Some clr))
+       (unless (list-empty? (free-tvars ch reg via-type))
+         (fail! (refusal (str "'" shown-trait "' stands for a .NET interface, which is asked of a type with no type variables."))))
+       (check-clr-constraint cx env clr trait via-type r (str "for the implementation of '" shown-trait "' via it"))
+       (Tuple '() '()))
+      ((Tuple _ None)
+       (match (impl-for ch reg trait via-type)
+         (None (fail (refusal (str (show-type c via-type) " has no implementation of '" shown-trait "'."))))
+         ((Some _)
+          (def leaves
+            (loop (:for leaf (leaf-constraints ch reg trait via-type))
+                  (:acc seen (folding '() (if (list-contains? seen leaf) seen (list-append seen (list leaf)))))
+              => seen))
+          (Tuple (loop (:for (Tuple t v) leaves)
+                       (:acc out (listing (TraitConstraint (trait t) (target (TVar v)) (pins '()))))
+                   => out)
+                 (loop (:for a (record-ref info associated-types))
+                       (:when-let (Resolved t) (associated-type-at ch reg trait a via-type))
+                       (:acc out (listing (Tuple a t)))
+                   => out)))))))
+  (def target
+    (ImplTarget (ctor newtype-key)
+                (key (match (impl-key c target-type)
+                       ((Some k) k)
+                       (None (panic! "a newtype has an implementation key"))))
+                (via (Some via-type))
+                (fixed-prefix newtype-args)
+                (hole-arity 0)
+                (constraints (with-superclasses reg constraints))))
+  (unless extern? (refuse-overlap env trait newtype-key target-type r))
+  (def added (add-implementation trait target-type target (list->map assocs) env))
+  (Tuple (if extern?
+             added
+             (record-set added (impl-sites (map-set (record-ref added impl-sites)
+                                                    (Tuple (record-ref env current-module) trait (record-ref target key))
+                                                    (Tuple target-type r)))))
+         sigs
+         '()))
+
 ;; `v` renamed `v_m<i>` for the first `i` not in `taken`.
 (: (-> (List Symbol) Symbol int Symbol))
 (defun (unclashing taken v i)
@@ -1695,7 +1790,6 @@
         (:do (match d
                ((DImportAlias _ _ _ r) (not-ported "an import alias declaration" r))
                ((DUnitDecl _ r) (not-ported "a unit declaration" r))
-               ((DImplVia _ _ _ _ r) (not-ported "an impl via" r))
                ((DDerived (DImpl _ _ _ _ _ _ _)) unit)
                ((DDerived _) (not-ported "a derived declaration that is not an implementation" (decl-range d)))
                ((DDefDouble _ _ _ _ r) (not-ported "a defbjouble" r))
@@ -1931,13 +2025,21 @@
                                 (match (attempt (ctx-diags cx) #(record-ref (register-impl-head cx #f acc trait target assocs where-clause ir) head-env))
                                   ((Some e) e)
                                   (None acc)))
+                               ((DImplVia trait target via extern? ir)
+                                (match (attempt (ctx-diags cx) #(match (check-impl-via cx acc after-sigs trait target via extern? ir) ((Tuple e _ _) e)))
+                                  ((Some e) e)
+                                  (None acc)))
                                (_ acc))))
       => acc))
   ;; A derived implementation gives way to one the module writes for the
   ;; same trait and type.
   (def written-heads
     (loop (:for (Tuple _ d) rest)
-          (:when-let (DImpl trait target _ _ _ _ _) d)
+          (:when-let (Some (Tuple trait target))
+                     (match d
+                       ((DImpl trait target _ _ _ _ _) (Some (Tuple trait target)))
+                       ((DImplVia trait target _ #f _) (Some (Tuple trait target)))
+                       (_ None)))
           (:when-let (Some (Tuple k (Some head)))
                      (attempt (ctx-diags cx)
                               #(Tuple (original-trait-name (reg-of written-impl-heads) trait)
@@ -2040,8 +2142,12 @@
 
 ;; Whether `trait` holds for `t`, given what an implementation's where clause
 ;; gives (`holds`).
-(: (-> Checker Registry (List TraitConstraint) Symbol HMType bool))
-(defun (superclass-holds? ch reg givens trait t)
+;; - A trait that stands for a .NET interface is asked of the type, and
+;;   raises where it does not hold; `describe` says what needs it.
+(: (-> Ctx Env (List TraitConstraint) Symbol HMType SrcRange string bool))
+(defun (superclass-holds? cx env givens trait t r describe)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
   (match (prune ch reg t)
     ((TVar v)
      (or (some? (blanket-impl reg trait))
@@ -2050,19 +2156,22 @@
            => #f)))
     (ground
      #:when (clr-trait-in? reg trait)
+     (match (map-try-ref (record-ref reg traits) trait)
+       ((Some info)
+        #:when (some? (record-ref info clr-constraint))
+        (def (Some clr) (record-ref info clr-constraint) :panic)
+        (check-clr-constraint cx env clr trait ground r describe))
+       (_ unit))
      #t)
     ((or (TCon _ _ _) (TTuple _ _) (TFun _ _ _ _))
      (match (impl-for ch reg trait (prune ch reg t))
        ((Some (Tuple target subst))
         (loop (:for k (record-ref target constraints))
-              (:acc holds? (anding (constraint-holds? ch reg givens subst k)))
-          => holds?))
+              (:finish (not (superclass-holds? cx env givens (record-ref k trait) (subst-type-vars subst (record-ref k target)) r describe))
+                       #f)
+          => #t))
        (None #f)))
     (_ #f)))
-
-(: (-> Checker Registry (List TraitConstraint) (List (Tuple Symbol HMType)) TraitConstraint bool))
-(defun (constraint-holds? ch reg givens subst k)
-  (superclass-holds? ch reg givens (record-ref k trait) (subst-type-vars subst (record-ref k target))))
 
 ;; Each implementation of the module's own requires what its trait's
 ;; superclasses ask of every implementor.
@@ -2102,7 +2211,8 @@
                   (:do
                    (def shown (show-type c target-type))
                    (def s-name (bare-trait-name (text (record-ref s trait))))
-                   (unless (superclass-holds? ch reg givens (record-ref s trait) (subst-type-vars implementor (record-ref s target)))
+                   (def describe (str "by '" (bare-trait-name (text trait)) "', which requires it of every implementor"))
+                   (unless (superclass-holds? cx env givens (record-ref s trait) (subst-type-vars implementor (record-ref s target)) r describe)
                      (def fix
                        (if (generic-con? target-type)
                           (str "Write an implementation of '" s-name "' for " shown ", and give this implementation's where clause what that one needs.")
