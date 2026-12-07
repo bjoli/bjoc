@@ -1106,9 +1106,11 @@ let private typed (out: TextWriter) (paths: string list) =
 /// `runFrontend` puts them, after `Inference.checkProgram` of the
 /// declarations the imports carry, raw. What bjoc starts the check of a
 /// file's own module from until it checks imports itself.
-/// The environment `Pipeline.runFrontend` checks the file's own module in,
-/// and the module's key. Inside `inCompilation`.
-let private checkedStartEnv (path: string) =
+///
+/// Answers the module's key, that environment, and the own module,
+/// normalized and letrecified as `runFrontend` checks it. Inside
+/// `inCompilation`.
+let private checkedStartEnvAndModule (path: string) =
     let key = Naming.moduleKeyOfPath (Path.GetFullPath path)
 
     (
@@ -1162,7 +1164,38 @@ let private checkedStartEnv (path: string) =
                         ElsewhereParams = importedElsewhere } }
 
         let env, _ = Inference.checkProgram start imported
-        key, env)
+        let own = decls |> List.filter (function DModule(n, _, _) -> Name.text n = key | _ -> false)
+        key, env, own)
+
+/// `checkedStartEnvAndModule` without the module.
+let private checkedStartEnv (path: string) =
+    let key, env, _ = checkedStartEnvAndModule path
+    key, env
+
+/// For each file, the least time of `runs` checks of its own module in its
+/// start environment, and the total: `Inference.checkProgram` alone, which
+/// is what a profile of the checker should see.
+let private benchCheck (runs: int) (paths: string list) =
+    let mutable total = 0.0
+
+    for path in paths do
+        let mutable best = System.Double.MaxValue
+
+        for _ in 1..runs do
+            inCompilation (fun () ->
+                let _, env, own = checkedStartEnvAndModule path
+                let sw = Stopwatch.StartNew()
+
+                try
+                    Inference.checkProgram env own |> ignore
+                with _ -> ()
+
+                best <- min best sw.Elapsed.TotalMilliseconds)
+
+        total <- total + best
+        printfn "%8.2f ms  %s" best path
+
+    printfn "%8.2f ms  total" total
 
 let private startEnv (out: TextWriter) (path: string) =
     inCompilation (fun () ->
@@ -1374,6 +1407,9 @@ let main args =
             0
         // `start-envs DIR FILE...`: each file's start environment, as
         // `start-env` writes it, to DIR/<the path with / as _>.env.
+        | "bench-check" :: runs :: paths ->
+            benchCheck (int runs) paths
+            0
         | "start-envs" :: dir :: paths ->
             Console.SetOut Console.Error
             Directory.CreateDirectory dir |> ignore
