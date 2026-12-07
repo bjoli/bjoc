@@ -664,6 +664,77 @@ call it directly."))))
                                   (syntax (record-ref base syntax))))
   (typed-as ret-type r (foreign-call-node (record-ref resolved rc-declaring) member receiver coerced (Some meta))))
 
+;; `(task->event (f x))`: the call to the `#:async` import `f` deferred to
+;; the sync of an event, with the branch's own cancellation token
+;; (`inferTaskEvent`).
+;; - The event carries `(Result System.Exception payload)`; a `Task` without
+;;   a result carries the unit.
+;; - Raises for anything but a call to a cancellable `#:async` method with a
+;;   token overload that returns a `Task`.
+(: (-> Ctx Env Expr SrcRange (Tuple HMType TypedExpr)))
+(defun (infer-task-event cx env call r)
+  (def reg (reg-of env))
+  (def c (ctx-cells cx))
+  (def where (format-pos r))
+  (def (Tuple name args)
+    (match call
+      ((EApp (EIdent n _) a _) (Tuple n a))
+      ;; The import, named by a macro's template.
+      ((EApp (EResolved n _) a _) (Tuple n a))
+      (_ (fail (str "Type Error at " where ": task->event takes a call to a method imported #:async. To turn a bjoroutine into an event, spawn it and join the promise — (promise-join (bjo (f x))) — though note that losing a choose on a join stops you listening without stopping the work.")))))
+  (def info
+    (match (map-try-ref (record-ref reg clr-externs) name)
+      ((Some i) #:when (not (contains-binding? env name)) i)
+      (_ (fail (str "Type Error at " where ": '" (text name) "' is not a method imported by import/extern, so task->event has no task to make an event of. For a bjoroutine, use (promise-join (bjo (" (text name) " ...))) instead.")))))
+  (def owner (str (record-ref info clr-type) "." (record-ref info member-name)))
+  (unless (match (record-ref info kind) (ExternMethod #t) (_ #f))
+    (fail! (str "Type Error at " where ": '" (text name) "' reads or writes the property '" owner "', which produces no task. task->event takes a call to a method imported #:async.")))
+  (unless (record-ref info async)
+    (fail! (str "Type Error at " where ": '" (text name) "' names '" owner "', which is imported without #:async, so calling it produces no task to wait for. An ordinary .NET call is made where it is written and there is nothing to race.")))
+  (when (record-ref info uncancellable)
+    (fail! (str "Type Error at " where ": '" (text name) "' is imported #:uncancellable, so a losing choose branch could not stop it — the work would carry on with nobody listening, which is exactly what task->event exists to prevent. Await it directly instead, or find an overload that takes a CancellationToken.")))
+  (def (Tuple clr-type receiver-type) (extern-target where info))
+  (def all-typed (loop (:for a args) (:acc out (listing (snd (infer cx env a)))) => out))
+  ;; An instance member's receiver is evaluated where the form stands; only
+  ;; the call is deferred to the sync.
+  (def (Tuple receiver typed-args)
+    (if (record-ref info instance)
+        (match all-typed
+          (Nil (fail (str "Type Error at " where ": '" (text name) "' names the instance method '" owner "', so its first argument is the object to call it on, but it was given none.")))
+          (_ (match (take-extern-receiver cx reg where name info clr-type receiver-type all-typed)
+               ((Tuple recv rest) (Tuple (Some recv) rest)))))
+        (Tuple None all-typed)))
+  (def arg-types (loop (:for ta typed-args) (:acc out (listing (typed-type ta))) => out))
+  (unless (has-token-overload? (not (record-ref info instance)) clr-type (record-ref info member-name) (Some (+ (list-length arg-types) 1)))
+    (fail! (str "Type Error at " where ": '" owner "' has no overload taking these " (int->string (list-length arg-types))
+                " argument(s) and a System.Threading.CancellationToken, so this branch would have no way to stop the work it started.")))
+  (def with-token (list-append arg-types (list cancellation-token-type)))
+  (settle-literals cx with-token)
+  (def resolved
+    (resolve-method-returning c (newtype-test reg) where (not (record-ref info instance)) clr-type (record-ref info member-name)
+                              with-token
+                              (match (record-ref info declared-type) ((Some (TFun _ ret _ _)) (Some ret)) (_ None))))
+  (def raw-return (record-ref resolved rc-raw-return))
+  (when (if (.-IsGenericType raw-return)
+            (= (.-FullName (.GetGenericTypeDefinition raw-return)) "System.Threading.Tasks.ValueTask`1")
+            (= (.-FullName raw-return) "System.Threading.Tasks.ValueTask"))
+    (fail! (str "Type Error at " where ": '" owner "' returns a ValueTask, which may only be consumed once and therefore cannot become an event. Call it directly — awaiting a ValueTask is fine and is what it is for.")))
+  (def awaited
+    (match (awaited-result-type raw-return)
+      ((Some t) t)
+      (None (fail (str "Type Error at " where ": '" owner "' returns " (.-Name raw-return) ", which is not a task.")))))
+  (def all-params (record-ref resolved rc-params))
+  (def visible (list-take all-params (- (list-length all-params) 1)))
+  (def coerced
+    (reconcile-foreign-args cx reg typed-args visible (list-take (record-ref resolved rc-clr-params) (list-length visible))))
+  (check-declared-extern where cx reg info receiver-type (some? receiver) visible awaited)
+  (def void? (= awaited void-type))
+  (def payload (if void? unit-type awaited))
+  (def event-type
+    (tcon (string->symbol "Event")
+          (list (tcon (string->symbol "Result") (list (tcon (string->symbol "System.Exception") '()) payload)))))
+  (typed-as event-type r (TTaskEvent receiver (record-ref resolved rc-declaring) (record-ref info member-name) coerced payload void?)))
+
 ;; The result type of the lambda an import used as a value becomes: a .NET
 ;; void is the Bjolang unit, as the lambda is a `Func<..., Unit>`.
 (: (-> HMType HMType))
@@ -1128,6 +1199,7 @@ call it directly."))))
      (def (Tuple source-type typed-source) (infer cx env source))
      (unify (ctx-checker cx) reg source-type (tcon (string->symbol "Seq") (list elem-type)))
      (typed-as unit-type r (TYieldFrom typed-source)))
+    ((ETaskEvent call r) (infer-task-event cx env call r))
     ((EBjo call kind r)
      ;; `(bjo (f x))`: a scoped spawn returns the promise, the others unit.
      (def (Tuple result-type typed-call) (infer cx env call))
