@@ -1,0 +1,638 @@
+;; (bjoc check-decl) — a module's declarations checked: the F# compiler's
+;; `CheckDecl`.
+;;
+;; So far: signatures without a where clause, `def`, `defun` with only
+;; mandatory parameters, imports and exports, and a module's group of them.
+;; Refused as not ported yet, where they are met: every other declaration, a
+;; `defbjo`, keyword and rest parameters, a where clause, units and traits
+;; declared in the module, `#:non-blocking` and `#:elsewhere`.
+;;
+;; Not here yet, and not refused:
+;; - The copies `ColourTwins` makes of a function for each colour.
+;; - What `checkDefun` records of an unsigned function for the notes of a
+;;   message and for the signature a tool suggests.
+;; - The qualified spellings a module's bindings are added under, which only
+;;   a later module's check reads.
+
+(export Signature
+        check-own-module)
+
+(import (std prelude))
+(import (std hashset))
+(import (bjoc ast))
+(import (bjoc ast-util))
+(import (bjoc fail))
+(import (bjoc types))
+(import (bjoc registry))
+(import (bjoc unify))
+(import (bjoc env))
+(import (bjoc diagnostics))
+(import (bjoc literals))
+(import (bjoc typed-ast))
+(import (bjoc typed-visit))
+(import (bjoc check-env))
+(import (bjoc annotations))
+(import (bjoc obligations))
+(import (bjoc infer))
+
+;; A declared type: resolved, as written, and its where clause.
+(type (: Signature (Record (: type HMType)
+                           (: written (Option FType))
+                           (: constraints (List TraitConstraint)))))
+
+(: (-> string SrcRange %a))
+(defun (not-ported what r)
+  (fail (str "bjoc: " what " is not ported yet, at " (format-pos r))))
+
+(: (-> Env Registry))
+(defun (reg-of env)
+  (record-ref env registry))
+
+(: (-> Symbol string))
+(defun (text n)
+  (symbol->string n))
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+;; Whether a value may be generalized: one that runs nothing when it is made.
+(: (-> TypedExpr bool))
+(defun (syntactic-value? e)
+  (match (typed-node e)
+    ((or (TInt _) (TString _) (TKeyword _) (TSymbol _) (TLambda _ _) (TIdent _ _)) #t)
+    ((TTupleMake es) (all? syntactic-value? es))
+    ((TListMake es) (all? syntactic-value? es))
+    ((TVecMake es) (all? syntactic-value? es))
+    ((TRecordMake _) (fail "bjoc: a record value's generalization is not ported yet"))
+    (_ #f)))
+
+(: (-> Symbol Symbol (List (Tuple Symbol Symbol)) (List (Tuple Symbol Symbol))))
+(defun (add-pair trait v acc)
+  (if (any? #(match & ((Tuple t w) (and (= t trait) (= w v)))) acc)
+      acc
+      (Cons (Tuple trait v) acc)))
+
+;; The constraints a body puts on the type variables of its function: a
+;; numeric literal at one, and the constraints of what it calls
+;; (`collectTraitConstraints`).
+(: (-> Ctx Env TypedExpr (List TraitConstraint)))
+(defun (collect-trait-constraints cx env body)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (defun (leaves trait t acc)
+    (list-foldl (fun (leaf acc) (match leaf ((Tuple tr v) (add-pair tr v acc))))
+                acc
+                (leaf-constraints ch reg trait t)))
+  (defun (step acc e)
+    (match (typed-node e)
+      ((TInt _)
+       (match (prune ch reg (typed-type e))
+         ((TVar v) (add-pair (string->symbol "Num") v acc))
+         (_ acc)))
+      ((TTraitCall _ _ _) (fail "bjoc: the constraints of a trait call are not ported yet"))
+      ((TDynPack _ _ _) (fail "bjoc: the constraints of a dyn pack are not ported yet"))
+      ((TApply callee _ _)
+       (match (typed-node callee)
+         ((TIdent name targs)
+          (match (try-find-binding env name)
+            ((Some b)
+             (def s (record-ref b scheme))
+             (def constraints (scheme-constraints s))
+             (def unit-vars (unit-vars-of ch (scheme-type s)))
+             (def vars (list-filter #(not (list-contains? unit-vars &)) (scheme-vars s)))
+             (if (or (list-empty? constraints) (not (= (list-length vars) (list-length targs))))
+                 acc
+                 (list-foldl (fun (c acc)
+                               (def target
+                                 (match (record-ref c target)
+                                   ((TVar v)
+                                    (match (find #(match & ((Tuple w _) (= w v))) (zip-two vars targs))
+                                      ((Some (Tuple _ t)) t)
+                                      (None (record-ref c target))))
+                                   (t t)))
+                               (leaves (record-ref c trait) target acc))
+                             acc
+                             constraints)))
+            (None acc)))
+         (_ acc)))
+      (_ acc)))
+  (def found (typed-fold step '() body))
+  (def sorted
+    (list-sort-by (fun (a b)
+                    (match (Tuple a b)
+                      ((Tuple (Tuple t1 v1) (Tuple t2 v2))
+                       (def by-trait (compare (text t1) (text t2)))
+                       (if (= by-trait 0) (compare (text v1) (text v2)) by-trait))))
+                  found))
+  (list-map #(match & ((Tuple t v) (TraitConstraint (trait t) (target (TVar v)) (pins '())))) sorted))
+
+(: (-> (List %a) (List %b) (List (Tuple %a %b))))
+(defun (zip-two xs ys)
+  (match (Tuple xs ys)
+    ((Tuple (Cons x xr) (Cons y yr)) (Cons (Tuple x y) (zip-two xr yr)))
+    (_ '())))
+
+(: (-> (-> %a %a int) (List %a) (List %a)))
+(defun (list-sort-by cmp xs)
+  (vec->list (vec-sort-by cmp (list->vec xs))))
+
+(: (-> TraitConstraint TraitConstraint bool))
+(defun (same-constraint? a b)
+  (and (= (record-ref a trait) (record-ref b trait))
+       (= (show-raw (record-ref a target)) (show-raw (record-ref b target)))))
+
+;; A type variable or constructor as text, to compare constraints by.
+(: (-> HMType string))
+(defun (show-raw t)
+  (match t
+    ((TVar v) (str "v:" (text v)))
+    ((TCon n args _) (str "(" (text n) " " (string-join (list->vec (list-map show-raw args)) " ") ")"))
+    ((TMeta i) (str "m:" (int->string i)))
+    (_ "?")))
+
+;; `constraints` with each one's superclasses after it, each once.
+(: (-> Registry (List TraitConstraint) (List TraitConstraint)))
+(defun (with-superclasses reg constraints)
+  (defun (add-once acc c)
+    (if (any? #(same-constraint? c &) acc) acc (list-append acc (list c))))
+  (def given (list-foldl (fun (c acc) (add-once acc c)) '() constraints))
+  (: (-> (List TraitConstraint) TraitConstraint (List TraitConstraint)))
+  (defun (add-supers acc c)
+    (match (map-try-ref (record-ref reg traits) (record-ref c trait))
+      ((Some info)
+       (def implementor (string->symbol (str "'" (text (record-ref info implementor-var)))))
+       (: (-> TraitConstraint (List TraitConstraint) (List TraitConstraint)))
+       (defun (add-super s acc)
+         (def s* (record-set s (target (subst-type-vars (list (Tuple implementor (record-ref c target)))
+                                                        (record-ref s target)))))
+         (if (any? #(same-constraint? s* &) acc) acc (add-supers (list-append acc (list s*)) s*)))
+       (list-foldl add-super acc (record-ref info superclasses)))
+      (None acc)))
+  (list-foldl (fun (c acc) (add-supers acc c)) given given))
+
+(: (-> Env Symbol HMType Env))
+(defun (bind-mono env name t)
+  (add-binding name (Binding (scheme (Mono t)) (mutable #f)) env))
+
+(: (-> Env Symbol HMType Env))
+(defun (bind-local-mono env name t)
+  (add-local-binding name (Binding (scheme (Mono t)) (mutable #f)) env))
+
+;; ---------------------------------------------------------------------------
+;; Declarations
+;; ---------------------------------------------------------------------------
+
+(: (-> Ctx Env (Map Symbol Signature) Decl (Tuple Env (Map Symbol Signature) (List TDecl))))
+(defun (check-decl cx env sigs d)
+  (located-at (decl-range d) #(check-decl-node cx env sigs d)))
+
+(: (-> Ctx Env (Map Symbol Signature) Decl (Tuple Env (Map Symbol Signature) (List TDecl))))
+(defun (check-decl-node cx env* sigs d)
+  (def env (record-set env*
+                       (local-bindings (map-empty))
+                       (resolved (record-ref env* bindings))
+                       (resolved-fun-metas (record-ref env* fun-metas))
+                       (unshadowed (map-empty))))
+  (def reg (reg-of env))
+  (defun (unchanged) (Tuple env sigs '()))
+  (match d
+    ((DSignature name ftype constraints r)
+     (unless (list-empty? constraints) (not-ported "a where clause" r))
+     (Tuple env
+            (map-set sigs name (Signature (type (resolve-type-annotation reg ftype)) (written (Some ftype)) (constraints '())))
+            '()))
+    ((DDef name expr r) (check-def cx env sigs name expr r))
+    ((DDefun name args body colour r) (check-defun cx env sigs name args body colour r))
+    ((DModule name decls r) (not-ported "a module inside a module" r))
+    ((DImport paths r) (Tuple env sigs (list (TImport paths r))))
+    ((DUnitDecl _ _) (unchanged))
+    ((or (DMacro _ _) (DClauseMacro _ _) (DAccMacro _ _) (DPatternMacro _ _) (DHashMacro _ _) (DSyncOnly _ _)
+         (DNoInline _ _) (DInline _ _) (DNonBlocking _ _) (DElsewhere _ _ _) (DDeprecated _ _ _))
+     (unchanged))
+    ((DExport names r) (Tuple env sigs (list (TExport names r))))
+    (other (not-ported "this declaration" (decl-range other)))))
+
+(: (-> Ctx Env (Map Symbol Signature) Symbol Expr SrcRange (Tuple Env (Map Symbol Signature) (List TDecl))))
+(defun (check-def cx env sigs name expr r)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (def declared (match (map-try-ref sigs name) ((Some s) (Some (record-ref s type))) (None None)))
+  (def (Tuple expr-type typed-expr)
+    (at-level cx
+              (fun ()
+                (def inferred
+                  (match declared
+                    ((Some sig-type) (infer-checked cx sig-type env expr))
+                    (None (infer cx env expr))))
+                (match declared
+                  ((Some sig-type)
+                   (located-at (expr-range expr)
+                               #(unify-expecting ch reg sig-type (fst inferred) (str "'" (text name) "'"))))
+                  (None unit))
+                (solve-pending cx env)
+                inferred)))
+  (def scheme
+    (if (syntactic-value? typed-expr)
+        (generalize ch reg expr-type)
+        (begin (demote ch reg expr-type) (Mono expr-type))))
+  (def bound (add-binding name (Binding (scheme scheme) (mutable #f)) env))
+  (def with-meta
+    (match (map-try-ref sigs name)
+      ((Some s)
+       (match (record-ref s written)
+         ((Some (TArrow mandatory keywords rest _ _ _))
+          #:when (or (some? rest) (not (list-empty? keywords)))
+          (not-ported "a def of a function with keyword or rest parameters" r))
+         (_ bound)))
+      (None bound)))
+  (Tuple with-meta (map-remove sigs name) (list (TDef name typed-expr expr-type r))))
+
+(: (-> Ctx Env (Map Symbol Signature) Symbol (List DefunArg) Expr Colour SrcRange
+       (Tuple Env (Map Symbol Signature) (List TDecl))))
+(defun (check-defun cx env* sigs name args body colour r)
+  (def ch (ctx-checker cx))
+  (def c (ctx-cells cx))
+  (def effect (colour-effect colour))
+  (match colour (Suspending (not-ported "a defbjo" r)) (Ordinary unit))
+  (loop (:for a args)
+        (:do (match a
+               ((MandatoryArg _ _) unit)
+               (_ (not-ported "a keyword or rest parameter" r)))))
+  (def sig (map-try-ref sigs name))
+  (def mandatory-ftypes
+    (match sig
+      ((Some s) (match (record-ref s written)
+                  ((Some (TArrow m _ _ _ _ _)) m)
+                  (_ '())))
+      (None '())))
+  (def ret-ftype
+    (match sig
+      ((Some s) (match (record-ref s written)
+                  ((Some (TArrow _ _ _ ret _ _)) (Some ret))
+                  (_ None)))
+      (None None)))
+  (match sig
+    ((Some s)
+     (match (record-ref s written)
+       ((Some (TArrow _ _ _ _ Suspending sr))
+        (fail! (str "Type Error at " (format-pos sr) ": the signature of '" (text name)
+                    "' is written -bjo->, which says calling it is a yield point, but it is defined with defun. Define it with defbjo, or write the signature with ->.")))
+       (_ unit)))
+    (None unit))
+  (def colour-declared
+    (and (not (= (text name) "main"))
+         (match sig
+           ((Some s) (match (record-ref s type)
+                       ((TFun _ _ declared _) (match (ground-effect c declared) (EAsync #t) (_ #f)))
+                       (_ #f)))
+           (None #f))))
+  (def sig-type (match sig ((Some s) (Some (recolour effect (record-ref s type)))) (None None)))
+  (def outer-pins (record-ref (reg-of env*) pinned-assocs))
+  (def env env*)
+  (def reg (reg-of env))
+  ;; As the F# compiler, the level is not restored when the body fails.
+  (cells-enter-level! c)
+  (def mandatory-arg-names (mandatory-names args))
+  (def mandatory-types
+    (if (> (list-length mandatory-ftypes) 0)
+        (begin
+          (unless (= (list-length mandatory-arg-names) (list-length mandatory-ftypes))
+            (fail! (str "Type Error: Function '" (text name) "' has " (int->string (list-length mandatory-arg-names))
+                        " mandatory args but signature specifies " (int->string (list-length mandatory-ftypes))
+                        " at " (format-pos r))))
+          (zip-two mandatory-arg-names (list-map #(resolve-type-annotation reg &) mandatory-ftypes)))
+        (list-map #(Tuple & (fresh-meta! c)) mandatory-arg-names)))
+  (loop (:for (Tuple a typed-param) (zip-two args mandatory-types))
+        (:do (def t (snd typed-param))
+             (match a
+               ((MandatoryArg _ (Some ft))
+                (located-at (ftype-range ft) #(unify ch reg t (resolve-type-annotation reg ft))))
+               (_ unit))))
+  (def expected-ret
+    (match ret-ftype
+      ((Some ft) (resolve-type-annotation reg ft))
+      (None (fresh-meta! c))))
+  (def fun-type (tfun (list-map snd mandatory-types) expected-ret effect))
+  (match sig-type
+    ((Some st) (unify ch reg fun-type st))
+    (None unit))
+  (def fun-meta (no-fun-meta (list-length mandatory-types)))
+  (def rec-env (add-fun-meta name fun-meta (bind-mono env name fun-type)))
+  (defun (body-param-type t)
+    (match t
+      ((TFun ps ret EPoly _) (tfun ps ret ESync))
+      (other other)))
+  (def body-env
+    (list-foldl (fun (p acc) (match p ((Tuple n t) (bind-local-mono acc n (body-param-type t)))))
+                rec-env
+                mandatory-types))
+  (def outer-scoped (scoped-type-vars ch))
+  (set-scoped-type-vars! ch (list-append outer-scoped (free-tvars ch reg fun-type)))
+  (def typed-body
+    (match (try
+             (let ()
+               (def (Tuple body-type typed) (infer-checked cx expected-ret body-env body))
+               (located-at (expr-range (result-expr body))
+                           #(unify-expecting ch reg expected-ret body-type (str "what '" (text name) "' returns")))
+               typed)
+             #:catch (System.Exception))
+      ((Ok typed) (set-scoped-type-vars! ch outer-scoped) typed)
+      ((Err e) (set-scoped-type-vars! ch outer-scoped) (raise e))))
+  (solve-pending cx env)
+  (cells-exit-level! c)
+  (def scheme (generalize ch reg fun-type))
+  (def vars (scheme-vars scheme))
+  (def scheme-type* (scheme-type scheme))
+  (def inferred-constraints (collect-trait-constraints cx env typed-body))
+  (def all-constraints (with-superclasses reg inferred-constraints))
+  (loop (:for k all-constraints)
+        (:do (match (record-ref k target)
+               ((TVar v)
+                #:when (not (list-contains? vars v))
+                (fail! (str "Type Error at " (format-pos r) ": '" (text name) "' would carry the constraint '"
+                            (text (record-ref k trait))
+                            "' at a type variable its signature does not mention. A local binding in the body was generalized on its own and picked the constraint up there. Annotate that local's parameter with one of this signature's variables — (defun (helper (: y %a)) ...) — so the constraint lands where it can be declared.")))
+               (_ unit))))
+  (def undeclared
+    (list-filter #(match (map-try-ref (record-ref reg traits) (record-ref & trait))
+                    ((Some info) (some? (record-ref info clr-constraint)))
+                    (None #f))
+                 inferred-constraints))
+  (when (and (not (list-empty? undeclared)) (some? sig))
+    (not-ported "the message for a CLR constraint a signature does not declare" r))
+  (def full-scheme
+    (if (and (list-empty? vars) (list-empty? all-constraints) (not (has-flags? scheme-type* (bitwise-ior flag-epoly flag-assoc))))
+        (Mono scheme-type*)
+        (Poly vars all-constraints scheme-type*)))
+  (def final-env
+    (let* ((bound (add-binding name (Binding (scheme full-scheme) (mutable #f)) env))
+           (with-meta (add-fun-meta name fun-meta bound))
+           (r* (record-ref with-meta registry))
+           (r** (record-set r* (pinned-assocs outer-pins)))
+           (r*** (if colour-declared (record-set r** (colour-declared (set-add (record-ref r** colour-declared) name))) r**)))
+      (record-set with-meta (registry r***))))
+  (def unit-vars (unit-vars-of ch scheme-type*))
+  (def type-args (list-filter #(not (list-contains? unit-vars &)) vars))
+  (Tuple final-env
+         (map-remove sigs name)
+         (list (TDefun name type-args mandatory-types '() None expected-ret effect typed-body r))))
+
+;; ---------------------------------------------------------------------------
+;; A group of declarations
+;; ---------------------------------------------------------------------------
+
+(: (-> Decl (List Symbol)))
+(defun (declared-names d)
+  (match d
+    ((DDef n _ _) (list n))
+    ((DDefMutable n _ _) (list n))
+    ((DDefun n _ _ _ _) (list n))
+    ((DDefTuple ns _ _) ns)
+    ((DExtern n _ _ _ _) (list n))
+    ((DAlias n _ _) (list n))
+    ((DDefDouble _ _ _ _ r) (not-ported "a defbjouble" r))
+    ((DDefPattern _ _ r) (not-ported "a def of a pattern" r))
+    (_ '())))
+
+(: (-> Decl (List Symbol)))
+(defun (own-definitions d)
+  (match d
+    ((DDef n _ _) (list n))
+    ((DDefMutable n _ _) (list n))
+    ((DDefun n _ _ _ _) (list n))
+    ((DDefTuple ns _ _) ns)
+    ((DDefDouble _ _ _ _ r) (not-ported "a defbjouble" r))
+    ((DDefPattern _ _ r) (not-ported "a def of a pattern" r))
+    (_ '())))
+
+;; A declaration that failed: its names are poisoned, and bound to anything
+;; so that what uses them is not told it again.
+(: (-> Ctx Env Decl Env))
+(defun (poison-failed cx env d)
+  (poison! (ctx-diags cx) (list-map text (declared-names d)))
+  (list-foldl (fun (n acc)
+                (if (map-has-key? (record-ref acc bindings) n)
+                    acc
+                    (add-binding n (Binding (scheme (Poly (list (string->symbol "a")) '() (TVar (string->symbol "a"))))
+                                            (mutable #f))
+                                 acc)))
+              env
+              (declared-names d)))
+
+(: (-> Ctx Env (Map Symbol Signature) (List Decl) (Tuple Env (Map Symbol Signature) (List TDecl))))
+(defun (check-decl-group cx env sigs decls)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (loop (:for d decls)
+        (:do (match d
+               ((DType _ r) (not-ported "a type declaration" r))
+               ((DTypeRec _ r) (not-ported "a type declaration" r))
+               ((DImportClass _ r) (not-ported "import/class" r))
+               ((DImportAlias _ _ _ r) (not-ported "an import alias declaration" r))
+               ((DUnitDecl _ r) (not-ported "a unit declaration" r))
+               ((DImpl _ _ _ _ _ _ r) (not-ported "an impl" r))
+               ((DImplVia _ _ _ _ r) (not-ported "an impl via" r))
+               ((DDerived _) (not-ported "a derived impl" (decl-range d)))
+               ((DDefDouble _ _ _ _ r) (not-ported "a defbjouble" r))
+               (_ unit))))
+  ;; Each name's signatures.
+  (def signature-names
+    (list-filter-map #(match & ((DSignature n _ _ r) (Some (Tuple n r))) (_ None)) decls))
+  (loop (:for (Tuple n r) signature-names)
+        (:do (when (> (list-length (list-filter #(match & ((Tuple m _) (= m n))) signature-names)) 1)
+               (fail! (str "Type Error at " (format-pos r) ": '" (text n) "' has more than one type signature. A (: "
+                           (text n) " ...) and a `defun` that writes its own types both declare one, so write whichever of the two you meant and not both.")))))
+  (defun (resolve-sig-at r ftype)
+    (located-at r #(resolve-type-annotation reg ftype)))
+  (def explicit-sigs
+    (list->map
+     (list-filter-map
+      #(match &
+         ((DSignature n ftype constraints r)
+          (unless (list-empty? constraints) (not-ported "a where clause" r))
+          (Some (Tuple n (Signature (type (resolve-sig-at r ftype)) (written (Some ftype)) (constraints '())))))
+         (_ None))
+      decls)))
+  (def aliased-names (list-filter-map #(match & ((DAlias n _ _) (Some n)) (_ None)) decls))
+  (loop (:for d decls)
+        (:do (match d
+               ((DExport names er)
+                (loop (:for n names)
+                      (:do (unless (or (map-has-key? explicit-sigs n)
+                                       (list-contains? aliased-names n)
+                                       (map-has-key? (record-ref reg import-aliases) n)
+                                       (map-has-key? (record-ref reg type-spellings) n)
+                                       (map-has-key? (record-ref reg trait-spellings) n))
+                             (def definition
+                               (match (find #(match & ((DDefun m _ _ _ _) (= m n)) (_ #f)) decls)
+                                 ((Some def-decl) (str " above its definition at " (format-pos (decl-range def-decl))))
+                                 (None "")))
+                             (fail! (str "Export Error at " (format-pos er) ": `" (text n)
+                                         "` is exported and has no type signature. The type of an exported name is part of the module's interface, so it is written down: add `(: "
+                                         (text n) " ...)`" definition "."))))))
+               (_ unit))))
+  (def combined-sigs (list-foldl (fun (kv acc) (match kv ((Tuple k v) (map-set acc k v)))) sigs (map->list explicit-sigs)))
+  (def declared-functions
+    (list-filter-map #(match & ((DDefun n _ _ colour _) (Some (Tuple n (colour-effect colour)))) (_ None)) decls))
+  (def forward-env
+    (list-foldl
+     (fun (kv acc)
+       (match kv
+         ((Tuple n s)
+          (match (find #(match & ((Tuple m _) (= m n))) declared-functions)
+            (None acc)
+            ((Some (Tuple _ eff))
+             (def generalized (generalize ch (reg-of acc) (recolour eff (record-ref s type))))
+             (def bound (add-binding n (Binding (scheme generalized) (mutable #f)) acc))
+             (match (record-ref s written)
+               ((Some (TArrow mandatory keywords rest _ _ r))
+                (unless (and (list-empty? keywords) (none? rest)) (not-ported "keyword or rest parameters" r))
+                (add-fun-meta n (no-fun-meta (list-length mandatory)) bound))
+               (_ bound)))))))
+     env
+     (map->list explicit-sigs)))
+  (def forward-declared
+    (list-filter #(map-has-key? explicit-sigs &) (list-map fst declared-functions)))
+  ;; Where each name is defined, after each declaration.
+  (def decl-vec (list->vec decls))
+  (def count (vec-length decl-vec))
+  (def defined-after (make-array count #:fill (map-empty)))
+  (def/mutable later (map-empty))
+  (loop (:for k (range 0 count))
+        (:do (def i (- (- count 1) k))
+             (array-set! defined-after i later)
+             (set! later (list-foldl (fun (n acc) (map-set acc n (decl-range (vec-ref decl-vec i))))
+                                     later
+                                     (own-definitions (vec-ref decl-vec i))))))
+  (defun (uses-of relevant d)
+    (match d
+      ((DDef _ e _) (free-uses relevant '() e))
+      ((DDefMutable _ e _) (free-uses relevant '() e))
+      ((DDefTuple _ e _) (free-uses relevant '() e))
+      ((DDefun _ args body _ _) (free-uses relevant (all-arg-names args) body))
+      (_ '())))
+  (defun (refuse-uses-above-definitions env index d)
+    (def own-value
+      (match d
+        ((or (DDef _ _ _) (DDefMutable _ _ _) (DDefTuple _ _ _))
+         (list->map (list-map #(Tuple & (decl-range d)) (own-definitions d))))
+        (_ (map-empty))))
+    (def contested (list-foldl (fun (kv acc) (match kv ((Tuple k v) (map-set acc k v))))
+                               (array-ref defined-after index)
+                               (map->list own-value)))
+    (loop (:for (Tuple n ur) (if (map-empty? contested) '() (uses-of contested d)))
+          (:do (def unsigned-function
+                 (and (list-contains? (list-map fst declared-functions) n)
+                      (not (list-contains? forward-declared n))))
+               (match (map-try-ref contested n)
+                 ((Some defined)
+                  #:when unsigned-function
+                  (fail! (str "Type Error at " (format-pos ur) ": `" (text n) "` is used above its definition at "
+                              (format-pos defined)
+                              ", and has no type signature. A function without one is in scope from its definition down: move the definition up, or give the function a signature.")))
+                 ((Some defined)
+                  #:when (and (not (list-contains? forward-declared n)) (map-has-key? (record-ref env bindings) n))
+                  (def where
+                    (if (= (format-pos defined) (format-pos (decl-range d)))
+                        "is read by its own definition"
+                        (str "is used here, above this module's own definition of it at " (format-pos defined))))
+                  (fail! (str "Type Error at " (format-pos ur) ": `" (text n) "` " where
+                              ". A module-level value is in scope from its definition down, and the definition takes the name from the imported or built-in `"
+                              (text n) "` for the whole module, so neither can be meant here. Move the use below the definition, or rename one of the two.")))
+                 (_ unit)))))
+  (defun (check-one state indexed)
+    (match (Tuple state indexed)
+      ((Tuple (Tuple curr-env curr-sigs acc) (Tuple index d))
+       (def (Tuple next-env next-sigs tdecls)
+         (recover-with (ctx-diags cx) "type check" (Some (decl-range d))
+                       #(Tuple (poison-failed cx curr-env d) curr-sigs '())
+                       (fun ()
+                         (refuse-uses-above-definitions curr-env index d)
+                         (check-decl cx curr-env curr-sigs d))))
+       (Tuple next-env next-sigs (Cons (Tuple index tdecls) acc)))))
+  (def indexed (zip-two (->list (range 0 count)) decls))
+  (def (Tuple final-env final-sigs by-index)
+    (list-foldl (fun (x st) (check-one st x)) (Tuple forward-env combined-sigs '()) indexed))
+  (def typed-decls
+    (list-concat (list-map snd (list-sort-by (fun (a b) (compare (fst a) (fst b))) by-index))))
+  (def with-deprecated
+    (list-foldl (fun (d acc)
+                  (match d
+                    ((DDeprecated n instead dr)
+                     (unless (map-has-key? (record-ref acc bindings) n)
+                       (fail! (str "Type Error at " (format-pos dr) ": (:deprecated " (text n) " ...) names nothing this module binds.")))
+                     (record-set acc (deprecated-names (map-set (record-ref acc deprecated-names) n instead))))
+                    (_ acc)))
+                final-env
+                decls))
+  (Tuple with-deprecated final-sigs typed-decls))
+
+(: (-> (List (List %a)) (List %a)))
+(defun (list-concat xss)
+  (loop (:for xs xss) (:subloop) (:for x xs) (:acc out (listing x)) => out))
+
+(: (-> (-> %a (Option %b)) (List %a) (List %b)))
+(defun (list-filter-map f xs)
+  (loop (:for x xs) (:when-let (Some y) (f x)) (:acc out (listing y)) => out))
+
+;; The uses of a name of `relevant` that `e` does not bind, `bound` in scope.
+(: (-> (Map Symbol SrcRange) (List Symbol) Expr (List (Tuple Symbol SrcRange))))
+(defun (free-uses relevant bound e)
+  (def/mutable found '())
+  (free-names-with (fun (n r _)
+                     (when (map-has-key? relevant n)
+                       (set! found (Cons (Tuple n r) found))))
+                   #f
+                   (list-foldl (fun (n acc) (hashset-add acc n)) (hashset-empty) bound)
+                   e)
+  (list-reverse found))
+
+;; ---------------------------------------------------------------------------
+;; The module
+;; ---------------------------------------------------------------------------
+
+;; Checks the file's own module in `env`, the environment its imports made.
+(: (-> Ctx Env Decl (Tuple Env (List TDecl))))
+(defun (check-own-module cx env d)
+  (match d
+    ((DModule module-name decls r)
+     (def name (text module-name))
+     (loop (:for x decls)
+           (:do (match x
+                  ((DAlias _ _ ar) (not-ported "an alias" ar))
+                  ((DTrait _ _ _ _ _ _ _ _ tr) (not-ported "a trait declared in the module" tr))
+                  ((DNonBlocking _ nr) (not-ported "#:non-blocking" nr))
+                  ((DElsewhere _ _ er) (not-ported "#:elsewhere" er))
+                  (_ unit))))
+     (def own (list-concat (list-map own-definitions decls)))
+     (def reg (reg-of env))
+     (def filtered
+       (if (list-empty? own)
+           reg
+           (record-set reg
+                       (case-spellings (map-filter-keys #(not (list-contains? own &)) (record-ref reg case-spellings)))
+                       (import-aliases
+                        (map-filter-entries (fun (n alias)
+                                              (not (and (match (record-ref alias kind)
+                                                          ((or AliasDef AliasMethod AliasConstructor) #t)
+                                                          (_ #f))
+                                                        (list-contains? own n))))
+                                            (record-ref reg import-aliases)))
+                       (double-defs (map-filter-keys #(not (list-contains? own &)) (record-ref reg double-defs)))
+                       (blocking-names (map-filter-keys #(not (list-contains? own &)) (record-ref reg blocking-names)))
+                       (waiting-names (map-filter-keys #(not (list-contains? own &)) (record-ref reg waiting-names)))
+                       (raising-names (map-filter-keys #(not (list-contains? own &)) (record-ref reg raising-names))))))
+     (def module-env (record-set env (current-module name) (registry (record-set filtered (unit-module name)))))
+     (def (Tuple final-env _ typed-decls) (check-decl-group cx module-env (map-empty) decls))
+     (Tuple (record-set final-env (current-module (record-ref env current-module)))
+            (list (TModule module-name typed-decls r))))
+    (other (fail "bjoc: the own module is not a module"))))
+
+(: (-> (-> %k bool) (Map %k %v) (Map %k %v)))
+(defun (map-filter-keys keep m)
+  (map-filter-entries (fun (k _) (keep k)) m))
+
+(: (-> (-> %k %v bool) (Map %k %v) (Map %k %v)))
+(defun (map-filter-entries keep m)
+  (list-foldl (fun (kv acc) (match kv ((Tuple k v) (if (keep k v) acc (map-remove acc k))))) m (map->list m)))

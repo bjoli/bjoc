@@ -14,6 +14,9 @@
         Diags
         make-diags
         diagnostic-exception?
+        needs-location?
+        with-location
+        located-at
         humanize
         record!
         poison!
@@ -24,11 +27,11 @@
         attempt
         speculate
         snapshot
+        collected
         diagnostic-text)
 
 (import (std prelude))
 (import (std mutable map))
-(import (std rx))
 (import (bjoc fail))
 
 (import/class
@@ -75,17 +78,92 @@
 ;; Messages
 ;; ---------------------------------------------------------------------------
 
-(def name-before "(?<=[A-Za-z0-9_?!*/<>=+'&.-])")
+;; BjoRx has no lookaround and no `\b`, so the patterns of the F#
+;; compiler's messages are scanned for by hand.
+
+(: (-> char bool))
+(defun (ascii-alnum? c)
+  (def i (char->int c))
+  (or (and (>= i 48) (<= i 57)) (and (>= i 65) (<= i 90)) (and (>= i 97) (<= i 122))))
+
+;; `\w`, as far as a message needs it.
+(: (-> char bool))
+(defun (word-char? c)
+  (or (char-alphabetic? c) (char-numeric? c) (= c #\_)))
+
+;; A character of a Bjolang name.
+(: (-> char bool))
+(defun (name-char? c)
+  (or (ascii-alnum? c) (string-contains? "_?!*/<>=+'&.-" (char->string c))))
+
+(: (-> char bool))
+(defun (digit? c)
+  (def i (char->int c))
+  (and (>= i 48) (<= i 57)))
+
+(: (-> (Vec char) int string bool))
+(defun (at-text? v i t)
+  (def tv (string->vec t))
+  (and (<= (+ i (vec-length tv)) (vec-length v))
+       (loop (:for k (range 0 (vec-length tv)))
+             (:finish (not (= (vec-ref v (+ i k)) (vec-ref tv k))) #f)
+         => #t)))
+
+;; The end of the run of `pred` characters from `i`.
+(: (-> (Vec char) int (-> char bool) int))
+(defun (run-end v i pred)
+  (if (and (< i (vec-length v)) (pred (vec-ref v i))) (run-end v (+ i 1) pred) i))
+
+;; `message` without each match `at` finds: `(at v i)` is the end of the
+;; match at `i`, or `None`.
+(: (-> string (-> (Vec char) int (Option int)) string))
+(defun (remove-matches message at)
+  (def v (string->vec message))
+  (def n (vec-length v))
+  (def out (stringbuilder-empty))
+  (let go ((i 0))
+    (when (< i n)
+      (match (at v i)
+        ((Some e) (go e))
+        (None (stringbuilder-add! out (vec-ref v i)) (go (+ i 1))))))
+  (stringbuilder->string out))
+
+(: (-> (Vec char) int bool))
+(defun (after-name? v i)
+  (and (> i 0) (name-char? (vec-ref v (- i 1)))))
+
+(: (-> (Vec char) int bool))
+(defun (boundary-at? v i)
+  (or (>= i (vec-length v)) (not (word-char? (vec-ref v i)))))
 
 ;; A made name's number, `x__12`.
-(def invented (rx-compile (str name-before "__\\d+\\b") ""))
+(: (-> (Vec char) int (Option int)))
+(defun (invented v i)
+  (if (and (after-name? v i) (at-text? v i "__"))
+      (let ((e (run-end v (+ i 2) digit?)))
+        (if (and (> e (+ i 2)) (boundary-at? v e)) (Some e) None))
+      None))
+
 ;; A suspending copy's mark, `f__bjo`.
-(def generated-copy (rx-compile (str name-before "__bjo\\b") ""))
+(: (-> (Vec char) int (Option int)))
+(defun (generated-copy v i)
+  (if (and (after-name? v i) (at-text? v i "__bjo") (boundary-at? v (+ i 5))) (Some (+ i 5)) None))
+
 ;; A specialised copy's mark, `f__at_int`.
-(def specialized-copy (rx-compile (str name-before "__at_[A-Za-z0-9_]+") ""))
+(: (-> (Vec char) int (Option int)))
+(defun (specialized-copy v i)
+  (if (and (after-name? v i) (at-text? v i "__at_"))
+      (let ((e (run-end v (+ i 5) #(or (ascii-alnum? &) (= & #\_)))))
+        (if (> e (+ i 5)) (Some e) None))
+      None))
+
 ;; The class a module's member is reached through, `BjoMod.m_Module::`.
-(def landing-pad (rx-compile "[A-Za-z0-9_.]+::(?=[A-Za-z0-9_?!*/<>=+'&.-])" ""))
-(def located (rx-compile "\\bat \\S+:\\d+" ""))
+(: (-> (Vec char) int (Option int)))
+(defun (landing-pad v i)
+  (def e (run-end v i #(or (ascii-alnum? &) (= & #\_) (= & #\.))))
+  (if (and (> e i) (at-text? v e "::") (< (+ e 2) (vec-length v)) (name-char? (vec-ref v (+ e 2))))
+      (Some (+ e 2))
+      None))
 
 ;; A message without what the compiler made up: a made name's number, a
 ;; copy's mark, the class a module's member is reached through.
@@ -93,16 +171,52 @@
 (defun (humanize message)
   (if (string-ends-with? message "is an illegal name.")
       message
-      (rx-replace landing-pad
-                  (rx-replace generated-copy
-                              (rx-replace specialized-copy (rx-replace invented message "") "")
-                              "")
-                  "")))
+      (remove-matches (remove-matches (remove-matches (remove-matches message invented) specialized-copy)
+                                      generated-copy)
+                      landing-pad)))
 
-;; Whether the message says where it is.
+;; Where `\bat ` starts a location in `v`, from `i` on: the index after it.
+(: (-> (Vec char) int (Option int)))
+(defun (next-at v i)
+  (cond
+    ((> (+ i 3) (vec-length v)) None)
+    ((and (at-text? v i "at ") (or (= i 0) (not (word-char? (vec-ref v (- i 1)))))) (Some (+ i 3)))
+    (else (next-at v (+ i 1)))))
+
+(: (-> char bool))
+(defun (space? c)
+  (or (= c #\space) (= c #\tab) (= c #\newline) (= c #\return)))
+
+;; Whether the message says where it is: `at file:12`.
 (: (-> string bool))
 (defun (located? message)
-  (rx-search? located message))
+  (def v (string->vec message))
+  (let go ((i 0))
+    (match (next-at v i)
+      ((Some s)
+       (def e (run-end v s #(not (space? &))))
+       (or (loop (:for j (range (+ s 1) e))
+                 (:finish (and (= (vec-ref v j) #\:) (< (+ j 1) e) (digit? (vec-ref v (+ j 1)))) #t)
+             => #f)
+           (go s)))
+      (None #f))))
+
+;; Whether `e` is a diagnostic whose message does not say where it is.
+(: (-> Exception bool))
+(defun (needs-location? e)
+  (and (diagnostic-exception? e) (not (located? (.-Message e)))))
+
+;; `e` told again with `where` at its end.
+(: (-> SrcRange Exception Exception))
+(defun (with-location where e)
+  (Exception. (str (.-Message e) "\n  at " (format-pos where))))
+
+;; Runs `f`, and gives `where` to a diagnostic it raises without a location.
+(: (-> SrcRange (-> %a) %a))
+(defun (located-at where f)
+  (match (try (f) #:catch (System.Exception))
+    ((Ok v) v)
+    ((Err e) (raise (if (needs-location? e) (with-location where e) e)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Collecting
@@ -244,7 +358,29 @@
        (any? #(match & ((Tuple name at) (and (>= index at) (mentions? name (record-ref diagnostic message)))))
              (mutablemap->list (record-ref d poisoned)))))
 
-(def location-parts (rx-compile "\\bat ([^\\s:]+):(\\d+)(?::(\\d+))?" ""))
+(: (-> string int))
+(defun (digits-value t)
+  (string->int/raise t))
+
+;; The first `at file:line[:column]` in a message.
+(: (-> string (Option (Tuple string int int))))
+(defun (location-parts message)
+  (def v (string->vec message))
+  (defun (text-of a b) (list->string (->list (take (- b a) (drop a (vec->list v))))))
+  (let go ((i 0))
+    (match (next-at v i)
+      ((Some s)
+       (def file-end (run-end v s #(not (or (space? &) (= & #\:)))))
+       (def line-end (run-end v (+ file-end 1) digit?))
+       (if (and (> file-end s) (< file-end (vec-length v)) (= (vec-ref v file-end) #\:) (> line-end (+ file-end 1)))
+           (let ((column-end (if (and (< line-end (vec-length v)) (= (vec-ref v line-end) #\:))
+                                 (run-end v (+ line-end 1) digit?)
+                                 line-end)))
+             (Some (Tuple (text-of s file-end)
+                          (digits-value (text-of (+ file-end 1) line-end))
+                          (if (> column-end (+ line-end 1)) (- (digits-value (text-of (+ line-end 1) column-end)) 1) 0))))
+           (go s)))
+      (None None))))
 
 ;; Where a diagnostic sorts: file, line, column; one without a location last.
 (: (-> Diagnostic (Tuple string int int)))
@@ -255,12 +391,8 @@
      (def parts (string-split p ":"))
      (Tuple (vec-ref parts 0) (.-StartLine r) (.-StartColumn r)))
     (None
-     (match (rx-search location-parts (record-ref diagnostic message))
-       ((Some m)
-        (def column (match (rx-group/n m 3) ((Some c) (- (string->int/raise c) 1)) (None 0)))
-        (def (Some file) (rx-group/n m 1) :panic)
-        (def (Some line) (rx-group/n m 2) :panic)
-        (Tuple file (string->int/raise line) column))
+     (match (location-parts (record-ref diagnostic message))
+       ((Some parts) parts)
        (None (Tuple "￿" 2147483647 0))))))
 
 (: (-> (Tuple string int int) (Tuple string int int) int))
@@ -272,6 +404,11 @@
        ((not (= by-file 0)) by-file)
        ((not (= l1 l2)) (compare l1 l2))
        (else (compare c1 c2))))))
+
+;; Everything collected, in the order it was.
+(: (-> Diags (List Diagnostic)))
+(defun (collected d)
+  (in-order d))
 
 ;; What is reported: the diagnostics not suppressed, by where they are, each
 ;; once.

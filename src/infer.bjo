@@ -1,0 +1,405 @@
+;; (bjoc infer) — the type of an expression, and the expression typed: the F#
+;; compiler's `InferExpr`.
+;;
+;; So far: numbers, strings, booleans, a name, `if`, and the application of a
+;; function to positional arguments. Anything else is refused as not ported
+;; yet, and so are these, where they are met:
+;; - a call with keyword or rest arguments, and a lambda argument;
+;; - a name two imports offer as different things (`refuseAmbiguous`), and
+;;   `std/eq`'s private bindings;
+;; - the note a mismatch at an unsigned function's parameter carries;
+;; - a grammar's literal, as the registry is read without its grammars.
+
+(export infer
+        infer-checked)
+
+(import (std prelude))
+(import (std mutable map))
+(import (bjoc ast))
+(import (bjoc ast-util))
+(import (bjoc fail))
+(import (bjoc types))
+(import (bjoc registry))
+(import (bjoc unify))
+(import (bjoc env))
+(import (bjoc diagnostics))
+(import (bjoc literals))
+(import (bjoc typed-ast))
+(import (bjoc check-env))
+(import (bjoc obligations))
+
+(: (-> string SrcRange %a))
+(defun (not-ported what r)
+  (fail (str "bjoc: " what " is not ported yet, at " (format-pos r))))
+
+(: (-> Env Registry))
+(defun (reg-of env)
+  (record-ref env registry))
+
+(: (-> Symbol string))
+(defun (text n)
+  (symbol->string n))
+
+;; Runs `f` with the inference site at `r`, and gives `r` to a diagnostic it
+;; raises without a location.
+(: (-> Ctx SrcRange (-> %a) %a))
+(defun (at-site cx r f)
+  (def ch (ctx-checker cx))
+  (def outer (inference-site ch))
+  (set-inference-site! ch (Some r))
+  (match (try (f) #:catch (System.Exception))
+    ((Ok v) (set-inference-site! ch outer) v)
+    ((Err e)
+     (set-inference-site! ch outer)
+     (raise (if (needs-location? e) (with-location r e) e)))))
+
+;; ---------------------------------------------------------------------------
+;; Scope
+;; ---------------------------------------------------------------------------
+
+;; Whether a binding in scope hides what `name` names at module level.
+(: (-> Env Symbol bool))
+(defun (shadows-module-level? env name)
+  (def resolved (record-ref env resolved))
+  (match (map-try-ref (record-ref env local-bindings) name)
+    ((Some (Some here))
+     (match (map-try-ref resolved name)
+       ((Some at-module) (not (eq? here at-module)))
+       (None #t)))
+    ((Some None) (map-has-key? resolved name))
+    (None
+     (match (Tuple (map-try-ref (record-ref env bindings) name) (map-try-ref resolved name))
+       ((Tuple (Some here) (Some at-module)) (not (eq? here at-module)))
+       ((Tuple here at-module) (not (= (some? here) (some? at-module))))))))
+
+;; The keys of the union cases `name` may mean, when two or more do.
+(: (-> Env Symbol (List Symbol)))
+(defun (case-candidates env name)
+  (if (shadows-module-level? env name)
+      '()
+      (match (map-try-ref (record-ref (reg-of env) case-spellings) name)
+        ((Some keys)
+         (match (list-filter #(contains-binding? env &) keys)
+           ((and several (Cons _ (Cons _ _))) several)
+           (_ '())))
+        (None '()))))
+
+;; A name an import alias stands for, but where a binding in scope hides it
+;; or it may be a case of several unions.
+(: (-> Env Expr Expr))
+(defun (resolve-aliased-head env expr)
+  (defun (resolve name)
+    (cond
+      ((shadows-module-level? env name) name)
+      ((not (list-empty? (case-candidates env name))) name)
+      (else (original-name (reg-of env) name))))
+  (match expr
+    ((EIdent name r)
+     (def original (resolve name))
+     (if (= original name) expr (EIdent original r)))
+    ((EApp (EIdent name ir) args r)
+     (def original (resolve name))
+     (if (= original name) expr (EApp (EIdent original ir) args r)))
+    (_ expr)))
+
+(: (-> Env Symbol bool))
+(defun (hole-name? env name)
+  (def t (text name))
+  (def reg (reg-of env))
+  (or (= t "_")
+      (and (> (string-length t) 1)
+           (string-starts-with? t "_")
+           (not (string-starts-with? t "__"))
+           (not (string-contains? t "."))
+           (not (string-contains? t "/"))
+           (not (string-contains? t ":"))
+           (not (contains-binding? env name))
+           (not (map-has-key? (record-ref reg import-aliases) name))
+           (not (map-has-key? (record-ref reg clr-externs) name))
+           (not (map-has-key? (record-ref env escapes) name)))))
+
+(: (-> Env Symbol bool))
+(defun (dot-name? env name)
+  (def t (text name))
+  (and (string-starts-with? t ".") (> (string-length t) 1) (not (contains-binding? env name))))
+
+;; `Type.Member` of a class an `import/class` brought in.
+(: (-> Env Symbol bool))
+(defun (static-member-name? env name)
+  (def t (text name))
+  (and (not (contains-binding? env name))
+       (not (string-ends-with? t "."))
+       (match (string-search-backward t ".")
+         ((Some at)
+          (map-has-key? (record-ref (reg-of env) clr-classes)
+                        (string->symbol (substring t (string-cursor-start t) at))))
+         (None #f))))
+
+(: (-> Env Symbol bool))
+(defun (class-construct-name? env name)
+  (def t (text name))
+  (and (string-ends-with? t ".")
+       (> (string-length t) 1)
+       (map-has-key? (record-ref (reg-of env) clr-classes) (string->symbol (string-take t (- (string-length t) 1))))))
+
+;; ---------------------------------------------------------------------------
+;; Inference
+;; ---------------------------------------------------------------------------
+
+(: (-> Ctx Env Expr (Tuple HMType TypedExpr)))
+(defun (infer cx env expr)
+  (at-site cx (expr-range expr) #(infer-node cx env (resolve-aliased-head env expr))))
+
+(: (-> HMType SrcRange TExprNode (Tuple HMType TypedExpr)))
+(defun (typed-as t r node)
+  (Tuple t (typed t r node)))
+
+(: (-> Ctx Env Expr (Tuple HMType TypedExpr)))
+(defun (infer-node cx env expr)
+  (def reg (reg-of env))
+  (match expr
+    ((EApp (EResolved marker _) _ r) (not-ported (str "the form " (text marker)) r))
+    ((EApp (EIdent name _) _ r)
+     #:when (and (or (= (text name) "quantity") (= (text name) "number-in")) (not (contains-binding? env name)))
+     (not-ported "a quantity" r))
+    ((EInt value r) (typed-as (literal-type cx value r) r (TInt value)))
+    ((EString value r) (typed-as string-type r (TString value)))
+    ((EApp (EIdent name _) _ r) #:when (map-has-key? (record-ref env escapes) name) (not-ported "an escape" r))
+    ((EIdent name r) #:when (hole-name? env name) (not-ported "a hole" r))
+    ((EIdent name r)
+     #:when (map-has-key? (record-ref env escapes) name)
+     (fail (str "Type Error at " (format-pos r) ": `" (text name)
+                "` is an escape, not a value: it can only be applied inside its own `with-return`.")))
+    ((EIdent name r) #:when (in-set? (record-ref env trait-method-names) name) (not-ported "a trait method as a value" r))
+    ((EIdent name r)
+     #:when (and (map-has-key? (record-ref reg trait-methods) name) (not (contains-binding? env name)))
+     (not-ported "an inline trait's method" r))
+    ((EIdent name r) #:when (static-member-name? env name) (not-ported "a .NET static member" r))
+    ((EIdent name r)
+     #:when (and (map-has-key? (record-ref reg clr-externs) name) (not (contains-binding? env name)))
+     (not-ported "an extern as a value" r))
+    ((EIdent name r)
+     #:when (and (= (text name) "apply") (not (contains-binding? env name)))
+     (fail (str "Type Error at " (format-pos r)
+                ": 'apply' is a form, not a value, so it has no value form. Write the call out — (apply f xs) — or wrap it in a lambda over a function you name there.")))
+    ((EIdent name r) #:when (dot-name? env name) (not-ported "a dot name" r))
+    ((EIdent name r) #:when (not (list-empty? (case-candidates env name))) (not-ported "an open case" r))
+    ((EIdent name r) (infer-ident cx env name r))
+    ((EApp (EIdent name _) _ r) #:when (not (list-empty? (case-candidates env name))) (not-ported "an open case" r))
+    ((EApp (EIdent name _) _ r) #:when (in-set? (record-ref env trait-method-names) name) (not-ported "a trait method call" r))
+    ((EApp (EIdent name _) _ r) #:when (map-has-key? (record-ref reg records) name) (not-ported "a record constructor" r))
+    ((EApp (EIdent name _) _ r) #:when (and (string-starts-with? (text name) ".") (> (string-length (text name)) 1))
+     (not-ported "a .NET member call" r))
+    ((EApp (EIdent name _) _ r) #:when (class-construct-name? env name) (not-ported "a .NET constructor" r))
+    ((EApp (EIdent name _) _ r)
+     #:when (and (map-has-key? (record-ref reg clr-externs) name) (not (contains-binding? env name)))
+     (not-ported "an extern call" r))
+    ((EApp (EIdent name _) _ r) #:when (and (= (text name) "apply") (not (contains-binding? env name)))
+     (not-ported "apply" r))
+    ((EApp target args r) (infer-general-app cx env target args r))
+    ((EIf c t f r) (infer-if cx (fun (e x) (infer cx e x)) env c t f r))
+    ((EBool b r) (typed-as bool-type r (TBool b)))
+    (other (not-ported "this expression" (expr-range other)))))
+
+;; ---------------------------------------------------------------------------
+;; Names
+;; ---------------------------------------------------------------------------
+
+(: (-> Ctx Env Symbol SrcRange void))
+(defun (warn-if-deprecated cx env name r)
+  (match (map-try-ref (record-ref env deprecated-names) name)
+    ((Some instead) (warn-deprecated! cx name r instead))
+    (None unit)))
+
+(: (-> Ctx Env Symbol SrcRange (Tuple HMType TypedExpr)))
+(defun (infer-ident cx env name r)
+  (def reg (reg-of env))
+  (def ch (ctx-checker cx))
+  (when (map-has-key? (record-ref reg opaque-cases) name)
+    (not-ported "an opaque type's case" r))
+  (def b (lookup env name))
+  (warn-if-deprecated cx env name r)
+  (def (Tuple t targs constraints) (instantiate ch reg (record-ref b scheme)))
+  (loop (:for c constraints)
+        (:do (def what (str "to call '" (text name) "'"))
+             (queue-clr-obligation cx env (record-ref c trait) (record-ref c target) r what)
+             (queue-call-obligation cx env (record-ref c trait) (record-ref c target) r what)
+             (unless (list-empty? (record-ref c pins))
+               (not-ported "the pins of a where clause" r))))
+  (def t*
+    (match t
+      ((TFun args ret ESync _)
+       #:when (map-has-key? (record-ref reg double-defs) name)
+       (tfun args ret (fresh-effect! (ctx-cells cx))))
+      (other other)))
+  (typed-as t* r (TIdent name targs)))
+
+;; ---------------------------------------------------------------------------
+;; if
+;; ---------------------------------------------------------------------------
+
+(: (-> Ctx (-> Env Expr (Tuple HMType TypedExpr)) Env Expr Expr Expr SrcRange (Tuple HMType TypedExpr)))
+(defun (infer-if cx tail env c t f r)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (match c
+    ((EApp (EResolved marker _) Nil _)
+     #:when (= (text marker) "%finish-value")
+     (not-ported "a loop's (:finish test value)" r))
+    (_ unit))
+  (def (Tuple cond-type t-cond) (infer cx env c))
+  (located-at (expr-range c) #(unify ch reg cond-type bool-type))
+  (def (Tuple true-type t-true) (tail env t))
+  (def (Tuple false-type t-false) (tail env f))
+  (located-at r #(unify-labelled ch reg "two branches here give values of different types."
+                                 (Tuple "one" true-type) (Tuple "other" false-type)))
+  (typed-as true-type r (TIf t-cond t-true t-false)))
+
+;; ---------------------------------------------------------------------------
+;; Application
+;; ---------------------------------------------------------------------------
+
+(: (-> Expr bool))
+(defun (tail-form? e)
+  (match e
+    ((or (EIf _ _ _ _) (ELet _ _ _ _ _ _ _) (ELetMono _ _ _ _) (ELetRec _ _ _) (ELetMutable _ _ _ _ _)
+         (ELetTuple _ _ _ _) (EMatch _ _ _) (EDefMatch _ _ _ _ _))
+     #t)
+    (_ #f)))
+
+(: (-> Expr bool))
+(defun (checked-literal? e)
+  (match e
+    ((or (EList _ _) (EVec _ _) (EArray _ _) (EString _ _) (EQuotedSymbol _ _) (EInt _ _)) #t)
+    (_ #f)))
+
+(: (-> Checker Registry HMType Effect))
+(defun (demanded-effect ch reg t)
+  (match (prune ch reg t)
+    ((TFun _ _ eff _) eff)
+    (_ ESync)))
+
+(: (-> Ctx Env Expr (List Expr) SrcRange (Tuple HMType TypedExpr)))
+(defun (infer-general-app cx env target args r)
+  (def ch (ctx-checker cx))
+  (def c (ctx-cells cx))
+  (def reg (reg-of env))
+  (def (Tuple target-type typed-target) (infer cx env target))
+  (def fun-meta
+    (match target
+      ((EIdent name _) (map-try-ref (record-ref env fun-metas) name))
+      (_ None)))
+  (def mandatory-count
+    (match fun-meta
+      ((Some m) (record-ref m mandatory-count))
+      (None 2147483647)))
+  (defun (declared-param i)
+    (match (prune-head ch reg target-type)
+      ((TFun params _ _ _)
+       #:when (and (< i (list-length params)) (< i mandatory-count))
+       (Some (prune-head ch reg (list-ref params i))))
+      (_ None)))
+  (defun (expected-param i)
+    (match (prune-head ch reg target-type)
+      ((TFun params _ _ _)
+       #:when (and (< i (list-length params)) (< i mandatory-count))
+       (match (prune ch reg (list-ref params i))
+         ((TMeta _) None)
+         ((TNum (TMeta _) _ _) None)
+         (param (Some param))))
+      (_ None)))
+  (match fun-meta
+    ((Some m)
+     #:when (or (not (list-empty? (record-ref m keyword-params))) (some? (record-ref m rest-param)))
+     (not-ported "a call of a function with keyword or rest parameters" r))
+    (_ unit))
+  (loop (:for a args)
+        (:do (match a
+               ((EKeyword _ kr) (not-ported "a keyword argument" kr))
+               ((EFun _ _ _ fr) (not-ported "a lambda argument" fr))
+               ((EIdent name ir) #:when (dot-name? env name) (not-ported "a field accessor argument" ir))
+               (_ unit))))
+  (def callee
+    (match target
+      ((EIdent name _) (str "'" (text name) "'"))
+      (_ "the function")))
+  (defun (infer-arg arg expected)
+    (match (Tuple arg expected)
+      ((Tuple _ (Some param)) #:when (checked-literal? arg) (infer-checked cx param env arg))
+      ((Tuple _ (Some param))
+       #:when (and (tail-form? arg) (not (awaits-implementor? ch reg param)))
+       (infer-checked cx param env arg))
+      ((Tuple (EIdent name ir) (Some param))
+       (match (keyword-free-reference cx env param name ir)
+         ((Some typed) typed)
+         (None (infer cx env arg))))
+      (_ (infer cx env arg))))
+  (defun (pin expected arg-type what where)
+    (match expected
+      ((Some param)
+       #:when (not (or (awaits-implementor? ch reg param) (awaits-implementor? ch reg arg-type)))
+       (located-at where #(unify-expecting ch reg param arg-type what)))
+      (_ unit)))
+  (def positional
+    (loop (:for arg args)
+          (:for i (range 0 (list-length args)))
+          (:acc out (listing
+                     (let ((typed-arg (infer-arg arg (expected-param i))))
+                       (pin (declared-param i) (fst typed-arg)
+                            (str "the " (ordinal (+ i 1)) " argument to " callee) (expr-range arg))
+                       typed-arg)))
+      => out))
+  (def ret-type (fresh-meta! c))
+  (match (prune ch reg target-type)
+    ((TFun params _ _ _)
+     (defun (count n) (if (= n 1) "1 argument" (str (int->string n) " arguments")))
+     (unless (= (list-length params) (list-length positional))
+       (fail! (str "Type Error at " (format-pos r) ": " callee " takes " (count (list-length params))
+                   ", and is given " (count (list-length positional)) " here."))))
+    (_ unit))
+  (unify-call ch reg target-type (tfun (list-map fst positional) ret-type (demanded-effect ch reg target-type)))
+  (typed-as ret-type r (TApply typed-target (list-map snd positional) '())))
+
+;; A function with keyword parameters, named where a function of only its
+;; mandatory ones is expected.
+(: (-> Ctx Env HMType Symbol SrcRange (Option (Tuple HMType TypedExpr))))
+(defun (keyword-free-reference cx env expected name r)
+  (match (Tuple (map-try-ref (record-ref env fun-metas) name) (prune (ctx-checker cx) (reg-of env) expected))
+    ((Tuple (Some m) (TFun params _ _ _))
+     #:when (and (not (list-empty? (record-ref m keyword-params)))
+                 (= (list-length params) (record-ref m mandatory-count))
+                 (not (in-set? (record-ref env trait-method-names) name))
+                 (contains-binding? env name))
+     (not-ported "a keyword function as a value" r))
+    (_ None)))
+
+;; ---------------------------------------------------------------------------
+;; Against an expected type
+;; ---------------------------------------------------------------------------
+
+(: (-> Ctx HMType Env Expr (Tuple HMType TypedExpr)))
+(defun (infer-checked cx expected env expr)
+  (at-site cx (expr-range expr) #(infer-checked-node cx expected env expr)))
+
+(: (-> Ctx HMType Env Expr (Tuple HMType TypedExpr)))
+(defun (infer-checked-node cx expected env expr)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (def tail (fun (e x) (infer-checked cx expected e x)))
+  (match expr
+    ((EApp (EResolved marker _) _ r) #:when (= (text marker) "%field-or-call") (not-ported "a field or call" r))
+    ((EIdent name r) #:when (dot-name? env name) (not-ported "a field accessor" r))
+    ((EIdent name r) #:when (hole-name? env name) (not-ported "a hole" r))
+    ((EIdent name r) #:when (not (list-empty? (case-candidates env name))) (not-ported "an open case" r))
+    ((EApp (EIdent name _) _ r) #:when (not (list-empty? (case-candidates env name))) (not-ported "an open case" r))
+    ((EFun _ _ _ r) (not-ported "a lambda" r))
+    ((EIf c t f r) (infer-if cx tail env c t f r))
+    (form #:when (tail-form? form) (not-ported "this form" (expr-range form)))
+    ((EIdent name r)
+     (match (prune ch reg expected)
+       ((TFun _ _ _ _)
+        (match (keyword-free-reference cx env expected name r)
+          ((Some typed) typed)
+          (None (infer cx env expr))))
+       (_ (infer cx env expr))))
+    (_ (infer cx env expr))))
