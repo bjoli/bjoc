@@ -917,8 +917,8 @@ call it directly."))))
     ((EApp (EIdent name _) args r)
      #:when (and (map-has-key? (record-ref reg clr-externs) name) (not (contains-binding? env name)))
      (infer-extern-call cx env name args r))
-    ((EApp (EIdent name _) _ r) #:when (and (= (text name) "apply") (not (contains-binding? env name)))
-     (not-ported "apply" r))
+    ((EApp (EIdent name _) args r) #:when (and (= (text name) "apply") (not (contains-binding? env name)))
+     (infer-apply cx env args r))
     ((EApp target args r) (infer-general-app cx env target args r))
     ((EIf c t f r) (infer-if cx (fun (e x) (infer cx e x)) env c t f r))
     ((ECast annotation operand r) (infer-cast cx env annotation operand r))
@@ -2904,6 +2904,126 @@ call it directly."))))
   (def ret-type (fresh-meta! (ctx-cells cx)))
   (unify-call ch reg method-type (tfun arg-types ret-type (demanded-effect ch reg method-type)))
   (typed-as ret-type r (TTraitCall tref typed-args '())))
+
+;; `(apply f args... coll)`: a call of the named function `f` with `coll`
+;; spread into its `#:rest` parameter, keyword arguments passed through
+;; (`inferApply`).
+;; - The last positional argument is the collection, an Array passed as it
+;;   is, a Vec or a List converted, and a literal one laid out as a direct
+;;   call's rest arguments are.
+;; - Rejects a callee that is not a named function with a `#:rest`
+;;   parameter, other than one argument per fixed parameter, and a
+;;   collection of any other type or of none yet.
+;; - The call has the callee's own effect.
+(: (-> Ctx Env (List Expr) SrcRange (Tuple HMType TypedExpr)))
+(defun (infer-apply cx env args r)
+  (def ch (ctx-checker cx))
+  (def c (ctx-cells cx))
+  (def reg (reg-of env))
+  (def where (format-pos r))
+  (def (Tuple callee-expr call-args)
+    (match args
+      ((Cons f rest) (Tuple f rest))
+      (Nil (fail (str "Type Error at " where ": 'apply' needs a function and a collection, as (apply f coll).")))))
+  (def callee-name
+    (match callee-expr
+      ((EIdent n _) #:when (contains-binding? env n) n)
+      (_ (fail (str "Type Error at " where
+                    ": 'apply' needs a named function as its first argument. Whether a parameter is a #:rest one belongs to a function's declaration rather than to its type, so a computed function carries nothing that says how to spread into it.")))))
+  (def meta
+    (match (map-try-ref (record-ref env fun-metas) callee-name)
+      ((Some m) #:when (some? (record-ref m rest-param)) m)
+      (_ (fail (str "Type Error at " where ": '" (text callee-name)
+                    "' has no #:rest parameter, so there is nothing for 'apply' to spread a collection into. A collection's length is not part of its type, so filling fixed parameters from one would need an arity check at run time. Call '"
+                    (text callee-name) "' directly with positional arguments instead.")))))
+  (: (-> Symbol bool))
+  (defun (declared-kw? k)
+    (loop (:for (Tuple p _) (record-ref meta keyword-params)) (:finish (= p k) #t) => #f))
+  (: (-> (List Expr) (List Expr) (List (Tuple Symbol Expr)) (Tuple (List Expr) (List (Tuple Symbol Expr)))))
+  (defun (split-args remaining positional keywords)
+    (match remaining
+      (Nil (Tuple (list-reverse positional) (list-reverse keywords)))
+      ((Cons (EKeyword k _) (Cons value rest))
+       #:when (declared-kw? k)
+       (split-args rest positional (Cons (Tuple k value) keywords)))
+      ((Cons (EKeyword k kr) Nil)
+       #:when (declared-kw? k)
+       (fail (str "Keyword argument '#:" (text k) "' is missing a value at " (format-pos kr))))
+      ((Cons arg rest) (split-args rest (Cons arg positional) keywords))))
+  (def (Tuple positional-exprs keyword-exprs) (split-args call-args '() '()))
+  ;; The last positional argument is the collection: which one is spread is
+  ;; read off the call alone.
+  (def (Tuple fixed-exprs coll-expr)
+    (match (list-reverse positional-exprs)
+      ((Cons last rev-fixed) (Tuple (list-reverse rev-fixed) last))
+      (Nil (fail (str "Type Error at " where ": 'apply' needs a collection as its last argument, after any arguments filling '"
+                      (text callee-name) "'s fixed parameters.")))))
+  (def mandatory (record-ref meta mandatory-count))
+  (def given (list-length fixed-exprs))
+  (when (< given mandatory)
+    (fail! (str "Type Error at " where ": '" (text callee-name) "' has " (int->string mandatory) " fixed parameter(s) and 'apply' was given "
+                (int->string given) ". Every fixed parameter has to be supplied positionally, before the collection.")))
+  (when (> given mandatory)
+    (fail! (str "Type Error at " where ": '" (text callee-name) "' has " (int->string mandatory) " fixed parameter(s) and 'apply' was given "
+                (int->string given) ". Everything before the collection fills a fixed parameter, one for one, and the collection is what fills the #:rest parameter.")))
+  (def (Tuple target-type typed-target) (infer cx env callee-expr))
+  (def fixed-typed (loop (:for e fixed-exprs) (:acc out (listing (infer cx env e))) => out))
+  ;; A literal collection is never built: its elements go into the rest
+  ;; array, as a direct call's do. A spliced one's length is not known.
+  (def literal-items
+    (match coll-expr
+      ((EList items _) #:when (not (has-splice? items)) (Some items))
+      ((EVec items _) #:when (not (has-splice? items)) (Some items))
+      ((EArray items _) (Some items))
+      (_ None)))
+  (def (Tuple rest-elem rest-node)
+    (match literal-items
+      ((Some items)
+       (def elem-slot (fresh-meta! c))
+       (def typed-items
+         (loop (:for item items)
+               (:let (Tuple item-type typed-item) (infer cx env item))
+               (:do (unify ch reg item-type elem-slot))
+               (:acc out (listing typed-item))
+           => out))
+       (Tuple elem-slot (typed (array-of elem-slot) r (TArrayMake typed-items))))
+      (None
+       (def (Tuple coll-type typed-coll) (infer cx env coll-expr))
+       ;; A typed call, so that what walks the tree sees the conversion.
+       (: (-> string HMType TypedExpr))
+       (defun (convert fn elem)
+         (def array-type (array-of elem))
+         (typed array-type r (TApply (typed (tfun (list (record-ref typed-coll type)) array-type ESync) r (TIdent (string->symbol fn) '()))
+                                     (list typed-coll)
+                                     '())))
+       (match (prune ch reg coll-type)
+         ((TCon n (Cons elem Nil) _) #:when (= (text n) "Array") (Tuple elem typed-coll))
+         ((TCon n (Cons elem Nil) _) #:when (= (text n) "Vec") (Tuple elem (convert "vec->array" elem)))
+         ((TCon n (Cons elem Nil) _) #:when (= (text n) "List") (Tuple elem (convert "list->array" elem)))
+         ((TMeta _)
+          (fail (str "Type Error at " where
+                     ": 'apply' needs to know the last argument's type here to spread it, and nothing has fixed it yet. Annotate it as an Array, a Vec or a List.")))
+         (other
+          (fail (str "Type Error at " where ": 'apply' can spread an Array, a Vec or a List, and the last argument is " (show-type c other) ".")))))))
+  ;; A fresh slot for each keyword, as an ordinary call gives one.
+  (def keyword-typed (loop (:for (Tuple n e) keyword-exprs) (:acc out (listing (Tuple n (infer cx env e)))) => out))
+  (def kw-slots
+    (loop (:for (Tuple k _) (record-ref meta keyword-params))
+          (:let slot (fresh-meta! c))
+          (:do (match (loop (:for (Tuple n kw) keyword-typed) (:finish (= n k) (Some (fst kw))) => None)
+                 ((Some val-type) (unify ch reg val-type slot))
+                 (None unit)))
+          (:acc out (listing slot))
+      => out))
+  (def ret-type (fresh-meta! c))
+  (def flat-types (list-append (loop (:for (Tuple t _) fixed-typed) (:acc out (listing t)) => out)
+                               (list-append kw-slots (list (array-of rest-elem)))))
+  ;; The callee's own effect, so one `apply` serves both colours.
+  (unify-call ch reg target-type (tfun flat-types ret-type (demanded-effect ch reg target-type)))
+  (typed-as ret-type r
+            (TApply typed-target
+                    (list-append (loop (:for (Tuple _ te) fixed-typed) (:acc out (listing te)) => out) (list rest-node))
+                    (loop (:for (Tuple n kw) keyword-typed) (:acc out (listing (Tuple n (snd kw)))) => out))))
 
 (: (-> Ctx Env Expr (List Expr) SrcRange (Tuple HMType TypedExpr)))
 (defun (infer-general-app cx env target args r)
