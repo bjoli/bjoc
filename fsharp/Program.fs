@@ -10,6 +10,7 @@
 /// - `expansions FILE...`: every macro expansion made while parsing each
 ///   file, as ../src/replay.bjo reads them. `bench-expansions RUNS FILE...`
 ///   times making them again.
+/// - `parse FILE...`: the declarations each file parses to, a line per node.
 module Program
 
 open System
@@ -19,6 +20,7 @@ open System.Collections.Generic
 open System.Text
 open System.Reflection
 open System.Text.RegularExpressions
+open Microsoft.FSharp.Reflection
 open Bjolang
 open Bjolang.Ast
 open Bjolang.Lexer
@@ -416,6 +418,121 @@ let private benchExpansions (runs: int) (paths: string list) =
     printfn $"expansions collected %d{collected.Count}"
     timeRuns runs "expansions" expandAll
 
+/// The AST fields of type `int` that hold a number, as (case, field index).
+/// `Name` is `int<name>`, and the measure is gone at run time, so every other
+/// `int` is written as a name.
+let private plainInts = set [ "PChar", 0; "EChar", 0; "DTrait", 2 ]
+
+/// A name the compiler made: hygiene's `base__N`, the parser's own
+/// `Gensym.fresh`, and the reader's `&N__M`.
+let private madeName = Regex(@"__\d+$")
+
+/// Parses each file with its imports, as the compiler does, and writes the
+/// module `Pipeline.loadModuleGraph` returns for it, without the
+/// declarations its imports carry in, a line per node, indented by two
+/// spaces a level:
+///
+/// - A union case is its name, then its fields that are leaves. Each field
+///   that is not is a line of its own below it, in order.
+/// - A record is `{}`, then its leaf fields as `Field=value`. Each other
+///   field is a line below it that starts `Field=`.
+/// - A list is `[]` when empty, else `List`, with a line per item. A tuple is
+///   `Tuple`, with a line per item. `None` is `None`.
+/// - Leaves: a string in double quotes, `#t` and `#f`, a number, a name, and a
+///   range as `L:C-L:C[module]`, without the module when it is the file's.
+/// - A made name is written `base__gK`, K by the order the made names of the
+///   file first appear in.
+///
+/// A file whose imports are not built fails, and is written `ERROR`.
+let private parsed (out: TextWriter) (paths: string list) =
+    for path in paths do
+        out.WriteLine("== " + path)
+        let normal = Dictionary<string, string>()
+        let key = Naming.moduleKeyOfPath (Path.GetFullPath path)
+
+        let name (n: Name) =
+            let text = Name.text n
+
+            match normal.TryGetValue text with
+            | true, to' -> to'
+            | _ when madeName.IsMatch text ->
+                let cut = text.LastIndexOf("__", StringComparison.Ordinal)
+                let to' = $"%s{text.Substring(0, cut)}__g%d{normal.Count + 1}"
+                normal[text] <- to'
+                to'
+            | _ -> text
+
+        let isList (t: Type) =
+            t.IsGenericType && t.GetGenericTypeDefinition() = typedefof<list<obj>>
+
+        /// The text of `v` if it is a leaf.
+        let leaf (plain: bool) (v: obj) : string option =
+            match v with
+            | null -> Some "None"
+            | :? string as s -> Some(quoted s)
+            | :? bool as b -> Some(if b then "#t" else "#f")
+            | :? int as i -> Some(if plain then string i else name (LanguagePrimitives.Int32WithMeasure i))
+            | :? Range as r when r.Module = key -> Some(range r)
+            | :? Range as r -> Some $"%s{range r}[%s{r.Module}]"
+            | _ ->
+                let t = v.GetType()
+
+                if isList t then
+                    if Seq.isEmpty (v :?> Collections.IEnumerable |> Seq.cast<obj>) then Some "[]" else None
+                elif FSharpType.IsUnion(t, true) then
+                    let case, fields = FSharpValue.GetUnionFields(v, t, true)
+                    if fields.Length = 0 then Some case.Name else None
+                elif FSharpType.IsTuple t || FSharpType.IsRecord(t, true) then None
+                else Some $"?%s{t.Name}"
+
+        let rec write (depth: int) (prefix: string) (v: obj) =
+            let indent = String(' ', depth * 2)
+
+            match leaf false v with
+            | Some text -> out.WriteLine(indent + prefix + text)
+            | None ->
+                let t = v.GetType()
+
+                // Leaf fields on the line, the others below it.
+                let node (head: string) (fields: (string * bool * obj) list) =
+                    let leaves, rest =
+                        fields
+                        |> List.map (fun (label, plain, f) -> label, f, leaf plain f)
+                        |> List.partition (fun (_, _, l) -> l.IsSome)
+
+                    let inline' = leaves |> List.map (fun (label, _, l) -> label + l.Value)
+                    out.WriteLine(indent + prefix + String.Join(" ", head :: inline'))
+
+                    for label, f, _ in rest do
+                        write (depth + 1) label f
+
+                if isList t then
+                    node "List" (v :?> Collections.IEnumerable |> Seq.cast<obj> |> Seq.map (fun x -> "", false, x) |> List.ofSeq)
+                elif FSharpType.IsTuple t then
+                    node "Tuple" (FSharpValue.GetTupleFields v |> Seq.map (fun x -> "", false, x) |> List.ofSeq)
+                elif FSharpType.IsRecord(t, true) then
+                    let props = FSharpType.GetRecordFields(t, true)
+
+                    node "{}" [ for p in props -> p.Name + "=", false, p.GetValue v ]
+                else
+                    let case, fields = FSharpValue.GetUnionFields(v, t, true)
+
+                    node case.Name [ for i in 0 .. fields.Length - 1 -> "", plainInts.Contains(case.Name, i), fields[i] ]
+
+        try
+            Compilation.inNew (fun () ->
+                Paths.compilerAssembly.Value <- Path.Combine(Paths.root, "bin", "compiler", "Bjolang.dll")
+                let decls, _, _, _, _, _, _, _, _, _, _ = Pipeline.loadModuleGraph path
+
+                // The file's own module. The others are the declarations its
+                // imports carry in.
+                match decls |> List.tryFind (function DModule(n, _, _) -> Name.text n = key | _ -> false) with
+                | Some d -> write 0 "" (box d)
+                | None -> out.WriteLine("NO MODULE " + key))
+        with e ->
+            let first = e.Message.Split('\n')[0]
+            out.WriteLine("ERROR " + first)
+
 [<EntryPoint>]
 let main args =
     let out = new StreamWriter(Console.OpenStandardOutput(), UTF8Encoding false)
@@ -439,6 +556,9 @@ let main args =
         | "bench-expansions" :: runs :: paths ->
             out.Flush()
             benchExpansions (int runs) paths
+            0
+        | "parse" :: paths ->
+            parsed out paths
             0
         | "expansions" :: paths ->
             expansions out paths
