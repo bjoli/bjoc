@@ -1651,6 +1651,152 @@
   (typed-as return-type r (TMatch typed-target typed-clauses)))
 
 ;; ---------------------------------------------------------------------------
+;; def with a pattern
+;; ---------------------------------------------------------------------------
+
+;; `(def pattern scrutinee failure...)` followed by the rest of the body
+;; (`inferDefMatch`).
+;; - The scrutinee is inferred once; the binder and every failure arm are
+;;   checked against its type.
+;; - The rest of the body sees what the binder binds. The failure arms do
+;;   not: each sees only what its own pattern binds.
+;; - The form's type is the rest of the body's, and every failure arm must
+;;   have it too.
+(: (-> Ctx (-> Env Expr (Tuple HMType TypedExpr)) Env Pattern Expr DefFailure Expr SrcRange (Tuple HMType TypedExpr)))
+(defun (infer-def-match cx tail env binder scrutinee failure sequel r)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (def (Tuple scrutinee-type typed-scrutinee) (infer cx env scrutinee))
+  (def (Tuple typed-binder bound) (check-pattern-at cx scrutinee-type env binder))
+  (: (-> (Map Symbol HMType) Env Env))
+  (defun (with-vars vars inner)
+    (list-foldl (fun (kv acc) (match kv ((Tuple n t) (bind-local acc n t)))) inner (map->list vars)))
+  (def (Tuple sequel-type typed-sequel) (tail (with-vars bound env) sequel))
+  (def failure-arms
+    (match failure
+      (FailNone '())
+      ((FailLeave arms) (list-map #(Tuple None (fst &) (snd &)) arms))
+      ((FailLeaveWith value) (list (Tuple None (PWildcard (expr-range value)) value)))
+      ((FailDefault value) (list (Tuple None (PWildcard (expr-range value)) value)))
+      (FailPropagate
+       (list-map #(Tuple (Some (fst &)) (fst (snd &)) (snd (snd &)))
+                 (propagated-arms cx env scrutinee-type typed-binder r)))))
+  (def typed-arms
+    (list-map (fun (arm)
+                (def (Tuple propagated arm-pattern arm-body) arm)
+                (def (Tuple typed-pattern arm-vars) (check-pattern-at cx scrutinee-type env arm-pattern))
+                (def (Tuple arm-type typed-body) (tail (with-vars arm-vars env) arm-body))
+                (match (try (unify ch reg arm-type sequel-type) #:catch (System.Exception))
+                  ((Ok _) unit)
+                  ((Err e)
+                   (unless (diagnostic-exception? e) (raise e))
+                   (def shown (show-types-together (ctx-cells cx) (list (prune ch reg arm-type) (prune ch reg sequel-type))))
+                   (def arm-shown (list-ref shown 0))
+                   (def sequel-shown (list-ref shown 1))
+                   (match propagated
+                     ((Some case-name)
+                      (fail! (str "Type Error at " (format-pos r) ": `:propagate` would return " (show-type-name (text case-name))
+                                  " here, but this body has type " sequel-shown ".")))
+                     (None unit))
+                   (match (Tuple failure sequel)
+                     ((Tuple (FailDefault _) (EIdent name _))
+                      (fail! (str "Type Error at " (format-pos (typed-range typed-body)) ": `:default` gives " (text name)
+                                  " its value, so it has " (text name) "'s type:\n  the default: " arm-shown "\n  "
+                                  (text name) ": " sequel-shown)))
+                     (_ unit))
+                   (def hint
+                     (if (= sequel-shown "void")
+                         "\nThe rest of the body produces nothing, so the failure may not produce anything either. If it was meant to leave the enclosing block, say so: `(ret ...)` naming an enclosing `with-return`, or `(panic! ...)`."
+                         "\nA failure produces the form's value, as an `if`'s else does — it does not leave the enclosing block by itself. To leave one, write it: `(ret ...)` naming an enclosing `with-return`, or `(panic! ...)`."))
+                   (fail! (str "Type Error at " (format-pos (typed-range typed-body))
+                               ": what a `def` produces when its pattern does not match is the value of the whole form, and here it disagrees with the rest of the body:\n  the failure:          "
+                               arm-shown "\n  the rest of the body: " sequel-shown hint))))
+                (TDefMatchArm (pattern typed-pattern) (body typed-body)))
+              failure-arms))
+  (typed-as sequel-type r (TDefMatch typed-binder typed-scrutinee typed-sequel typed-arms)))
+
+;; The union cases of `t`, as name and payload count, or `None` when `t` is
+;; not a union (`unionCasesOf`). A declared union wins over a builtin of the
+;; same name.
+(: (-> Registry HMType (Option (List (Tuple Symbol int)))))
+(defun (union-cases-of reg t)
+  (match t
+    ((TCon name args _)
+     (match (map-try-ref (record-ref reg unions) name)
+       ((Some (Tuple _ cases)) (Some (list-map #(Tuple (fst &) (list-length (snd &))) cases)))
+       (None
+        (case (text name)
+          ("Option" (if (= (list-length args) 1) (Some (list (Tuple (string->symbol "None") 0) (Tuple (string->symbol "Some") 1))) None))
+          ("Result" (if (= (list-length args) 2) (Some (list (Tuple (string->symbol "Err") 1) (Tuple (string->symbol "Ok") 1))) None))
+          ("List" (if (= (list-length args) 1) (Some (list (Tuple (string->symbol "Nil") 0) (Tuple (string->symbol "Cons") 2))) None))
+          (else None)))))
+    (_ None)))
+
+;; Whether a pattern matches every value of its type.
+(: (-> TypedPattern bool))
+(defun (always-matches? pat)
+  (match (record-ref pat node)
+    ((or TPWildcard (TPIdent _)) #t)
+    ((TPAs inner _) (always-matches? inner))
+    ((TPTuple items) (all? always-matches? items))
+    ((TPRecord _ fields) (all? #(always-matches? (snd &)) fields))
+    ((TPAnd alts) (all? always-matches? alts))
+    (_ #f)))
+
+;; The cases of `t` that `binder` leaves out, as name and payload count
+;; (`uncoveredCases`). `None` when the leftovers are not a set of cases: a
+;; literal, a sequence pattern, a view, or a case with refutable fields.
+(: (-> Registry HMType TypedPattern (Option (List (Tuple Symbol int)))))
+(defun (uncovered-cases reg t binder)
+  (: (-> TypedPattern (Option Symbol)))
+  (defun (covered pat)
+    (match (record-ref pat node)
+      ((TPAs inner _) (covered inner))
+      ((TPConstruct name args) (if (all? always-matches? args) (Some name) None))
+      (_ None)))
+  (if (always-matches? binder)
+      (Some '())
+      (match (covered binder)
+        ((Some name)
+         (match (union-cases-of reg t)
+           ((Some cases) (Some (list-filter #(not (= (fst &) name)) cases)))
+           ;; A record or a CLR class has one way to build one.
+           (None (Some '()))))
+        (None None))))
+
+;; The arms `:propagate` stands for: each case the pattern leaves out,
+;; matched and rebuilt (`propagatedArms`). Rebuilding rather than returning
+;; the scrutinee lets the type arguments change.
+(: (-> Ctx Env HMType TypedPattern SrcRange (List (Tuple Symbol (Tuple Pattern Expr)))))
+(defun (propagated-arms cx env scrutinee-type binder r)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (def settled
+    (match (try (prune ch reg scrutinee-type) #:catch (System.Exception))
+      ((Ok t) t)
+      ((Err _) scrutinee-type)))
+  (def shown (show-type (ctx-cells cx) settled))
+  (: (-> (Tuple Symbol int) (Tuple Symbol (Tuple Pattern Expr))))
+  (defun (rebuild c)
+    (def (Tuple case-name arity) c)
+    (unless (contains-binding? env case-name)
+      (fail! (str "Type Error at " (format-pos r) ": `:propagate` rebuilds the cases this pattern leaves out, and "
+                  (show-type-name (text case-name)) " of " shown " is not in scope here. Import it, or use :leave-with or :leave.")))
+    (def carried (list-map (fun (_) (gensym "carried")) (->list (range 0 arity))))
+    (def rebuilt
+      (if (list-empty? carried)
+          (EIdent case-name r)
+          (EApp (EIdent case-name r) (list-map #(EIdent & r) carried) r)))
+    (Tuple case-name (Tuple (PConstruct case-name (list-map #(PIdent & r) carried) r) rebuilt)))
+  (match (uncovered-cases reg settled binder)
+    ((Some Nil)
+     (fail (str "Type Error at " (format-pos r) ": this pattern always matches, so the failure part of this def can never run. `:propagate` has no case to rebuild — drop it.")))
+    ((Some cases) (list-map rebuild cases))
+    (None
+     (fail (str "Type Error at " (format-pos r) ": `:propagate` rebuilds whole cases of the scrutinee's type, and what this pattern leaves of "
+                shown " is not a set of cases. Use :leave-with or :leave.")))))
+
+;; ---------------------------------------------------------------------------
 ;; Collection literals
 ;; ---------------------------------------------------------------------------
 
@@ -1759,7 +1905,7 @@
     ((ELetMutable name ann value body r) (Some (infer-let-mutable cx tail env name ann value body r)))
     ((ELetTuple names value body r) (Some (infer-let-tuple cx tail env names value body r)))
     ((EMatch target clauses r) (Some (infer-match cx tail env target clauses r)))
-    ((EDefMatch _ _ _ _ r) (not-ported "a def with a pattern" r))
+    ((EDefMatch binder scrutinee failure sequel r) (Some (infer-def-match cx tail env binder scrutinee failure sequel r)))
     (_ None)))
 
 ;; ---------------------------------------------------------------------------
