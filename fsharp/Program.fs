@@ -687,7 +687,9 @@ type private Dumper(out: TextWriter, key: string, opts: DumpOptions) =
         if isNull text then
             $"?int %d{int n}"
         elif opts.Raw then
-            text
+            // A name with a space, a `dyn` type's key, is quoted, so that it
+            // stays one token.
+            if text.Contains ' ' then quoted text else text
         else
             match normal.TryGetValue text with
             | true, to' -> to'
@@ -1094,10 +1096,12 @@ let private typed (out: TextWriter) (paths: string list) =
 /// `runFrontend` puts them, after `Inference.checkProgram` of the
 /// declarations the imports carry, raw. What bjoc starts the check of a
 /// file's own module from until it checks imports itself.
-let private startEnv (out: TextWriter) (path: string) =
+/// The environment `Pipeline.runFrontend` checks the file's own module in,
+/// and the module's key. Inside `inCompilation`.
+let private checkedStartEnv (path: string) =
     let key = Naming.moduleKeyOfPath (Path.GetFullPath path)
 
-    inCompilation (fun () ->
+    (
         let parsed, _, importedBlocking, importedWaiting, importedRaising, importedRunTime, importedElsewhere, importedDoubles, _, _, _ =
             Pipeline.loadModuleGraph path
 
@@ -1148,7 +1152,112 @@ let private startEnv (out: TextWriter) (path: string) =
                         ElsewhereParams = importedElsewhere } }
 
         let env, _ = Inference.checkProgram start imported
+        key, env)
+
+let private startEnv (out: TextWriter) (path: string) =
+    inCompilation (fun () ->
+        let key, env = checkedStartEnv path
         Dumper(out, key, { Raw = true }).Write 0 "" (box env))
+
+/// The start environment as lines, sorted, each written with names of its
+/// own: what bjoc's reading of `start-env` is checked against. An inline
+/// body is not written, only that it is there.
+let private envSummary (out: TextWriter) (path: string) =
+    inCompilation (fun () ->
+        let _, env = checkedStartEnv path
+        let lines = ResizeArray<string>()
+        let line (f: Dumper -> string) = lines.Add(f (Dumper(out, "", { Raw = false })))
+        let nt (n: Name) = Name.text n
+        let names (d: Dumper) (ns: Name list) = ns |> List.map d.Name |> String.concat " "
+        let texts (ss: string list) = String.concat " " ss
+        let constr (d: Dumper) (c: TypedAST.TraitConstraint) =
+            let pins = c.Pins |> List.map (fun (p, t) -> $" #:%s{d.Name p} %s{d.Type t}") |> String.concat ""
+            $"(%s{d.Name c.TraitName} %s{d.Type c.TargetType}%s{pins})"
+        let constrs d cs = cs |> List.map (constr d) |> String.concat " "
+        let opt f o = match o with Some x -> f x | None -> "-"
+        let binding tag (n: Name) (b: TypedAST.Binding) =
+            line (fun d -> $"""%s{tag} %s{nt n}: %s{schemeText d b.Scheme}%s{if b.IsMutable then " mutable" else ""}""")
+        let funMeta tag (n: Name) (m: TypedAST.FunMeta) =
+            line (fun d ->
+                let kws = m.KeywordParams |> List.map (fun (k, t) -> $" %s{nt k}:%s{d.Type t}") |> String.concat ""
+                $"%s{tag} %s{nt n}: %d{m.MandatoryCount}%s{kws} | %s{opt d.Type m.RestParam}")
+        let target (d: Dumper) (t: TypedAST.ImplTarget) =
+            $"""%s{nt t.Ctor} %s{t.Key} via %s{opt d.Type t.Via} [%s{t.FixedPrefix |> List.map d.Type |> String.concat " "}] %d{t.HoleArity} %s{constrs d t.Constraints}"""
+        let alias (a: Ast.ImportAlias) =
+            $"%s{a.OriginModule} %s{nt a.OriginalName} %A{a.Kind} %b{a.IsMethod} %b{a.IsMutable}"
+
+        for n, b in NameMap.toList env.Bindings do binding "B" n b
+        for n, b in NameMap.toList env.Resolved do binding "R" n b
+        for n, m in NameMap.toList env.FunMetas do funMeta "F" n m
+        for n, m in NameMap.toList env.ResolvedFunMetas do funMeta "RF" n m
+        for n in env.TraitMethodNames do line (fun _ -> $"trait-method-name %s{nt n}")
+        for KeyValue(n, s) in env.DeprecatedNames do line (fun _ -> $"deprecated %s{nt n} %s{s}")
+        line (fun _ -> $"module %s{env.CurrentModule}")
+        let r = env.Registry
+        for n in r.LocalTypes do line (fun _ -> $"local-type %s{nt n}")
+        for KeyValue(n, info) in r.Traits do
+            line (fun d ->
+                let dyn = match info.DynSafe with Ok () -> "dyn" | Error e -> $"no-dyn %s{e}"
+                $"trait %s{nt n} %s{nt info.ImplementorVar} [%s{names d info.AssociatedTypes}] %A{info.Kind} %d{info.HoleArity} %s{dyn} clr %s{opt (fun (c: TypedAST.ClrConstraintInfo) -> c.InterfaceName) info.ClrConstraint} super %s{constrs d info.Superclasses}")
+            for KeyValue(m, t) in info.Signatures do line (fun d -> $"trait-sig %s{nt n} %s{nt m}: %s{d.Type t}")
+            for KeyValue(m, _) in info.Templates do line (fun _ -> $"trait-template %s{nt n} %s{nt m}")
+            for KeyValue(m, _) in info.Defaults do line (fun _ -> $"trait-default %s{nt n} %s{nt m}")
+            for KeyValue(m, cs) in info.MemberWheres do line (fun d -> $"trait-where %s{nt n} %s{nt m}: %s{constrs d cs}")
+        for KeyValue(m, t) in r.TraitMethods do line (fun _ -> $"trait-method %s{nt m} %s{nt t}")
+        for k, (t, assocs) in ChampMap.toList r.Implementations do
+            line (fun d ->
+                let a = assocs |> Map.toList |> List.sortWith (fun (x, _) (y, _) -> String.CompareOrdinal(nt x, nt y)) |> List.map (fun (n, t) -> $" %s{nt n}=%s{d.Type t}") |> String.concat ""
+                $"impl %s{nt k.Trait} %s{k.Key}: %s{d.Type t}%s{a}")
+        for k, t in ChampMap.toList r.ImplTargets do line (fun d -> $"target %s{nt k.Trait} %s{k.Key}: %s{target d t}")
+        for k, keys in ChampMap.toList r.ImplsByHead do line (fun _ -> $"by-head %s{nt k.Trait} %s{nt k.Head}: %s{texts keys}")
+        for KeyValue(n, t) in r.BlanketImpls do line (fun d -> $"blanket %s{nt n}: %s{target d t}")
+        for KeyValue(n, m) in r.TraitOrigins do line (fun _ -> $"trait-origin %s{nt n} %s{m}")
+        for n in r.LinkedTraits do line (fun _ -> $"linked %s{nt n}")
+        for KeyValue(n, ds) in r.PendingImpls do line (fun _ -> $"pending %s{nt n} %d{List.length ds}")
+        for k, tpl in ChampMap.toList r.InlineMethods do
+            line (fun _ ->
+                let q = tpl.Qualification |> Map.toList |> List.sortWith (fun (x, _) (y, _) -> String.CompareOrdinal(nt x, nt y)) |> List.map (fun (a, b) -> $" %s{nt a}=%s{nt b}") |> String.concat ""
+                $"inline %s{nt k.Trait} %s{nt k.Method} %s{k.Key}: [%s{texts (List.map nt tpl.Params)}] [%s{texts (List.map nt tpl.Keywords)}] %d{List.length tpl.Defaults.Value} %s{tpl.OriginModule} %b{tpl.Inline} %b{tpl.Imported}%s{q}")
+        for KeyValue(n, _) in r.ConstrainedBodies do line (fun _ -> $"constrained %s{nt n}")
+        for n in r.InlineCopies do line (fun _ -> $"inline-copy %s{nt n}")
+        for n in r.NotInlined do line (fun _ -> $"not-inlined %s{nt n}")
+        for KeyValue(n, (vs, t)) in r.Aliases do line (fun d -> $"alias %s{nt n} [%s{names d vs}] %s{d.Type t}")
+        for KeyValue(n, (vs, t)) in r.Newtypes do line (fun d -> $"newtype %s{nt n} [%s{names d vs}] %s{d.Type t}")
+        for KeyValue(n, a) in r.ImportAliases do line (fun _ -> $"import-alias %s{nt n} %s{alias a}")
+        for KeyValue(n, a) in r.TypeSpellings do line (fun _ -> $"type-spelling %s{nt n} %s{alias a}")
+        for KeyValue(n, a) in r.TraitSpellings do line (fun _ -> $"trait-spelling %s{nt n} %s{alias a}")
+        for KeyValue(n, ns) in r.CaseSpellings do line (fun _ -> $"case-spelling %s{nt n}: %s{texts (List.map nt ns)}")
+        for KeyValue(n, (vs, fs)) in r.Records do
+            line (fun d -> $"""record %s{nt n} [%s{names d vs}]%s{fs |> List.map (fun (f, t) -> $" %s{nt f}:%s{d.Type t}") |> String.concat ""}""")
+        for KeyValue(n, ns) in r.RecordFields do line (fun _ -> $"record-field %s{nt n}: %s{texts (List.map nt ns)}")
+        for KeyValue(n, ns) in r.MutableRecordFields do line (fun _ -> $"mutable-fields %s{nt n}: %s{texts (List.map nt ns)}")
+        for KeyValue(n, (vs, cs)) in r.Unions do
+            line (fun d ->
+                let cases = cs |> List.map (fun (c, ts) -> let a = ts |> List.map d.Type |> String.concat " " in $" %s{nt c}(%s{a})") |> String.concat ""
+                $"union %s{nt n} [%s{names d vs}]%s{cases}")
+        for KeyValue(n, _) in r.ClrClasses do line (fun _ -> $"clr-class %s{nt n}")
+        for KeyValue(n, e) in r.ClrExterns do
+            line (fun d ->
+                $"""extern %s{nt n} %s{nt e.Alias} %s{e.ClrType} %s{e.MemberName} %A{e.Kind} %b{e.IsInstance} %s{opt d.Type e.DeclaredType} [%s{texts e.Exceptions}] %b{e.IsAsync} %b{e.Uncancellable} %b{e.Cancellable} %b{e.IsBlocking} %b{e.UsesType} %b{e.IsCopy} %s{match e.Raises with Ast.Raises ss -> "raises " + texts ss | r -> sprintf "%A" r} %s{opt (fun ts -> ts |> List.map d.Type |> String.concat " ") e.GenericTypeArgs} [%s{e.DeclaringTypeArgs |> List.map d.Type |> String.concat " "}] %b{Option.isSome e.Outs} %d{List.length e.StringIns} %s{opt d.Type e.StringResult}""")
+        for KeyValue(n, m) in r.ExternOrigins do line (fun _ -> $"extern-origin %s{nt n} %s{m}")
+        for KeyValue(n, scopes) in r.OpaqueTypes do line (fun _ -> $"""opaque %s{nt n}: %s{scopes |> List.map (sprintf "%A") |> String.concat " "}""")
+        for KeyValue(n, ss) in r.CarriedExceptions do line (fun _ -> $"carried %s{nt n}: %s{texts ss}")
+        for KeyValue(n, m) in r.OpaqueCases do line (fun _ -> $"opaque-case %s{nt n} %s{nt m}")
+        for n in r.BlockingNames do line (fun _ -> $"blocking %s{nt n}")
+        for n in r.WaitingNames do line (fun _ -> $"waiting %s{nt n}")
+        for KeyValue(n, ss) in r.RaisingNames do line (fun _ -> $"raising %s{nt n}: %s{texts ss}")
+        for KeyValue((m, n), ps) in r.RunTimeTypeParams do
+            line (fun _ -> $"""run-time %s{m} %s{nt n}:%s{ps |> List.map (fun (i, v) -> $" %d{i}=%s{nt v}") |> String.concat ""}""")
+        for n in r.NonBlockingNames do line (fun _ -> $"non-blocking %s{nt n}")
+        for KeyValue((m, n), ps) in r.ElsewhereParams do line (fun _ -> $"""elsewhere %s{m} %s{nt n}: %s{ps |> List.map string |> String.concat " "}""")
+        for KeyValue(n, m) in r.DoubleDefs do line (fun _ -> $"double %s{nt n} %s{nt m}")
+        for n in r.GeneratedCopies do line (fun _ -> $"generated-copy %s{nt n}")
+        for n in r.InferredCopies do line (fun _ -> $"inferred-copy %s{nt n}")
+        for n in r.ColourDeclared do line (fun _ -> $"colour-declared %s{nt n}")
+        line (fun _ -> $"unit-module %s{r.UnitTable.Current}")
+
+        for l in lines |> Seq.sortWith (fun a b -> String.CompareOrdinal(a, b)) do
+            out.WriteLine l)
 
 [<EntryPoint>]
 let main args =
@@ -1248,6 +1357,10 @@ let main args =
         | "imports" :: paths ->
             Console.SetOut Console.Error
             imports out paths
+            0
+        | [ "env-summary"; path ] ->
+            Console.SetOut Console.Error
+            envSummary out path
             0
         | [ "start-env"; path ] ->
             Console.SetOut Console.Error
