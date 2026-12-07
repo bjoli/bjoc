@@ -1,11 +1,12 @@
 ;; (bjoc obligations) — what a declaration leaves to settle once it is
-;; inferred: the F# compiler's `Traits.solvePending`, for the constraints a
-;; use instantiated and the numeric literals whose type is open.
+;; inferred: the F# compiler's `Traits.solvePending`, for the trait calls a
+;; body makes (`traitCallType`, `solveWanteds`), the constraints a use
+;; instantiated, the deferred projections, and the numeric literals whose
+;; type is open.
 ;;
-;; Not here yet, and refused where they are met: the wanteds of inline traits,
-;; deferred projections, open cases and numbers, holes, the pins of a where
-;; clause, an obligation settled by an implementation rather than by .NET, a
-;; newtype's CLR constraint, and the notes a literal's message can carry.
+;; Not here yet, and refused where they are met: open cases, holes, the pins
+;; of a where clause, a newtype's CLR constraint, and the notes a literal's
+;; message can carry.
 
 (export queue-clr-obligation
         queue-call-obligation
@@ -13,9 +14,13 @@
         check-literal-fits
         literal-type
         check-clr-constraint
-        solve-pending)
+        solve-pending
+        bare-trait-name
+        trait-method-of
+        trait-call-type)
 
 (import (std prelude))
+(import (std mutable map))
 (import (bjoc fail))
 (import (only (bjoc ast) SrcRange))
 (import (bjoc types))
@@ -26,6 +31,8 @@
 (import (bjoc type-show))
 (import (bjoc check-env))
 (import (bjoc clr-reflect))
+(import (only (bjoc typed-ast) TraitRef resolve-trait-ref!))
+(import (only (bjoc diagnostics) located-at))
 
 (: (-> Env Registry))
 (defun (registry-of env)
@@ -110,19 +117,51 @@
      (note-open-literal! cx m text r)
      m)))
 
+;; Whether a real literal is among the open literals whose metavariable is
+;; `id`.
+(: (-> Ctx int bool))
+(defun (real-literal-id? cx id)
+  (def c (ctx-cells cx))
+  (any? (fun (lit)
+          (and (real-literal? (record-ref lit text))
+               (match (literal-carrier c (record-ref lit type))
+                 ((TMeta l) (= l id))
+                 (_ #f))))
+        (open-literals cx)))
+
 ;; The type an open literal whose metavariable is `id` defaults to: a
 ;; `double` if any literal of it has a fraction, an `int` otherwise.
 (: (-> Ctx int HMType))
 (defun (literal-default cx id)
+  (if (real-literal-id? cx id) double-type int-type))
+
+(: (-> OpenLiteral HMType))
+(defun (literal-type-of lit)
+  (record-ref lit type))
+
+;; The metavariable of `t` when it is an open numeric literal's
+;; (`isOpenLiteral`).
+(: (-> Ctx HMType (Option int)))
+(defun (open-literal-id cx t)
   (def c (ctx-cells cx))
-  (def real
-    (any? (fun (lit)
-            (and (real-literal? (record-ref lit text))
-                 (match (literal-carrier c (record-ref lit type))
-                   ((TMeta l) (= l id))
-                   (_ #f))))
-          (open-literals cx)))
-  (if real double-type int-type))
+  (match (literal-carrier c t)
+    ((TMeta m)
+     (if (any? #(match (literal-carrier c (literal-type-of &)) ((TMeta l) (= l m)) (_ #f)) (open-literals cx))
+         (Some m)
+         None))
+    (_ None)))
+
+;; Whether an open metavariable can be the type `pattern`: anything can,
+;; except that a number literal is only a number, and a real one only a
+;; number that has fractions (`literalTakes`).
+(: (-> Ctx (-> HMType HMType bool)))
+(defun (literal-takes cx)
+  (fun (open pattern)
+    (match (open-literal-id cx open)
+      (None #t)
+      ((Some id)
+       (and (numeric-type? cx pattern)
+            (or (not (real-literal-id? cx id)) (holds-fraction? (resolve-head (ctx-cells cx) pattern))))))))
 
 (: (-> Cells HMType HMType))
 (defun (literal-carrier c t)
@@ -174,12 +213,19 @@
            ((TCon name _ _)
             #:when (some? (newtype-of reg name))
             (fail "bjoc: a literal of a numeric newtype is not ported yet"))
-           ((TAssoc _ _ _ _)
-            (fail "bjoc: a literal at an associated type is not ported yet"))
+           ((TAssoc tr a impl _)
+            #:when (not (list-empty? (free-vars ch reg impl)))
+            (fail (str "Type Error at " (format-pos r) ": nothing says what type '" text "' has. Its type is '"
+                       (shown cx (prune ch reg t)) "': the %" (symbol->string a) " of an implementation of '"
+                       (symbol->string tr) "', and nothing says which implementation. Give the value it goes with a type, for example with a parameter annotation.")))
            (other
             (fail (str "Type Error at " (format-pos r) ": these types do not match. '" text
                        "' is a number, and it is being used where a '" (shown cx other) "' is wanted."))))))
-  (clear-open-literals! cx))
+  (clear-open-literals! cx)
+  (loop (:for t (take-open-numbers! cx))
+        (:do (match (prune ch reg t)
+               ((TMeta i) (bind-meta! c i int-type))
+               (_ unit)))))
 
 ;; ---------------------------------------------------------------------------
 ;; CLR constraints
@@ -252,30 +298,442 @@
                           "' does not implement — and cannot be made to, since the interface belongs to .NET rather than to this program."))))))))))
 
 ;; ---------------------------------------------------------------------------
+;; Trait calls
+;; ---------------------------------------------------------------------------
+
+(: (-> Symbol string))
+(defun (text n)
+  (symbol->string n))
+
+(: (-> (List Symbol) (List Symbol)))
+(defun (distinct-syms xs)
+  (list-reverse (list-foldl (fun (x acc) (if (list-contains? acc x) acc (Cons x acc))) '() xs)))
+
+(: (-> (-> %a (List %b)) (List %a) (List %b)))
+(defun (concat-map f xs)
+  (loop (:for x xs) (:subloop) (:for y (f x)) (:acc out (listing y)) => out))
+
+;; `xs` without its first `n`.
+(: (-> int (List %a) (List %a)))
+(defun (drop-n n xs)
+  (match xs
+    ((Cons _ rest) #:when (> n 0) (drop-n (- n 1) rest))
+    (_ xs)))
+
+;; The first `Some` `f` gives over `xs`.
+(: (-> (-> %a (Option %b)) (List %a) (Option %b)))
+(defun (list-pick f xs)
+  (match xs
+    (Nil None)
+    ((Cons x rest)
+     (match (f x)
+       ((Some y) (Some y))
+       (None (list-pick f rest))))))
+
+;; How many characters a trait key's module part takes: `std_x__Show` is
+;; `Show` of `std_x`. A suspending copy's `__bjo` is not looked at.
+(: (-> string int))
+(defun (trait-key-prefix-length key)
+  (def stem (if (string-ends-with? key "__bjo") (string-take key (- (string-length key) 5)) key))
+  (match (string-split-once stem "__")
+    ((Some (Tuple before _))
+     (def i (string-length before))
+     (if (and (> i 0) (< (+ i 2) (string-length stem)) (not (string-starts-with? stem "dyn ")))
+         (+ i 2)
+         0))
+    (None 0)))
+
+;; The name a trait or method key is written as (`Naming.bareTraitName`).
+(: (-> string string))
+(defun (bare-trait-name key)
+  (match (trait-key-prefix-length key)
+    (0 key)
+    (n (string-drop key n))))
+
+;; The trait a method key belongs to, and the method's own name.
+(: (-> Registry Symbol (Option (Tuple Symbol Symbol))))
+(defun (trait-method-of reg key)
+  (match (map-try-ref (record-ref reg trait-methods) key)
+    ((Some trait) (Some (Tuple trait (string->symbol (bare-trait-name (text key))))))
+    (None None)))
+
+;; The type variables `t` names, in order, repeats kept.
+(: (-> HMType (List Symbol)))
+(defun (type-vars-of t)
+  (match t
+    ((TVar v) (list v))
+    ((TCon _ args _) (concat-map type-vars-of args))
+    ((TTuple args _) (concat-map type-vars-of args))
+    ((TFun args ret _ _) (concat-map type-vars-of (Cons ret args)))
+    ((TAssoc _ _ impl _) (type-vars-of impl))
+    ((TNum carrier _ _) (type-vars-of carrier))
+    (_ '())))
+
+;; Instantiates an inline trait's template for one call: each variable a
+;; fresh metavariable, and each occurrence of the hole a metavariable of its
+;; own, with the arguments it was applied to (`instantiateTemplateFresh`).
+(: (-> Cells TplType (Tuple HMType (List (Tuple HMType (List HMType))))))
+(defun (instantiate-template-fresh c tpl)
+  (def vars (mutablemap))
+  (def/mutable holes '())
+  (def/mutable poly-cell None)
+  (defun (effect-for eff)
+    (match eff
+      (EPoly
+       (match poly-cell
+         ((Some cell) cell)
+         (None
+          (def cell (fresh-effect! c))
+          (set! poly-cell (Some cell))
+          cell)))
+      (other other)))
+  (: (-> TplType HMType))
+  (defun (go t)
+    (match t
+      ((TplVar n)
+       (match (mutablemap-try-ref vars n)
+         ((Some m) m)
+         (None
+          (def m (fresh-meta! c))
+          (mutablemap-set! vars n m)
+          m)))
+      ((TplCon n args) (tcon n (list-map go args)))
+      ((TplFun args ret eff) (tfun (list-map go args) (go ret) (effect-for eff)))
+      ((TplTuple ts) (ttuple (list-map go ts)))
+      ((TplHole args)
+       (def arg-types (list-map go args))
+       (def m (fresh-meta! c))
+       (set! holes (Cons (Tuple m arg-types) holes))
+       m)))
+  (def t (go tpl))
+  (Tuple t (list-reverse holes)))
+
+;; Instantiates the method `method` of `trait` at a call, and queues what it
+;; wants of the implementor (`traitCallType`).
+(: (-> Ctx Env Symbol Symbol SrcRange (Tuple HMType TraitRef)))
+(defun (trait-call-type cx env trait method r)
+  (def ch (ctx-checker cx))
+  (def reg (registry-of env))
+  (def info
+    (match (trait-info env trait)
+      ((Some info) info)
+      (None (fail (str "Internal error: '" (text trait) "' is not a trait")))))
+  (def (Tuple method-type hole-args member-cs)
+    (match (record-ref info kind)
+      (InlineTrait
+       (match (map-try-ref (record-ref info templates) method)
+         ((Some tpl)
+          (def (Tuple t holes) (instantiate-template-fresh (ctx-cells cx) tpl))
+          (Tuple t holes '()))
+         (None (fail (str "Internal error: '" (text method) "' is not a method of inline trait '" (text trait) "'")))))
+      (InterfaceTrait
+       (def sig-type
+         (match (map-try-ref (record-ref info signatures) method)
+           ((Some t) t)
+           (None (fail (str "Internal error: '" (text method) "' is not a method of trait '" (text trait) "'")))))
+       (def impl-var (string->symbol (str "'" (text (record-ref info implementor-var)))))
+       ;; An associated type is a projection out of the implementor.
+       (def assoc-subst
+         (list-map #(Tuple (string->symbol (str "'" (text &))) (tassoc trait & (TVar impl-var)))
+                   (record-ref info associated-types)))
+       (def with-assoc (subst-type-vars assoc-subst sig-type))
+       (def member-cs
+         (match (map-try-ref (record-ref info member-wheres) method)
+           ((Some cs)
+            (list-map (fun (c)
+                        (record-set c (pins (list-map #(match & ((Tuple n t) (Tuple n (subst-type-vars assoc-subst t))))
+                                                      (record-ref c pins)))))
+                      cs))
+           (None '())))
+       (def sig-reg (without-pins reg))
+       (def sig-vars (free-tvars ch sig-reg with-assoc))
+       (def constraint-vars
+         (concat-map (fun (c)
+                       (list-append (free-tvars ch sig-reg (record-ref c target))
+                                    (concat-map #(free-tvars ch sig-reg (snd &)) (record-ref c pins))))
+                     member-cs))
+       (def vars (Cons impl-var (list-filter #(not (= & impl-var)) (distinct-syms (list-append sig-vars constraint-vars)))))
+       (def (Tuple instantiated fresh instantiated-cs) (instantiate ch reg (make-scheme vars member-cs with-assoc)))
+       (loop (:for c instantiated-cs)
+             (:do (unless (list-empty? (record-ref c pins))
+                    (fail (str "bjoc: the pins of a member's where clause are not ported yet, at " (format-pos r))))))
+       (Tuple instantiated (list (Tuple (list-head fresh) '())) instantiated-cs))))
+  (def tref
+    (TraitRef (trait trait)
+              (method method)
+              (holes (list-map fst hole-args))
+              (method-type method-type)
+              (member-constraints member-cs)
+              (resolved None)))
+  (push-wanted! cx (Wanted (trait trait)
+                           (method method)
+                           (kind (record-ref info kind))
+                           (hole-args hole-args)
+                           (ref tref)
+                           (range r)
+                           (clr-queued #f)))
+  (Tuple method-type tref))
+
+;; ---------------------------------------------------------------------------
+;; Resolution
+;; ---------------------------------------------------------------------------
+
+(: (-> Env Symbol bool))
+(defun (clr-trait? env trait)
+  (match (trait-info env trait)
+    ((Some info) (some? (record-ref info clr-constraint)))
+    (None #f)))
+
+;; The head a wanted's implementor has, and the implementations at that head
+;; it could still be (`candidatesOf`). `None` while it has no head.
+(: (-> Ctx Env Wanted (Option (Tuple Symbol (List (Tuple ImplTarget (List (Tuple Symbol HMType))))))))
+(defun (candidates-of cx env w)
+  (def ch (ctx-checker cx))
+  (def reg (registry-of env))
+  (match (list-pick #(impl-head-of (prune ch reg (fst &))) (record-ref w hole-args))
+    ((Some (Tuple ctor args))
+     (Some (Tuple ctor (impls-matching ch reg (record-ref w trait) ctor args (literal-takes cx)))))
+    (None None)))
+
+;; How the program writes the implementor of `w`.
+(: (-> Ctx Env Wanted Symbol string))
+(defun (shown-implementor cx env w ctor)
+  (match (record-ref w hole-args)
+    ((Cons (Tuple m _) _) (shown cx (prune (ctx-checker cx) (registry-of env) m)))
+    (Nil (show-type-name (text ctor)))))
+
+;; The targets of `targets` at `ctor`, as "'A' and 'B'".
+(: (-> Ctx Symbol (List ImplTarget) string))
+(defun (written-targets cx ctor targets)
+  (string-join (list->vec (list-map #(str "'" (shown cx (impl-target-type ctor (record-ref & fixed-prefix))) "'") targets))
+               " and "))
+
+;; Settles a requirement of `trait` on the one implementation, `target`, that
+;; fits it: each hole is unified with the target, and what the implementation
+;; requires is queued at the types that gives it. `user` ends "the
+;; implementation of ..., which ...". The metavariables of the
+;; implementation's own variables (`settleOn`).
+(: (-> Ctx Env Symbol ImplTarget Symbol (List (Tuple HMType (List HMType))) SrcRange string (List HMType)))
+(defun (settle-on cx env trait target ctor holes r user)
+  (def ch (ctx-checker cx))
+  (def reg (registry-of env))
+  (def c (ctx-cells cx))
+  (def vars (distinct-syms (concat-map type-vars-of (record-ref target fixed-prefix))))
+  (def subst (list-map #(Tuple & (fresh-meta! c)) vars))
+  (def prefix (list-map #(subst-type-vars subst &) (record-ref target fixed-prefix)))
+  (loop (:for (Tuple m occ-args) holes)
+        (:do
+         ;; A number type with a unit has its carrier's implementations.
+         (def hole (match (prune ch reg m) ((TNum carrier _ _) carrier) (_ m)))
+         (unify ch reg hole (impl-target-type ctor (list-append prefix occ-args)))))
+  (def describe
+    (str "by the implementation of '" (bare-trait-name (text trait)) "' for '" (show-type-name (text ctor)) "', which " user))
+  (loop (:for k (record-ref target constraints))
+        (:do
+         (def t (subst-type-vars subst (record-ref k target)))
+         (cond
+           ((clr-trait? env (record-ref k trait))
+            (match (prune ch reg t)
+              ((TMeta _) (note-open-number! cx t))
+              (_ unit))
+            (queue-clr-obligation! cx (Obligation (trait (record-ref k trait)) (type t) (range r) (describe describe))))
+           (else
+            (unless (list-empty? (record-ref k pins))
+              (fail (str "bjoc: the pins of an implementation's where clause are not ported yet, at " (format-pos r))))
+            (queue-obligation! cx (Obligation (trait (record-ref k trait)) (type t) (range r) (describe describe)))))))
+  (list-map snd subst))
+
+;; Resolves `w` if the types say which implementation it uses; whether they
+;; did (`tryResolveWanted`).
+(: (-> Ctx Env Wanted bool))
+(defun (try-resolve-wanted cx env w)
+  (def ch (ctx-checker cx))
+  (def reg (registry-of env))
+  (def tref (record-ref w ref))
+  (def trait (record-ref w trait))
+  (cond
+    ((some? (record-ref tref resolved)) #t)
+    ;; A trait that stands for a .NET interface is never resolved to an
+    ;; implementation; its constraint is checked at the call's type.
+    ((clr-trait? env trait)
+     (match (record-ref tref holes)
+       ((Cons hole _)
+        #:when (not (record-ref w clr-queued))
+        (mark-clr-queued! w)
+        (queue-clr-obligation! cx (Obligation (trait trait) (type hole) (range (record-ref w range))
+                                              (describe (str "to call '" (text (record-ref tref method)) "'")))))
+       (_ unit))
+     #f)
+    (else
+     (match (list-pick #(match (impl-head-of (prune ch reg (fst &)))
+                          ((Some (Tuple ctor _)) (Some ctor))
+                          (None None))
+                       (record-ref w hole-args))
+       (None #f)
+       ((Some ctor)
+        (def r (record-ref w range))
+        (def method (text (record-ref w method)))
+        (match (impls-at-head reg trait ctor)
+          (Nil
+           (match (if (= ctor procedure-ctor) None (blanket-impl reg trait))
+             ((Some blanket)
+              (def hole
+                (match (record-ref w hole-args)
+                  ((Cons (Tuple m _) _) (prune ch reg m))
+                  (Nil (fail (str "Internal error: trait obligation for '" (text trait) "' has no implementor at " (format-pos r))))))
+              (resolve-trait-ref! tref (record-ref blanket key) (list hole))
+              #t)
+             (None
+              (def shown-type (shown-implementor cx env w ctor))
+              (def hint
+                (cond
+                  ((= ctor procedure-ctor)
+                   " A function type has the implementations written for Procedure and no others: a blanket implementation does not reach it.")
+                  ((string-ends-with? (text trait) "!")
+                   (def twin (string-take (text trait) (- (string-length (text trait)) 1)))
+                   (if (has-impl-at-head? reg (string->symbol twin) ctor)
+                       (str " '" shown-type "' is persistent, so it is not written in place: it implements '" twin
+                            "', whose methods answer a changed copy.")
+                       ""))
+                  (else "")))
+              (fail (str "Type Error at " (format-pos r) ": no implementation of trait '" (text trait) "' for '" shown-type
+                         "', required by '" method "'." hint)))))
+          (at-head
+           (def candidates
+             (match (candidates-of cx env w)
+               ((Some (Tuple _ found)) found)
+               (None '())))
+           (match candidates
+             ((Cons _ (Cons _ _)) #f)
+             (Nil
+              (fail (str "Type Error at " (format-pos r) ": no implementation of trait '" (text trait) "' for '"
+                         (shown-implementor cx env w ctor) "', required by '" method "'. It has implementations for "
+                         (written-targets cx ctor at-head) " only.")))
+             ((Cons (Tuple target _) Nil)
+              (def class-args (settle-on cx env trait target ctor (record-ref w hole-args) r (str "'" method "' uses")))
+              (resolve-trait-ref! tref (record-ref target key) (list-map #(prune ch reg &) class-args))
+              #t)))))))))
+
+;; Resolves what the types decide of `wanteds`, to a fixpoint, and sets aside
+;; those two implementations still fit (`solveWanteds`).
+(: (-> Ctx Env (List Wanted) void))
+(defun (solve-wanteds cx env wanteds)
+  (def ch (ctx-checker cx))
+  (def reg (registry-of env))
+  (: (-> (List Wanted) (List Wanted)))
+  (defun (run pending)
+    (def left (list-filter #(not (try-resolve-wanted cx env &)) pending))
+    (if (or (list-empty? left) (= (list-length left) (list-length pending)))
+        left
+        (run left)))
+  (def left (run (list-filter #(none? (record-ref (record-ref & ref) resolved)) wanteds)))
+  (loop (:for w left)
+        (:do
+         (match (candidates-of cx env w)
+           ((Some (Tuple _ (Cons _ (Cons _ _)))) (add-undecided! cx w))
+           (_
+            (match (record-ref w kind)
+              (InterfaceTrait unit)
+              (InlineTrait
+               (def r (record-ref w range))
+               (def holes (list-map #(prune ch reg (fst &)) (record-ref w hole-args)))
+               (if (any? #(match & ((TVar _) #t) (_ #f)) holes)
+                   (fail (str "Type Error at " (format-pos r) ": '" (text (record-ref w method))
+                              "' cannot be used at a generic type; '" (text (record-ref w trait))
+                              "' is an inline-only trait, so there is no dictionary to pass. Give the call a concrete type, or make the caller monomorphic."))
+                   (fail (str "Type Error at " (format-pos r) ": cannot determine which '" (text (record-ref w trait))
+                              "' instance '" (text (record-ref w method))
+                              "' uses here; add a type annotation. Nothing in this expression says what the constructor is — a `(do ...)` block with no `:bind` never mentions one."))))))))))
+
+(: (-> Ctx Env void))
+(defun (solve-queued cx env)
+  (solve-wanteds cx env (list-append (take-wanteds! cx) (take-undecided! cx))))
+
+;; Checks each deferred projection equation whose implementor is known now;
+;; whether it checked any (`solveDeferredProjections`).
+(: (-> Ctx Env bool))
+(defun (solve-deferred-projections cx env)
+  (def ch (ctx-checker cx))
+  (def reg (registry-of env))
+  (def pending (deferred-projections ch))
+  (set-deferred-projections! ch '())
+  (def/mutable progress #f)
+  (loop (:for (Tuple projection other site) pending)
+        (:do
+         (match (prune ch reg projection)
+           ((TAssoc _ _ impl _)
+            #:when (not (list-empty? (free-vars ch reg impl)))
+            (set-deferred-projections! ch (list-append (deferred-projections ch) (list (Tuple projection other site)))))
+           (settled
+            (set! progress #t)
+            (match site
+              ((Some r) (located-at r #(unify ch reg settled other)))
+              (None (unify ch reg settled other)))))))
+  progress)
+
+;; ---------------------------------------------------------------------------
 ;; Settling
 ;; ---------------------------------------------------------------------------
 
-;; Settles each obligation whose type is known. Whether any was.
+;; Settles what the obligations hold, as far as the types say: that the trait
+;; has an implementation at the type, and that what it requires holds there
+;; too. Whether it settled any (`settleObligations`).
 (: (-> Ctx Env bool))
 (defun (settle-obligations cx env)
   (def ch (ctx-checker cx))
   (def reg (registry-of env))
   (def/mutable progress #f)
   (loop (:for o (take-obligations! cx))
-        (:do (match (prune ch reg (record-ref o type))
-               ((TMeta _) (queue-obligation! cx o))
-               (ground
-                #:when (match ground ((TCon _ _ _) #t) ((TTuple _ _) #t) ((TFun _ _ _ _) #t) (_ #f))
-                (match (trait-info env (record-ref o trait))
-                  ((Some info)
-                   #:when (some? (record-ref info clr-constraint))
-                   (def (Some clr) (record-ref info clr-constraint) :panic)
-                   (set! progress #t)
-                   (check-clr-constraint cx env clr (record-ref o trait) ground (record-ref o range) (record-ref o describe)))
-                  (_ (fail! "bjoc: settling an obligation by an implementation is not ported yet"))))
-               (_ unit))))
+        (:do
+         (def trait (record-ref o trait))
+         (def r (record-ref o range))
+         (def describe (record-ref o describe))
+         (match (prune ch reg (record-ref o type))
+           ((TMeta _) (queue-obligation! cx o))
+           (ground
+            #:when (match ground ((TCon _ _ _) #t) ((TTuple _ _) #t) ((TFun _ _ _ _) #t) (_ #f))
+            (match (trait-info env trait)
+              ((Some info)
+               #:when (some? (record-ref info clr-constraint))
+               (def (Some clr) (record-ref info clr-constraint) :panic)
+               (set! progress #t)
+               (check-clr-constraint cx env clr trait ground r describe))
+              (_
+               (def function? (match ground ((TFun _ _ _ _) #t) (_ #f)))
+               (match (impls-for ch reg trait ground (literal-takes cx))
+                 ((Cons (Tuple target subst) Nil)
+                  #:when (= (record-ref target ctor) blanket-ctor)
+                  (set! progress #t)
+                  (loop (:for k (record-ref target constraints))
+                        (:do (unless (list-empty? (record-ref k pins))
+                               (fail (str "bjoc: the pins of an implementation's where clause are not ported yet, at " (format-pos r))))
+                             (queue-obligation! cx (Obligation (trait (record-ref k trait))
+                                                               (type (subst-type-vars subst (record-ref k target)))
+                                                               (range r)
+                                                               (describe describe))))))
+                 ((Cons (Tuple target _) Nil)
+                  (set! progress #t)
+                  (def (Some (Tuple ctor args)) (impl-head-of ground) :panic)
+                  (def occ-args (drop-n (min (list-length (record-ref target fixed-prefix)) (list-length args)) args))
+                  (ignore (settle-on cx env trait target ctor (list (Tuple ground occ-args)) r (str "is used " describe))))
+                 (Nil
+                  #:when (and (some? (blanket-impl reg trait)) (not function?))
+                  (set! progress #t))
+                 (Nil
+                  (def (Some (Tuple ctor _)) (impl-head-of ground) :panic)
+                  (def others
+                    (match (impls-at-head reg trait ctor)
+                      (Nil "")
+                      (at-head (str " It has implementations for " (written-targets cx ctor at-head) " only."))))
+                  (fail (str "Type Error at " (format-pos r) ": no implementation of trait '" (bare-trait-name (text trait))
+                             "' for '" (shown cx ground) "', needed " describe "." others)))
+                 (_ (queue-obligation! cx o))))))
+           (_ unit))))
   progress)
 
+;; Refuses an obligation that several implementations still fit, once nothing
+;; is left to decide it, and drops the rest: one at a metavariable is checked
+;; where its type ends up (`refuseUndecidedObligations`).
 (: (-> Ctx Env void))
 (defun (refuse-undecided-obligations cx env)
   (def ch (ctx-checker cx))
@@ -283,17 +741,53 @@
   (loop (:for o (take-obligations! cx))
         (:do (match (prune ch reg (record-ref o type))
                ((TMeta _) unit)
-               (_ (fail! "bjoc: an undecided obligation is not ported yet"))))))
+               (ground
+                (def trait (record-ref o trait))
+                (def written
+                  (string-join
+                   (list->vec (list-map #(match &
+                                           ((Tuple target _)
+                                            (match (implementation-of reg trait (record-ref target key))
+                                              ((Some (Tuple w _)) (str "'" (shown cx w) "'"))
+                                              (None (str "'" (record-ref target key) "'")))))
+                                        (impls-for ch reg trait ground (literal-takes cx))))
+                   " and "))
+                (fail (str "Type Error at " (format-pos (record-ref o range)) ": which implementation of '"
+                           (bare-trait-name (text trait)) "' is needed " (record-ref o describe)
+                           " is not decided. The type is '" (shown cx ground) "', and the implementations for "
+                           written " both fit it. Say what the type is, with an annotation.")))))))
 
+;; Solves everything raised since the last call: the literals first, since a
+;; trait call on an open literal resolves to nothing, then the trait calls,
+;; and what each step tells the others, to a fixpoint (`settlePending`).
 (: (-> Ctx Env void))
 (defun (settle-pending cx env)
-  (default-numeric-literals cx env)
-  (let settle ()
-    (when (settle-obligations cx env)
-      (settle)))
-  (refuse-undecided-obligations cx env)
   (def ch (ctx-checker cx))
   (def reg (registry-of env))
+  (default-numeric-literals cx env)
+  (solve-queued cx env)
+  (when (open-numbers? cx)
+    (default-numeric-literals cx env)
+    (solve-queued cx env))
+  (let settle ()
+    (when (open-numbers? cx)
+      (default-numeric-literals cx env)
+      (solve-queued cx env))
+    (when (or (solve-deferred-projections cx env) (settle-obligations cx env))
+      (solve-queued cx env)
+      (settle)))
+  (match (take-undecided! cx)
+    ((Cons w _)
+     (def (Tuple shown-type written)
+       (match (candidates-of cx env w)
+         ((Some (Tuple ctor candidates))
+          (Tuple (shown-implementor cx env w ctor) (written-targets cx ctor (list-map fst candidates))))
+         (None (Tuple "" ""))))
+     (fail (str "Type Error at " (format-pos (record-ref w range)) ": which implementation of '" (text (record-ref w trait))
+                "' '" (text (record-ref w method)) "' uses here is not decided. Its type is '" shown-type
+                "', and the implementations for " written " both fit it. Say what the type is, with an annotation.")))
+    (Nil unit))
+  (refuse-undecided-obligations cx env)
   (loop (:for o (take-clr-obligations! cx))
         (:do (match (Tuple (prune ch reg (record-ref o type)) (trait-info env (record-ref o trait)))
                ((Tuple (TVar _) _) unit)
