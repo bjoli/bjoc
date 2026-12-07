@@ -11,6 +11,9 @@
 ///   file, as ../src/replay.bjo reads them. `bench-expansions RUNS FILE...`
 ///   times making them again.
 /// - `parse FILE...`: the declarations each file parses to, a line per node.
+/// - `normalize FILE...`: the same after `Normalize` and `LetRecify`.
+/// - `builtins`: `Prelude.builtinNames`, a name to a line, sorted, which
+///   ../src/main.bjo `normalize` reads.
 /// - `macros FILE...`: the macros each file's parse can reach, as
 ///   ../src/main.bjo `parse` reads them.
 module Program
@@ -536,7 +539,11 @@ let private madeName = Regex(@"__\d+$")
 ///   file first appear in.
 ///
 /// A file whose imports are not built fails, and is written `ERROR`.
-let private parsed (out: TextWriter) (paths: string list) =
+///
+/// `transform` is applied to every declaration `loadModuleGraph` returns,
+/// before the file's own module is picked out: `id` for the parse, the
+/// passes after it for `normalize`.
+let private parsed (transform: Decl list -> Decl list) (out: TextWriter) (paths: string list) =
     for path in paths do
         out.WriteLine("== " + path)
         let normal = Dictionary<string, string>()
@@ -615,6 +622,7 @@ let private parsed (out: TextWriter) (paths: string list) =
             Compilation.inNew (fun () ->
                 Paths.compilerAssembly.Value <- Path.Combine(Paths.root, "bin", "compiler", "Bjolang.dll")
                 let decls, _, _, _, _, _, _, _, _, _, _ = Pipeline.loadModuleGraph path
+                let decls = transform decls
 
                 // The file's own module. The others are the declarations its
                 // imports carry in.
@@ -651,8 +659,17 @@ let main args =
             0
         // With BJOLANG_TIMING set, the compiler's phase totals go to stderr.
         | "parse" :: paths ->
-            parsed out paths
+            parsed id out paths
             Timing.report ()
+            0
+        // The module after the passes between the parse and the type check,
+        // as `Pipeline` runs them: `Normalize`, then `LetRecify`.
+        | [ "builtins" ] ->
+            for n in Prelude.builtinNames |> Seq.map Name.text |> Seq.sort do
+                out.WriteLine n
+            0
+        | "normalize" :: paths ->
+            parsed (Normalize.normalizeModuleWith Prelude.builtinNames >> LetRecify.letrecifyModule) out paths
             0
         // Each file's module key, `path key` on a line: what `bjoc parse` reads
         // until bjoc computes keys itself.

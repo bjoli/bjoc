@@ -1,0 +1,314 @@
+;; (bjoc letrecify) — `LetRecify.fs`: a body's group of definitions, an
+;; `ELetRec`, split into the fewest nested `ELet`s and `ELetRec`s.
+;;
+;; - The definitions of a body run in the order they are written, so a value's
+;;   init may read only the values above it. A function may move to where its
+;;   uses need it.
+;; - Each strongly connected group of definitions becomes one `ELetRec`. A
+;;   group of one that does not refer to itself becomes an `ELet`.
+;; - Raises when a value's init reads a later definition, directly or through
+;;   a local function it calls.
+
+(export letrecify-module)
+
+(import (std prelude))
+(import (std hashset))
+(import (std mutable map))
+(import (bjoc ast))
+(import (bjoc ast-util))
+(import (bjoc fail))
+
+;; Every free name of `expr`, mapped to whether every use of it is guarded:
+;; inside a lambda, a `seq` or a `bjo`, which may run after a later binding is
+;; made. One unguarded use wins over any number of guarded ones.
+(: (-> bool (HashSet Symbol) Expr (MutableMap Symbol bool)))
+(defun (expr-free-vars guarded bound expr)
+  (def acc (mutablemap))
+  (free-names-with (fun (name _ g)
+                     (when (mutablemap-ref-or acc name #t)
+                       (mutablemap-set! acc name g)))
+                   guarded
+                   bound
+                   expr)
+  acc)
+
+;; The strongly connected components of the graph on `nodes`, by Kosaraju's
+;; algorithm. Edges to names outside `nodes` are ignored.
+(: (-> (HashSet Symbol) (MutableMap Symbol (MutableMap Symbol bool)) (List (HashSet Symbol))))
+(defun (compute-sccs nodes edges)
+  (def visited (transienthashset-empty))
+  (def/mutable order Nil)
+  (: (-> Symbol void))
+  (defun (forward node)
+    (when (and (hashset-contains? nodes node) (not (transienthashset-contains? visited node)))
+      (transienthashset-add! visited node)
+      (match (mutablemap-try-ref edges node)
+        ((Some neighbours)
+         (loop (:for nbr (mutablemap-keys neighbours))
+               (:do (forward nbr))))
+        (None unit))
+      (set! order (Cons node order))))
+  (loop (:for node nodes)
+        (:do (forward node)))
+  (def reverse-edges (: (mutablemap) (MutableMap Symbol (List Symbol))))
+  (loop (:for node nodes)
+        (:when-let (Some neighbours) (mutablemap-try-ref edges node))
+        (:subloop)
+        (:for nbr (mutablemap-keys neighbours))
+        (:when (hashset-contains? nodes nbr))
+        (:do
+         (mutablemap-set! reverse-edges nbr (Cons node (mutablemap-ref-or reverse-edges nbr Nil)))))
+  (def assigned (transienthashset-empty))
+  (: (-> Symbol (TransientHashSet Symbol) void))
+  (defun (backward node scc)
+    (when (and (hashset-contains? nodes node) (not (transienthashset-contains? assigned node)))
+      (transienthashset-add! assigned node)
+      (transienthashset-add! scc node)
+      (loop (:for nbr (mutablemap-ref-or reverse-edges node Nil))
+            (:do (backward nbr scc)))))
+  (loop (:for node order)
+        (:when (not (transienthashset-contains? assigned node)))
+        (:let scc (transienthashset-empty))
+        (:do (backward node scc))
+        (:acc out (listing (transienthashset->hashset scc)))
+    => out))
+
+;; The first use `expr` makes of each name in `relevant` when it is evaluated,
+;; with where it is, in the order they come. A use inside a lambda, a `seq` or
+;; a `bjo` waits to be called and is not one of them.
+(: (-> (HashSet Symbol) (HashSet Symbol) Expr (List (Tuple Symbol SrcRange))))
+(defun (unguarded-uses relevant bound expr)
+  (def seen (transienthashset-empty))
+  (def uses (listbuilder-empty))
+  (free-names-with (fun (n r guarded)
+                     (when (and (not guarded)
+                                (hashset-contains? relevant n)
+                                (not (transienthashset-contains? seen n)))
+                       (transienthashset-add! seen n)
+                       (listbuilder-add! uses (Tuple n r))))
+                   #f
+                   bound
+                   expr)
+  (listbuilder->list uses))
+
+;; What a binding runs when it is called: its parameters and its body. `None`
+;; for a value, whose init runs where it is written.
+(: (-> bool (List DefunArg) Expr (Option (Tuple (HashSet Symbol) Expr))))
+(defun (called-body fun? args value)
+  (if fun?
+      (Some (Tuple (names-set (all-arg-names args)) value))
+      (match value
+        ((EFun parameters body _ _) (Some (Tuple (names-set parameters) body)))
+        (_ None))))
+
+(: (-> (List Symbol) (HashSet Symbol)))
+(defun (names-set names)
+  (loop (:for n names)
+        (:acc out (hash-setting n))
+    => out))
+
+;; Rejects a value whose init reads a definition written at or after it, as
+;; `LetRecify.checkDefinedBeforeUse`. A call to a local function runs its body
+;; there and then, so what that body reads counts as read by the init.
+(: (-> (List (Tuple Symbol bool (List DefunArg) (Option FType) Expr)) (HashSet Symbol)
+       (MutableMap Symbol int)
+       void))
+(defun (check-defined-before-use bindings nodes source-index)
+  (def called (: (mutablemap) (MutableMap Symbol (List Symbol))))
+  (loop (:for (Tuple n fun? args _ value) bindings)
+        (:when-let (Some (Tuple bound body)) (called-body fun? args value))
+        (:do (mutablemap-set! called
+                              n
+                              (loop (:for (Tuple m _) (unguarded-uses nodes bound body))
+                                    (:acc out (listing m))
+                                => out))))
+  (defun (index-of m)
+    (mutablemap-ref source-index m))
+  ;; The first value a call to `f` reads that is not yet defined at `index`.
+  (: (-> int (HashSet Symbol) Symbol (Option Symbol)))
+  (defun (reads-late index visited f)
+    (loop (:for m (mutablemap-ref called f))
+          (:acc hit (someing (cond
+                               ((mutablemap-contains? called m)
+                                (if (hashset-contains? visited m)
+                                    None
+                                    (reads-late index (hashset-add visited m) m)))
+                               ((>= (index-of m) index) (Some m))
+                               (else None))))
+      => hit))
+  (loop (:for (Tuple n _ _ _ value) bindings)
+        (:when (not (mutablemap-contains? called n)))
+        (:let index (index-of n))
+        (:subloop)
+        (:for (Tuple m r) (unguarded-uses nodes (hashset-empty) value))
+        (:do (def text (symbol->string m))
+             (if (not (mutablemap-contains? called m))
+                 (when (>= (index-of m) index)
+                   (fail (str "Syntax error at " (format-pos r) ": '" text
+                              "' is used before its definition. The definitions in a body run in the \
+                               order they are written, so a def can only read the ones above it. \
+                               Move this one below '"
+                              text "', or read '" text "' inside a function that is called later.")))
+                 (match (reads-late index (hashset-add (hashset-empty) m) m)
+                   ((Some late)
+                    (def late-text (symbol->string late))
+                    (fail (str "Syntax error at " (format-pos r) ": '" text
+                               "' is called here, before '" late-text "' is defined, and it reads '"
+                               late-text
+                               "'. The definitions in a body run in the order they are written. Move \
+                                this one below '" late-text "'.")))
+                   (None unit))))))
+
+;; A body's `ELetRec`, its bindings and body already letrecified, as nested
+;; groups in dependency order.
+;; - A value depends on the value written before it, so values keep their
+;;   order. A value that refers to a later one from inside a lambda closes a
+;;   cycle, and the values between them become one group.
+;; - Among the groups whose dependencies are placed, the one with the earliest
+;;   member comes first. A group's members keep their source order.
+(: (-> (List (Tuple Symbol bool (List DefunArg) (Option FType) Expr)) Expr SrcRange Expr))
+(defun (split-group bindings body r)
+  (def nodes
+    (loop (:for (Tuple n _ _ _ _) bindings)
+          (:acc out (hash-setting n))
+      => out))
+  (def source-index (: (mutablemap) (MutableMap Symbol int)))
+  (loop (:for (Tuple n _ _ _ _) bindings)
+        (:for i (range 0 (list-length bindings)))
+        (:do (mutablemap-set! source-index n i)))
+  ;; Each binding's references to the group, and whether each is guarded.
+  (def edges (: (mutablemap) (MutableMap Symbol (MutableMap Symbol bool))))
+  (loop (:for (Tuple n fun? args _ value) bindings)
+        (:let bound (if fun? (names-set (all-arg-names args)) (hashset-empty)))
+        (:let local (mutablemap))
+        (:do (loop (:for (Tuple m g) (mutablemap->list (expr-free-vars fun? bound value)))
+                   (:when (hashset-contains? nodes m))
+                   (:do (mutablemap-set! local m g)))
+             (mutablemap-set! edges n local)))
+  (check-defined-before-use bindings nodes source-index)
+  ;; The same, with each value depending on the value written before it.
+  (def order-edges (: (mutablemap) (MutableMap Symbol (MutableMap Symbol bool))))
+  (loop (:for (Tuple n _ _ _ _) bindings)
+        (:do (mutablemap-set! order-edges n (mutablemap-copy (mutablemap-ref edges n)))))
+  (def/mutable earlier None)
+  (loop (:for (Tuple n fun? args _ value) bindings)
+        (:when (none? (called-body fun? args value)))
+        (:do (match earlier
+               ((Some e) (mutablemap-set! (mutablemap-ref order-edges n) e #f))
+               (None unit))
+             (set! earlier (Some n))))
+  (def sccs (compute-sccs nodes order-edges))
+  ;; A group's key: the source index of its earliest member.
+  (defun (key-of scc)
+    (loop (:for n scc)
+          (:acc k (folding (list-length bindings) (min k (mutablemap-ref source-index n))))
+      => k))
+  (def owner (: (mutablemap) (MutableMap Symbol int)))
+  (loop (:for scc sccs)
+        (:let k (key-of scc))
+        (:subloop)
+        (:for n scc)
+        (:do (mutablemap-set! owner n k)))
+  ;; The keys of the groups `scc` has to follow.
+  (defun (depends-on scc k)
+    (loop (:for n scc)
+          (:subloop)
+          (:for d (mutablemap-keys (mutablemap-ref order-edges n)))
+          (:let o (mutablemap-ref owner d))
+          (:when (not (= o k)))
+          (:acc out (hash-setting o))
+      => out))
+  (def keyed
+    (loop (:for scc sccs)
+          (:let k (key-of scc))
+          (:acc out (listing (Tuple k scc (depends-on scc k))))
+      => out))
+  (def ordered
+    (let go ((remaining keyed)
+             (emitted (hashset-empty))
+             (acc Nil))
+      (match remaining
+        (Nil (list-reverse acc))
+        (_
+         (def ready
+           (loop (:for entry remaining)
+                 (:let (Tuple _ _ deps) entry)
+                 (:when (loop (:for d deps)
+                              (:acc all (anding (hashset-contains? emitted d)))
+                          => all))
+                 (:acc out (listing entry))
+             => out))
+         ;; `ready` is empty only if the groups had a cycle, which they cannot.
+         (def candidates (if (list-empty? ready) remaining ready))
+         (def pick
+           (loop (:for entry candidates)
+                 (:let (Tuple k _ _) entry)
+                 (:acc best (minimizing-by k entry))
+             => best))
+         (def (Some (and picked (Tuple pk _ _))) pick :panic)
+         (go (loop (:for entry remaining)
+                   (:let (Tuple k _ _) entry)
+                   (:when (not (= k pk)))
+                   (:acc out (listing entry))
+               => out)
+             (hashset-add emitted pk)
+             (Cons picked acc))))))
+  (loop (:for (Tuple _ scc _) (list-reverse ordered))
+        (:let members (loop (:for b bindings)
+                            (:let (Tuple n _ _ _ _) b)
+                            (:when (hashset-contains? scc n))
+                            (:acc out (listing b))
+                        => out))
+        (:acc e (folding body
+                         (match members
+                           ((List (Tuple n fun? args ann value))
+                            (if (mutablemap-contains? (mutablemap-ref edges n) n)
+                                (ELetRec members e r)
+                                (ELet n fun? args ann value e r)))
+                           (_ (ELetRec members e r)))))
+    => e))
+
+;; `expr` with every `ELetRec` in it split, as `LetRecify.letrecifyExpr`. The
+;; keyword defaults of a local function are left as they are.
+(: (-> Expr Expr))
+(defun (letrecify-expr expr)
+  (match (map-children letrecify-expr #f expr)
+    ((ELetRec bindings body r) (split-group bindings body r))
+    (done done)))
+
+(: (-> (List DefunArg) (List DefunArg)))
+(defun (letrecify-args args)
+  (loop (:for a args)
+        (:acc out (listing (match a
+                             ((KeywordArg n d) (KeywordArg n (letrecify-expr d)))
+                             (_ a))))
+    => out))
+
+;; `decl` with every body letrecified, as `LetRecify.letrecifyDecl`. An inline
+;; template and a declaration with no body are kept.
+(: (-> Decl Decl))
+(defun (letrecify-decl decl)
+  (match decl
+    ((DDef name expr r) (DDef name (letrecify-expr expr) r))
+    ((DDefTuple names expr r) (DDefTuple names (letrecify-expr expr) r))
+    ((DDefPattern pattern expr r)
+     (DDefPattern (map-pattern-steps letrecify-expr pattern) (letrecify-expr expr) r))
+    ((DDefMutable name expr r) (DDefMutable name (letrecify-expr expr) r))
+    ((DDefun name args body colour r)
+     (DDefun name (letrecify-args args) (letrecify-expr body) colour r))
+    ((DDefDouble name args sync-body bjo-body r)
+     (DDefDouble name (letrecify-args args) (letrecify-expr sync-body) (letrecify-expr bjo-body) r))
+    ((DModule name decls r) (DModule name (letrecify-module decls) r))
+    ((DTrait name implementor arity assoc signatures defaults clr supers r)
+     (DTrait name implementor arity assoc signatures (letrecify-module defaults) clr supers r))
+    ((DImpl trait target assoc constraints wheres methods r)
+     (DImpl trait target assoc constraints wheres (letrecify-module methods) r))
+    ((DDerived inner) (DDerived (letrecify-decl inner)))
+    (_ decl)))
+
+;; Each of `decls` letrecified.
+(: (-> (List Decl) (List Decl)))
+(defun (letrecify-module decls)
+  (loop (:for d decls)
+        (:acc out (listing (letrecify-decl d)))
+    => out))

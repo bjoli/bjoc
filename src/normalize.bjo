@@ -1,0 +1,171 @@
+;; (bjoc normalize) — the untyped rewrites `Normalize.fs` runs between the
+;; parse and `LetRecify`.
+;;
+;; - An application whose callee is a literal ordinary `fun` becomes a chain
+;;   of `let`s, one per argument. A `bjoroutine` in head position is kept.
+;; - A parameter or local named like an operator `Codegen` emits by its
+;;   spelling, or like a builtin, is renamed to a fresh name.
+;; - The rewrites run to a fixpoint. Every rewrite shares the subtrees it does
+;;   not change, so a pass that changes nothing returns its input itself.
+
+(export normalize-module)
+
+(import (std prelude))
+(import (std hashset))
+(import (bjoc ast))
+(import (bjoc ast-util))
+(import (bjoc fail))
+(import (bjoc gensym))
+
+;; How many passes `normalize-expr` runs before it raises. Reaching it means
+;; two rewrites undo each other.
+(def iteration-cap 20)
+
+;; The names `Codegen` emits by their spelling: `(+ a b)` becomes `a + b` on
+;; the name alone. Keep in step with `Normalize.emittedBySpelling`.
+(def emitted-by-spelling
+  (list "+"
+        "-"
+        "*"
+        "/"
+        "%"
+        "bitwise-and"
+        "bitwise-ior"
+        "bitwise-xor"
+        "shift-left"
+        "shift-right"
+        "shift-right-logical"
+        "negate"
+        "recip"
+        "bitwise-not"
+        "<"
+        ">"
+        "<="
+        ">="
+        "clr-eq"))
+
+;; `((fun (x y) body) a b)` as `(let ((x a)) (let ((y b)) body))`, as
+;; `Normalize.betaReduce`.
+;; - The arguments are evaluated in the enclosing scope, so a parameter a later
+;;   argument reads is renamed apart, by `simultaneous`.
+;; - A `_` parameter is bound under a fresh `unused` name.
+;; - Each `let` is not function-shaped and takes its argument's range.
+;; - Raises when the counts of parameters and arguments differ.
+(: (-> (List Symbol) Expr (List Expr) SrcRange SrcRange Expr))
+(defun (beta-reduce parameters body args fun-range app-range)
+  (def wanted (list-length parameters))
+  (def given (list-length args))
+  (when (not (= wanted given))
+    (fail (str "The lambda at " (format-pos fun-range) " takes " (int->string wanted)
+               " argument(s) but is applied to " (int->string given) " at " (format-pos app-range)
+               ". Give it one argument per parameter, or add the missing parameters to the \
+                (fun (...) ...) list.")))
+  (def bindings
+    (loop (:for p parameters)
+          (:for arg args)
+          (:acc out (listing (Tuple (list (if (= p '_) (gensym "unused") p)) arg)))
+      => out))
+  (def (Tuple bound body-subst) (simultaneous bindings))
+  (loop (:for names (list-reverse bound))
+        (:for arg (list-reverse args))
+        (:acc e (folding (rename-free body-subst body)
+                         (ELet (list-head names) #f Nil None arg e (expr-range arg))))
+    => e))
+
+;; One bottom-up pass of the rewrites over `expr`, as `Normalize.rewriteExpr`:
+;; children first, so a rewrite here sees operands already rewritten.
+;; - Returns `expr` itself when nothing in it changes.
+;; - A lambda that is not in head position is left as it is.
+(: (-> Expr Expr))
+(defun (rewrite-expr expr)
+  (match (map-children rewrite-expr #t expr)
+    ((EApp (EFun parameters body Ordinary fun-range) args r)
+     (beta-reduce parameters body args fun-range r))
+    (rewritten rewritten)))
+
+;; `expr` rewritten to a fixpoint, as `Normalize.normalizeExpr`. Raises when
+;; `iteration-cap` passes still change it.
+(: (-> Expr Expr))
+(defun (normalize-expr expr)
+  (let go ((n 1)
+           (current expr))
+    (when (> n iteration-cap)
+      (fail
+       (str "Internal error: Normalize did not reach a fixpoint within " (int->string iteration-cap)
+            " iterations on the expression at " (format-pos (expr-range current))
+            ". Two rewrite rules are undoing each other; this is a compiler bug, please report it \
+             with the source that triggered it.")))
+    (let ((next (rewrite-expr current)))
+      (if (eq? next current) current (go (+ n 1) next)))))
+
+;; `args` with each keyword default normalized.
+(: (-> (List DefunArg) (List DefunArg)))
+(defun (normalize-args args)
+  (loop (:for a args)
+        (:acc out (listing (match a
+                             ((KeywordArg n d) (KeywordArg n (normalize-expr d)))
+                             (_ a))))
+    => out))
+
+;; What `freshen-named` renamed the mandatory and rest parameters to.
+(: (-> (List DefunArg) (List DefunArg) (Map Symbol Symbol)))
+(defun (operator-params before after)
+  (loop (:for a before)
+        (:for b after)
+        (:when-let (Some pair) (match (Tuple a b)
+                                 ((Tuple (MandatoryArg x _) (MandatoryArg y _)) #:when (not (= x y))
+                                  (Some (Tuple x y)))
+                                 ((Tuple (RestArg x) (RestArg y)) #:when (not (= x y))
+                                  (Some (Tuple x y)))
+                                 (_ None)))
+        (:acc out (mapping pair))
+    => out))
+
+;; `decl` with every body normalized, as `Normalize.normalizeDecl`. Locals
+;; named in `spelled` are freshened first.
+;; - An inline template was normalized where it was compiled, and is kept.
+;; - A declaration with no body is kept.
+(: (-> (HashSet Symbol) Decl Decl))
+(defun (normalize-decl spelled decl)
+  (defun (freshen-in body)
+    (match (freshen-named spelled Nil body)
+      ((Tuple _ body*) body*)))
+  (match decl
+    ((DDef name expr r) (DDef name (normalize-expr (freshen-in expr)) r))
+    ((DDefTuple names expr r) (DDefTuple names (normalize-expr (freshen-in expr)) r))
+    ((DDefPattern pattern expr r)
+     (DDefPattern (map-pattern-steps normalize-expr pattern) (normalize-expr (freshen-in expr)) r))
+    ((DDefMutable name expr r) (DDefMutable name (normalize-expr (freshen-in expr)) r))
+    ((DDefun name args body colour r)
+     (def (Tuple args* body*) (freshen-named spelled args body))
+     (DDefun name (normalize-args args*) (normalize-expr body*) colour r))
+    ((DDefDouble name args sync-body bjo-body r)
+     ;; Both bodies under one renaming of the parameters, which they share.
+     (def (Tuple args* sync*) (freshen-named spelled args sync-body))
+     (def bjo* (freshen-in (rename-free (operator-params args args*) bjo-body)))
+     (DDefDouble name (normalize-args args*) (normalize-expr sync*) (normalize-expr bjo*) r))
+    ((DModule name decls r) (DModule name (normalize-decls spelled decls) r))
+    ((DTrait name implementor arity assoc signatures defaults clr supers r)
+     (DTrait name implementor arity assoc signatures (normalize-decls spelled defaults) clr supers r))
+    ((DImpl trait target assoc constraints wheres methods r)
+     (DImpl trait target assoc constraints wheres (normalize-decls spelled methods) r))
+    ((DDerived inner) (DDerived (normalize-decl spelled inner)))
+    (_ decl)))
+
+(: (-> (HashSet Symbol) (List Decl) (List Decl)))
+(defun (normalize-decls spelled decls)
+  (loop (:for d decls)
+        (:acc out (listing (normalize-decl spelled d)))
+    => out))
+
+;; `decls` normalized, as `Normalize.normalizeModuleWith`: a local named like
+;; an operator `Codegen` emits by its spelling, or like one of `builtins`, is
+;; renamed to a fresh name.
+(: (-> (HashSet Symbol) (List Decl) (List Decl)))
+(defun (normalize-module builtins decls)
+  (def spelled (transienthashset-empty))
+  (loop (:for n emitted-by-spelling)
+        (:do (transienthashset-add! spelled (string->symbol n))))
+  (loop (:for n builtins)
+        (:do (transienthashset-add! spelled n)))
+  (normalize-decls (transienthashset->hashset spelled) decls))
