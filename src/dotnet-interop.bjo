@@ -14,6 +14,19 @@
         conversion-rank
         resolve-method-returning
         resolve-named-type-or-generic
+        resolve-type-or-fail
+        clr-type-name
+        has-method?
+        has-member-of?
+        has-event?
+        generic-only-method?
+        has-generic-definition?
+        exact-ordinary-overload?
+        has-span-result-overload?
+        has-token-overload?
+        has-awaitable-overload?
+        resolve-member-read
+        resolve-member-write
         clr-string-view-of
         span-array-view-of
         unresolved?)
@@ -31,7 +44,8 @@
   (MethodInfo (: System.Reflection.MethodInfo))
   (ParamInfo (: System.Reflection.ParameterInfo))
   (PropInfo (: System.Reflection.PropertyInfo))
-  (FieldInfo (: System.Reflection.FieldInfo)))
+  (FieldInfo (: System.Reflection.FieldInfo))
+  (EventInfo (: System.Reflection.EventInfo)))
 
 (: (-> (Array %a) (List %a)))
 (defun (clr-list xs)
@@ -541,9 +555,188 @@
 
 (: (-> string string ClrType))
 (defun (resolve-named-type where full-name)
+  (def t (resolve-type-or-fail where full-name))
+  (check-nameable where (.-FullName t))
+  t)
+
+;; The type `full-name` names, or the error that nothing does (`resolveType`).
+(: (-> string string ClrType))
+(defun (resolve-type-or-fail where full-name)
   (match (try-resolve-type full-name)
-    ((Some t) (check-nameable where (.-FullName t)) t)
-    (None (fail (str "bjoc: the .NET type '" full-name "' did not resolve at " where)))))
+    ((Some t) t)
+    (None (fail (str "Interop Error at " where ": cannot find the .NET type '" full-name
+                     "'. Names must be fully qualified, as in System.IO.StreamWriter.")))))
+
+;; ---------------------------------------------------------------------------
+;; What a type has
+;; ---------------------------------------------------------------------------
+
+;; Whether `t` has a public method `name` on the half `static?` says.
+(: (-> bool ClrType string bool))
+(defun (has-method? static? t name)
+  (not (list-empty? (named-methods t name static?))))
+
+(: (-> PropInfo bool))
+(defun (property-static? p)
+  (def g (.GetGetMethod p #t))
+  (if (null-method? g) (.-IsStatic (.GetSetMethod p #t)) (.-IsStatic g)))
+
+;; The public property `name` (not an indexer), the most derived one
+;; (`findProperty`).
+(: (-> bool ClrType string (Option PropInfo)))
+(defun (find-property static? t name)
+  (def candidates
+    (list-filter #(and (= (property-name &) name) (= (array-length (.GetIndexParameters &)) 0) (= (property-static? &) static?))
+                 (clr-list (.GetProperties t))))
+  (match candidates
+    (Nil None)
+    (_ (Some (list-foldl (fun (p best) (if (> (type-depth (.-DeclaringType p)) (type-depth (.-DeclaringType best))) p best))
+                         (list-head candidates)
+                         candidates)))))
+
+(: (-> bool ClrType string (Option FieldInfo)))
+(defun (find-field static? t name)
+  (find #(and (= (field-name &) name) (= (.-IsStatic &) static?)) (clr-list (.GetFields t))))
+
+;; Whether `t` has a public property or field `name` (`hasMember`).
+(: (-> bool ClrType string bool))
+(defun (has-member-of? static? t name)
+  (or (some? (find-property static? t name)) (some? (find-field static? t name))))
+
+(: (-> EventInfo string))
+(defun (event-name e) (.-Name e))
+(: (-> MethodInfo bool))
+(defun (method-generic? m) (.-IsGenericMethodDefinition m))
+(: (-> MethodInfo ClrType))
+(defun (method-return m) (.-ReturnType m))
+(: (-> ClrType string))
+(defun (type-full-name t) (.-FullName t))
+
+(: (-> EventInfo bool))
+(defun (event-static? e)
+  (.-IsStatic (.GetAddMethod e #t)))
+
+(: (-> bool ClrType string bool))
+(defun (has-event? static? t name)
+  (any? #(and (= (event-name &) name) (= (event-static? &) static?)) (clr-list (.GetEvents t))))
+
+;; Whether every method `name` is a generic definition (`isGenericOnlyMethod`).
+(: (-> bool ClrType string bool))
+(defun (generic-only-method? static? t name)
+  (def all (named-methods t name static?))
+  (and (not (list-empty? all)) (all? #(method-generic? &) all)))
+
+(: (-> bool ClrType string bool))
+(defun (has-generic-definition? static? t name)
+  (any? #(method-generic? &) (named-methods t name static?)))
+
+;; Whether an ordinary overload of `name` has exactly the declared signature
+;; (`tryResolveMixedGenericMethod`'s `exactOrdinary`): then the import is
+;; resolved per call, not as a generic method.
+(: (-> bool ClrType string (List HMType) HMType bool bool bool))
+(defun (exact-ordinary-overload? static? t name declared-params declared-return awaited threads-token)
+  (def matched
+    (if threads-token
+        (list-append declared-params (list (tcon (string->symbol "System.Threading.CancellationToken") '())))
+        declared-params))
+  (: (-> HMType HMType bool))
+  (defun (same-type from-method declared)
+    (or (= from-method declared)
+        (match (clr-string-view-of from-method) ((Some v) (= v declared)) (None #f))))
+  (: (-> MethodInfo bool))
+  (defun (exact? m)
+    (def ps (list-map #(map-clr-type (param-type &)) (params-of m)))
+    (def ret
+      (if awaited
+          (awaited-result-type (method-return m))
+          (Some (map-clr-result-type (method-return m)))))
+    (and (= (list-length ps) (list-length matched))
+         (all? #(same-type (fst &) (snd &)) (pairs-of ps matched))
+         (match ret
+           ((Some r) (or (same-type r declared-return) (and (= r void-type) (= declared-return unit-type))))
+           (None #f))))
+  (any? #(and (not (method-generic? &)) (exact? &)) (named-methods t name static?)))
+
+;; What awaiting `t` produces (`awaitedResultType`).
+(: (-> ClrType (Option HMType)))
+(defun (awaited-result-type t)
+  (if (.-IsGenericType t)
+      (if (list-contains? (list "System.Threading.Tasks.Task`1" "System.Threading.Tasks.ValueTask`1")
+                          (.-FullName (.GetGenericTypeDefinition t)))
+          (Some (map-clr-type (list-head (clr-list (.GetGenericArguments t)))))
+          None)
+      (if (list-contains? (list "System.Threading.Tasks.Task" "System.Threading.Tasks.ValueTask") (.-FullName t))
+          (Some void-type)
+          None)))
+
+(: (-> bool ClrType string bool))
+(defun (has-span-result-overload? static? t name)
+  (any? (fun (m)
+          (def r (method-return m))
+          (and (.-IsGenericType r)
+               (list-contains? (list "System.ReadOnlySpan`1" "System.Span`1") (.-FullName (.GetGenericTypeDefinition r)))))
+        (named-methods t name static?)))
+
+;; Whether an overload takes a `CancellationToken` last (`hasTokenOverload`).
+(: (-> bool ClrType string bool))
+(defun (has-token-overload? static? t name)
+  (any? (fun (m)
+          (def ps (params-of m))
+          (and (not (list-empty? ps))
+               (= (.-FullName (param-type (list-head (list-reverse ps)))) "System.Threading.CancellationToken")))
+        (callable-methods t name static?)))
+
+(: (-> ClrType bool))
+(defun (awaitable? t)
+  (if (.-IsGenericType t)
+      (list-contains? (list "System.Threading.Tasks.Task`1" "System.Threading.Tasks.ValueTask`1")
+                      (.-FullName (.GetGenericTypeDefinition t)))
+      (list-contains? (list "System.Threading.Tasks.Task" "System.Threading.Tasks.ValueTask") (.-FullName t))))
+
+(: (-> bool ClrType string bool))
+(defun (has-awaitable-overload? static? t name)
+  (any? #(awaitable? (method-return &)) (callable-methods t name static?)))
+
+;; The type of a `#:get` import's member (`resolveMemberRead`).
+(: (-> string ClrType string bool HMType))
+(defun (resolve-member-read where t name static?)
+  (unless static? (reject-sync-over-async where t name))
+  (match (find-property static? t name)
+    ((Some p)
+     (unless (.-CanRead p) (fail! (str "Type Error at " where ": '" (.-FullName t) "." name "' is write-only.")))
+     (map-clr-result-type (.-PropertyType p)))
+    (None
+     (match (find-field static? t name)
+       ((Some f) (map-clr-type (.-FieldType f)))
+       (None (fail (str "Type Error at " where ": '" (.-FullName t) "' has no public " (if static? "static" "instance")
+                        " property or field named '" name "'.")))))))
+
+;; The type of a `#:set` import's member (`resolveMemberWrite`).
+(: (-> string ClrType string bool HMType))
+(defun (resolve-member-write where t name static?)
+  (def full (str (.-FullName t) "." name))
+  (match (find-property static? t name)
+    ((Some p)
+     (unless (.-CanWrite p) (fail! (str "Type Error at " where ": '" full "' has no setter. Import it with #:get.")))
+     (when (init-only? p)
+       (fail! (str "Type Error at " where ": '" full "' is init-only, so it can only be assigned while the object is being constructed. Import it with #:get.")))
+     (map-clr-type (.-PropertyType p)))
+    (None
+     (match (find-field static? t name)
+       ((Some f)
+        (when (.-IsLiteral f)
+          (fail! (str "Type Error at " where ": '" full "' is a constant and cannot be assigned. Import it with #:get.")))
+        (when (.-IsInitOnly f)
+          (fail! (str "Type Error at " where ": '" full "' is a readonly field, so it can only be assigned by the type's own constructor. Import it with #:get.")))
+        (map-clr-type (.-FieldType f)))
+       (None (fail (str "Type Error at " where ": '" (.-FullName t) "' has no public property or field named '" name "'.")))))))
+
+(: (-> PropInfo bool))
+(defun (init-only? p)
+  (def setter (.GetSetMethod p))
+  (and (not (null-method? setter))
+       (any? #(= (type-full-name &) "System.Runtime.CompilerServices.IsExternalInit")
+             (clr-list (.GetRequiredCustomModifiers (.-ReturnParameter setter))))))
 
 ;; The declaring type of `member`: the plain name if it has one, else a
 ;; generic definition of that name that does (`resolveNamedTypeOrGeneric`).

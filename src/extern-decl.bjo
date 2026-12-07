@@ -1,0 +1,242 @@
+;; (bjoc extern-decl) — `import/extern`: each clause checked against what
+;; .NET has, and bound as an extern (`CheckDecl.checkImportExtern`).
+;;
+;; Not here yet: out parameters, generic methods, and members of a generic
+;; type.
+
+(export check-import-extern)
+
+(import (std prelude))
+(import (bjoc fail))
+(import (bjoc ast))
+(import (bjoc types))
+(import (bjoc registry))
+(import (bjoc env))
+(import (bjoc diagnostics))
+(import (bjoc annotations))
+(import (bjoc check-env))
+(import (bjoc typed-ast))
+(import (bjoc clr-reflect))
+(import (bjoc dotnet-interop))
+(import (only (bjoc type-show) show-type))
+
+(: (-> string SrcRange %a))
+(defun (refuse what r)
+  (fail (str "bjoc: " what " is not ported yet, at " (format-pos r))))
+
+;; Each name in `names` is an exception type.
+(: (-> string string (List string) void))
+(defun (check-exception-names where flag names)
+  (loop (:for name names)
+        (:do (unless (exception-type? (resolve-type-or-fail where name))
+               (fail! (str "Type Error at " where ": '" name "' is named in " flag
+                           " but does not derive from System.Exception."))))))
+
+(: (-> ExternImportSpec ClrExternKind))
+(defun (spec-kind spec)
+  (cond
+    ((record-ref spec get) ExternGet)
+    ((record-ref spec set) ExternSet)
+    ((record-ref spec event) (ExternEvent #t))
+    ((record-ref spec event-remove) (ExternEvent #f))
+    (else ExternMethod)))
+
+(: (-> ClrExternKind bool))
+(defun (method-kind? k)
+  (match k (ExternMethod #t) (_ #f)))
+
+(: (-> FType bool))
+(defun (out-param? ft)
+  (match ft
+    ((TApp n _ _) (= (symbol->string n) "out"))
+    (_ #f)))
+
+;; One clause, checked: what the alias is bound to.
+(: (-> Env (List string) ExternImportSpec ClrExternInfo))
+(defun (check-clause env imported-targets spec)
+  (def reg (record-ref env registry))
+  (def r (record-ref spec range))
+  (def where (format-pos r))
+  (def target (record-ref spec clr-target))
+  (def kind (spec-kind spec))
+  (def split (string-search-backward target "."))
+  (def at
+    (match split
+      ((Some at) #:when (and (not (eq? at (string-cursor-start target)))
+                             (not (eq? (string-cursor-forward target at 1) (string-cursor-end target))))
+       at)
+      (_ (fail (str "Syntax error at " where ": '" target "' does not name "
+                    (match kind (ExternMethod "a method") ((ExternEvent _) "an event") (_ "a property or field"))
+                    ". Write the declaring type and the member together, as in System.Console.WriteLine.")))))
+  (def type-name (substring target (string-cursor-start target) at))
+  (def member (substring target (string-cursor-forward target at 1) (string-cursor-end target)))
+  (def declares-outs
+    (match (record-ref spec explicit-type)
+      ((Some (TArrow mandatory _ _ _ _ _)) (any? out-param? mandatory))
+      (_ #f)))
+  (when (and declares-outs (not (method-kind? kind)))
+    (fail! (str "Syntax error at " where ": (out T) marks an out parameter of a method, and #:get, #:set, #:event and #:event-remove name another member.")))
+  (def clr-type (resolve-named-type-or-generic where type-name member))
+  (def full (.-FullName clr-type))
+  (def (Tuple exists-static exists-instance)
+    (match kind
+      (ExternMethod (Tuple (has-method? #t clr-type member) (has-method? #f clr-type member)))
+      ((ExternEvent _) (Tuple (has-event? #t clr-type member) (has-event? #f clr-type member)))
+      (_ (Tuple (has-member-of? #t clr-type member) (has-member-of? #f clr-type member)))))
+  (def instance
+    (cond
+      (exists-static #f)
+      (exists-instance #t)
+      (else
+       (fail (str "Type Error at " where ": '" full
+                  (match kind
+                    (ExternMethod (str "' has no public method named '" member "', static or instance."))
+                    ((ExternEvent _) (str "' has no public event named '" member "', static or instance."))
+                    (_ (str "' has no public property or field named '" member "'."))))))))
+  (def async (record-ref spec async))
+  (def copy (record-ref spec copy))
+  (def cancellable (record-ref spec cancellable))
+  (def uncancellable (record-ref spec uncancellable))
+  (def member-text (str full "." member))
+  (match kind
+    (ExternGet
+     (def member-type (resolve-member-read where clr-type member (not instance)))
+     (when (and copy (none? (span-array-view-of member-type)))
+       (fail! (str "Syntax error at " where ": '" member-text "' is imported #:copy, but its type is "
+                   (show-type-plain member-type) ", not a span. #:copy only turns a span into an array. Leave it off."))))
+    (ExternSet (ignore (resolve-member-write where clr-type member (not instance))))
+    ((ExternEvent _) (refuse "an #:event import" r))
+    (ExternMethod
+     (check-exception-names where "#:exceptions" (record-ref spec exceptions))
+     (when (and copy async)
+       (fail! (str "Syntax error at " where ": '" member-text "' is imported both #:async and #:copy. A task cannot answer a span, so there is nothing to copy. Leave #:copy off.")))
+     (when (and copy declares-outs)
+       (fail! (str "Type Error at " where ": '" member-text "' declares (out T) parameters and is imported #:copy. A span result is not copied for a method with out parameters. Copy it in the package's C# glue, (csharp \"glue\") in its manifest, and import that.")))
+     (when (and copy (not (has-span-result-overload? (not instance) clr-type member)))
+       (fail! (str "Syntax error at " where ": '" member-text "' is imported #:copy, but no overload of it answers a span. #:copy only turns a span into an array. Leave it off.")))
+     (when (and declares-outs (or async cancellable))
+       (fail! (str "Type Error at " where ": out parameters cannot be async: '" member-text "' declares (out T) parameters and is imported #:async or #:cancellable. A method with out parameters is synchronous in C#; import it without those flags.")))
+     (when (and async (not (has-awaitable-overload? (not instance) clr-type member)))
+       (fail! (str "Type Error at " where ": '" member-text "' is imported #:async, but no overload of it returns a Task or a ValueTask. An ordinary method is imported without #:async and called directly.")))
+     (when (and async (not uncancellable) (not (has-token-overload? (not instance) clr-type member)))
+       (fail! (str "Type Error at " where ": '" member-text "' has no overload taking a System.Threading.CancellationToken, so the ambient cancellation token cannot be threaded into it.\n  Write #:uncancellable here to explicitly allow this. By default, we require all imported .NET async methods to accept a CancellationToken. If a method doesn't support cancellation, it will keep running in the background even if Bjolang has aborted the operation (e.g. if a choose block timed out). Marking it with #:uncancellable makes it obvious to developers where a background resource leak might come from.")))
+     (when (and uncancellable (not (or async cancellable)))
+       (fail! (str "Syntax error at " where ": #:uncancellable says not to thread the ambient cancellation token into this call, but without #:async or #:cancellable there is no token to thread and nothing to cancel.")))
+     (when (and cancellable async)
+       (fail! (str "Syntax error at " where ": #:cancellable is what #:async already does — the ambient token is threaded into every #:async call that has an overload to take it. Write one or the other.")))
+     (when (and (record-ref spec blocking) async)
+       (fail! (str "Syntax error at " where ": '" member-text "' is imported both #:async and #:blocking, and those are opposites. An #:async call compiles to an await and hands its thread back; a #:blocking one holds it. Write whichever the method actually does.")))
+     (when (and cancellable (not (has-token-overload? (not instance) clr-type member)))
+       (fail! (str "Type Error at " where ": '" member-text "' is imported #:cancellable, but no overload of it takes a System.Threading.CancellationToken. There is nothing to thread.")))))
+  (when declares-outs (refuse "an import/extern with out parameters" r))
+  (when (.-IsGenericTypeDefinition clr-type) (refuse "an import/extern of a generic type's member" r))
+  (def declared-type
+    (match (record-ref spec explicit-type)
+      ((Some ft) (Some (resolve-type-annotation reg ft)))
+      (None None)))
+  (when (method-kind? kind)
+    (cond
+      ((generic-only-method? (not instance) clr-type member) (refuse "an import/extern of a generic method" r))
+      ((and (has-generic-definition? (not instance) clr-type member) (mixed-generic? instance clr-type member declared-type spec))
+       (refuse "an import/extern of a method with generic overloads" r))
+      (else unit)))
+  (match (record-ref spec raises)
+    ((Raises names) (check-exception-names where "#:raises" names))
+    (_ unit))
+  (ClrExternInfo (alias (record-ref spec alias))
+                 (clr-type full)
+                 (member-name member)
+                 (kind kind)
+                 (instance instance)
+                 (declared-type declared-type)
+                 (exceptions (record-ref spec exceptions))
+                 (async async)
+                 (uncancellable uncancellable)
+                 (cancellable cancellable)
+                 (blocking (record-ref spec blocking))
+                 (uses-type (record-ref spec uses-type))
+                 (copy copy)
+                 (raises (record-ref spec raises))
+                 (generic-type-args None)
+                 (declaring-type-args '())
+                 (outs None)
+                 (string-ins '())
+                 (string-result None)))
+
+;; Whether the import names one of a group's generic definitions rather than
+;; one of its ordinary overloads.
+(: (-> bool ClrType string (Option HMType) ExternImportSpec bool))
+(defun (mixed-generic? instance clr-type member declared-type spec)
+  (match declared-type
+    ((Some (TFun params ret _ _))
+     (cond
+       ((and instance (list-empty? params)) #f)
+       (else
+        (not (exact-ordinary-overload? (not instance) clr-type member (if instance (list-tail params) params) ret
+                                       (record-ref spec async)
+                                       (and (or (record-ref spec async) (record-ref spec cancellable))
+                                            (not (record-ref spec uncancellable))))))))
+    (_ #f)))
+
+(: (-> HMType string))
+(defun (show-type-plain t)
+  (show-type (make-cells) t))
+
+;; The alias takes its name over from whatever an import bound it to.
+(: (-> Env Symbol Env))
+(defun (take-over env alias)
+  (def reg (record-ref env registry))
+  (def aliases (record-ref reg import-aliases))
+  (def reg*
+    (record-set reg
+                (import-aliases
+                 (match (map-try-ref aliases alias)
+                   ((Some a) (match (record-ref a kind) (AliasDef (map-remove aliases alias)) (_ aliases)))
+                   (None aliases)))
+                (double-defs (map-remove (record-ref reg double-defs) alias))
+                (blocking-names (map-remove (record-ref reg blocking-names) alias))
+                (waiting-names (map-remove (record-ref reg waiting-names) alias))
+                (raising-names (map-remove (record-ref reg raising-names) alias))))
+  (def metas (record-ref env fun-metas))
+  (def methods (record-ref env trait-method-names))
+  (record-set env
+              (bindings (map-remove (record-ref env bindings) alias))
+              (fun-metas (map-remove metas alias))
+              (trait-method-names (map-remove methods alias))
+              (registry reg*)))
+
+;; `(import/extern clause ...)`: each clause bound, or its alias poisoned
+;; and bound to anything when it fails.
+(: (-> Ctx Env (List ExternImportSpec) SrcRange (Tuple Env (List TDecl))))
+(defun (check-import-extern cx env specs r)
+  (def targets (list-map #(record-ref & clr-target) specs))
+  (def checked
+    (list-map (fun (spec)
+                (Tuple (record-ref spec alias)
+                       (recover-with (ctx-diags cx) "type check" (Some (record-ref spec range))
+                                     (fun () None)
+                                     #(Some (check-clause env targets spec)))))
+              specs))
+  (def infos (loop (:for (Tuple _ info) checked) (:when-let (Some i) info) (:acc out (listing i)) => out))
+  (def failed (loop (:for (Tuple alias info) checked) (:when (none? info)) (:acc out (listing alias)) => out))
+  (poison! (ctx-diags cx) (list-map symbol->string failed))
+  (def module (record-ref env current-module))
+  (def registered
+    (list-foldl (fun (info acc)
+                  (def reg (record-ref acc registry))
+                  (def alias (record-ref info alias))
+                  (record-set acc
+                              (registry (record-set reg
+                                                    (clr-externs (map-set (record-ref reg clr-externs) alias info))
+                                                    (extern-origins (map-set (record-ref reg extern-origins) alias module))))))
+                env
+                infos))
+  (def shadowed (list-foldl (fun (info acc) (take-over acc (record-ref info alias))) registered infos))
+  (def placeholders
+    (list-foldl (fun (alias acc)
+                  (add-binding alias (Binding (scheme (Poly (list (string->symbol "a")) '() (TVar (string->symbol "a"))))
+                                              (mutable #f))
+                               acc))
+                shadowed
+                failed))
+  (Tuple placeholders (if (list-empty? infos) '() (list (TImportExtern infos r)))))
