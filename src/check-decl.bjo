@@ -45,6 +45,8 @@
 (import (bjoc colour-twins))
 (import (only (bjoc grammar) ProductionShape shape-of apply-productions))
 (import (only (bjoc grammar-rules) check-grammar))
+(import (only (bjoc clr-reflect) try-resolve-generic-interface))
+(import (only (bjoc dotnet-interop) interface-member-static? interface-member-names))
 
 ;; A declared type: resolved, as written, and its where clause.
 (type (: Signature (Record (: type HMType)
@@ -760,6 +762,61 @@
        => #f))
     (_ #f)))
 
+;; The .NET interface a trait stands for, checked here, where the
+;; diagnostics can point at the declaration that names it (`clrConstraint`).
+;; - Rejects a trait that applies its implementor, declares associated
+;;   types or gives default bodies, an interface not applied to the
+;;   implementor, one that is not found, and a method without its member or
+;;   a member without its method.
+;; - Whether a member is static is read from the interface.
+(: (-> Checker Registry Symbol Symbol int (List Symbol) (List Decl) (List (Tuple Symbol FType))
+       string (List FType) (List (Tuple Symbol string)) SrcRange ClrConstraintInfo))
+(defun (clr-constraint-of ch reg trait implementor-var hole-arity assoc-types defaults signatures iface-name arg-exprs member-specs r)
+  (def trait-text (text trait))
+  (def args (loop (:for a arg-exprs) (:acc out (listing (resolve-type-annotation reg a))) => out))
+  (when (> hole-arity 0)
+    (fail! (str "Type Error at " (format-pos r) ": trait '" trait-text
+                "' applies its implementor, so it is inline-only and cannot stand for a .NET interface. A C# interface cannot abstract over a type constructor, which is the same reason the trait is inline-only.")))
+  (unless (list-empty? assoc-types)
+    (fail! (str "Type Error at " (format-pos r) ": trait '" trait-text
+                "' stands for a .NET interface and cannot declare associated types. There is no implementation to bind one in — the interface is the implementation.")))
+  (unless (list-empty? defaults)
+    (fail! (str "Type Error at " (format-pos r) ": trait '" trait-text
+                "' stands for a .NET interface and cannot give default method bodies. There is no implementation for one to land in.")))
+  (def impl-var (string->symbol (str "'" (text implementor-var))))
+  (unless (loop (:for a args) (:finish (list-contains? (free-tvars ch reg a) impl-var) #t) => #f)
+    (fail! (str "Type Error at " (format-pos r) ": trait '" trait-text "' stands for '" iface-name "' but never applies it to %"
+                (text implementor-var) ", so a constraint on it would say nothing about the implementor. Write (#:clr-constraint ("
+                iface-name " %" (text implementor-var) ")).")))
+  (def iface
+    (match (try-resolve-generic-interface iface-name (list-length args))
+      ((Some t) t)
+      (None
+       (def applied (if (list-empty? args) iface-name (str iface-name " at " (int->string (list-length args)) " type argument(s)")))
+       (fail (str "Interop Error at " (format-pos r) ": trait '" trait-text "' stands for '" applied
+                  "', which is not a .NET interface this compiler can find. Names must be fully qualified, as in System.Numerics.INumber, and the number of arguments has to be the number the interface declares.")))))
+  (loop (:for (Tuple m _) signatures)
+        (:do (unless (loop (:for (Tuple n _) member-specs) (:finish (= n m) #t) => #f)
+               (fail! (str "Type Error at " (format-pos r) ": '" (text m) "' is a method of '" trait-text
+                           "', which stands for the .NET interface '" iface-name "', so it has to say which member of it to call. Write (: "
+                           (text m) " ... #:clr-member SomeMember).")))))
+  (loop (:for (Tuple m _) member-specs)
+        (:do (unless (loop (:for (Tuple n _) signatures) (:finish (= n m) #t) => #f)
+               (fail! (str "Type Error at " (format-pos r) ": trait '" trait-text "' binds a #:clr-member for '" (text m)
+                           "', which it does not declare. Add (: " (text m) " ...) to the trait, or remove the binding.")))))
+  (def members
+    (list->map
+     (loop (:for (Tuple m member-name) member-specs)
+           (:acc out (listing
+                      (match (interface-member-static? iface member-name)
+                        ((Some static?) (Tuple m (ClrMemberBinding (member-name member-name) (static static?))))
+                        (None
+                         (fail (str "Interop Error at " (format-pos r) ": '" iface-name "' has no member '" member-name "', named by '"
+                                    (text m) "' in trait '" trait-text "'. It offers: "
+                                    (string-join (list->vec (interface-member-names iface)) ", ") "."))))))
+       => out)))
+  (ClrConstraintInfo (interface-name iface-name) (args args) (members members)))
+
 ;; Declares a trait: its signatures or templates, the twins of the methods
 ;; that take a callback of either colour, its defaults, the where clauses of
 ;; its members and of itself, and its methods bound and dispatched on
@@ -781,13 +838,23 @@
           (:acc out (listing (Tuple n ft)))
       => out))
   (def kind (if (> hole-arity 0) InlineTrait InterfaceTrait))
-  (when (some? clr-spec) (not-ported "a trait that stands for a .NET interface" r))
+  (def clr-constraint
+    (match clr-spec
+      ((Some (Tuple iface-name arg-exprs member-specs))
+       (Some (clr-constraint-of ch reg trait implementor-var hole-arity assoc-types defaults sig-pairs iface-name arg-exprs member-specs r)))
+      (None None)))
   (loop (:for (Tuple n ft) sig-pairs)
         (:do (match ft
                ((TArrow mandatory keywords rest _ Suspending ar)
                 #:when (takes-poly-param? mandatory keywords rest)
                 (fail! (str "Type Error at " (format-pos ar) ": trait '" trait-text "' declares '" (text n)
                             "' -bjo-> and gives it a -?-> parameter. A -?-> already says calling it suspends whenever the callback does, so the two together leave the callback no say. Write the method's own arrow ->.")))
+               ;; A trait standing for a .NET interface has one member per
+               ;; method, and no second one for a twin.
+               ((TArrow mandatory keywords rest _ _ ar)
+                #:when (and (some? clr-constraint) (takes-poly-param? mandatory keywords rest))
+                (fail! (str "Type Error at " (format-pos ar) ": trait '" trait-text "' stands for a .NET interface, so '" (text n)
+                            "' is the member it names and there is no second member for a -?-> to be answered by. Declare the parameter ->.")))
                (_ unit))))
   (def plain-signatures
     (match kind
@@ -919,7 +986,7 @@
        => out)))
   (def superclasses (trait-superclasses reg trait implementor-var hole-arity supers #t))
   (def dyn-safe
-    (match (dyn-safety trait implementor-var kind None hm-signatures resolved-member-wheres)
+    (match (dyn-safety trait implementor-var kind clr-constraint hm-signatures resolved-member-wheres)
       ((Ok _) (superclasses-boxable reg trait superclasses))
       (failed failed)))
   (def info (TraitInfo (implementor-var implementor-var)
@@ -929,7 +996,7 @@
                        (hole-arity hole-arity)
                        (templates templates)
                        (defaults (list->map default-bodies))
-                       (clr-constraint None)
+                       (clr-constraint clr-constraint)
                        (member-wheres resolved-member-wheres)
                        (superclasses superclasses)
                        (dyn-safe dyn-safe)))
@@ -1655,8 +1722,8 @@
                                        ((DType defs _) (fst (register-type-defs ch #f defs acc)))
                                        ((DTypeRec defs _) (fst (register-type-defs ch #t defs acc)))
                                        ((DImportClass specs _) (pre-register-classes acc specs))
-                                       ((DTrait name implementor-var hole-arity assocs signatures _ _ supers _)
-                                        (match (attempt (ctx-diags cx) #(pre-register-trait ch acc name implementor-var hole-arity assocs signatures supers))
+                                       ((DTrait name implementor-var hole-arity assocs signatures _ clr-spec supers _)
+                                        (match (attempt (ctx-diags cx) #(pre-register-trait ch acc name implementor-var hole-arity assocs signatures clr-spec supers))
                                           ((Some e) e)
                                           (None acc)))
                                        (_ acc))))
@@ -1936,9 +2003,16 @@
 
 ;; A trait registered from its signatures alone, before the group is
 ;; checked: its member wheres wait for `check-trait`.
-(: (-> Checker Env Symbol Symbol int (List Symbol) (List (Tuple Symbol FType (List MemberConstraint))) (List MemberConstraint) Env))
-(defun (pre-register-trait ch env name implementor-var hole-arity assocs signatures supers)
+(: (-> Checker Env Symbol Symbol int (List Symbol) (List (Tuple Symbol FType (List MemberConstraint)))
+       (Option (Tuple string (List FType) (List (Tuple Symbol string)))) (List MemberConstraint) Env))
+(defun (pre-register-trait ch env name implementor-var hole-arity assocs signatures clr-spec supers)
   (def reg (reg-of env))
+  ;; Only the interface's name, which is all boxability reads: the rest is
+  ;; checked where the trait is declared.
+  (def clr
+    (match clr-spec
+      ((Some (Tuple iface-name _ _)) (Some (ClrConstraintInfo (interface-name iface-name) (args '()) (members (map-empty)))))
+      (None None)))
   (def kind (if (> hole-arity 0) InlineTrait InterfaceTrait))
   (def hm-signatures
     (match kind
@@ -1956,10 +2030,10 @@
                         (hole-arity hole-arity)
                         (templates (map-empty))
                         (defaults (map-empty))
-                        (clr-constraint None)
+                        (clr-constraint clr)
                         (member-wheres (map-empty))
                         (superclasses superclasses)
-                        (dyn-safe (match (dyn-safety name implementor-var kind None hm-signatures (map-empty))
+                        (dyn-safe (match (dyn-safety name implementor-var kind clr hm-signatures (map-empty))
                                     ((Ok _) (superclasses-boxable reg name superclasses))
                                     (failed failed))))
              env))
