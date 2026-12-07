@@ -22,6 +22,8 @@
 /// - `prelude`: the environment the type checker starts from, raw.
 /// - `prelude-schemes`: its bindings' schemes, as `typed` writes schemes.
 /// - `unify-pairs`: unification of each pair of them.
+/// - `start-env FILE`: the environment the file's own module is checked in,
+///   raw.
 /// - `imports FILE...`: the declarations and facts each file's imports carry
 ///   into its compilation, raw, for bjoc to read until it loads imports.
 /// - `typed FILE...`: each file's module as the type checker returns it, the
@@ -1087,6 +1089,67 @@ let private typed (out: TextWriter) (paths: string list) =
         with e ->
             out.WriteLine("ERROR " + firstLine e.Message)
 
+/// The environment `Pipeline.runFrontend` would check the file's own module
+/// in: its start environment, the imports' facts in its registry as
+/// `runFrontend` puts them, after `Inference.checkProgram` of the
+/// declarations the imports carry, raw. What bjoc starts the check of a
+/// file's own module from until it checks imports itself.
+let private startEnv (out: TextWriter) (path: string) =
+    let key = Naming.moduleKeyOfPath (Path.GetFullPath path)
+
+    inCompilation (fun () ->
+        let parsed, _, importedBlocking, importedWaiting, importedRaising, importedRunTime, importedElsewhere, importedDoubles, _, _, _ =
+            Pipeline.loadModuleGraph path
+
+        let decls = Normalize.normalizeModuleWith Prelude.builtinNames parsed |> LetRecify.letrecifyModule
+
+        let imported =
+            decls |> List.filter (function DModule(n, _, _) -> Name.text n <> key | _ -> true)
+
+        let importOrigins =
+            typeof<Pipeline.LoadedModule>.DeclaringType.GetMethod("importOrigins", BindingFlags.Static ||| BindingFlags.NonPublic)
+
+        let origins = importOrigins.Invoke(null, [| box parsed |]) :?> Map<Name, string * Name>
+
+        let stillBound (name: Name, origin: string * Name) =
+            match Map.tryFind name origins with
+            | Some bound -> bound = origin
+            | None -> true
+
+        let importedDoublePairs =
+            importedDoubles
+            |> Seq.filter stillBound
+            |> Seq.map (fun (name, _) -> name, Naming.suspendingCopyOf name)
+            |> Map.ofSeq
+
+        let start =
+            { Prelude.prelude with
+                Registry =
+                    { Prelude.prelude.Registry with
+                        DoubleDefs =
+                            importedDoublePairs
+                            |> Map.fold (fun acc k v -> Map.add k v acc) Prelude.prelude.Registry.DoubleDefs
+                        BlockingNames =
+                            importedBlocking
+                            |> Set.filter stillBound
+                            |> Set.map fst
+                            |> Set.union Prelude.prelude.Registry.BlockingNames
+                        WaitingNames =
+                            importedWaiting
+                            |> Set.filter stillBound
+                            |> Set.map fst
+                            |> Set.union Prelude.prelude.Registry.WaitingNames
+                        RaisingNames =
+                            importedRaising
+                            |> List.filter (fst >> stillBound)
+                            |> List.map (fun ((name, _), types) -> name, types)
+                            |> Map.ofList
+                        RunTimeTypeParams = importedRunTime
+                        ElsewhereParams = importedElsewhere } }
+
+        let env, _ = Inference.checkProgram start imported
+        Dumper(out, key, { Raw = true }).Write 0 "" (box env))
+
 [<EntryPoint>]
 let main args =
     let out = new StreamWriter(Console.OpenStandardOutput(), UTF8Encoding false)
@@ -1185,6 +1248,10 @@ let main args =
         | "imports" :: paths ->
             Console.SetOut Console.Error
             imports out paths
+            0
+        | [ "start-env"; path ] ->
+            Console.SetOut Console.Error
+            startEnv out path
             0
         | "typed" :: paths ->
             // What the frontend prints goes to stdout, through another
