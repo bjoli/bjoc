@@ -1387,7 +1387,7 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                 let loaded =
                     recording (fun () -> Pipeline.loadModuleGraph path)
                     |> Option.bind (fun graph ->
-                        let parsed, _, _, _, _, _, _, _, _, _, _ = graph
+                        let parsed, _, _, _, _, _, _, _, _, _, docEntries = graph
 
                         match List.tryLast parsed with
                         | Some(DModule(_, inner, _)) when not (Diagnostics.hasErrors ()) ->
@@ -1397,11 +1397,11 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                             |> ignore
                         | _ -> ()
 
-                        if Diagnostics.hasErrors () then None else recording (fun () -> loadedStartOf graph))
+                        if Diagnostics.hasErrors () then None else recording (fun () -> loadedStartOf graph, docEntries))
 
                 match loaded with
                 | None -> out.WriteLine "NOT CHECKED"
-                | Some(decls, start, importedBodies, reExportedTraits, parsed) ->
+                | Some((decls, start, importedBodies, reExportedTraits, parsed), docEntries) ->
                     let checkedProgram = recording (fun () -> Inference.checkProgram start decls)
 
                     // As `runFrontend`: the checks that only report run on
@@ -1420,6 +1420,14 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                             Exhaustiveness.run env.Registry typedAst
                             HoistCheck.run env.Registry env.Bindings typedAst
                             RaiseGraph.checkedDecls.Value <- typedAst
+
+                            match List.tryLast parsed with
+                            | Some(DModule(moduleKey, mainDecls, _)) ->
+                                let raised =
+                                    if docEntries.IsEmpty then Map.empty else RaiseGraph.bySourceName env.Registry typedAst
+
+                                Docs.check env (Name.text moduleKey) mainDecls docEntries raised
+                            | _ -> ()
 
                             for name, err, set, r in RaiseGraph.mixedFunctions env.Registry typedAst do
                                 if not (Map.containsKey (Name.ofString name) env.DeprecatedNames) then

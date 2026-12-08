@@ -1,0 +1,1013 @@
+;; (bjoc docs) — the `(:doc ...)` forms of the module being compiled,
+;; checked against the definitions they document (`Docs.check`).
+;;
+;; - The forms are the ones `parse-file` took out of the module; their
+;;   syntax was checked there.
+;; - What a name is (a function, a record, a macro) is read off the module's
+;;   declarations as parsed; whether a name or type exists is read off the
+;;   checked environment.
+;; - A doc that does not match its definition is an error under `doc`. A
+;;   `(raises ...)` clause that does not match what the function can raise,
+;;   and an export of a documented module with no doc, are warnings.
+
+(export check-docs)
+
+(import (std prelude))
+(import (std hashset))
+(import (std mutable map))
+(import (bjoc ast))
+(import (bjoc types))
+(import (bjoc registry))
+(import (bjoc env))
+(import (bjoc typed-ast))
+(import (bjoc diagnostics))
+(import (only (bjoc fail) format-pos))
+(import (only (bjoc unify) Checker))
+(import (only (bjoc ast-util) mandatory-names pattern-binders))
+(import (only (bjoc check-env) original-name original-type-name original-trait-name))
+(import (only (bjoc naming) type-key))
+(import (only (bjoc clr-reflect) ClrType try-resolve-type exception-type?))
+(import (only (bjoc prelude) prelude-env builtin-names))
+(import (only (bjoc raise-graph) Witness by-source-name path-text under? uncounted?))
+
+;; ---------------------------------------------------------------------------
+;; The form
+;; ---------------------------------------------------------------------------
+
+;; What a doc documents. `DocReader`: the reader extension `#name(...)`,
+;; whose name is in a namespace of its own.
+(type (: Subject (Union (: DocNamed string)
+                        (: DocReader string)
+                        DocModule)))
+
+;; One clause. `CTParam` holds the type parameter's name without its `%`.
+(type (: Clause (Union (: CSummary string)
+                       (: CArg string string)
+                       (: CRest string string)
+                       (: CKey string string)
+                       (: CReturns string)
+                       (: CRaises string string)
+                       (: CSee (List string))
+                       (: CExample string)
+                       (: CReference string)
+                       (: CField string string)
+                       (: CCase string string)
+                       (: CTParam string string)
+                       (: CForm Syntax)
+                       (: CLiteral (List string)))))
+
+(type (: DocEntry (Record (: subject Subject)
+                          (: clauses (List (Tuple Clause SrcRange)))
+                          (: range SrcRange))))
+
+(: (-> Clause string))
+(defun (clause-name c)
+  (match c
+    ((CSummary _) "summary")
+    ((CArg _ _) "arg")
+    ((CRest _ _) "rest")
+    ((CKey _ _) "key")
+    ((CReturns _) "returns")
+    ((CRaises _ _) "raises")
+    ((CSee _) "see")
+    ((CExample _) "example")
+    ((CReference _) "reference")
+    ((CField _ _) "field")
+    ((CCase _ _) "case")
+    ((CTParam _ _) "tparam")
+    ((CForm _) "form")
+    ((CLiteral _) "literal")))
+
+;; The texts a clause holds, for the rule that none is empty.
+(: (-> Clause (List string)))
+(defun (clause-texts c)
+  (match c
+    ((CSummary t) (list t))
+    ((CReturns t) (list t))
+    ((CExample t) (list t))
+    ((CReference t) (list t))
+    ((CArg _ t) (list t))
+    ((CRest _ t) (list t))
+    ((CKey _ t) (list t))
+    ((CRaises _ t) (list t))
+    ((CField _ t) (list t))
+    ((CCase _ t) (list t))
+    ((CTParam _ t) (list t))
+    (_ '())))
+
+;; One clause, as `Docs.parseClause` reads it. The clause passed
+;; `check-doc-clause`, so its shape is one of these.
+(: (-> Syntax (Tuple Clause SrcRange)))
+(defun (parse-clause c)
+  (defun (text s)
+    (match s
+      ((SStr t) t)
+      (_ "")))
+  (defun (name s)
+    (match s
+      ((SSym n) (symbol->string n))
+      (_ "")))
+  (def clause
+    (match c
+      ((SList (Cons (SSym head) parts))
+       (match (Tuple (symbol->string head) parts)
+         ((Tuple "summary" (List t)) (CSummary (text t)))
+         ((Tuple "returns" (List t)) (CReturns (text t)))
+         ((Tuple "example" (List t)) (CExample (text t)))
+         ((Tuple "reference" (List t)) (CReference (text t)))
+         ((Tuple "arg" (List n t)) (CArg (name n) (text t)))
+         ((Tuple "rest" (List n t)) (CRest (name n) (text t)))
+         ((Tuple "field" (List n t)) (CField (name n) (text t)))
+         ((Tuple "case" (List n t)) (CCase (name n) (text t)))
+         ((Tuple "key" (List n t))
+          (CKey (match n
+                  ((SKey k) (keyword->string k))
+                  (_ (name n)))
+                (text t)))
+         ((Tuple "raises" (List n t)) (CRaises (name n) (text t)))
+         ((Tuple "tparam" (List v t))
+          (CTParam (match v
+                     ((SDatum a) (symbol->string a))
+                     (_ ""))
+                   (text t)))
+         ((Tuple "see" names) (CSee {listing (name n) (:for n names)}))
+         ((Tuple "literal" names) (CLiteral {listing (name n) (:for n names)}))
+         ((Tuple _ (List f)) (CForm f))
+         (_ (CSee '()))))
+      (_ (CSee '()))))
+  (Tuple clause (.-Range c)))
+
+;; One `(:doc ...)` form, as `Docs.parseEntry` reads it. The form passed
+;; `check-doc-entry`.
+(: (-> Syntax DocEntry))
+(defun (parse-entry form)
+  (def (Tuple subject clauses)
+    (match form
+      ((SList (Cons _ (Cons (SKey k) rest))) #:when (= (keyword->string k) "module") (Tuple DocModule rest))
+      ((SList (Cons _ (Cons (SSym n) (Cons (SKey k) rest)))) #:when (= (keyword->string k) "reader")
+       (Tuple (DocReader (symbol->string n)) rest))
+      ((SList (Cons _ (Cons (SSym n) rest))) (Tuple (DocNamed (symbol->string n)) rest))
+      (_ (Tuple DocModule '()))))
+  (DocEntry (subject subject)
+            (clauses {listing (parse-clause c) (:for c clauses)})
+            (range (.-Range form))))
+
+(: (-> Subject string))
+(defun (subject-text s)
+  (match s
+    ((DocNamed n) n)
+    ((DocReader n) (str n " #:reader"))
+    (DocModule "#:module")))
+
+;; ---------------------------------------------------------------------------
+;; What a name is
+;; ---------------------------------------------------------------------------
+
+;; - `KFunction`: a `defun`, `defbjo` or `defbjouble`, whose parameters have
+;;   names: the positional ones, the keywords, the rest parameter, the
+;;   signature's result and type variables.
+;; - `KUnnamed`: a trait method, an `import/extern` binding, a `def` of a
+;;   function type; the doc names the parameters. `None` is what cannot be
+;;   known, as everything about an `import/extern` written without a type.
+;; - `KRefused`: something no doc here may document, and why.
+(type (: DocKind (Union (: KFunction (List string) (List string) (Option string) (Option FType) (List string))
+                        (: KUnnamed (Option int) (Option (List string)) (Option bool) (Option FType) (List string))
+                        KValue
+                        (: KRecord (List string) bool (List string))
+                        (: KUnion (List string) bool (List string))
+                        (: KAlias (List string))
+                        (: KNewtype (List string))
+                        (: KTrait string)
+                        KMacro
+                        KReader
+                        KModule
+                        (: KRefused string))))
+
+(: (-> DocKind string))
+(defun (kind-name k)
+  (match k
+    ((KFunction _ _ _ _ _) "a function")
+    ((KUnnamed _ _ _ _ _) "a function")
+    (KValue "a value")
+    ((KRecord _ _ _) "a record")
+    ((KUnion _ _ _) "a union")
+    ((KAlias _) "a type alias")
+    ((KNewtype _) "a newtype")
+    ((KTrait _) "a trait")
+    (KMacro "a macro")
+    (KReader "a reader extension")
+    (KModule "the module")
+    ((KRefused _) "nothing")))
+
+(: (-> DocKind (List string)))
+(defun (allowed-clauses k)
+  (def common (list "summary" "see" "example" "reference"))
+  (match k
+    ((KFunction _ _ _ _ _) (list-append common (list "arg" "rest" "key" "returns" "raises" "tparam")))
+    ((KUnnamed _ _ _ _ _) (list-append common (list "arg" "rest" "key" "returns" "raises" "tparam")))
+    (KValue common)
+    (KModule common)
+    ((KRecord _ _ _) (list-append common (list "field" "tparam")))
+    ((KUnion _ _ _) (list-append common (list "case" "tparam")))
+    ((KAlias _) (list-append common (list "tparam")))
+    ((KNewtype _) (list-append common (list "tparam")))
+    ((KTrait _) (list-append common (list "tparam")))
+    (KMacro (list-append common (list "form" "arg" "rest" "literal")))
+    (KReader (list-append common (list "form" "arg" "rest" "literal")))
+    ((KRefused _) '())))
+
+;; `xs` without repeats, in the order of their first occurrence.
+(: (-> (List string) (List string)))
+(defun (distinct xs)
+  (loop (:for x xs)
+        (:acc out (folding '() (if (list-contains? out x) out (Cons x out))))
+    => (list-reverse out)))
+
+;; `s` without the leading characters in `marks`.
+(: (-> string string string))
+(defun (trim-marks s marks)
+  (if (and (> (string-length s) 0) (string-contains? marks (string-take s 1)))
+      (trim-marks (string-drop s 1) marks)
+      s))
+
+;; The type variables of a signature, without their `'`, each once.
+(: (-> FType (List string)))
+(defun (type-vars-of t)
+  (: (-> Symbol (List string)))
+  (defun (var n)
+    (def s (symbol->string n))
+    (if (string-starts-with? s "'") (list (string-drop s 1)) '()))
+  (: (-> FType (List string)))
+  (defun (go t)
+    (match t
+      ((TName n _) (var n))
+      ((TApp head args _) (list-append (var head) {listing v (:for a args) (:subloop) (:for v (go a))}))
+      ((TArrow mandatory keywords rest ret _ _)
+       (def parts
+         (list-append mandatory
+                      (list-append {listing k (:for (Tuple _ k) keywords)}
+                                   (list-append (match rest
+                                                  ((Some r) (list r))
+                                                  (None '()))
+                                                (list ret)))))
+       {listing v (:for a parts) (:subloop) (:for v (go a))})))
+  (distinct (go t)))
+
+(: (-> FType bool))
+(defun (void? t)
+  (match t
+    ((TName n _) (let ((s (symbol->string n))) (or (= s "void") (= s "Unit") (= s "unit"))))
+    (_ #f)))
+
+;; A function named by a type alone. An `(out T)` parameter of an
+;; `import/extern` is not an argument: a call passes nothing for it, so the
+;; doc does not name it.
+(: (-> FType (Option DocKind)))
+(defun (unnamed-of t)
+  (match t
+    ((TArrow mandatory keywords rest ret _ _)
+     (def written
+       {listing a
+                (:for a mandatory)
+                (:when (match a
+                         ((TApp n _ _) (not (= (symbol->string n) "out")))
+                         (_ #t)))})
+     (Some (KUnnamed (Some (list-length written))
+                     (Some {listing (symbol->string k) (:for (Tuple k _) keywords)})
+                     (Some (some? rest))
+                     (Some ret)
+                     (type-vars-of t))))
+    (_ None)))
+
+;; What a builtin is, read off its type in the prelude, as an `import/extern`
+;; written with a type is. Only whether it returns anything is checked, so
+;; the result is `void` or `value`, at `r`, which no check reports.
+(: (-> Env Symbol SrcRange (Option DocKind)))
+(defun (builtin-kind prelude name r)
+  (match (map-try-ref (record-ref prelude bindings) name)
+    ((Some b)
+     (def (Tuple vars t)
+       (match (record-ref b scheme)
+         ((Mono t) (Tuple '() t))
+         ((Poly vs _ t) (Tuple vs t))))
+     (match t
+       ((TFun args ret _ _)
+        (def meta (map-try-ref (record-ref prelude fun-metas) name))
+        (def returns-nothing
+          (match ret
+            ((TCon n Nil _) (let ((s (symbol->string n))) (or (= s "Unit") (= s "System.Void"))))
+            (_ #f)))
+        (Some (KUnnamed (Some (match meta
+                                ((Some m) (record-ref m mandatory-count))
+                                (None (list-length args))))
+                        (Some (match meta
+                                ((Some m) {listing (symbol->string k) (:for (Tuple k _) (record-ref m keyword-params))})
+                                (None '())))
+                        (Some (match meta
+                                ((Some m) (some? (record-ref m rest-param)))
+                                (None #f)))
+                        (Some (TName (string->symbol (if returns-nothing "void" "value")) r))
+                        {listing (trim-marks (symbol->string v) "'") (:for v vars)})))
+       (_ (Some KValue))))
+    (None None)))
+
+;; What each name the module defines is, and the reader extensions it
+;; defines (`Docs.kindsOf`).
+;; - A later declaration of a name wins; a macro wins over the `defun` that
+;;   is its transformer.
+;; - A function with a parameter whose name holds `__` was written by a
+;;   macro, and is documented as one without parameter names.
+(: (-> (List Decl) (Tuple (Map string DocKind) (List string))))
+(defun (kinds-of decls)
+  (def signatures
+    (loop (:for d decls)
+          (:when-let (DSignature n t _ _) d)
+          (:acc m (folding (map-empty) (map-set m n t)))
+      => m))
+  (defun (type-vars-of-sig n)
+    (match (map-try-ref signatures n)
+      ((Some t) (type-vars-of t))
+      (None '())))
+  (defun (ret-of-sig n)
+    (match (map-try-ref signatures n)
+      ((Some (TArrow _ _ _ ret _ _)) (Some ret))
+      (_ None)))
+  (defun (function-of n args)
+    (def positional {listing (symbol->string p) (:for p (mandatory-names args))})
+    (def keywords {listing (symbol->string k) (:for a args) (:when-let (KeywordArg k _) a)})
+    (def rest
+      (loop (:for a args)
+            (:when-let (RestArg r) a)
+            (:finish #t (Some (symbol->string r)))
+        => None))
+    (if (loop (:for p positional) (:finish (string-contains? p "__") #t) => #f)
+        (KUnnamed (Some (list-length positional)) (Some keywords) (Some (some? rest)) (ret-of-sig n) (type-vars-of-sig n))
+        (KFunction positional keywords rest (ret-of-sig n) (type-vars-of-sig n))))
+  (defun (value-of n)
+    (match (match (map-try-ref signatures n)
+             ((Some t) (unnamed-of t))
+             (None None))
+      ((Some k) k)
+      (None KValue)))
+  (: (-> UnionCase Symbol))
+  (defun (case-symbol c)
+    (match c
+      ((SimpleCase n _) n)
+      ((DataCase n _ _) n)))
+  (: (-> TypeDef (List (Tuple Symbol DocKind))))
+  (defun (type-def-kinds td)
+    (def name (record-ref td name))
+    (def opaque (record-ref td opaque))
+    (def type-args {listing (symbol->string a) (:for a (record-ref td type-args))})
+    (match (record-ref td kind)
+      ((Record fields _)
+       (list (Tuple name (KRecord {listing (symbol->string (record-ref f name)) (:for f fields)} opaque type-args))))
+      ((Union cases)
+       (def own (KUnion {listing (symbol->string (case-symbol c)) (:for c cases)} opaque type-args))
+       (list-append {listing (Tuple c (KRefused (str (symbol->string c) " is a case of the union " (symbol->string name)
+                                                     ", and is documented in that union's doc: (case "
+                                                     (symbol->string c) " \"...\").")))
+                             (:for u cases)
+                             (:let c (case-symbol u))}
+                    (list (Tuple name own))))
+      ((Alias _) (list (Tuple name (KAlias type-args))))
+      ((Newtype _) (list (Tuple name (KNewtype type-args))))))
+  (: (-> Decl (List (Tuple Symbol DocKind))))
+  (defun (decl-kinds d)
+    (match d
+      ((DDef n _ _) (list (Tuple n (value-of n))))
+      ((DDefMutable n _ _) (list (Tuple n (value-of n))))
+      ((DDefTuple ns _ _) {listing (Tuple n (value-of n)) (:for n ns)})
+      ((DDefPattern p _ _) {listing (Tuple n (value-of n)) (:for n (pattern-binders p))})
+      ((DDefun n args _ _ _) #:when (not (string-starts-with? (symbol->string n) "#"))
+       (list (Tuple n (function-of n args))))
+      ((DDefDouble n args _ _ _) #:when (not (string-starts-with? (symbol->string n) "#"))
+       (list (Tuple n (function-of n args))))
+      ((DImportExtern specs _)
+       {listing (Tuple (record-ref s alias)
+                       (match (record-ref s explicit-type)
+                         ((Some t)
+                          (match (unnamed-of t)
+                            ((Some k) k)
+                            (None KValue)))
+                         (None (if (record-ref s get) KValue (KUnnamed None None None None '())))))
+                (:for s specs)})
+      ((DImportClass specs _)
+       {listing (Tuple (record-ref s alias)
+                       (KAlias {listing (trim-marks (symbol->string p) "'%") (:for p (record-ref s type-params))}))
+                (:for s specs)})
+      ((DType tds _) {listing k (:for td tds) (:subloop) (:for k (type-def-kinds td))})
+      ((DTypeRec tds _) {listing k (:for td tds) (:subloop) (:for k (type-def-kinds td))})
+      ((DTrait n implementor _ _ sigs _ _ _ _)
+       (Cons (Tuple n (KTrait (symbol->string implementor)))
+             {listing (Tuple m (match (unnamed-of t)
+                                 ((Some k) k)
+                                 (None KValue)))
+                      (:for (Tuple m t _) sigs)}))
+      ((DAlias new old _)
+       (list (Tuple new (KRefused (str (symbol->string new) " is a second name for " (symbol->string old)
+                                       ", made with (:alias ...). Document " (symbol->string old) ".")))))
+      ((DReExport names _)
+       {listing (Tuple n (KRefused (str (symbol->string n) " is re-exported from the module that defines it, and its doc is there.")))
+                (:for n names)})
+      (_ '())))
+  (def macros
+    {listing n
+             (:for d decls)
+             (:when-let (Some n) (match d
+                                   ((DMacro n _) (Some n))
+                                   ((DClauseMacro n _) (Some n))
+                                   ((DAccMacro n _) (Some n))
+                                   ((DPatternMacro n _) (Some n))
+                                   (_ None)))})
+  (def readers {listing (symbol->string n) (:for d decls) (:when-let (DHashMacro n _) d)})
+  (def found {listing k (:for d decls) (:subloop) (:for k (decl-kinds d))})
+  (def kinds
+    (loop (:for (Tuple n k) (list-append found {listing (Tuple n KMacro) (:for n macros)}))
+          (:acc m (folding (map-empty) (map-set m (symbol->string n) k)))
+      => m))
+  (Tuple kinds readers))
+
+;; ---------------------------------------------------------------------------
+;; Checking
+;; ---------------------------------------------------------------------------
+
+;; What the checks read besides the docs.
+;; - `module-key`: the module's key, which a type it declares is known by.
+;; - `macro?`: whether a name is a macro in scope; `any-macro?` counts a
+;;   pattern macro and a reader extension too.
+(type (: Docs (Record (: diags Diags)
+                      (: env Env)
+                      (: module-key string)
+                      (: macro? (-> Symbol bool))
+                      (: any-macro? (-> Symbol bool)))))
+
+(: (-> Diags SrcRange string void))
+(defun (report-at diags r message)
+  (record! diags
+           (Diagnostic (severity Error)
+                       (message (str "Documentation error at " (format-pos r) ": " message))
+                       (where None)
+                       (phase "doc"))))
+
+(: (-> Diags string void))
+(defun (warn-doc diags message)
+  (warn! diags (humanize message)))
+
+(: (-> (List string) string))
+(defun (listed names)
+  (string-join (list->vec names) ", "))
+
+;; The registry keys `name` may be known by.
+(: (-> Registry string string (List Symbol)))
+(defun (candidate-keys reg module-key name)
+  (def n (string->symbol name))
+  (list n
+        (original-type-name reg n)
+        (original-trait-name reg n)
+        (string->symbol (type-key module-key name))))
+
+(: (-> Registry string string bool))
+(defun (type-known? reg module-key name)
+  (loop (:for k (candidate-keys reg module-key name))
+        (:finish (or (map-has-key? (record-ref reg records) k)
+                     (map-has-key? (record-ref reg unions) k)
+                     (map-has-key? (record-ref reg aliases) k)
+                     (map-has-key? (record-ref reg clr-classes) k)
+                     (map-has-key? (record-ref reg traits) k)
+                     (in-set? (record-ref reg local-types) k))
+                 #t)
+    => #f))
+
+(: (-> Registry string bool))
+(defun (case-known? reg name)
+  (loop (:for u (->list (map-values (record-ref reg unions))))
+        (:subloop)
+        (:for (Tuple c _) (match u ((Tuple _ cases) cases)))
+        (:finish (= (symbol->string c) name) #t)
+    => #f))
+
+(: (-> string (Option ClrType)))
+(defun (resolve name)
+  (match (try (try-resolve-type name) #:catch (System.Exception))
+    ((Ok t) t)
+    ((Err _) None)))
+
+(: (-> string bool))
+(defun (clr-type-known? name)
+  (and (string-contains? name ".") (some? (resolve name))))
+
+;; The .NET name of the type `(raises name ...)` names: an `import/class`
+;; alias's class, or the name as written.
+(: (-> Registry string string string))
+(defun (clr-name-of reg module-key name)
+  (loop (:for k (candidate-keys reg module-key name))
+        (:when-let (Some info) (map-try-ref (record-ref reg clr-classes) k))
+        (:finish #t (record-ref info clr-name))
+    => name))
+
+;; What is wrong with `(raises name ...)`, if anything: it names a .NET type
+;; deriving from `System.Exception`, in full or by an `import/class` alias.
+(: (-> Registry string string (Option string)))
+(defun (exception-problem reg module-key name)
+  (match (resolve (clr-name-of reg module-key name))
+    (None
+     (Some (str "(raises " name
+                " ...) names no .NET type. An exception is named in full, as System.ArgumentException, or by an import/class alias.")))
+    ((Some t)
+     (if (exception-type? t)
+         None
+         (Some (str "(raises " name " ...) names a type that does not derive from System.Exception."))))))
+
+;; The `(raises ...)` clauses of each function's doc against what the
+;; function can raise (`Docs.checkRaises`). Warns of
+;; - a condition in the set with no clause for it or for a type above it;
+;; - a clause for a condition that nothing in the set is, or is under.
+;; A clause for a defect or for a cancellation is checked only when the set
+;; has it. `System.Exception` in the set is covered by any clause.
+(: (-> Docs (Map string DocKind) (Map string (Map string Witness)) (List DocEntry) void))
+(defun (check-raises dx kinds raised entries)
+  (def reg (record-ref (record-ref dx env) registry))
+  (def diags (record-ref dx diags))
+  (loop (:for entry entries)
+        (:when-let (DocNamed n) (record-ref entry subject))
+        (:when (match (map-try-ref kinds n)
+                 ((Some (KFunction _ _ _ _ _)) #t)
+                 (_ #f)))
+        (:do
+         (def set (match (map-try-ref raised n)
+                    ((Some s) s)
+                    (None (map-empty))))
+         (def types (list-sort (->list (map-keys set))))
+         (defun (related? c)
+           (loop (:for t types) (:finish (or (under? t c) (under? c t)) #t) => #f))
+         (def conditions
+           {listing (Tuple c t r)
+                    (:for (Tuple clause r) (record-ref entry clauses))
+                    (:when-let (CRaises t _) clause)
+                    (:let c (clr-name-of reg (record-ref dx module-key) t))
+                    (:when (or (not (uncounted? reg c)) (related? c)))})
+         (loop (:for t types)
+               (:when (not (loop (:for (Tuple c _ _) conditions)
+                                 (:finish (or (= t "System.Exception") (under? t c)) #t)
+                             => #f)))
+               (:do (warn-doc diags
+                              (str n " can raise " t ", by " (path-text (map-ref set t)) ", and (:doc " n ") at "
+                                   (format-pos (record-ref entry range)) " has no (raises " t
+                                   " ...). Say when it does, or rescue it in " n "."))))
+         (loop (:for (Tuple c written r) conditions)
+               (:when (not (related? c)))
+               (:do (warn-doc diags
+                              (str "(:doc " n ") has (raises " written " ...) at " (format-pos r) ", and nothing " n
+                                   " calls raises it. Remove the clause, or, when it comes through a function " n
+                                   " is given, say so in the text of the function's argument.")))))))
+
+;; The names a macro's forms use as variables: those followed by `...`,
+;; documented with `rest`, and the others, documented with `arg`; each list
+;; sorted. The head and a symbol in `literals` are not variables.
+(: (-> string (List string) (List Syntax) (Tuple (List string) (List string))))
+(defun (form-variables head literals forms)
+  (: (-> (List Syntax) (List (Tuple string bool))))
+  (defun (go items)
+    (match items
+      ((Cons (SSym v) more)
+       (match more
+         ((Cons (SPunct p) after) #:when (= p "...") (Cons (Tuple (symbol->string v) #t) (go after)))
+         (_ (Cons (Tuple (symbol->string v) #f) (go more)))))
+      ((Cons (SList inner) more) (list-append (go inner) (go more)))
+      ((Cons _ more) (go more))
+      (Nil '())))
+  (def found
+    {listing o
+             (:for f forms)
+             (:subloop)
+             (:for o (match f
+                       ((SList (Cons _ items)) (go items))
+                       (_ '())))
+             (:let v (match o ((Tuple v _) v)))
+             (:when (and (not (= v head)) (not (list-contains? literals v))))})
+  (Tuple (list-sort (distinct {listing v (:for (Tuple v rest?) found) (:when (not rest?))}))
+         (list-sort (distinct {listing v (:for (Tuple v rest?) found) (:when rest?)}))))
+
+(: (-> string bool))
+(defun (blank? s)
+  (= (string-trim s) ""))
+
+(: (-> int string))
+(defun (arguments n)
+  (if (= n 1) "1 argument" (str (int->string n) " arguments")))
+
+;; Checks one doc against what it documents, reporting every problem found
+;; (`Docs.checkEntry`).
+(: (-> Docs (Map string DocKind) string DocKind DocEntry void))
+(defun (check-entry dx kinds name kind entry)
+  (def env (record-ref dx env))
+  (def reg (record-ref env registry))
+  (def module-key (record-ref dx module-key))
+  (def doc (str "(:doc " (subject-text (record-ref entry subject)) ")"))
+  (def whole (record-ref entry range))
+  (defun (err r message) (report-at (record-ref dx diags) r message))
+  (def clauses (record-ref entry clauses))
+  (def allowed (allowed-clauses kind))
+  ;; Clauses this kind does not take.
+  (loop (:for (Tuple c r) clauses)
+        (:let cn (clause-name c))
+        (:when (not (list-contains? allowed cn)))
+        (:do (err r (str doc " has (" cn " ...), and "
+                         (match kind
+                           (KModule "this is the module's doc")
+                           (_ (str name " is " (kind-name kind))))
+                         ". Its doc takes " (listed allowed) "."))))
+  ;; What every doc has.
+  (match {listing (Tuple t r) (:for (Tuple c r) clauses) (:when-let (CSummary t) c)}
+    (Nil (err whole (str doc " has no summary. Every doc has one: (summary \"...\"), a line saying what it is.")))
+    ((Cons (Tuple t r) more)
+     (when (string-contains? t "\n")
+       (err r (str doc " has a summary of more than one line. A summary is the line lists and hovers show; put the rest in (reference ...).")))
+     (loop (:for (Tuple _ r2) more) (:do (err r2 (str doc " has a second (summary ...)."))))))
+  (loop (:for once (list "returns" "reference"))
+        (:do (match {listing r (:for (Tuple c r) clauses) (:when (= (clause-name c) once))}
+               ((Cons _ (Cons r _)) (err r (str doc " has a second (" once " ...).")))
+               (_ unit))))
+  (loop (:for (Tuple c r) clauses)
+        (:when (loop (:for t (clause-texts c)) (:finish (blank? t) #t) => #f))
+        (:do (err r (str doc " has an empty (" (clause-name c) " ...). Documentation says something."))))
+  (defun (known? written)
+    (def n (string->symbol written))
+    (or (map-has-key? (record-ref env bindings) n)
+        (in-set? (record-ref env trait-method-names) n)
+        ;; A method is bound under its key, and `n` may be its bare spelling.
+        (in-set? (record-ref env trait-method-names) (original-name reg n))
+        (map-has-key? kinds written)
+        ((record-ref dx any-macro?) n)
+        (type-known? reg module-key written)
+        (case-known? reg written)
+        (clr-type-known? written)))
+  (loop (:for (Tuple c r) clauses)
+        (:do (match c
+               ((CSee names)
+                (loop (:for written names)
+                      (:when (not (known? written)))
+                      (:do (err r (str doc " has (see ... " written " ...), and nothing named " written " is in scope here.")))))
+               ((CRaises t _)
+                (match (exception-problem reg module-key t)
+                  ((Some problem) (err r (str doc ": " problem)))
+                  (None unit)))
+               (_ unit))))
+  ;; Names documented twice, by clause.
+  (def args {listing (Tuple n r) (:for (Tuple c r) clauses) (:when-let (CArg n _) c)})
+  (def rests {listing (Tuple n r) (:for (Tuple c r) clauses) (:when-let (CRest n _) c)})
+  (def keys {listing (Tuple n r) (:for (Tuple c r) clauses) (:when-let (CKey n _) c)})
+  (def tparams {listing (Tuple n r) (:for (Tuple c r) clauses) (:when-let (CTParam n _) c)})
+  (def fields {listing (Tuple n r) (:for (Tuple c r) clauses) (:when-let (CField n _) c)})
+  (def cases {listing (Tuple n r) (:for (Tuple c r) clauses) (:when-let (CCase n _) c)})
+  (defun (once what items)
+    (loop (:for n (distinct {listing n (:for (Tuple n _) items)}))
+          (:do (match {listing r (:for (Tuple m r) items) (:when (= m n))}
+                 ((Cons _ (Cons r _)) (err r (str doc " documents " what " " n " twice.")))
+                 (_ unit)))))
+  (once "the argument" (list-append args rests))
+  (once "the keyword" keys)
+  (once "the type parameter" tparams)
+  (once "the field" fields)
+  (once "the case" cases)
+  (defun (named? items n)
+    (loop (:for (Tuple m _) items) (:finish (= m n) #t) => #f))
+  (def returns
+    (loop (:for (Tuple c r) clauses)
+          (:when-let (CReturns _) c)
+          (:finish #t (Some r))
+      => None))
+  (defun (check-type-params known)
+    (loop (:for (Tuple v r) tparams)
+          (:when (not (list-contains? known v)))
+          (:do (err r (str doc " documents the type parameter %" v ", and " name " has no %" v ". "
+                           (if (list-empty? known)
+                               "It has none."
+                               (str "Its type parameters are " (listed {listing (str "%" k) (:for k known)}) ".")))))))
+  ;; A `rest` after every `arg`: the order a call writes them in.
+  (defun (rest-before-arg)
+    (: (-> (List (Tuple Clause SrcRange)) (List (Tuple Clause SrcRange))))
+    (defun (from-rest cs)
+      (match cs
+        ((Cons (Tuple (CRest _ _) _) _) cs)
+        ((Cons _ more) (from-rest more))
+        (Nil '())))
+    (match (from-rest clauses)
+      ((Cons (Tuple _ r) after)
+       (when (loop (:for (Tuple c _) after)
+                   (:finish (match c
+                              ((CArg _ _) #t)
+                              (_ #f))
+                            #t)
+               => #f)
+         (err r (str doc " documents its rest parameter before an argument. The rest parameter comes last, as it does in a call."))))
+      (Nil unit)))
+  (defun (check-returns ret)
+    (match (Tuple ret returns)
+      ((Tuple (Some t) None) #:when (not (void? t))
+       (err whole (str doc " does not say what " name " returns: (returns \"...\").")))
+      ((Tuple (Some t) (Some r)) #:when (void? t)
+       (err r (str doc " has (returns ...), and " name " returns nothing.")))
+      (_ unit)))
+  (defun (check-keys known)
+    (match known
+      ((Some ks)
+       (loop (:for (Tuple k r) keys)
+             (:when (not (list-contains? ks k)))
+             (:do (err r (str doc " documents (key " k " ...), and " name " takes no #:" k ". "
+                              (if (list-empty? ks)
+                                  "It takes none."
+                                  (str "Its keyword parameters are " (listed {listing (str "#:" kk) (:for kk ks)}) ".")))))))
+      (None unit)))
+  (match kind
+    ((KFunction positional keywords rest ret type-vars)
+     (loop (:for (Tuple n r) args)
+           (:do (cond
+                  ((match rest
+                     ((Some rn) (= rn n))
+                     (None #f))
+                   (err r (str doc " documents (arg " n " ...), and " n " is the rest parameter: (rest " n " \"...\").")))
+                  ((list-contains? keywords n)
+                   (err r (str doc " documents (arg " n " ...), and " n " is a keyword parameter: (key " n " \"...\").")))
+                  ((not (list-contains? positional n))
+                   (err r (str doc " documents (arg " n " ...), and " name " has no argument " n ". "
+                               (if (list-empty? positional)
+                                   "It takes no positional arguments."
+                                   (str "Its arguments are " (listed positional) ".")))))
+                  (else unit))))
+     (loop (:for p positional)
+           (:when (not (named? args p)))
+           (:do (err whole (str doc " does not document the argument " p
+                                ". Every argument without a default is documented: (arg " p " \"...\")."))))
+     ;; The documented arguments in the definition's order.
+     (defun (index-of n)
+       (let go ((ps positional) (i 0))
+         (match ps
+           ((Cons p more) (if (= p n) (Some i) (go more (+ i 1))))
+           (Nil None))))
+     (def order
+       {listing (Tuple n i)
+                (:for n (distinct {listing n (:for (Tuple n _) args)}))
+                (:when-let (Some i) (index-of n))})
+     (: (-> (List (Tuple string int)) void))
+     (defun (out-of-order o)
+       (match o
+         ((Cons (Tuple a i) (Cons (Tuple b j) more))
+          (if (< j i)
+              (err (loop (:for (Tuple n r) args) (:finish (= n a) r) => whole)
+                   (str doc " documents " a " before " b ", and " name " takes " b " first."))
+              (out-of-order (Cons (Tuple b j) more))))
+         (_ unit)))
+     (out-of-order order)
+     (match (Tuple rest rests)
+       ((Tuple (Some rn) Nil)
+        (err whole (str doc " does not document the rest parameter " rn ": (rest " rn " \"...\").")))
+       ((Tuple (Some rn) (Cons (Tuple n r) _)) #:when (not (= n rn))
+        (err r (str doc " documents (rest " n " ...), and " name "'s rest parameter is " rn ".")))
+       ((Tuple None (Cons (Tuple _ r) _))
+        (err r (str doc " has (rest ...), and " name " has no rest parameter.")))
+       (_ unit))
+     (rest-before-arg)
+     (check-keys (Some keywords))
+     (check-returns ret)
+     (check-type-params type-vars))
+    ((KUnnamed count keywords has-rest ret type-vars)
+     (match count
+       ((Some c) #:when (not (= c (list-length args)))
+        (err whole (str doc " names " (arguments (list-length args)) " with (arg ...), and " name " takes " (arguments c)
+                        ". Its definition gives its arguments no names, so its doc names each of them, in order.")))
+       (_ unit))
+     (match (Tuple has-rest rests)
+       ((Tuple (Some h) Nil) #:when h
+        (err whole (str doc " does not document " name "'s rest parameter: (rest name \"...\").")))
+       ((Tuple (Some h) (Cons (Tuple _ r) _)) #:when (not h)
+        (err r (str doc " has (rest ...), and " name " has no rest parameter.")))
+       (_ unit))
+     (rest-before-arg)
+     (check-keys keywords)
+     (check-returns ret)
+     (check-type-params type-vars))
+    ((KRecord record-fields opaque type-args)
+     (if opaque
+         (loop (:for (Tuple _ r) fields)
+               (:do (err r (str doc " has (field ...), and " name " is #:opaque: its fields are not part of what it offers."))))
+         (let ()
+           (loop (:for (Tuple f r) fields)
+                 (:when (not (list-contains? record-fields f)))
+                 (:do (err r (str doc " documents the field " f ", and " name " has no field " f ". Its fields are "
+                                  (listed record-fields) "."))))
+           (loop (:for f record-fields)
+                 (:when (not (named? fields f)))
+                 (:do (err whole (str doc " does not document the field " f
+                                      ". Every field of a record is documented: (field " f " \"...\")."))))))
+     (check-type-params type-args))
+    ((KUnion union-cases opaque type-args)
+     (if opaque
+         (loop (:for (Tuple _ r) cases)
+               (:do (err r (str doc " has (case ...), and " name " is #:opaque: its cases are not part of what it offers."))))
+         (loop (:for (Tuple c r) cases)
+               (:when (not (list-contains? union-cases c)))
+               (:do (err r (str doc " documents the case " c ", and " name " has no case " c ". Its cases are "
+                                (listed union-cases) ".")))))
+     (check-type-params type-args))
+    ((KAlias type-args) (check-type-params type-args))
+    ((KNewtype type-args) (check-type-params type-args))
+    ((KTrait implementor) (check-type-params (list implementor)))
+    (KMacro (check-forms dx name entry args rests))
+    (KReader (check-forms dx name entry args rests))
+    (_ unit)))
+
+;; The forms of a macro's or reader extension's doc against the variables
+;; they use (`Docs.checkEntry`, for `KMacro` and `KReader`).
+(: (-> Docs string DocEntry (List (Tuple string SrcRange)) (List (Tuple string SrcRange)) void))
+(defun (check-forms dx name entry args rests)
+  (def doc (str "(:doc " (subject-text (record-ref entry subject)) ")"))
+  (def whole (record-ref entry range))
+  (defun (err r message) (report-at (record-ref dx diags) r message))
+  (def clauses (record-ref entry clauses))
+  (def forms {listing (Tuple f r) (:for (Tuple c r) clauses) (:when-let (CForm f) c)})
+  (def literals
+    (list-sort (distinct {listing l (:for (Tuple c _) clauses) (:when-let (CLiteral ns) c) (:subloop) (:for l ns)})))
+  (when (list-empty? forms)
+    (err whole (str doc " has no (form ...). A macro's doc says how it is written: (form (" name " ...)).")))
+  (loop (:for (Tuple f r) forms)
+        (:when (not (match f
+                      ((SList (Cons (SSym head) _)) (= (symbol->string head) name))
+                      (_ #f))))
+        (:do (err r (str doc " has a form that does not begin with " name ". A form is written (" name " ...)."))))
+  (def (Tuple arg-vars rest-vars) (form-variables name literals {listing f (:for (Tuple f _) forms)}))
+  (def all-vars (list-sort (distinct (list-append arg-vars rest-vars))))
+  (loop (:for l literals)
+        (:when (not (loop (:for (Tuple f _) forms)
+                          (:finish (match (form-variables name '() (list f))
+                                     ((Tuple a b) (or (list-contains? a l) (list-contains? b l))))
+                                   #t)
+                      => #f)))
+        (:do (err (loop (:for (Tuple c r) clauses)
+                        (:when-let (CLiteral ns) c)
+                        (:finish (list-contains? ns l) r)
+                    => whole)
+                  (str doc " lists " l " as a literal, and no form has " l " in it."))))
+  (loop (:for (Tuple n r) args)
+        (:do (cond
+               ((not (list-contains? all-vars n))
+                (err r (str doc " documents (arg " n " ...), and no form of " name " has a variable " n ".")))
+               ((and (list-contains? rest-vars n) (not (list-contains? arg-vars n)))
+                (err r (str doc " documents (arg " n " ...), and " n " is followed by ... in its form: (rest " n " \"...\").")))
+               (else unit))))
+  (loop (:for (Tuple n r) rests)
+        (:do (cond
+               ((not (list-contains? all-vars n))
+                (err r (str doc " documents (rest " n " ...), and no form of " name " has a variable " n ".")))
+               ((not (list-contains? rest-vars n))
+                (err r (str doc " documents (rest " n " ...), and " n " is not followed by ... in any form: (arg " n " \"...\").")))
+               (else unit))))
+  (def documented {listing n (:for (Tuple n _) (list-append args rests))})
+  (loop (:for v all-vars)
+        (:when (not (list-contains? documented v)))
+        (:do (def clause (if (and (list-contains? rest-vars v) (not (list-contains? arg-vars v))) "rest" "arg"))
+             (err whole (str doc " does not document " v ", a variable in its forms: (" clause " " v
+                             " \"...\"). A symbol that is syntax rather than a variable is listed in (literal " v ").")))))
+
+;; What a doc's subject is, and its name in messages.
+(: (-> Docs (Map string DocKind) (List string) (Option Env) DocEntry (Tuple string DocKind)))
+(defun (subject-kind dx kinds readers prelude entry)
+  (def env (record-ref dx env))
+  (match (record-ref entry subject)
+    (DocModule (Tuple "the module" KModule))
+    ((DocReader n)
+     (if (list-contains? readers n)
+         (Tuple n KReader)
+         (Tuple n (KRefused (str "this module defines no reader extension #" n ".")))))
+    ((DocNamed n)
+     (def sym (string->symbol n))
+     (match (map-try-ref kinds n)
+       ((Some k) (Tuple n k))
+       (None
+        ;; The prelude is where the builtins are documented.
+        (match (match prelude
+                 ((Some p) (builtin-kind p sym (record-ref entry range)))
+                 (None None))
+          ((Some k) (Tuple n k))
+          (None
+           (cond
+             ((list-contains? readers n)
+              (Tuple n (KRefused (str "#" n " is a reader extension, documented as (:doc " n " #:reader ...)."))))
+             ((or (map-has-key? (record-ref env bindings) sym)
+                  ((record-ref dx macro?) sym)
+                  (type-known? (record-ref env registry) (record-ref dx module-key) n))
+              (Tuple n (KRefused (str n " is defined in another module, and its doc is there."))))
+             (else (Tuple n (KRefused (str "nothing named " n " is defined in this module."))))))))))))
+
+;; Warns of each export of a documented module without a doc, and in the
+;; prelude of each builtin without one (`Docs.check`). A trait method
+;; exported by name and with its trait is one warning.
+(: (-> Docs (List Decl) (Map string DocKind) (List DocEntry) DocEntry bool void))
+(defun (warn-undocumented dx decls kinds entries module-doc prelude?)
+  (def diags (record-ref dx diags))
+  (def documented
+    (loop (:for e entries)
+          (:when-let (DocNamed n) (record-ref e subject))
+          (:acc m (folding (map-empty) (map-set m n #t)))
+      => m))
+  (def documented-readers
+    (loop (:for e entries)
+          (:when-let (DocReader n) (record-ref e subject))
+          (:acc m (folding (map-empty) (map-set m n #t)))
+      => m))
+  (def why (str "This module is documented, by (:doc #:module ...) at " (format-pos (record-ref module-doc range))
+                ", so what it offers is."))
+  (def trait-methods
+    (loop (:for d decls)
+          (:when-let (DTrait n _ _ _ sigs _ _ _ _) d)
+          (:acc m (folding (map-empty) (map-set m n {listing s (:for (Tuple s _ _) sigs)})))
+      => m))
+  (def warned (: (mutablemap) (MutableMap string bool)))
+  (defun (undocumented? n)
+    (and (not (map-has-key? documented n))
+         (not (mutablemap-has-key? warned n))
+         (let ()
+           (mutablemap-set! warned n #t)
+           #t)))
+  (defun (macro-warning n r)
+    (def t (symbol->string n))
+    (unless (map-has-key? documented t)
+      (warn-doc diags (str "The macro " t " at " (format-pos r) " has no (:doc " t " ...). Every macro is published. " why))))
+  (loop (:for d decls)
+        (:do (match d
+               ((DExport names r)
+                (loop (:for n names)
+                      (:do (def t (symbol->string n))
+                           (when (undocumented? t)
+                             (warn-doc diags (str t " is exported at " (format-pos r) " and has no (:doc " t " ...). " why)))
+                           (loop (:for m (match (map-try-ref trait-methods n)
+                                           ((Some ms) ms)
+                                           (None '())))
+                                 (:let mt (symbol->string m))
+                                 (:when (undocumented? mt))
+                                 (:do (warn-doc diags (str mt ", a method of the exported trait " t ", has no (:doc " mt
+                                                           " ...), at " (format-pos r) ". " why)))))))
+               ((DMacro n r) (macro-warning n r))
+               ((DClauseMacro n r) (macro-warning n r))
+               ((DAccMacro n r) (macro-warning n r))
+               ((DPatternMacro n r) (macro-warning n r))
+               ((DHashMacro n r)
+                (def t (symbol->string n))
+                (unless (map-has-key? documented-readers t)
+                  (warn-doc diags (str "The reader extension #" t " at " (format-pos r) " has no (:doc " t
+                                       " #:reader ...). Every reader extension is published. " why))))
+               (_ unit))))
+  ;; The builtins are offered beside the prelude, and documented in it. A
+  ;; name with `%` is one the compiler writes.
+  (when prelude?
+    (loop (:for n (list-sort {listing (symbol->string s) (:for s (hashset->list builtin-names))}))
+          (:when (and (not (string-starts-with? n "%")) (not (map-has-key? kinds n)) (undocumented? n)))
+          (:do (warn-doc diags (str "The builtin " n " has no (:doc " n " ...). " why))))))
+
+;; Checks every doc of the module being compiled, and warns of the exports
+;; of a documented module that have none (`Docs.check`).
+;; - `parsed`: the module as parsed; `forms`: its `(:doc ...)` forms.
+;; - `macro?`, `any-macro?`: the macros in scope in the module.
+;; - `prelude?`: whether the module is `(std prelude)`, whose docs also
+;;   document the builtins.
+;; - `typed`: the checked module, for what each function can raise.
+(: (-> Checker Env Diags Decl (List Syntax) (-> Symbol bool) (-> Symbol bool) bool (List TDecl) void))
+(defun (check-docs ch env diags parsed forms macro? any-macro? prelude? typed)
+  (match parsed
+    ((DModule key decls _)
+     (def dx (Docs (diags diags)
+                   (env env)
+                   (module-key (symbol->string key))
+                   (macro? macro?)
+                   (any-macro? any-macro?)))
+     (def entries {listing (parse-entry f) (:for f forms)})
+     (def raised
+       (if (list-empty? entries)
+           (map-empty)
+           (by-source-name ch (record-ref env registry) typed)))
+     (def (Tuple kinds readers) (kinds-of decls))
+     (check-raises dx kinds raised entries)
+     (def prelude (if prelude? (Some (prelude-env)) None))
+     (def seen (: (mutablemap) (MutableMap string SrcRange)))
+     (loop (:for entry entries)
+           (:do (def text (subject-text (record-ref entry subject)))
+                (match (mutablemap-try-ref seen text)
+                  ((Some first)
+                   (report-at diags (record-ref entry range)
+                              (str "(:doc " text ") is a second doc of the same thing. The first is at " (format-pos first) ".")))
+                  (None
+                   (mutablemap-set! seen text (record-ref entry range))
+                   (match (subject-kind dx kinds readers prelude entry)
+                     ((Tuple _ (KRefused why))
+                      (report-at diags (record-ref entry range) (str "(:doc " text ") cannot be written here: " why)))
+                     ((Tuple name kind) (check-entry dx kinds name kind entry)))))))
+     (match (loop (:for e entries)
+                  (:finish (match (record-ref e subject)
+                             (DocModule #t)
+                             (_ #f))
+                           (Some e))
+              => None)
+       ((Some module-doc) (warn-undocumented dx decls kinds entries module-doc prelude?))
+       (None unit)))
+    (_ unit)))
