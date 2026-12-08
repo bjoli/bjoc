@@ -1449,7 +1449,7 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                             let result = if stage <> "inline" then SeqFusion.run result else result
 
                             let result =
-                                if stage = "simplify" || stage = "lower" || stage = "loop" then
+                                if stage = "simplify" || stage = "lower" || stage = "loop" || stage = "doubles" then
                                     Simplify.run published result |> Simplify.markYieldFlags
                                 else
                                     result
@@ -1457,7 +1457,7 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                             // Lowering raises where no dictionary can be
                             // built: the message stands for the module.
                             let result =
-                                if stage = "lower" || stage = "loop" then
+                                if stage = "lower" || stage = "loop" || stage = "doubles" then
                                     try
                                         Lowering.lowerProgram published result
                                     with ex ->
@@ -1469,7 +1469,7 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                             // Loop lowering, then its checks, as
                             // `runFrontend` runs them.
                             let result =
-                                if stage = "loop" then
+                                if stage = "loop" || stage = "doubles" then
                                     let loops = LoopLowering.lowerProgram result
 
                                     try
@@ -1482,6 +1482,15 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                                 else
                                     result
 
+                            // The copy of each double a call means, then the
+                            // inferred copies that never suspend dropped.
+                            let result, idle =
+                                if stage = "doubles" then
+                                    EffectGraph.selectDoubles published.Registry result
+                                    |> EffectGraph.pruneIdleCopies published.Registry
+                                else
+                                    result, Set.empty
+
                             match ownOf result with
                             | None -> out.WriteLine("NO MODULE " + key)
                             | Some d ->
@@ -1491,9 +1500,16 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                                     | "simplify" -> "SIMPLIFIED"
                                     | "lower" -> "LOWERED"
                                     | "loop" -> "LOOPED"
+                                    | "doubles" -> "DOUBLED"
                                     | _ -> "INLINED"
                                 )
                                 dumper.Write 0 "" (box d)
+
+                            if stage = "doubles" then
+                                out.WriteLine "IDLE"
+
+                                for n in idle |> Seq.map dumper.Name |> Seq.sort do
+                                    out.WriteLine n
 
                             out.WriteLine "PUBLISHED"
 
@@ -1828,6 +1844,10 @@ let main args =
         | "loop" :: paths ->
             Console.SetOut Console.Error
             inlined out false "loop" paths
+            0
+        | "doubles" :: paths ->
+            Console.SetOut Console.Error
+            inlined out false "doubles" paths
             0
         | "passes" :: paths ->
             Console.SetOut Console.Error

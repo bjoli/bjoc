@@ -1,0 +1,574 @@
+;; (bjoc effect-graph) — which copy of a double each call means, and the
+;; inferred copies that never suspend (`EffectGraph.selectDoubles`,
+;; `EffectGraph.pruneIdleCopies`).
+;;
+;; - `select-doubles` grounds every open effect cell to the colour of the C#
+;;   member it is written in, then points a call or a bare name at the
+;;   suspending copy wherever the colour says so. A body-local function and a
+;;   loop group that stays local functions get the colour their bodies
+;;   reach, written back into the cell their callers read.
+;; - `prune-idle-copies` drops the inferred copies that await nothing but one
+;;   another, and points each call of one back at its original.
+;; - `reaches-await?`: whether evaluating an expression in its own member
+;;   reaches an await (`TypeVisitor.reachesAwait`).
+;;
+;; Every cell is read and written in the order F# reads and writes it:
+;; `prune-effect` compresses a chain, and which cell `set-colour!` then
+;; writes depends on where the chain was compressed.
+;;
+;; Differs from F# in what it allocates, not in what it returns:
+;; - A type with no effect cell and no metavariable is not traversed to
+;;   ground it.
+;; - A node none of whose parts changed is returned itself.
+;; - The names of a body's inlined loops are a list, not a set per node.
+
+(export select-doubles
+        prune-idle-copies
+        reaches-await?
+        reaches-await-except?)
+
+(import (std prelude))
+(import (bjoc types))
+(import (bjoc typed-ast))
+(import (bjoc registry))
+(import (only (bjoc typed-map) map-children with-node map-decl map-expr))
+(import (only (bjoc typed-visit) typed-children exists-child))
+(import (only (bjoc trait-decl) suspending-copy))
+(import (only (bjoc check-env) recolour))
+(import (only (bjoc loop-lowering) inlined-loop?))
+
+;; ---------------------------------------------------------------------------
+;; Names
+;; ---------------------------------------------------------------------------
+
+;; The qualifier and the name of `Module_Module::name` (`splitModuleQualified`).
+(: (-> string (Option (Tuple string string))))
+(defun (split-module-qualified name)
+  (match (string-search-backward name "::")
+    ((Some at)
+     (def qualifier (substring name (string-cursor-start name) at))
+     (if (string-ends-with? qualifier "_Module")
+         (Some (Tuple qualifier (substring name (string-cursor-forward name at 2) (string-cursor-end name))))
+         None))
+    (None None)))
+
+;; `name` without a module qualifier (`Naming.writtenNameOf`).
+(: (-> Symbol Symbol))
+(defun (written-name-of name)
+  (match (split-module-qualified (symbol->string name))
+    ((Some (Tuple _ bare)) (string->symbol bare))
+    (None name)))
+
+;; `replacement` with the module qualifier `name` has (`requalifyLike`).
+(: (-> Symbol Symbol Symbol))
+(defun (requalify-like name replacement)
+  (match (split-module-qualified (symbol->string name))
+    ((Some (Tuple qualifier _)) (string->symbol (str qualifier "::" (symbol->string replacement))))
+    (None replacement)))
+
+;; ---------------------------------------------------------------------------
+;; Colours
+;; ---------------------------------------------------------------------------
+
+(: (-> Effect bool))
+(defun (async? eff)
+  (match eff (EAsync #t) (_ #f)))
+
+(: (-> Effect bool))
+(defun (sync? eff)
+  (match eff (ESync #t) (_ #f)))
+
+;; `t` with the solved metavariables at its head followed. Writes no cell.
+(: (-> Cells HMType HMType))
+(defun (settled c t)
+  (match t
+    ((TMeta i)
+     (match (meta-value c i)
+       ((TMeta j) #:when (= i j) t)
+       (v (settled c v))))
+    (_ t)))
+
+;; Whether calling a function of type `t` is a yield point (`callSuspends`).
+(: (-> Cells HMType bool))
+(defun (call-suspends? c t)
+  (match (settled c t)
+    ((TFun _ _ eff _) (async? (prune-effect c eff)))
+    (_ #f)))
+
+;; Whether a call's `-?->` parameter was instantiated suspending
+;; (`wantsSuspendingCopy`).
+(: (-> Cells HMType bool))
+(defun (wants-suspending-copy? c t)
+  (match t
+    ((TFun params _ _ _)
+     (loop (:for p params)
+           (:finish (match p
+                      ((TFun _ _ (EMeta i) _) (async? (prune-effect c (EMeta i))))
+                      (_ #f))
+                    #t)
+       => #f))
+    (_ #f)))
+
+;; Every open effect cell in `t` set to the colour of a member that may or
+;; may not await (`ground`). A cell already solved is left as it is.
+(: (-> Cells bool HMType void))
+(defun (ground! c allowed t)
+  (when (has-flags? t (bitwise-ior flag-emeta flag-meta))
+    (match t
+      ((TFun args ret eff _)
+       (match (prune-effect c eff)
+         ((EMeta i) (bind-effect! c i (if allowed EAsync ESync)))
+         (_ unit))
+       (loop (:for a args) (:do (ground! c allowed a)))
+       (ground! c allowed ret))
+      ((TCon _ args _) (loop (:for a args) (:do (ground! c allowed a))))
+      ((TTuple args _) (loop (:for a args) (:do (ground! c allowed a))))
+      ((TAssoc _ _ impl _) (ground! c allowed impl))
+      ((TNum carrier _ _) (ground! c allowed carrier))
+      ((TMeta i)
+       (match (meta-value c i)
+         ((TMeta j) #:when (= i j) unit)
+         (v (ground! c allowed v))))
+      (_ unit))))
+
+;; The cell an arrow's colour is stored in, at the end of the chain of cells
+;; solved to cells (`colourCell`).
+(: (-> Cells Effect (Option int)))
+(defun (colour-cell c eff)
+  (match eff
+    ((EMeta i)
+     (match (array-ref (record-ref c effects) i)
+       ((EMeta j) #:when (not (= i j)) (colour-cell c (EMeta j)))
+       (_ (Some i))))
+    (_ None)))
+
+;; `colour` written onto the arrow `t`, over what is there (`setColour`).
+(: (-> Cells Effect HMType void))
+(defun (set-colour! c colour t)
+  (match t
+    ((TFun _ _ eff _)
+     (match (colour-cell c eff)
+       ((Some i) (bind-effect! c i colour))
+       (None unit)))
+    (_ unit)))
+
+;; `colour` written onto every reference to one of `names` (`bindCallsTo`).
+(: (-> Cells (List Symbol) Effect TypedExpr void))
+(defun (bind-calls-to! c names colour e)
+  (match (typed-node e)
+    ((TIdent n _) #:when (list-contains? names n) (set-colour! c colour (typed-type e)))
+    (_ unit))
+  (loop (:for x (typed-children e)) (:do (bind-calls-to! c names colour x))))
+
+;; Whether a use of one of `names` fixed it as an ordinary function: a
+;; reference whose arrow is ordinary (`pinnedOrdinary`).
+(: (-> Cells (List Symbol) TypedExpr bool))
+(defun (pinned-ordinary? c names e)
+  (or (match (typed-node e)
+        ((TIdent n _)
+         (and (list-contains? names n)
+              (match (typed-type e)
+                ((TFun _ _ eff _) (sync? (prune-effect c eff)))
+                (_ #f))))
+        (_ #f))
+      (exists-child #(pinned-ordinary? c names &) e)))
+
+;; The names of the loops that become a `while` in the member `e` is written
+;; in (`inlinedLoopNames`). A lambda, a sequence and a hoisted body are
+;; members of their own.
+(: (-> TypedExpr (List Symbol)))
+(defun (inlined-loop-names e)
+  (: (-> (List Symbol) TypedExpr (List Symbol)))
+  (defun (go acc x)
+    (match (typed-node x)
+      ((TLambda _ _) acc)
+      ((TSeq _) acc)
+      ((THoist _) acc)
+      (_
+       (def here
+         (match (typed-node x)
+           ((TLoop members (Some body))
+            (if (inlined-loop? members body)
+                (loop (:for m members) (:acc a (folding acc (Cons (record-ref m loop-name) a))) => a)
+                acc))
+           (_ acc)))
+       (loop (:for child (typed-children x)) (:acc a (folding here (go a child))) => a))))
+  (go '() e))
+
+;; ---------------------------------------------------------------------------
+;; Awaits
+;; ---------------------------------------------------------------------------
+
+;; Whether evaluating `e` in the member it is written in reaches an await
+;; (`reachesAwait`).
+(: (-> Cells TypedExpr bool))
+(defun (reaches-await? c e)
+  (reaches-await-except? c (fun (_) #f) e))
+
+;; The same, not counting a call of a name `idle?` holds, as written
+;; (`reachesAwaitExcept`).
+;; - A lambda, a sequence and a hoisted body are members of their own.
+;; - A spawned call awaits only in its operands.
+;; - A call of a loop's member is a jump, or a call into a group whose bodies
+;;   decide its colour: it counts only through what a member awaits.
+(: (-> Cells (-> Symbol bool) TypedExpr bool))
+(defun (reaches-await-except? c idle? e)
+  (: (-> TypedExpr bool))
+  (defun (reach x)
+    (reaches-await-except? c idle? x))
+  (: (-> bool))
+  (defun (children)
+    (exists-child reach e))
+  (match (typed-node e)
+    ((TLambda _ _) #f)
+    ((TSeq _) #f)
+    ((THoist _) #f)
+    ((TBjo body _)
+     (match (typed-node body)
+       ((TApply target args kws)
+        (or (reach target)
+            (loop (:for a args) (:finish (reach a) #t) => #f)
+            (loop (:for (Tuple _ v) kws) (:finish (reach v) #t) => #f)))
+       (_ #f)))
+    ((TLoop members body)
+     (def names
+       {listing n
+                (:for m members)
+                (:subloop)
+                (:for n (list (record-ref m loop-name) (written-name-of (record-ref m loop-name))))})
+     (: (-> Symbol bool))
+     (defun (except? n)
+       (or (idle? n) (list-contains? names n)))
+     (or (loop (:for m members) (:finish (reaches-await-except? c except? (record-ref m body)) #t) => #f)
+         (match body
+           ((Some b) (reaches-await-except? c except? b))
+           (None #f))))
+    ((TForeignStaticCall _ _ _ (Some meta)) (or (record-ref meta await) (children)))
+    ((TDotMethodCall _ _ _ (Some meta)) (or (record-ref meta await) (children)))
+    ((TApply target _ _)
+     (if (and (call-suspends? c (typed-type target))
+              (not (match (typed-node target)
+                     ((TIdent name _) (idle? (written-name-of name)))
+                     (_ #f))))
+         #t
+         (children)))
+    ((TInterfaceCall _ _ method-type _ _) (or (call-suspends? c method-type) (children)))
+    (_ (children))))
+
+;; ---------------------------------------------------------------------------
+;; Selecting copies
+;; ---------------------------------------------------------------------------
+
+;; A name with two copies, referenced as a value and grounded suspending:
+;; the suspending copy (`valueCopy`).
+(: (-> Registry Cells TypedExpr (Option TypedExpr)))
+(defun (value-copy reg c e)
+  (match (typed-node e)
+    ((TIdent name ty-args)
+     (match (typed-type e)
+       ((TFun _ _ eff _)
+        (if (async? (prune-effect c eff))
+            (match (map-try-ref (record-ref reg double-defs) (written-name-of name))
+              ((Some bjo-name)
+               (Some (typed (recolour EAsync (typed-type e)) (typed-range e)
+                            (TIdent (requalify-like name bjo-name) ty-args))))
+              (None None))
+            None))
+       (_ None)))
+    (_ None)))
+
+(: (-> (List %a) (List %a) bool))
+(defun (all-eq? xs ys)
+  (loop (:for x xs) (:for y ys) (:finish (not (eq? x y)) #f) => #t))
+
+;; `e` with each call and bare name pointed at the copy its colour means
+;; (`selectIn`). `allowed` is whether the member `e` is in may await.
+(: (-> Registry Cells bool TypedExpr TypedExpr))
+(defun (select-in reg c allowed e)
+  (: (-> TypedExpr TypedExpr))
+  (defun (descend x)
+    (select-in reg c allowed x))
+  (: (-> TypedExpr TypedExpr))
+  (defun (sealed x)
+    (select-in reg c #f x))
+  ;; Every choice below reads a colour back out of a type.
+  (ground! c allowed (typed-type e))
+  (match (typed-node e)
+    ((TLambda ps body)
+     (def inner
+       (match (typed-type e)
+         ((TFun _ _ eff _) (async? (prune-effect c eff)))
+         (_ #f)))
+     (def body* (select-in reg c inner body))
+     (if (eq? body* body) e (with-node e (TLambda ps body*))))
+    ((TSeq body)
+     (def body* (sealed body))
+     (if (eq? body* body) e (with-node e (TSeq body*))))
+    ;; A hoisted body runs in a method of its own that cannot await.
+    ((THoist body)
+     (def body* (sealed body))
+     (if (eq? body* body) e (with-node e (THoist body*))))
+    ;; The operands run in the parent and the call in the child, which is
+    ;; always async. The call is chosen first, with no arguments, in the
+    ;; child's colour.
+    ((TBjo body kind)
+     (match (typed-node body)
+       ((TApply target args kws)
+        (def chosen (select-in reg c #t (with-node body (TApply target '() '()))))
+        (def target*
+          (match (typed-node chosen)
+            ((TApply t _ _) t)
+            (_ target)))
+        (def args* {listing (descend a) (:for a args)})
+        (def kws* {listing (Tuple n (descend v)) (:for (Tuple n v) kws)})
+        (with-node e (TBjo (with-node body (TApply target* args* kws*)) kind)))
+       (_ (with-node e (TBjo (select-in reg c #t body) kind)))))
+    ((TLoop members None)
+     (def members* {listing (record-set m (body (descend (record-ref m body)))) (:for m members)})
+     (with-node e (TLoop members* None)))
+    ((TLoop members (Some body)) (select-loop reg c allowed e members body))
+    ((TLet n fun? lf value body)
+     ;; The scope includes the value, where a recursive function can pass
+     ;; itself.
+     (def value* (if fun? (local-fun reg c allowed n (list value body) value) (descend value)))
+     (def body* (descend body))
+     (if (and (eq? value* value) (eq? body* body)) e (with-node e (TLet n fun? lf value* body*))))
+    ((TLetRec bindings body)
+     (def values {listing v (:for (Tuple _ _ _ v) bindings)})
+     (def bindings*
+       {listing (Tuple n fun? lf (if fun? (local-fun reg c allowed n (Cons body values) value) (descend value)))
+                (:for (Tuple n fun? lf value) bindings)})
+     (def body* (descend body))
+     (with-node e (TLetRec bindings* body*)))
+    ;; A method reached through a dictionary: its suspending copy is a slot
+    ;; of its own on the interface.
+    ((TInterfaceCall dict-type method method-type dict args)
+     (ground! c allowed method-type)
+     (def suspending? (wants-suspending-copy? c method-type))
+     (def method* (if suspending? (suspending-copy method) method))
+     (def method-type* (if suspending? (recolour EAsync method-type) method-type))
+     (def dict* (descend dict))
+     (def args* {listing (descend a) (:for a args)})
+     (if (and (not suspending?) (eq? dict* dict) (all-eq? args* args))
+         e
+         (with-node e (TInterfaceCall dict-type method* method-type* dict* args*))))
+    ((TApply target args kws)
+     ;; The callee's type grounded before it is read: an `-?->`'s cell lives
+     ;; in one of its parameters.
+     (ground! c allowed (typed-type target))
+     (def target* (select-callee reg c allowed target))
+     (def args* {listing (descend a) (:for a args)})
+     (def kws* {listing (Tuple n (descend v)) (:for (Tuple n v) kws)})
+     (if (and (eq? target* target) (all-eq? args* args)
+              (loop (:for (Tuple _ v) kws) (:for (Tuple _ v*) kws*) (:finish (not (eq? v v*)) #f) => #t))
+         e
+         (with-node e (TApply target* args* kws*))))
+    ;; A bare name: the copy its grounded arrow says.
+    (_
+     (match (value-copy reg c e)
+       ((Some copy) copy)
+       (None (map-children descend e))))))
+
+;; A callee: the suspending copy of an `-?->` function whose callback is
+;; suspending, wherever the call is; the suspending copy of a double where
+;; the member may await.
+(: (-> Registry Cells bool TypedExpr TypedExpr))
+(defun (select-callee reg c allowed target)
+  (match (typed-node target)
+    ((TIdent name ty-args)
+     (if (wants-suspending-copy? c (typed-type target))
+         (typed (recolour EAsync (typed-type target)) (typed-range target) (TIdent (suspending-copy name) ty-args))
+         (if allowed
+             (match (map-try-ref (record-ref reg double-defs) (written-name-of name))
+               ((Some bjo-name)
+                (typed (recolour EAsync (typed-type target)) (typed-range target)
+                       (TIdent (requalify-like name bjo-name) ty-args)))
+               (None (select-in reg c allowed target)))
+             (select-in reg c allowed target))))
+    (_ (select-in reg c allowed target))))
+
+;; A loop group with an entry.
+;; - Emitted inline: a `while` in the enclosing member, at its colour.
+;; - Otherwise local functions with one colour for the whole group: async
+;;   when the member may await, no use pinned the group ordinary, and some
+;;   member's body awaits. The colour is written back onto every reference
+;;   to a member.
+(: (-> Registry Cells bool TypedExpr (List TLoopMember) TypedExpr TypedExpr))
+(defun (select-loop reg c allowed e members body)
+  (if (inlined-loop? members body)
+      (let ()
+        (def members* {listing (record-set m (body (select-in reg c allowed (record-ref m body)))) (:for m members)})
+        (def body* (select-in reg c allowed body))
+        (with-node e (TLoop members* (Some body*))))
+      (let ()
+        (def names {listing (record-ref m loop-name) (:for m members)})
+        (def pinned
+          (or (pinned-ordinary? c names body)
+              (loop (:for m members) (:finish (pinned-ordinary? c names (record-ref m body)) #t) => #f)))
+        (def selected
+          {listing (record-set m (body (select-in reg c (and allowed (not pinned)) (record-ref m body)))) (:for m members)})
+        (def body* (select-in reg c allowed body))
+        (def colour
+          (if (and allowed
+                   (not pinned)
+                   (loop (:for m selected) (:finish (reaches-await? c (record-ref m body)) #t) => #f))
+              EAsync
+              ESync))
+        (bind-calls-to! c names colour body*)
+        (loop (:for m selected) (:do (bind-calls-to! c names colour (record-ref m body))))
+        (with-node e (TLoop {listing (record-set m (effect colour)) (:for m selected)} (Some body*))))))
+
+;; A body-local function, at the colour its body reaches (`localFun`).
+;; - Selected as though it may await, when the member it is in may and no
+;;   use in `scope` pinned it ordinary. Async when the body then awaits.
+;; - Otherwise sealed.
+(: (-> Registry Cells bool Symbol (List TypedExpr) TypedExpr TypedExpr))
+(defun (local-fun reg c allowed name scope value)
+  (match (typed-node value)
+    ((TLambda ps body)
+     (if (and allowed
+              (not (loop (:for s scope) (:finish (pinned-ordinary? c (list name) s) #t) => #f)))
+         (let ()
+           (def selected (select-in reg c #t body))
+           (def colour (if (reaches-await? c selected) EAsync ESync))
+           ;; Over what is there: a reference selected before this was
+           ;; grounded to the enclosing member's colour.
+           (set-colour! c colour (typed-type value))
+           ;; A loop that becomes a `while` in an ordinary function must not
+           ;; be awaited.
+           (when (sync? colour)
+             (bind-calls-to! c (inlined-loop-names selected) ESync selected))
+           (ground! c (async? colour) (typed-type value))
+           (if (eq? selected body) value (with-node value (TLambda ps selected))))
+         (select-in reg c #f value)))
+    (_ (select-in reg c #f value))))
+
+;; `f` over every expression `d` holds, with the declaration it belongs to:
+;; an impl's method, an inner module's declaration (`mapDeclWithContext`).
+(: (-> (-> TDecl TypedExpr TypedExpr) TDecl TDecl))
+(defun (map-decl-with-context f d)
+  (match d
+    ((TModule name decls r)
+     (def decls* {listing (map-decl-with-context f x) (:for x decls)})
+     (if (all-eq? decls* decls) d (TModule name decls* r)))
+    ((TImpl trait kind arity target assocs dicts methods r)
+     (def methods* {listing (map-decl-with-context f x) (:for x methods)})
+     (if (all-eq? methods* methods) d (TImpl trait kind arity target assocs dicts methods* r)))
+    (_ (map-decl #(f d &) d))))
+
+;; Every call pointed at the copy of a double its member's colour means
+;; (`selectDoubles`).
+(: (-> Registry Cells (List TDecl) (List TDecl)))
+(defun (select-doubles reg c decls)
+  {listing (map-decl-with-context
+            (fun (owner e)
+              (def allowed
+                (match owner
+                  ((TDefun _ _ _ _ _ _ eff _ _) (async? (prune-effect c eff)))
+                  (_ #f)))
+              (select-in reg c allowed e))
+            d)
+           (:for d decls)})
+
+;; ---------------------------------------------------------------------------
+;; Idle copies
+;; ---------------------------------------------------------------------------
+
+;; The inferred copies that await nothing but one another dropped, and each
+;; call of one pointed at its original (`pruneIdleCopies`). Returns the
+;; declarations and the dropped names.
+;; - A copy referenced as a value is kept: what it was handed to settled its
+;;   delegate's type.
+;; - The kept copies are the least fixpoint, so copies calling only one
+;;   another go together.
+(: (-> Registry Cells (List TDecl) (Tuple (List TDecl) NameSet)))
+(defun (prune-idle-copies reg c decls)
+  (def originals
+    (loop (:for (Tuple original copy) (map->list (record-ref reg double-defs)))
+          (:when (in-set? (record-ref reg inferred-copies) copy))
+          (:acc m (folding (map-empty) (map-set m copy original)))
+      => m))
+  (: (-> TDecl (List (Tuple Symbol (List TypedExpr)))))
+  (defun (copies-in d)
+    (match d
+      ((TDefun name _ _ kws _ _ _ body _)
+       (if (map-has-key? originals name)
+           (list (Tuple name (Cons body {listing x (:for (Tuple _ _ x) kws)})))
+           '()))
+      ((TModule _ inner _) {listing x (:for i inner) (:subloop) (:for x (copies-in i))})
+      (_ '())))
+  (def copies {listing x (:for d decls) (:subloop) (:for x (copies-in d))})
+  (if (list-empty? copies)
+      (Tuple decls (name-set '()))
+      (let ()
+        (def copy-names {listing n (:for (Tuple n _) copies)})
+        (def value-uses (make-box (name-set '())))
+        (: (-> TypedExpr void))
+        (defun (scan e)
+          (: (-> (List TypedExpr) (List (Tuple Symbol TypedExpr)) void))
+          (defun (operands args kws)
+            (loop (:for a args) (:do (scan a)))
+            (loop (:for (Tuple _ v) kws) (:do (scan v))))
+          (match (typed-node e)
+            ((TApply target args kws)
+             (match (typed-node target)
+               ((TIdent _ _) (operands args kws))
+               (_ (loop (:for x (typed-children e)) (:do (scan x))))))
+            ((TBjo body _)
+             (match (typed-node body)
+               ((TApply target args kws)
+                (match (typed-node target)
+                  ((TIdent _ _) (operands args kws))
+                  (_ (loop (:for x (typed-children e)) (:do (scan x))))))
+               (_ (loop (:for x (typed-children e)) (:do (scan x))))))
+            ((TIdent name _) (box-set! value-uses (set-add (box-ref value-uses) (written-name-of name))))
+            (_ (loop (:for x (typed-children e)) (:do (scan x))))))
+        (loop (:for d decls) (:do (ignore (map-decl (fun (e) (scan e) e) d))))
+        (def kept (make-box (name-set {listing n (:for n copy-names) (:when (in-set? (box-ref value-uses) n))})))
+        (: (-> Symbol bool))
+        (defun (idle? n)
+          (and (list-contains? copy-names n) (not (in-set? (box-ref kept) n))))
+        ;; Rounds until one keeps nothing more.
+        (let again ()
+          (when (loop (:for (Tuple name exprs) copies)
+                      (:acc any
+                            (folding #f
+                                     (if (and (not (in-set? (box-ref kept) name))
+                                              (loop (:for x exprs) (:finish (reaches-await-except? c idle? x) #t) => #f))
+                                         (let ()
+                                           (box-set! kept (set-add (box-ref kept) name))
+                                           #t)
+                                         any)))
+                  => any)
+            (again)))
+        (def dropped {listing n (:for n copy-names) (:when (not (in-set? (box-ref kept) n)))})
+        (if (list-empty? dropped)
+            (Tuple decls (name-set '()))
+            (let ()
+              (: (-> TypedExpr TypedExpr))
+              (defun (redirect e)
+                (match (typed-node e)
+                  ((TApply target args kws)
+                   (match (typed-node target)
+                     ((TIdent name ty-args)
+                      (def written (written-name-of name))
+                      (if (list-contains? dropped written)
+                          (let ()
+                            (def (Some original) (map-try-ref originals written) :panic)
+                            (def target* (typed (recolour ESync (typed-type target)) (typed-range target)
+                                                (TIdent (requalify-like name original) ty-args)))
+                            (with-node e (TApply target* args kws)))
+                          e))
+                     (_ e)))
+                  (_ e)))
+              (: (-> (List TDecl) (List TDecl)))
+              (defun (keep ds)
+                {listing x
+                         (:for d ds)
+                         (:when-let (Some x)
+                           (match d
+                             ((TDefun name _ _ _ _ _ _ _ _) (if (list-contains? dropped name) None (Some d)))
+                             ((TModule name inner r) (Some (TModule name (keep inner) r)))
+                             (_ (Some d))))})
+              (Tuple {listing (map-decl #(map-expr redirect &) d) (:for d (keep decls))}
+                     (name-set dropped)))))))
