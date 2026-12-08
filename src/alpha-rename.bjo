@@ -3,8 +3,9 @@
 ;; - Untyped: `freshen`, `qualification-of`, `reach-hidden`, and the type
 ;;   substitutions a copy of a body at other types needs (`subst-body-types`,
 ;;   `body-type-vars`).
-;; - Typed: `apply-qualification`, `rename-typed`, `freshen-typed` and
-;;   `freshen-typed-with`, all but the first through `rename-core`.
+;; - Typed: `apply-qualification`, `rename-typed`, `freshen-typed`,
+;;   `freshen-typed-with` and `uniquify-program`, all but the first through
+;;   `rename-core`.
 
 (export
   freshen
@@ -20,14 +21,16 @@
   apply-qualification
   rename-typed
   freshen-typed
-  freshen-typed-with)
+  freshen-typed-with
+  uniquify-program)
 
 (import (std prelude))
 (import (std hashset))
+(import (std mutable set))
 (import (bjoc ast))
 (import (except (bjoc ast-util) map-children))
 (import (bjoc gensym))
-(import (only (bjoc naming) qualified-binding))
+(import (only (bjoc naming) qualified-binding sanitize))
 (import (bjoc typed-ast))
 (import (bjoc typed-map))
 
@@ -472,3 +475,107 @@
 (: (-> (Map Symbol Symbol) TypedExpr TypedExpr))
 (defun (freshen-typed-with root-subst expr)
   (rename-core fresh-like root-subst expr))
+
+;; ---------------------------------------------------------------------------
+;; The global CS0136 pass
+;; ---------------------------------------------------------------------------
+
+;; A name as C# spells it, where names collide.
+;; - `sanitize` does not yet escape what C# cannot spell (`_u5E_` for `^`),
+;;   which can only tell apart names F# also tells apart.
+(: (-> Symbol string))
+(defun (spelled n)
+  (sanitize (symbol->string n)))
+
+;; Adds the C# spelling of every top-level name in `decls` to `out`
+;; (`topLevelNames`).
+(: (-> (MutableSet string) (List TDecl) void))
+(defun (add-top-level-names! out decls)
+  (defun (add! n) (mutableset-add! out (spelled n)))
+  (loop (:for d decls)
+        (:do (match d
+               ((TModule _ inner _) (add-top-level-names! out inner))
+               ((TDef n _ _ _) (add! n))
+               ((TDefMutable n _ _ _) (add! n))
+               ((TAlias n _ _) (add! n))
+               ((TExtern n _ _ _) (add! n))
+               ((TDefun n _ _ _ _ _ _ _ _) (add! n))
+               ((TDefTuple ns _ _ _) (loop (:for n ns) (:do (add! n))))
+               ((TDefPattern _ _ binders _) (loop (:for (Tuple n _) binders) (:do (add! n))))
+               (_ unit)))))
+
+;; `body` with each local renamed that takes a name C# already has in the
+;; same member (`shadowing`, `inFunction`).
+;; - A collision is in the C# spelling, and against the globals and every
+;;   name the member has used so far: C# rejects a local that shadows one
+;;   (CS0136) or repeats one in a block (CS0128).
+;; - `used` is shared by everything emitted into the same member.
+(: (-> (MutableSet string) (MutableSet string) (Map Symbol Symbol) TypedExpr TypedExpr))
+(defun (uniquify-body globals used subst body)
+  (defun (shadowing n)
+    (def emitted (spelled n))
+    (if (and (not (mutableset-contains? globals emitted)) (ok? (mutableset-try-add-new! used emitted)))
+        n
+        (fresh-like n)))
+  (rename-core shadowing subst body))
+
+;; A set holding the C# spellings of `names`.
+(: (-> (List Symbol) (MutableSet string)))
+(defun (spellings names)
+  (def out (mutableset))
+  (loop (:for n names) (:do (mutableset-add! out (spelled n))))
+  out)
+
+;; `d` with its locals renamed apart (`uniquifyDeclWith`).
+(: (-> (MutableSet string) TDecl TDecl))
+(defun (uniquify-decl globals d)
+  (match d
+    ((TModule name decls r) (TModule name {listing (uniquify-decl globals x) (:for x decls)} r))
+    ((TImpl tr kind arity target assoc dicts methods r)
+     (TImpl tr kind arity target assoc dicts {listing (uniquify-decl globals x) (:for x methods)} r))
+    ((TDefun name targs args kws rest ret eff body r)
+     ;; A positional parameter is renamed when it takes a global's spelling or
+     ;; an earlier parameter's. A keyword parameter keeps its name: it is the
+     ;; calling convention.
+     (def taken (mutableset))
+     (defun (renamed? n)
+       (and (is-renamable? n)
+            (not (string-starts-with? (symbol->string n) "_dict_"))
+            (let ((s (spelled n)))
+              (or (mutableset-contains? globals s) (not (ok? (mutableset-try-add-new! taken s)))))))
+     (def param-subst
+       (loop (:for n (list-append {listing n (:for (Tuple n _) args)}
+                                  (match rest ((Some (Tuple n _)) (list n)) (None Nil))))
+             (:when (renamed? n))
+             (:acc out (mapping (Tuple n (fresh-like n))))
+         => out))
+     (defun (spell n) (match (map-try-ref param-subst n) ((Some m) m) (None n)))
+     (def args* {listing (Tuple (spell n) t) (:for (Tuple n t) args)})
+     (def rest* (option-map (fun (p) (Tuple (spell (fst p)) (snd p))) rest))
+     ;; One set of used names for the whole method: a keyword default is
+     ;; evaluated in the member that declares it.
+     (def used (spellings (list-append {listing n (:for (Tuple n _) args*)}
+                                       (list-append {listing n (:for (Tuple n _ _) kws)}
+                                                    (match rest* ((Some (Tuple n _)) (list n)) (None Nil))))))
+     (def kws* {listing (Tuple n t (uniquify-body globals used param-subst e)) (:for (Tuple n t e) kws)})
+     (TDefun name targs args* kws* rest* ret eff (uniquify-body globals used param-subst body) r))
+    ((TDef name value t r) (TDef name (uniquify-body globals (mutableset) (map-empty) value) t r))
+    ((TDefTuple names value t r) (TDefTuple names (uniquify-body globals (mutableset) (map-empty) value) t r))
+    ;; The pattern binds module-level names, already among the globals.
+    ((TDefPattern p value binders r) (TDefPattern p (uniquify-body globals (mutableset) (map-empty) value) binders r))
+    ((TDefMutable name value t r) (TDefMutable name (uniquify-body globals (mutableset) (map-empty) value) t r))
+    (_ d)))
+
+;; `decls` with every local renamed whose C# spelling collides with a
+;; global's, a builtin's or another local's of the same member
+;; (`AlphaRename.uniquifyProgram`).
+;; - A builtin is passed by name as a lambda calling it, which a local of the
+;;   same name would capture.
+;; - Differs from F# only in what it allocates: the globals' spellings are
+;;   one set for the program, not copied into each function's parameters'.
+(: (-> (HashSet Symbol) (List TDecl) (List TDecl)))
+(defun (uniquify-program builtins decls)
+  (def globals (mutableset))
+  (add-top-level-names! globals decls)
+  (loop (:for n builtins) (:do (mutableset-add! globals (spelled n))))
+  {listing (uniquify-decl globals d) (:for d decls)})

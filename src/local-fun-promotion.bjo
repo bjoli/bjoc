@@ -1,0 +1,153 @@
+;; (bjoc local-fun-promotion) — a local that holds a lambda made a local
+;; function when its scope only calls it (`LocalFunPromotion`).
+;;
+;; - A value binding is emitted as a delegate, which costs a delegate and a
+;;   closure each time it runs and an indirect call each time it is called.
+;;   A local function that is only called costs neither.
+;; - Locals in front of the lambda, which an inlined call leaves, are moved
+;;   out in front of the binding when the binding's scope does not mention
+;;   them, and are then promoted in turn.
+;; - Differs from F# only in what it allocates:
+;;   - The value is checked to end in a lambda before anything is built.
+;;   - The names the scope mentions are searched for only when there are
+;;     locals to move, and without building a set.
+;;   - A node that is not promoted is returned itself.
+
+(export promote-local-funs)
+
+(import (std prelude))
+(import (bjoc types))
+(import (bjoc typed-ast))
+(import (bjoc typed-map))
+(import (bjoc typed-visit))
+(import (only (bjoc loop-lowering) mentions-name?))
+
+(: underscore Symbol)
+(def underscore (string->symbol "_"))
+
+;; Whether `fn` is the empty `LocalFun` of a binding that is not a function.
+(: (-> LocalFun bool))
+(defun (no-params? fn)
+  (and (list-empty? (record-ref fn params))
+       (list-empty? (record-ref fn keyword-args))
+       (none? (record-ref fn rest-arg))))
+
+;; Whether every mention of `name` in `e` is the head of a call with `arity`
+;; arguments and no keyword arguments.
+;; - Shadowing is ignored: a mention of an inner binding of the same name
+;;   counts too, which can only make the answer #f.
+(: (-> Symbol int TypedExpr bool))
+(defun (only-called? name arity e)
+  (defun (go x)
+    (match (typed-node x)
+      ((TIdent n _) (not (= n name)))
+      ((TSet n _) (and (not (= n name)) (forall-children go x)))
+      ((TRecordUpdate n _) (and (not (= n name)) (forall-children go x)))
+      ((TRecordSet n _) (and (not (= n name)) (forall-children go x)))
+      ((TApply target args kw)
+       (match (typed-node target)
+         ((TIdent n _)
+          (if (= n name)
+              (and (= (list-length args) arity)
+                   (list-empty? kw)
+                   (loop (:for a args) (:finish (not (go a)) #f) => #t))
+              (forall-children go x)))
+         (_ (forall-children go x))))
+      (_ (forall-children go x))))
+  (go e))
+
+;; The parameters of a lambda that can be emitted as a local function.
+(: (-> TypedExpr (Option (List Symbol))))
+(defun (lambda-params value)
+  (match (typed-node value)
+    ((TLambda args _)
+     (match (typed-type value)
+       ((TFun arg-types _ _ _) (if (= (list-length args) (list-length arg-types)) (Some args) None))
+       (_ None)))
+    (_ None)))
+
+;; The expression at the end of the chain of `TLet`s and `TLetMutable`s that
+;; `value` starts with.
+(: (-> TypedExpr TypedExpr))
+(defun (chain-end value)
+  (match (typed-node value)
+    ((TLet _ _ _ _ rest) (chain-end rest))
+    ((TLetMutable _ _ rest) (chain-end rest))
+    (_ value)))
+
+;; The locals in front of the lambda `value` ends in, outermost first.
+(: (-> TypedExpr (List TypedExpr)))
+(defun (chain-locals value)
+  (def out (listbuilder-empty))
+  (let go ((v value))
+    (match (typed-node v)
+      ((TLet _ _ _ _ rest) (listbuilder-add! out v) (go rest))
+      ((TLetMutable _ _ rest) (listbuilder-add! out v) (go rest))
+      (_ (listbuilder->list out)))))
+
+;; The name a local of the chain binds.
+(: (-> TypedExpr Symbol))
+(defun (local-name local)
+  (match (typed-node local)
+    ((TLet n _ _ _ _) n)
+    ((TLetMutable n _ _) n)
+    (_ underscore)))
+
+;; `local` put back around `inner`, at the type of `inner`.
+(: (-> TypedExpr TypedExpr TypedExpr))
+(defun (wrap local inner)
+  (typed (typed-type inner)
+         (typed-range local)
+         (match (typed-node local)
+           ((TLet n fun? fn v _) (TLet n fun? fn v inner))
+           ((TLetMutable n v _) (TLetMutable n v inner))
+           (node node))))
+
+;; `e` with the binding at its top promoted, if it qualifies. Its children
+;; have already been visited.
+(: (-> TypedExpr TypedExpr))
+(defun (promote-node e)
+  (match (typed-node e)
+    ((TLet name fun? fn value body)
+     (if (or fun? (not (no-params? fn)) (= name underscore))
+         e
+         (let ((lambda (chain-end value)))
+           (match (lambda-params lambda)
+             ((Some args)
+              (if (not (only-called? name (list-length args) body))
+                  e
+                  (let ((locals (chain-locals value)))
+                    (def moved {listing n (:for l locals) (:let n (local-name l)) (:when (not (= n underscore)))})
+                    (if (or (list-contains? moved name)
+                            (and (not (list-empty? moved)) (mentions-name? #(list-contains? moved &) body)))
+                        e
+                        ;; Innermost first, so each moved local sees the scope
+                        ;; that now holds the binding.
+                        (loop (:for l (list-reverse locals))
+                              (:acc inner (folding (with-node e (TLet name #t (no-params args) lambda body))
+                                                   (promote-node (wrap l inner))))
+                          => inner)))))
+             (None e)))))
+    ;; A group that loop lowering did not make a loop. A member that holds a
+    ;; lambda becomes a local function when the body and every member only
+    ;; call it.
+    ((TLetRec bindings body)
+     (defun (promote b)
+       (def (Tuple n fun? fn v) b)
+       (match (if (or fun? (not (no-params? fn))) None (lambda-params v))
+         ((Some args)
+          (def arity (list-length args))
+          (if (and (only-called? n arity body)
+                   (loop (:for (Tuple _ _ _ x) bindings) (:finish (not (only-called? n arity x)) #f) => #t))
+              (Tuple n #t (no-params args) v)
+              b))
+         (None b)))
+     (def bindings* (map-list-if-changed promote bindings))
+     (if (eq? bindings* bindings) e (with-node e (TLetRec bindings* body))))
+    (_ e)))
+
+;; Every local in `decls` that holds a lambda its scope only calls, made a
+;; local function (`LocalFunPromotion.run`).
+(: (-> (List TDecl) (List TDecl)))
+(defun (promote-local-funs decls)
+  {listing (map-decl #(map-expr promote-node &) d) (:for d decls)})

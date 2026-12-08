@@ -1449,7 +1449,7 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                             let result = if stage <> "inline" then SeqFusion.run result else result
 
                             let result =
-                                if stage = "simplify" || stage = "lower" || stage = "loop" || stage = "doubles" || stage = "checks" then
+                                if stage = "simplify" || stage = "lower" || stage = "loop" || stage = "doubles" || stage = "checks" || stage = "rename" then
                                     Simplify.run published result |> Simplify.markYieldFlags
                                 else
                                     result
@@ -1457,7 +1457,7 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                             // Lowering raises where no dictionary can be
                             // built: the message stands for the module.
                             let result =
-                                if stage = "lower" || stage = "loop" || stage = "doubles" || stage = "checks" then
+                                if stage = "lower" || stage = "loop" || stage = "doubles" || stage = "checks" || stage = "rename" then
                                     try
                                         Lowering.lowerProgram published result
                                     with ex ->
@@ -1469,7 +1469,7 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                             // Loop lowering, then its checks, as
                             // `runFrontend` runs them.
                             let result =
-                                if stage = "loop" || stage = "doubles" || stage = "checks" then
+                                if stage = "loop" || stage = "doubles" || stage = "checks" || stage = "rename" then
                                     let loops = LoopLowering.lowerProgram result
 
                                     try
@@ -1485,7 +1485,7 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                             // The copy of each double a call means, then the
                             // inferred copies that never suspend dropped.
                             let result, idle =
-                                if stage = "doubles" || stage = "checks" then
+                                if stage = "doubles" || stage = "checks" || stage = "rename" then
                                     EffectGraph.selectDoubles published.Registry result
                                     |> EffectGraph.pruneIdleCopies published.Registry
                                 else
@@ -1494,7 +1494,7 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                             // The checks that only report, on the registry
                             // without the idle copies, as `runFrontend` runs
                             // them.
-                            if stage = "checks" then
+                            if stage = "checks" || stage = "rename" then
                                 let reg = published.Registry
 
                                 let reg =
@@ -1513,6 +1513,16 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                                 EffectGraph.lint reg result
                                 EffectGraph.checkInitialisers reg result
 
+                            // Local function promotion and the renaming of
+                            // locals apart, as `runFrontend` runs them for
+                            // code generation. The span owners are not kept
+                            // alive first.
+                            let result =
+                                if stage = "rename" then
+                                    LocalFunPromotion.run result |> AlphaRename.uniquifyProgram Prelude.builtinNames
+                                else
+                                    result
+
                             match ownOf result with
                             | None -> out.WriteLine("NO MODULE " + key)
                             | Some d ->
@@ -1524,11 +1534,12 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                                     | "loop" -> "LOOPED"
                                     | "doubles" -> "DOUBLED"
                                     | "checks" -> "CHECKED"
+                                    | "rename" -> "RENAMED"
                                     | _ -> "INLINED"
                                 )
                                 dumper.Write 0 "" (box d)
 
-                            if stage = "doubles" || stage = "checks" then
+                            if stage = "doubles" || stage = "checks" || stage = "rename" then
                                 out.WriteLine "IDLE"
 
                                 for n in idle |> Seq.map dumper.Name |> Seq.sort do
@@ -1875,6 +1886,10 @@ let main args =
         | "checks" :: paths ->
             Console.SetOut Console.Error
             inlined out false "checks" paths
+            0
+        | "rename" :: paths ->
+            Console.SetOut Console.Error
+            inlined out false "rename" paths
             0
         | "passes" :: paths ->
             Console.SetOut Console.Error
