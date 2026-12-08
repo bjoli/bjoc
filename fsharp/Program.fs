@@ -1041,6 +1041,14 @@ let private parsed (transform: Decl list -> Decl list) (out: TextWriter) (paths:
 ///   - `ELSEWHERE MODULE ORIGINAL I...`: the parameters it runs on another
 ///     thread.
 ///   - `DOUBLE NAME MODULE ORIGINAL`: written with `defbjouble`.
+///   - `BODY NAME MODULE INLINE PARAMS KEYWORDS QUALIFICATION`: a constrained
+///     or published body, by the name its module published it under, sorted
+///     by name. `INLINE` is `#t` or `#f`; the lists are `-` when empty, and
+///     otherwise joined by `,`, a qualification's entries as `from=to`. Its
+///     body follows raw, each line indented two spaces, then each keyword's
+///     default after a line `  DEFAULT KEYWORD`.
+///   - `TRAIT-ORIGIN MODULE TRAIT ORIGIN`: a trait `MODULE` re-exported, and
+///     the module that declared it.
 ///
 /// A file whose imports are not built is written `ERROR`.
 let private imports (out: TextWriter) (paths: string list) =
@@ -1057,7 +1065,7 @@ let private imports (out: TextWriter) (paths: string list) =
 
         try
             inCompilation (fun () ->
-                let decls, _, blocking, waiting, raising, runTime, elsewhere, doubles, _, _, _ =
+                let decls, _, blocking, waiting, raising, runTime, elsewhere, doubles, bodies, traitOrigins, _ =
                     Pipeline.loadModuleGraph path
 
                 let decls = Normalize.normalizeModuleWith Prelude.builtinNames decls |> LetRecify.letrecifyModule
@@ -1101,7 +1109,35 @@ let private imports (out: TextWriter) (paths: string list) =
                     line ([ "ELSEWHERE"; m; n o ] @ List.map string ps)
 
                 for d in doubles do
-                    line [ "DOUBLE"; origin d ])
+                    line [ "DOUBLE"; origin d ]
+
+                let joined (xs: string list) = if xs.IsEmpty then "-" else String.Join(",", xs)
+
+                let indented (v: obj) =
+                    for l in (text v).TrimEnd('\n').Split('\n') do
+                        out.WriteLine("  " + l)
+
+                for (name, tpl) in bodies |> Map.toList |> List.sortBy (fun (k, _) -> n k) do
+                    let qualification =
+                        tpl.Qualification |> Map.toList |> List.map (fun (k, v) -> $"%s{n k}={n v}") |> List.sort
+
+                    line
+                        [ "BODY"
+                          n name
+                          tpl.OriginModule
+                          (if tpl.Inline then "#t" else "#f")
+                          joined (List.map n tpl.Params)
+                          joined (List.map n tpl.Keywords)
+                          joined qualification ]
+
+                    indented (box tpl.Body.Value)
+
+                    for k, d in List.zip tpl.Keywords tpl.Defaults.Value do
+                        out.WriteLine("  DEFAULT " + n k)
+                        indented (box d)
+
+                for (m, t, origin) in traitOrigins |> List.sortBy (fun (m, t, o) -> m, n t, o) do
+                    line [ "TRAIT-ORIGIN"; m; n t; origin ])
         with e ->
             out.WriteLine("== " + path)
             out.WriteLine("ERROR " + e.Message.Split('\n')[0])
@@ -1246,11 +1282,11 @@ let private typed (out: TextWriter) (paths: string list) =
 
 /// What `Pipeline.runFrontend` has before its type check: the file's
 /// declarations, normalized and letrecified, the environment it checks them
-/// in, the dependencies' constrained bodies, and the traits a dependency
-/// re-exported. Inside `inCompilation`.
-let private loadedStart (path: string) =
+/// in, the dependencies' constrained bodies, the traits a dependency
+/// re-exported, and the declarations as parsed. Inside `inCompilation`.
+let private loadedStartOf graph =
     let parsed, _, importedBlocking, importedWaiting, importedRaising, importedRunTime, importedElsewhere, importedDoubles, importedBodies, reExportedTraits, _ =
-        Pipeline.loadModuleGraph path
+        graph
 
     let decls = Normalize.normalizeModuleWith Prelude.builtinNames parsed |> LetRecify.letrecifyModule
 
@@ -1295,12 +1331,13 @@ let private loadedStart (path: string) =
                     RunTimeTypeParams = importedRunTime
                     ElsewhereParams = importedElsewhere } }
 
-    decls, start, importedBodies, reExportedTraits
+    decls, start, importedBodies, reExportedTraits, parsed
 
-/// Runs trait inlining on each file as `Pipeline.runFrontend` does, without
-/// the passes between the type check and it that bjoc does not have yet
-/// (`Monomorphise`, `EraseUnits`, `VectorMarks`, `SpawnSplit`) and without
-/// the checks that only report. Writes, after `== path`:
+let private loadedStart (path: string) = loadedStartOf (Pipeline.loadModuleGraph path)
+
+/// Runs trait inlining on each file as `Pipeline.runFrontend` does, after
+/// `EraseUnits`, `VectorMarks` and `SpawnSplit`, without `Monomorphise` and
+/// without the checks that only report. Writes, after `== path`:
 ///
 /// - `INLINED`, then the file's own module as `TraitInline.run` returns it,
 ///   as `typed` writes `TYPED`.
@@ -1308,9 +1345,12 @@ let private loadedStart (path: string) =
 ///   `TraitInline.publishBodies` published, sorted.
 /// - `DIAGNOSTICS`, as `typed` writes them.
 ///
-/// A file whose check made an error has `NOT CHECKED` in place of the first
-/// two. A file whose imports are not built is written `ERROR`.
-let private inlined (out: TextWriter) (paths: string list) =
+/// A file whose check made an error, or that did not load, has `NOT CHECKED`
+/// in place of the first two.
+///
+/// With `onlyPasses`, writes `PASSED` and the own module after `SpawnSplit`
+/// in place of `INLINED` and `PUBLISHED`, and does not inline.
+let private inlined (out: TextWriter) (onlyPasses: bool) (paths: string list) =
     let firstLine (m: string) = m.Split('\n')[0]
     let pipeline = typeof<Pipeline.LoadedModule>.DeclaringType
     let flags = BindingFlags.Static ||| BindingFlags.NonPublic
@@ -1324,56 +1364,97 @@ let private inlined (out: TextWriter) (paths: string list) =
 
         try
             inCompilation (fun () ->
-                let decls, start, importedBodies, reExportedTraits = loadedStart path
-                let env, typedAst = Inference.checkProgram start decls
+                // What the load raises is recorded as `runFrontend` records
+                // it.
+                let recording f =
+                    try
+                        Some(f ())
+                    with ex when Diagnostics.isDiagnostic ex ->
+                        Diagnostics.record (Diagnostics.ofException "frontend" None ex)
+                        None
 
-                if Diagnostics.hasErrors () then
-                    out.WriteLine "NOT CHECKED"
-                else
-                    // As `runFrontend` adds them after the check.
-                    let env =
-                        { env with
-                            Registry =
-                                { env.Registry with
-                                    ConstrainedBodies =
-                                        importedBodies
-                                        |> Map.fold (fun acc k v -> Map.add k v acc) env.Registry.ConstrainedBodies
-                                    TraitOrigins =
-                                        reExportedTraits
-                                        |> List.fold
-                                            (fun acc (facade, traitName, origin) ->
-                                                if Map.tryFind traitName acc = Some facade then
-                                                    Map.add traitName origin acc
-                                                else
-                                                    acc)
-                                            env.Registry.TraitOrigins } }
+                // As `runFrontend`: what a step raises is recorded, the
+                // module is warned about before any pass rewrites it, and an
+                // error so far stops it before the type check.
+                let loaded =
+                    recording (fun () -> Pipeline.loadModuleGraph path)
+                    |> Option.bind (fun graph ->
+                        let parsed, _, _, _, _, _, _, _, _, _, _ = graph
 
-                    let moduleOf = moduleOfName.Invoke(null, [| box typedAst |]) :?> Map<Name, string * Name>
-                    let env = qualifyInlineTemplates.Invoke(null, [| box moduleOf; box env |]) :?> TypedAST.Env
-                    let published = TraitInline.publishBodies env moduleOf decls typedAst
-                    let result = TraitInline.run true published moduleOf typedAst
+                        match List.tryLast parsed with
+                        | Some(DModule(_, inner, _)) when not (Diagnostics.hasErrors ()) ->
+                            recording (fun () ->
+                                Unused.rejectNames inner
+                                Unused.warn true inner)
+                            |> ignore
+                        | _ -> ()
 
-                    let own =
-                        result
-                        |> List.tryPick (function
-                            | TypedAST.TModule(n, _, _) as d when Name.text n = key -> Some d
-                            | _ -> None)
+                        if Diagnostics.hasErrors () then None else recording (fun () -> loadedStartOf graph))
 
-                    match own with
-                    | None -> out.WriteLine("NO MODULE " + key)
-                    | Some d ->
-                        out.WriteLine "INLINED"
-                        dumper.Write 0 "" (box d)
+                match loaded with
+                | None -> out.WriteLine "NOT CHECKED"
+                | Some(decls, start, importedBodies, reExportedTraits, _) ->
+                    let checkedProgram = recording (fun () -> Inference.checkProgram start decls)
 
-                    out.WriteLine "PUBLISHED"
+                    match checkedProgram with
+                    | _ when Diagnostics.hasErrors () -> out.WriteLine "NOT CHECKED"
+                    | None -> out.WriteLine "NOT CHECKED"
+                    | Some(env, typedAst) ->
+                        // As `runFrontend` adds them after the check.
+                        let env =
+                            { env with
+                                Registry =
+                                    { env.Registry with
+                                        ConstrainedBodies =
+                                            importedBodies
+                                            |> Map.fold (fun acc k v -> Map.add k v acc) env.Registry.ConstrainedBodies
+                                        TraitOrigins =
+                                            reExportedTraits
+                                            |> List.fold
+                                                (fun acc (facade, traitName, origin) ->
+                                                    if Map.tryFind traitName acc = Some facade then
+                                                        Map.add traitName origin acc
+                                                    else
+                                                        acc)
+                                                env.Registry.TraitOrigins } }
 
-                    for n in
-                        published.Registry.ConstrainedBodies
-                        |> Map.toList
-                        |> List.filter (fun (n, _) -> not (Map.containsKey n env.Registry.ConstrainedBodies))
-                        |> List.map (fst >> dumper.Name)
-                        |> List.sort do
-                        out.WriteLine n
+                        let moduleOf = moduleOfName.Invoke(null, [| box typedAst |]) :?> Map<Name, string * Name>
+                        let env = qualifyInlineTemplates.Invoke(null, [| box moduleOf; box env |]) :?> TypedAST.Env
+                        let typedAst = EraseUnits.run typedAst
+                        let typedAst = VectorMarks.run env typedAst
+                        let typedAst = SpawnSplit.run typedAst
+
+                        let ownOf (decls: TypedAST.TDecl list) =
+                            decls
+                            |> List.tryPick (function
+                                | TypedAST.TModule(n, _, _) as d when Name.text n = key -> Some d
+                                | _ -> None)
+
+                        if onlyPasses then
+                            match ownOf typedAst with
+                            | None -> out.WriteLine("NO MODULE " + key)
+                            | Some d ->
+                                out.WriteLine "PASSED"
+                                dumper.Write 0 "" (box d)
+                        else
+                            let published = TraitInline.publishBodies env moduleOf decls typedAst
+                            let result = TraitInline.run true published moduleOf typedAst
+
+                            match ownOf result with
+                            | None -> out.WriteLine("NO MODULE " + key)
+                            | Some d ->
+                                out.WriteLine "INLINED"
+                                dumper.Write 0 "" (box d)
+
+                            out.WriteLine "PUBLISHED"
+
+                            for n in
+                                published.Registry.ConstrainedBodies
+                                |> Map.toList
+                                |> List.filter (fun (n, _) -> not (Map.containsKey n env.Registry.ConstrainedBodies))
+                                |> List.map (fst >> dumper.Name)
+                                |> List.sort do
+                                out.WriteLine n
 
                 out.WriteLine "DIAGNOSTICS"
 
@@ -1396,7 +1477,7 @@ let private checkedStartEnvAndModule (path: string) =
     let key = Naming.moduleKeyOfPath (Path.GetFullPath path)
 
     (
-        let decls, start, _, _ = loadedStart path
+        let decls, start, _, _, _ = loadedStart path
 
         let imported =
             decls |> List.filter (function DModule(n, _, _) -> Name.text n <> key | _ -> true)
@@ -1681,7 +1762,11 @@ let main args =
             0
         | "inline" :: paths ->
             Console.SetOut Console.Error
-            inlined out paths
+            inlined out false paths
+            0
+        | "passes" :: paths ->
+            Console.SetOut Console.Error
+            inlined out true paths
             0
         | "normalize" :: paths ->
             parsed (Normalize.normalizeModuleWith Prelude.builtinNames >> LetRecify.letrecifyModule) out paths
