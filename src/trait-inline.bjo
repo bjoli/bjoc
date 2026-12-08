@@ -1,0 +1,1973 @@
+;; (bjoc trait-inline) — statically resolved trait methods, and published
+;; function bodies, spliced into their calls (`TraitInline`).
+;;
+;; - Runs after `SpawnSplit` and before dictionary lowering, which sees the
+;;   spliced result.
+;; - Runs before loop lowering: a `TRecur` is an index into its enclosing
+;;   `TLoop`, so a body holding one spliced into another function would jump
+;;   to the wrong place.
+;; - A splice checks the template's body again at the call's types. A body
+;;   that does not check there stays a call, with a warning.
+;; - Differs from F#: a body that sets a variable of its own module is not
+;;   spliced into another module, which cannot set it. F# tries the splice,
+;;   and warns that the check failed. A call of a function written `#:inline`
+;;   warns that it is not inlined, and why.
+
+(export publish-bodies
+        inline-program
+        module-of-name
+        qualify-inline-templates
+        impl-class-name
+        landing-pad-name
+        spell-type)
+
+(import (std prelude))
+(import (std mutable map))
+(import (std hashset))
+(import (bjoc types))
+(import (bjoc registry))
+(import (bjoc ast))
+(import (bjoc typed-ast))
+(import (only (bjoc env) Env))
+(import (only (bjoc check-env) Ctx ctx-checker ctx-cells ctx-diags add-local-binding remove-local-binding
+              original-trait-name))
+(import (only (bjoc unify) Checker prune with-pins-of scoped-type-vars set-scoped-type-vars! unify free-tvars
+              unit-vars-of))
+(import (only (bjoc infer) infer infer-checked call-suspends?))
+(import (only (bjoc obligations) solve-pending trait-method-of))
+(import (only (bjoc open-case) resolve-open-case-names))
+(import (only (bjoc foreign-typing) erase-units))
+(import (only (bjoc annotations) resolve-type-annotation))
+(import (only (bjoc trait-decl) impl-key trait-method-scheme))
+(import (only (bjoc colour-twins) resolve-in))
+(import (only (bjoc alpha-rename) freshen qualification-of reach-hidden bare-var subst-body-types body-type-vars
+              pattern-names apply-qualification freshen-typed freshen-typed-with))
+(import (only (bjoc ast-util) mandatory-names free-names free-names-with rename-free base-name expr-children))
+(import (only (bjoc loop-desugar) expr-guard-free-size))
+(import (only (bjoc typed-map) map-children with-node map-decl map-pattern-children-with))
+(import (only (bjoc typed-visit) typed-fold typed-fold-decl exists-child forall-children guard-nodes-at
+              guard-free-size))
+(import (only (bjoc spawn-split) split-spawns))
+(import (only (bjoc naming) sanitize qualified-binding))
+(import (only (bjoc type-show) dyn-type? dyn-trait-of module-key? emitted-type-name))
+(import (only (bjoc diagnostics) Diags warn! humanize))
+(import (only (bjoc fail) format-pos fail))
+(import (only (bjoc syntax-reader) range-without-file))
+(import (bjoc gensym))
+
+;; ---------------------------------------------------------------------------
+;; Types
+;; ---------------------------------------------------------------------------
+
+;; Whether a call's `-?->` parameter was instantiated suspending
+;; (`wantsSuspendingCopy`). `t` is read as it is, not followed.
+(: (-> Cells HMType bool))
+(defun (wants-suspending-copy? c t)
+  (match t
+    ((TFun params _ _ _)
+     (loop (:for p params)
+           (:acc hit (oring (match p
+                              ((TFun _ _ (EMeta i) _)
+                               (match (prune-effect c (EMeta i))
+                                 (EAsync #t)
+                                 (_ #f)))
+                              (_ #f))))
+       => hit))
+    (_ #f)))
+
+;; A scheme's variables that are types, its unit variables left out
+;; (`schemeTypeVars`).
+(: (-> Checker Scheme (List Symbol)))
+(defun (scheme-type-vars ch s)
+  (def unit-vars (unit-vars-of ch (scheme-type s)))
+  (if (list-empty? unit-vars)
+      (scheme-vars s)
+      {listing v (:for v (scheme-vars s)) (:when (not (list-contains? unit-vars v)))}))
+
+;; Every type variable `t` names, its solved metavariables followed, in
+;; order of first appearance (`typeVarsOf`).
+(: (-> Cells HMType (List Symbol)))
+(defun (type-vars-in c t)
+  (: (-> HMType (List Symbol)))
+  (defun (go t)
+    (match t
+      ((TVar n) (list n))
+      ((TMeta i) (if (meta-solved? c i) (go (meta-value c i)) Nil))
+      ((TCon _ args _) (loop (:for a args) (:subloop) (:for v (go a)) (:acc out (listing v)) => out))
+      ((TTuple args _) (loop (:for a args) (:subloop) (:for v (go a)) (:acc out (listing v)) => out))
+      ((TFun args ret _ _)
+       (loop (:for a (list-append args (list ret))) (:subloop) (:for v (go a)) (:acc out (listing v)) => out))
+      ((TAssoc _ _ implementor _) (go implementor))
+      ((TNum carrier _ _) (go carrier))))
+  (list-distinct (go t)))
+
+;; The first `n` elements of `xs`, or all of them.
+(: (-> (List %a) int (List %a)))
+(defun (list-take xs n)
+  (match xs
+    ((Cons x rest) #:when (> n 0) (Cons x (list-take rest (- n 1))))
+    (_ Nil)))
+
+;; `xs` without repeats, each where it first occurs.
+(: (-> (List %a) (List %a)))
+(defun (list-distinct xs)
+  (loop (:for x xs)
+        (:acc seen (folding Nil (if (list-contains? seen x) seen (Cons x seen))))
+    => (list-reverse seen)))
+
+;; Whether `t`, its solved metavariables followed, is an arrow.
+(: (-> Cells HMType bool))
+(defun (function-type? c t)
+  (match (resolve-head c t)
+    ((TFun _ _ _ _) #t)
+    (_ #f)))
+
+;; Whether `t` names no type variable and no type that is not known yet.
+(: (-> Cells HMType bool))
+(defun (ground? c t)
+  (match t
+    ((TVar _) #f)
+    ((TMeta i) (if (meta-solved? c i) (ground? c (meta-value c i)) #f))
+    ((TCon _ ts _) (loop (:for x ts) (:acc ok (anding (ground? c x))) => ok))
+    ((TTuple ts _) (loop (:for x ts) (:acc ok (anding (ground? c x))) => ok))
+    ((TFun ps r _ _) (and (ground? c r) (loop (:for x ps) (:acc ok (anding (ground? c x))) => ok)))
+    (_ #f)))
+
+;; `t` with every solved metavariable replaced by its solution, or `None`
+;; when it holds an open metavariable, an open effect, a unit or an
+;; associated type (`groundOf`).
+(: (-> Cells HMType (Option HMType)))
+(defun (ground-of c t)
+  (defun (all ts)
+    (match ts
+      (Nil (Some Nil))
+      ((Cons x rest)
+       (match (ground-of c x)
+         ((Some g) (option-map #(Cons g &) (all rest)))
+         (None None)))))
+  (match t
+    ((TMeta i) (if (meta-solved? c i) (ground-of c (meta-value c i)) None))
+    ((TCon n ts _) (option-map #(tcon n &) (all ts)))
+    ((TTuple ts _) (option-map #(ttuple &) (all ts)))
+    ((TFun ps r eff _)
+     (def eff* (prune-effect c eff))
+     (match (Tuple eff* (all (Cons r ps)))
+       ((Tuple ESync (Some (Cons r* ps*))) (Some (tfun ps* r* eff*)))
+       ((Tuple EAsync (Some (Cons r* ps*))) (Some (tfun ps* r* eff*)))
+       (_ None)))
+    ;; A type variable is rigid: copies can share it.
+    ((TVar _) (Some t))
+    (_ None)))
+
+;; ---------------------------------------------------------------------------
+;; Spelling a type
+;; ---------------------------------------------------------------------------
+
+;; `t` as a surface type, or `None` (`hmToFType`).
+;; - A type variable is spelled only when `variables` is set.
+;; - A metavariable, an open effect and a unit are not spelled.
+(: (-> Cells bool SrcRange HMType (Option FType)))
+(defun (hm->ftype c variables r t)
+  (defun (all ts)
+    (match ts
+      (Nil (Some Nil))
+      ((Cons x rest)
+       (match (hm->ftype c variables r x)
+         ((Some f) (option-map #(Cons f &) (all rest)))
+         (None None)))))
+  (match t
+    ((TCon name Nil _) (Some (TName name r)))
+    ((TCon name args _) (option-map #(TApp name & r) (all args)))
+    ((TTuple args _) (option-map #(TApp 'Tuple & r) (all args)))
+    ((TFun args ret eff _)
+     (def head
+       (match (ground-effect c eff)
+         (ESync (Some (string->symbol "->")))
+         (EAsync (Some (string->symbol "-bjo->")))
+         (_ None)))
+     (match (Tuple head (all (list-append args (list ret))))
+       ((Tuple (Some h) (Some parts)) (Some (TApp h parts r)))
+       (_ None)))
+    ((TAssoc trait assoc implementor _)
+     (option-map #(TApp 'assoc (list (TName trait r) (TName assoc r) &) r)
+                 (hm->ftype c variables r implementor)))
+    ((TVar n) (if variables (Some (TName n r)) None))
+    (_ None)))
+
+;; `t` as a surface type that resolves to `t` again, or `None`
+;; (`Annotations.spellType`).
+;; - An arrow's effect is grounded on both sides before they are compared.
+;; - A type `prune` raises on gives `None`.
+(: (-> Checker Registry bool SrcRange HMType (Option FType)))
+(defun (spell-type ch reg variables r t)
+  (def c (record-ref ch cells))
+  (: (-> HMType HMType))
+  (defun (settle t)
+    (match t
+      ((TCon n args _) (tcon n {listing (settle a) (:for a args)}))
+      ((TFun args ret eff _) (tfun {listing (settle a) (:for a args)} (settle ret) (ground-effect c eff)))
+      ((TTuple args _) (ttuple {listing (settle a) (:for a args)}))
+      ((TAssoc tr a implementor _) (tassoc tr a (settle implementor)))
+      (other other)))
+  (defun (resolves-to? ft pruned)
+    (match (try (= (settle (resolve-type-annotation reg ft)) pruned) #:catch (System.Exception))
+      ((Ok same) same)
+      ((Err _) #f)))
+  (match (try (settle (prune ch reg t)) #:catch (System.Exception))
+    ((Err _) None)
+    ((Ok pruned)
+     (match (hm->ftype c variables r pruned)
+       ((Some ft) (if (resolves-to? ft pruned) (Some ft) None))
+       (None None)))))
+
+;; ---------------------------------------------------------------------------
+;; Landing pads
+;; ---------------------------------------------------------------------------
+
+;; `n` as 8 lowercase hex digits.
+(: (-> long string))
+(defun (hex8 n)
+  (def digits "0123456789abcdef")
+  (loop (:for k (range 0 8))
+        (:let d (cast int (bitwise-and (shift-right n (* 4 (- 7 k))) (cast long 15))))
+        (:acc out (folding "" (str out (substring digits
+                                                  (string-cursor-forward digits (string-cursor-start digits) d)
+                                                  (string-cursor-forward digits (string-cursor-start digits) (+ d 1))))))
+    => out))
+
+;; The C# class an implementation is emitted as (`implClassName`).
+;; - The blanket key is `Blanket`.
+;; - A `dyn` key is `DynImpl` for the trait's own impl, and names the hidden
+;;   trait for another trait's.
+;; - A key with arguments, `List(int)`, has the arguments' letters and digits
+;;   and an FNV-1a hash of them as written, so that two keys are two names.
+(: (-> string string string))
+(defun (impl-class-name trait key)
+  (def (Tuple head arguments)
+    (match (string-search key "(")
+      ((Some at) (Tuple (substring key (string-cursor-start key) at) (substring key at (string-cursor-end key))))
+      (None (Tuple key ""))))
+  (def suffix
+    (if (string-empty? arguments)
+        ""
+        (let ()
+          (def chars (string->list arguments))
+          ;; Each run of letters and digits, as its characters in reverse.
+          (def/mutable runs Nil)
+          (def/mutable run Nil)
+          (loop (:for ch chars)
+                (:do (if (or (char-alphabetic? ch) (char-numeric? ch))
+                         (set! run (Cons ch run))
+                         (when (not (list-empty? run))
+                           (set! runs (Cons run runs))
+                           (set! run Nil)))))
+          (when (not (list-empty? run))
+            (set! runs (Cons run runs)))
+          (def readable (string-join (list->vec {listing (list->string (list-reverse r)) (:for r (list-reverse runs))}) "_"))
+          (def hash
+            (loop (:for ch chars)
+                  (:acc h (folding (: 2166136261 long)
+                                   (bitwise-and (* (bitwise-xor h (cast long (char->int ch))) (: 16777619 long))
+                                                (: 4294967295 long))))
+              => h))
+          (str "_" readable "_" (hex8 hash)))))
+  (def flattened
+    (cond
+      ((= head (symbol->string blanket-ctor)) "Blanket")
+      ((dyn-type? head)
+       (def hidden (dyn-trait-of head))
+       (if (or (= hidden trait) (= (sanitize hidden) trait))
+           "DynImpl"
+           (str "Dyn_" (sanitize hidden) "_Impl")))
+      ((module-key? head) (string-replace (sanitize (emitted-type-name head)) "@" ""))
+      (else (string-replace (string-replace (sanitize head) "@" "") "." "_"))))
+  (str trait "_" flattened suffix))
+
+;; The method a call of `trait`'s `method` resolved to `key` lands on
+;; (`landingPadName`): through the singleton for an interface trait, static
+;; for an inline trait.
+(: (-> TraitKind Symbol string Symbol Symbol))
+(defun (landing-pad-name kind trait key method)
+  (def class (impl-class-name (symbol->string trait) key))
+  (string->symbol (match kind
+                    (InterfaceTrait (str class ".Instance::" (symbol->string method)))
+                    (InlineTrait (str class "::" (symbol->string method))))))
+
+;; ---------------------------------------------------------------------------
+;; Module names
+;; ---------------------------------------------------------------------------
+
+;; `f` over every declaration, a module's and an impl's included
+;; (`collectDecls`).
+(: (-> (-> TDecl (List %a)) (List TDecl) (List %a)))
+(defun (collect-decls f decls)
+  (loop (:for d decls)
+        (:subloop)
+        (:for x (list-append (f d)
+                             (match d
+                               ((TModule _ inner _) (collect-decls f inner))
+                               ((TImpl _ _ _ _ _ _ methods _) (collect-decls f methods))
+                               (_ Nil))))
+        (:acc out (listing x))
+    => out))
+
+;; Each top-level name of `decls`, with the module and the name it was written
+;; as (`moduleOfName`). An `import/extern` alias takes its name out.
+(: (-> (List TDecl) (Map Symbol (Tuple string Symbol))))
+(defun (module-of-name decls)
+  (def entries
+    (collect-decls
+     (fun (d)
+       (match d
+         ((TModule m inner _)
+          (def module (symbol->string m))
+          (loop (:for x inner)
+                (:subloop)
+                (:for e (match x
+                          ((TDef n _ _ _) (list (Tuple n (Some (Tuple module n)))))
+                          ((TDefMutable n _ _ _) (list (Tuple n (Some (Tuple module n)))))
+                          ((TDefun n _ _ _ _ _ _ _ _) (list (Tuple n (Some (Tuple module n)))))
+                          ((TExtern visible origin _ _)
+                           (list (Tuple visible (Some (Tuple (record-ref origin origin-module)
+                                                             (record-ref origin original-name))))))
+                          ((TImportExtern infos _)
+                           {listing (Tuple (record-ref info alias) None) (:for info infos)})
+                          (_ Nil)))
+                (:acc out (listing e))
+            => out))
+         (_ Nil)))
+     decls))
+  (loop (:for (Tuple n origin) entries)
+        (:acc acc (folding (map-empty)
+                           (match origin
+                             ((Some o) (map-set acc n o))
+                             (None (map-remove acc n)))))
+    => acc))
+
+;; `env` with what each free name of a local inline template is emitted as
+;; (`qualifyInlineTemplates`). A template read from a `.dll`, or one
+;; qualified already, is left as it is.
+(: (-> (Map Symbol (Tuple string Symbol)) Env Env))
+(defun (qualify-inline-templates module-of env)
+  (def reg (record-ref env registry))
+  (def qualified
+    (loop (:for (Tuple k tpl) (map->list (record-ref reg inline-methods)))
+          (:acc acc (folding (record-ref reg inline-methods)
+                             (if (or (record-ref tpl imported) (not (map-empty? (record-ref tpl qualification))))
+                                 acc
+                                 (map-set acc k (record-set tpl (qualification (qualification-of module-of
+                                                                                                 (record-ref tpl params)
+                                                                                                 (record-ref tpl body))))))))
+      => acc))
+  (set env .registry .inline-methods qualified))
+
+;; ---------------------------------------------------------------------------
+;; Substitution and beta reduction
+;; ---------------------------------------------------------------------------
+
+;; What the program can write after it has read it: variables and record
+;; fields. An argument naming one is not substituted for a parameter.
+(type (: Writable (Record (: w-vars NameSet)
+                          (: w-fields NameSet))))
+
+;; How many times `name` is referenced, as a value or as what is set.
+(: (-> Symbol TypedExpr int))
+(defun (occurrences name e)
+  (typed-fold (fun (n x)
+                (match (record-ref x node)
+                  ((TIdent m _) (if (= m name) (+ n 1) n))
+                  ((TSet m _) (if (= m name) (+ n 1) n))
+                  ((TRecordUpdate m _) (if (= m name) (+ n 1) n))
+                  ((TRecordSet m _) (if (= m name) (+ n 1) n))
+                  (_ n)))
+              0
+              e))
+
+;; `e` with every reference to `name` replaced by `replacement`.
+;; - No scope check: the body was freshened at the splice, so no binder in it
+;;   captures or hides anything.
+;; - The target of a `record-set!` or `record-set` becomes the replacement's
+;;   name; `can-substitute?` makes sure it is a name.
+(: (-> Symbol TypedExpr TypedExpr TypedExpr))
+(defun (substitute name replacement e)
+  (defun (renamed n)
+    (match (record-ref replacement node)
+      ((TIdent m _) m)
+      (_ n)))
+  (defun (fields-of fields)
+    {listing (Tuple k (substitute name replacement v)) (:for (Tuple k v) fields)})
+  (match (record-ref e node)
+    ((TIdent n _) #:when (= n name) replacement)
+    ((TRecordSet n fields) #:when (= n name) (with-node e (TRecordSet (renamed n) (fields-of fields))))
+    ((TRecordUpdate n fields) #:when (= n name) (with-node e (TRecordUpdate (renamed n) (fields-of fields))))
+    (_ (map-children #(substitute name replacement &) e))))
+
+;; Whether every reference to `name` in `body` can be replaced by `arg`.
+;; - Not when `body` sets `name`.
+;; - A `record-set!` or `record-set` of `name` needs `arg` to be a name.
+(: (-> Symbol TypedExpr TypedExpr bool))
+(defun (can-substitute? name arg body)
+  (def here
+    (match (record-ref body node)
+      ((TSet n _) (not (= n name)))
+      ((TRecordSet n _)
+       (or (not (= n name))
+           (match (record-ref arg node)
+             ((TIdent _ _) #t)
+             (_ #f))))
+      ((TRecordUpdate n _)
+       (or (not (= n name))
+           (match (record-ref arg node)
+             ((TIdent _ _) #t)
+             (_ #f))))
+      (_ #t)))
+  (and here (forall-children #(can-substitute? name arg &) body)))
+
+(: (-> NameSet TypedExpr NameSet))
+(defun (written-here acc e)
+  (match (record-ref e node)
+    ((TLetMutable n _ _) (set-add acc n))
+    ((TSet n _) (set-add acc n))
+    (_ acc)))
+
+;; The variables `e` declares mutable or sets.
+(: (-> TypedExpr NameSet))
+(defun (written-in e)
+  (typed-fold written-here (map-empty) e))
+
+;; Whether `e` may be duplicated or reordered without changing what the
+;; program does or how long it takes. A variable or field the program can
+;; write is not.
+(: (-> Writable TypedExpr bool))
+(defun (trivial? w e)
+  (match (record-ref e node)
+    ((TIdent n _) (not (in-set? (record-ref w w-vars) n)))
+    ((TInt _) #t)
+    ((TString _) #t)
+    ((TKeyword _) #t)
+    ((TSymbol _) #t)
+    ((TGetField target field) (and (not (in-set? (record-ref w w-fields) field)) (trivial? w target)))
+    (_ #f)))
+
+;; Whether `e` has a yield point outside the lambdas in it (`hasYieldPoint`):
+;; a call of a function that suspends or is given a suspending callback, an
+;; `#:async` import, a trait method that suspends.
+(: (-> Cells TypedExpr bool))
+(defun (yields? c e)
+  (def here
+    (match (record-ref e node)
+      ((TApply target _ _)
+       (or (call-suspends? c (record-ref target type)) (wants-suspending-copy? c (record-ref target type))))
+      ((TForeignStaticCall _ _ _ (Some meta)) (record-ref meta await))
+      ((TDotMethodCall _ _ _ (Some meta)) (record-ref meta await))
+      ((TTraitCall tref _ _)
+       (or (call-suspends? c (record-ref tref method-type))
+           (wants-suspending-copy? c (record-ref tref method-type))))
+      ((TInterfaceCall _ _ method-type _ _) (call-suspends? c method-type))
+      (_ #f)))
+  (match (record-ref e node)
+    ((TLambda _ _) #f)
+    (_ (or here (exists-child #(yields? c &) e)))))
+
+(: (-> LocalFun bool))
+(defun (no-params? fn)
+  (and (list-empty? (record-ref fn params))
+       (list-empty? (record-ref fn keyword-args))
+       (match (record-ref fn rest-arg)
+         (None #t)
+         (_ #f))))
+
+;; Whether `body` evaluates `name` before anything else that can have an
+;; effect (`evaluatedFirst`).
+;; - `name` occurs once in `body`, in the position `body` evaluates first: the
+;;   first argument of a named call that is not trivial, the test of an `if`
+;;   or a `when`, the value matched, the value of a `let`.
+;; - When `arg` has a yield point or is a `match`, no argument may be
+;;   evaluated before that position.
+(: (-> Cells Writable Symbol TypedExpr TypedExpr bool))
+(defun (evaluated-first? c w name arg body)
+  (def spills
+    (match (record-ref arg node)
+      ((TMatch _ _) #t)
+      (_ (yields? c arg))))
+  (: (-> bool TypedExpr bool))
+  (defun (first preceded e)
+    (match (record-ref e node)
+      ((TIdent n _) (and (= n name) (not (and preceded spills))))
+      ((TApply callee args Nil)
+       (match (record-ref callee node)
+         ((TIdent f _)
+          (if (= f name)
+              #f
+              (let ()
+                (: (-> bool (List TypedExpr) bool))
+                (defun (before preceded args)
+                  (match args
+                    (Nil #f)
+                    ((Cons a more)
+                     (match (record-ref a node)
+                       ((TIdent n _) #:when (= n name) (first preceded a))
+                       (_ (if (trivial? w a) (before #t more) (first preceded a)))))))
+                (before preceded args))))
+         (_ #f)))
+      ((TIf test _ _) (first preceded test))
+      ((TWhen test _ _) (first preceded test))
+      ((TMatch scrutinee _) (first preceded scrutinee))
+      ((TLet _ #f fn value _) (if (no-params? fn) (first preceded value) #f))
+      ((TLetMutable _ value _) (first preceded value))
+      (_ #f)))
+  (and (= (occurrences name body) 1) (first #f body)))
+
+;; Records a warning of this pass.
+(: (-> Diags string void))
+(defun (warn diags message)
+  (warn! diags (humanize message)))
+
+;; `body` with each of `parameters` bound to its argument (`bindArguments`).
+;; - A trivial argument is substituted.
+;; - A lambda the body names at most once is substituted, so that `betaReduce`
+;;   makes its call the lambda's body. One named more often is bound, with a
+;;   warning: substituting it would copy it.
+;; - Another argument the body names once, where it evaluates it first, is
+;;   substituted when every later argument is trivial.
+;; - Anything else is bound with a `TLet`, in argument order, the body
+;;   innermost.
+(: (-> Cells Diags Writable string (List (Tuple Symbol TypedExpr)) TypedExpr TypedExpr))
+(defun (bind-arguments c diags w describe parameters body)
+  (match parameters
+    (Nil body)
+    ((Cons (Tuple name arg) rest)
+     (def substitutable
+       (cond
+         ((not (can-substitute? name arg body)) #f)
+         ((trivial? w arg) #t)
+         (else
+          (match (record-ref arg node)
+            ((TLambda _ _)
+             (def n (occurrences name body))
+             (if (<= n 1)
+                 #t
+                 (let ()
+                   (warn diags
+                         (str describe " mentions its parameter '" (base-name (symbol->string name)) "' "
+                              (int->string n)
+                              " times and is given a function there, so it cannot be substituted. It is bound to a local instead — correct, but the call it wraps will not be a tail call, and a loop written through it will grow the stack."))
+                   #f)))
+            (_
+             (and (evaluated-first? c w name arg body)
+                  (loop (:for (Tuple n a) rest)
+                        (:acc ok (anding (and (trivial? w a) (can-substitute? n a body))))
+                    => ok)))))))
+     (if substitutable
+         (bind-arguments c diags w describe rest (substitute name arg body))
+         (let ()
+           (def inner (bind-arguments c diags w describe rest body))
+           (TypedExpr (type (record-ref inner type))
+                      (range (record-ref arg range))
+                      (node (TLet name #f (no-params Nil) arg inner))))))))
+
+;; `e` with each `((fun (x ...) body) a ...)` in it reduced (`betaReduce`).
+;; The lambda's binders are freshened first, so that none captures a free
+;; name of the arguments.
+(: (-> Cells Diags Writable TypedExpr TypedExpr))
+(defun (beta-reduce c diags w e)
+  (def e* (map-children #(beta-reduce c diags w &) e))
+  (match (record-ref e* node)
+    ((TApply callee args Nil)
+     (match (record-ref callee node)
+       ((TLambda parameters lambda-body)
+        (if (= (list-length parameters) (list-length args))
+            (let ()
+              (def (Tuple fresh-body subst) (freshen-typed parameters lambda-body))
+              (def renamed
+                {listing (match (map-try-ref subst p)
+                           ((Some q) q)
+                           (None p))
+                         (:for p parameters)})
+              (def pairs (loop (:for p renamed) (:for a args) (:acc out (listing (Tuple p a))) => out))
+              (beta-reduce c diags w (bind-arguments c diags w "this lambda" pairs fresh-body)))
+            e*))
+       (_ e*)))
+    (_ e*)))
+
+;; ---------------------------------------------------------------------------
+;; Bodies of functions that take a function
+;; ---------------------------------------------------------------------------
+
+;; The largest body, in untyped nodes, published without `#:inline`.
+(: max-inline-body-size int)
+(def max-inline-body-size 50)
+
+;; Whether a function value flows out of `e`, anywhere in it (`passesFunction`).
+(: (-> Cells TypedExpr bool))
+(defun (passes-function? c e)
+  (match (record-ref e node)
+    ((TLambda _ _) #t)
+    ((TIdent _ _) (function-type? c (record-ref e type)))
+    ((TApply target args kws)
+     (or (match (record-ref target node)
+           ((TIdent _ _) #f)
+           (_ (passes-function? c target)))
+         (loop (:for a args) (:acc hit (oring (passes-function? c a))) => hit)
+         (loop (:for (Tuple _ a) kws) (:acc hit (oring (passes-function? c a))) => hit)))
+    (_ (exists-child #(passes-function? c &) e))))
+
+;; Whether `e` calls a `defbjouble` whose copy the colour around the call
+;; chooses (`callsColourChosenDouble`).
+(: (-> Env TypedExpr bool))
+(defun (calls-colour-chosen-double? env e)
+  (match (record-ref e node)
+    ((TApply callee _ _)
+     (match (record-ref callee node)
+       ((TIdent name _) #:when (map-has-key? (record-ref (record-ref env registry) double-defs) name) #t)
+       (_ (exists-child #(calls-colour-chosen-double? env &) e))))
+    (_ (exists-child #(calls-colour-chosen-double? env &) e))))
+
+;; Whether `trait` stands for a .NET interface, such as `Num`
+;; (`isClrTrait`).
+(: (-> Registry Symbol bool))
+(defun (clr-trait? reg trait)
+  (match (map-try-ref (record-ref reg traits) trait)
+    ((Some info) (some? (record-ref info clr-constraint)))
+    (None #f)))
+
+;; Whether every constraint of the binding `name` is over a .NET interface.
+(: (-> Env Symbol bool))
+(defun (only-clr-constraints? env name)
+  (match (map-try-ref (record-ref env bindings) name)
+    ((Some b)
+     (loop (:for c (scheme-constraints (record-ref b scheme)))
+           (:acc ok (anding (clr-trait? (record-ref env registry) (original-trait-name (record-ref env registry) (record-ref c trait)))))
+       => ok))
+    (None #f)))
+
+;; The keyword parameters of `args`, in the order they were declared, and
+;; their defaults.
+(: (-> (List DefunArg) (Tuple (List Symbol) (List Expr))))
+(defun (keywords-of args)
+  (def pairs
+    (loop (:for a args)
+          (:when-let (KeywordArg n d) a)
+          (:acc out (listing (Tuple n d)))
+      => out))
+  (Tuple {listing n (:for (Tuple n _) pairs)} {listing d (:for (Tuple _ d) pairs)}))
+
+;; Whether the body of `name`, or a default of one of its keyword parameters,
+;; names `name` where no parameter hides it.
+(: (-> Symbol (List DefunArg) Expr bool))
+(defun (calls-itself? name args body)
+  (def parameters (mandatory-names args))
+  (def (Tuple keywords defaults) (keywords-of args))
+  (defun (mentions bound e)
+    (hashset-contains? (free-names (list->hashset bound) e) name))
+  (or (mentions (list-append parameters keywords) body)
+      (loop (:for d defaults)
+            (:for i (range 0 (list-length defaults)))
+            (:acc hit (oring (mentions (list-append parameters (list-take keywords i)) d)))
+        => hit)))
+
+;; `env` with the body of each function of the own module that takes a
+;; function published for inlining, and each written `#:inline`
+;; (`publishBodies`).
+;; - Published: a function with a parameter of function type, only mandatory
+;;   parameters, no `(where ...)`, not a `defbjouble` the colour of a call
+;;   chooses a copy of, not `#:no-inline`, and at most
+;;   `max-inline-body-size` nodes.
+;; - `#:inline`: on the same terms, of any size, with keyword parameters
+;;   and their defaults, but not one that names itself. Where it cannot be
+;;   published, a warning says why.
+;; - `not-inlined` is set to the names written `#:no-inline`.
+(: (-> Ctx Env (Map Symbol (Tuple string Symbol)) Decl (List TDecl) Env))
+(defun (publish-bodies cx env module-of module typed)
+  (def c (ctx-cells cx))
+  (def reg (record-ref env registry))
+  (def (Tuple own-module own-decls)
+    (match module
+      ((DModule name inner _) (Tuple (symbol->string name) inner))
+      (_ (Tuple "" Nil))))
+  (def typed-own
+    (match (list-reverse typed)
+      ((Cons (TModule _ inner _) _) inner)
+      (_ typed)))
+  (def takes-function
+    (name-set (loop (:for d typed-own)
+                    (:when-let (TDefun name _ args Nil None _ _ _ _) d)
+                    (:when (loop (:for (Tuple _ t) args) (:acc hit (oring (function-type? c t))) => hit))
+                    (:acc out (listing name))
+                => out)))
+  (defun (unconstrained? name)
+    (match (map-try-ref (record-ref env bindings) name)
+      ((Some b) (list-empty? (scheme-constraints (record-ref b scheme))))
+      (None #f)))
+  (def no-inline
+    (name-set (loop (:for d own-decls)
+                    (:when-let (DNoInline name _) d)
+                    (:acc out (listing name))
+                => out)))
+  (def opted-in
+    (loop (:for d own-decls)
+          (:when-let (DInline name r) d)
+          (:acc out (mapping (Tuple name r)))
+      => out))
+  (def candidates
+    (loop (:for d own-decls)
+          (:let candidate
+                (match d
+                  ((DDefun name args body _ _) #:when (map-has-key? opted-in name) (Some (Tuple name args body #t)))
+                  ((DDefDouble name args _ bjo-body _) #:when (map-has-key? opted-in name)
+                   (Some (Tuple name args bjo-body #t)))
+                  ((DDefun name args body Ordinary _) #:when (in-set? takes-function name)
+                   (Some (Tuple name args body #f)))
+                  ((DDefDouble name args _ bjo-body _) #:when (in-set? takes-function name)
+                   (Some (Tuple name args bjo-body #f)))
+                  (_ None)))
+          (:when-let (Some (Tuple name args body inline?)) candidate)
+          (:when (not (in-set? no-inline name)))
+          (:acc out (listing (Tuple name args body inline?)))
+      => out))
+  (: (-> Symbol (List DefunArg) Expr bool (Option string)))
+  (defun (refusal name args body inline?)
+    (cond
+      ((= (symbol->string name) "main") (Some "it is main"))
+      ((and (not (unconstrained? name)) (not (and inline? (only-clr-constraints? env name))))
+       (Some "it has a (where ...), and its calls pass a dictionary"))
+      ((map-has-key? (record-ref reg constrained-bodies) name)
+       (Some "its body is published already, for a copy at each type"))
+      ((map-has-key? (record-ref reg double-defs) name)
+       (Some "the colour around each call chooses which of its bodies runs"))
+      ((or (in-set? (record-ref reg generated-copies) name) (in-set? (record-ref reg inferred-copies) name))
+       (Some "it is a generated copy"))
+      ((loop (:for a args) (:acc hit (oring (match a ((RestArg _) #t) (_ #f)))) => hit)
+       (Some "it has a rest parameter"))
+      ((and (not inline?)
+            (not (loop (:for a args) (:acc ok (anding (match a ((MandatoryArg _ _) #t) (_ #f)))) => ok)))
+       (Some "it has a keyword parameter"))
+      ((and inline? (calls-itself? name args body))
+       (Some "it calls itself, and a copy would still hold the call"))
+      ((and (not inline?) (> (expr-guard-free-size body) max-inline-body-size)) (Some "it is too large"))
+      (else None)))
+  (def bodies
+    (loop (:for (Tuple name args body inline?) candidates)
+          ;; A constrained function written `#:inline` is copied by way of
+          ;; `Monomorphise`'s copies at each type.
+          (:let copied-at-each-type
+                (match (map-try-ref (record-ref reg constrained-bodies) name)
+                  ((Some tpl) (and (record-ref tpl inline) (not (unconstrained? name))))
+                  (None #f)))
+          (:let published
+                (match (refusal name args body inline?)
+                  ((Some _) #:when copied-at-each-type None)
+                  ((Some why)
+                   (when inline?
+                     (def (Some r) (map-try-ref opted-in name) :panic)
+                     (warn (ctx-diags cx)
+                           (str "'" (symbol->string name) "' is written #:inline, but is not inlined: " why ".\n  at "
+                                (format-pos r))))
+                   None)
+                  (None
+                   (def parameters (mandatory-names args))
+                   (def (Tuple keywords defaults) (keywords-of args))
+                   ;; The free names of the defaults as well as the body's: a
+                   ;; default is spliced where the call is.
+                   (def parts
+                     (Cons (qualification-of module-of (list-append parameters keywords) body)
+                           (loop (:for d defaults)
+                                 (:for i (range 0 (list-length defaults)))
+                                 (:acc out (listing (qualification-of module-of
+                                                                      (list-append parameters (list-take keywords i))
+                                                                      d)))
+                             => out)))
+                   (def qualification
+                     (loop (:for m parts)
+                           (:subloop)
+                           (:for (Tuple k v) (map->list m))
+                           (:acc acc (folding (map-empty) (map-set acc k v)))
+                       => acc))
+                   (Some (Tuple name
+                                (InlineTemplate (params parameters)
+                                                (keywords keywords)
+                                                (defaults defaults)
+                                                (body body)
+                                                (qualification qualification)
+                                                (origin-module own-module)
+                                                (inline inline?)
+                                                (imported #f)))))))
+          (:when-let (Some entry) published)
+          (:acc out (listing entry))
+      => out))
+  (record-set env
+              (registry (record-set reg
+                                    (constrained-bodies
+                                     (loop (:for (Tuple k v) bodies)
+                                           (:acc acc (folding (record-ref reg constrained-bodies) (map-set acc k v)))
+                                       => acc))
+                                    (not-inlined no-inline)))))
+
+;; ---------------------------------------------------------------------------
+;; The pass
+;; ---------------------------------------------------------------------------
+
+;; The key of an implementation's method in `active`. Keyed on the
+;; implementation, never on a call's type arguments, which is what makes the
+;; splices end.
+(: (-> Symbol Symbol string string))
+(defun (inline-key trait method key)
+  (str (symbol->string trait) "::" (symbol->string method) "::" key))
+
+;; The key of a function's body in `active`, never equal to a trait key.
+(: (-> string Symbol string))
+(defun (function-key origin-module name)
+  (str "fn::" origin-module "::" (symbol->string name)))
+
+;; What a splice is made for.
+;; - `TraitMethod`: an implementation's method, resolved statically. Free.
+;; - `GivenFunction`: a function given a known function, for the sake of that
+;;   function.
+;; - `OptedIn`: a function written `#:inline`; whether it suspends.
+(type (: SpliceKind (Union TraitMethod GivenFunction (: OptedIn bool))))
+
+;; What function splices may still add to the declaration being inlined.
+(type (: Budget (Record (: left int #:mutable))))
+
+;; A template's body and defaults as one call splices them: freshened,
+;; checked at the call's types, and qualified.
+;; - `copy-keywords`: each keyword parameter, with the body's name for it.
+;; - `copy-checked`: the body before qualification, read only.
+;; - `copy-defaults`: the keyword parameters the call leaves out, each with
+;;   its default.
+;; - `copy-roots`: every parameter the call binds: mandatory, given keyword,
+;;   then defaulted keyword.
+(type (: Copy (Record (: copy-params (List Symbol))
+                      (: copy-keywords (Map Symbol Symbol))
+                      (: copy-body TypedExpr)
+                      (: copy-checked TypedExpr)
+                      (: copy-defaults (List (Tuple Symbol TypedExpr)))
+                      (: copy-roots (List Symbol)))))
+
+;; - `active`: the keys of the splices on the current path; a call of one
+;;   stays a call.
+;; - `module-of`: a top-level name, with the module and the name it was
+;;   written as. `qualified`: the same by the qualified name a spliced body
+;;   calls it by.
+;; - `shadowed`: every name the declaration binds anywhere.
+;; - `in-guard`: in a `match` guard or view, which has no place for the
+;;   statements a spliced loop needs.
+;; - `in-loop`: in a member of a `TLetRec`. `in-splice`: in a body this
+;;   traversal spliced.
+;; - `second-pass`: the second of the two passes over a declaration.
+;; - `can-suspend`: a yield point is allowed here.
+;; - `mandatory-only`: splice only an inline trait's methods.
+;; - `kept`: the copies checked so far, by key, suspending, types and
+;;   keywords; the template and the environment are compared by identity.
+;; - `writes-module`: by template key, a variable of its module that the
+;;   template sets, if any.
+(type (: Inliner (Record (: cx Ctx)
+                         (: ienv Env)
+                         (: active (Map string bool))
+                         (: module-of (Map Symbol (Tuple string Symbol)))
+                         (: qualified (Map Symbol (Tuple string Symbol)))
+                         (: shadowed NameSet)
+                         (: in-guard bool)
+                         (: in-loop bool)
+                         (: in-splice bool)
+                         (: second-pass bool)
+                         (: writable Writable)
+                         (: budget Budget)
+                         (: can-suspend bool)
+                         (: mandatory-only bool)
+                         ;; The module whose declarations are inlined.
+                         (: into-module string)
+                         (: kept (MutableMap (Tuple string bool (List HMType) (List Symbol))
+                                             (List (Tuple InlineTemplate Env Copy))))
+                         (: writes-module (MutableMap string (Option Symbol))))))
+
+;; The type variables of a template's signature, and those one call gives a
+;; type.
+(type (: CallTypes (Record (: known NameSet)
+                           (: given (List (Tuple Symbol HMType))))))
+
+;; A declaration may grow by function splices to `growth-factor` times its
+;; size, and at least `growth-floor` nodes.
+(: growth-factor int)
+(def growth-factor 2)
+(: growth-floor int)
+(def growth-floor 300)
+
+(: (-> Inliner Cells))
+(defun (cells-of ix)
+  (ctx-cells (record-ref ix cx)))
+
+;; The module and name of the top-level function `name` means here, if it
+;; means one.
+(: (-> Inliner Symbol (Option (Tuple string Symbol))))
+(defun (top-level-function ix name)
+  (match (map-try-ref (record-ref ix qualified) name)
+    ((Some origin) (Some origin))
+    (None (if (in-set? (record-ref ix shadowed) name) None (map-try-ref (record-ref ix module-of) name)))))
+
+;; The names bound by the node `e` itself.
+(: (-> TypedExpr (List Symbol)))
+(defun (binders-at e)
+  (match (record-ref e node)
+    ((TLet n _ fn _ _) (Cons n (record-ref fn params)))
+    ((TLetRec bindings _)
+     (loop (:for (Tuple n _ fn _) bindings) (:subloop) (:for x (Cons n (record-ref fn params))) (:acc out (listing x))
+       => out))
+    ((TLetTuple names _ _) names)
+    ((TLetMutable n _ _) (list n))
+    ((TLambda ps _) ps)
+    ((TMatch _ clauses)
+     (loop (:for cl clauses) (:subloop) (:for x (pattern-names (record-ref cl pattern))) (:acc out (listing x))
+       => out))
+    ((TDefMatch binder _ _ arms)
+     (list-append (pattern-names binder)
+                  (loop (:for a arms) (:subloop) (:for x (pattern-names (record-ref a pattern))) (:acc out (listing x))
+                    => out)))
+    ((TWithReturn n _) (list n))
+    (_ Nil)))
+
+(: (-> NameSet TypedExpr NameSet))
+(defun (add-binders acc e)
+  (loop (:for n (binders-at e)) (:acc s (folding acc (set-add s n))) => s))
+
+;; The names `e` binds anywhere in it.
+(: (-> TypedExpr NameSet))
+(defun (local-binders e)
+  (typed-fold add-binders (map-empty) e))
+
+;; The call that stands in for a splice: the implementation's own method,
+;; named directly (`landingPad`).
+;; - A conditional implementation, a `#:via` one, and a method with its own
+;;   `(where ...)` keep the trait call: their dictionary is built by
+;;   lowering.
+(: (-> Env TraitRef string (List HMType) (List TypedExpr) (List (Tuple Symbol TypedExpr)) TypedExpr TypedExpr))
+(defun (landing-pad env tref key ty-args args kws e)
+  (def reg (record-ref env registry))
+  (def trait (record-ref tref trait))
+  (def kind
+    (match (map-try-ref (record-ref reg traits) trait)
+      ((Some info) (record-ref info kind))
+      (None InterfaceTrait)))
+  (def conditional
+    (match (map-try-ref (record-ref reg impl-targets) (Tuple trait key))
+      ((Some target) (or (some? (record-ref target via)) (not (list-empty? (record-ref target constraints)))))
+      (None #f)))
+  (if (or conditional (not (list-empty? (record-ref tref member-constraints))))
+      (with-node e (TTraitCall tref args kws))
+      (let ()
+        (def callee-type
+          (match (record-ref tref method-type)
+            ((TFun ps _ eff _) (tfun ps (record-ref e type) eff))
+            (other other)))
+        (def callee
+          (TypedExpr (type callee-type)
+                     (range (record-ref e range))
+                     (node (TIdent (landing-pad-name kind trait key (record-ref tref method)) ty-args))))
+        (with-node e (TApply callee args kws)))))
+
+;; The `CallTypes` of a call of a function with `binding`, given `t-args` in
+;; the order of its scheme's type variables.
+(: (-> Checker (Option Binding) (List HMType) CallTypes))
+(defun (function-types ch binding t-args)
+  (match binding
+    ((Some b)
+     (def s (record-ref b scheme))
+     (def type-vars (scheme-type-vars ch s))
+     (CallTypes (known (name-set {listing (bare-var v) (:for v (scheme-vars s))}))
+                (given (if (= (list-length type-vars) (list-length t-args))
+                           (loop (:for v type-vars) (:for t t-args) (:acc out (listing (Tuple v t))) => out)
+                           Nil))))
+    (None (CallTypes (known (map-empty)) (given Nil)))))
+
+;; The `CallTypes` of a call of an implementation's method, given the types
+;; of the implementation's type variables.
+(: (-> Cells Env Symbol string (List HMType) CallTypes))
+(defun (impl-types c env trait key ty-args)
+  (match (map-try-ref (record-ref (record-ref env registry) impl-targets) (Tuple trait key))
+    ((Some target)
+     (def vars
+       (loop (:for t (record-ref target fixed-prefix))
+             (:subloop)
+             (:for v (type-vars-in c t))
+             (:acc out (listing v))
+         => (list-distinct out)))
+     (CallTypes (known (name-set {listing (bare-var v) (:for v vars)}))
+                (given (if (= (list-length vars) (list-length ty-args))
+                           (loop (:for v vars) (:for t ty-args) (:acc out (listing (Tuple v t))) => out)
+                           Nil))))
+    (None (CallTypes (known (map-empty)) (given Nil)))))
+
+;; The types a spliced body writes, at the call (`spliceTypes`).
+;; - A type variable of the signature becomes the type the call gives it,
+;;   spelled. One that cannot be spelled is left as written.
+;; - Any other type variable is the body's own, and gets a fresh name.
+(: (-> Checker Registry SrcRange CallTypes (List Expr) (Map Symbol FType)))
+(defun (splice-types ch reg r types parts)
+  (def written
+    (loop (:for p parts)
+          (:subloop)
+          (:for v (->list (body-type-vars p)))
+          (:acc acc (folding (map-empty) (set-add acc v)))
+      => acc))
+  (if (map-empty? written)
+      (map-empty)
+      (let ()
+        (def at (range-without-file r))
+        (def given
+          (loop (:for (Tuple v0 t) (record-ref types given))
+                (:let v (bare-var v0))
+                (:when (in-set? written v))
+                (:when-let (Some ft) (spell-type ch reg #t at (erase-units (prune ch reg t))))
+                (:acc out (listing (Tuple v ft)))
+            => out))
+        (def own
+          (loop (:for text (list-sort {listing (symbol->string v) (:for v (set-names written))}))
+                (:let v (string->symbol text))
+                (:when (not (in-set? (record-ref types known) v)))
+                (:acc out (listing (Tuple v (TName (gensym (str "'" text)) at))))
+            => out))
+        (loop (:for (Tuple k v) (list-append given own))
+              (:acc acc (folding (map-empty) (map-set acc k v)))
+          => acc))))
+
+;; Whether every type in a checked copy is ground: each node's type, each
+;; name's type arguments, and each trait call's types.
+(: (-> Cells TypedExpr bool))
+(defun (ground-copy? c e)
+  (defun (ground t)
+    (match (ground-of c t)
+      ((Some _) #t)
+      (None #f)))
+  (typed-fold (fun (ok x)
+                (and ok
+                     (ground (record-ref x type))
+                     (match (record-ref x node)
+                       ((TIdent _ t-args) (loop (:for t t-args) (:acc all (anding (ground t))) => all))
+                       ((TTraitCall tref _ _)
+                        (and (ground (record-ref tref method-type))
+                             (loop (:for t (record-ref tref holes)) (:acc all (anding (ground t))) => all)))
+                       (_ #t))))
+              #t
+              e))
+
+;; The trait methods `body` names that `env` does not dispatch on, bound and
+;; dispatched on (`reachTraitMethods`), for a body of another module.
+;; - A name is taken when it is free in `body`, not in `qualification`, and a
+;;   method of a trait the registry knows.
+;; - A binding of this module with the method's name is put out of the way.
+(: (-> Checker (Map Symbol Symbol) (List Symbol) Expr Env Env))
+(defun (reach-trait-methods ch qualification parameters body env)
+  (def reg (record-ref env registry))
+  (def found (transienthashset-empty))
+  (free-names-with (fun (n _ _)
+                     (when (and (map-has-key? (record-ref reg trait-methods) n)
+                                (not (map-has-key? qualification n))
+                                (not (in-set? (record-ref env trait-method-names) n)))
+                       (transienthashset-add! found n)))
+                   #f
+                   (list->hashset parameters)
+                   body)
+  (def names (list-sort {listing (symbol->string n) (:for n (->list (transienthashset->hashset found)))}))
+  (: (-> Symbol (Option Binding)))
+  (defun (binding-of n)
+    (match (trait-method-of reg n)
+      ((Some (Tuple trait method))
+       (match (map-try-ref (record-ref reg traits) trait)
+         ((Some info)
+          (match (record-ref info kind)
+            (InterfaceTrait
+             (option-map #(Binding (scheme (trait-method-scheme ch reg trait (record-ref info implementor-var)
+                                                                (record-ref info associated-types) &))
+                                   (mutable #f))
+                         (map-try-ref (record-ref info signatures) method)))
+            (_ None)))
+         (None None)))
+      (None None)))
+  (loop (:for text names)
+        (:let n (string->symbol text))
+        (:acc acc (folding env
+                           (let ()
+                             (def bound
+                               (match (binding-of n)
+                                 ((Some b) (add-local-binding n b acc))
+                                 (None (remove-local-binding n acc))))
+                             (set bound .trait-method-names (set-add (record-ref bound trait-method-names) n)))))
+    => acc))
+
+;; The copy of `tpl` a call splices: freshened, checked at the call's types,
+;; and qualified (`checkCopy`).
+;; - The body is checked at the arguments' types, under the module it was
+;;   written in.
+;; - A `(by-colour ...)` takes the body of the call's colour.
+;; - The caller's type variables are one type for the whole copy.
+;; - Raises when the copy does not check.
+(: (-> Ctx Env InlineTemplate (List TypedExpr) (List (Tuple Symbol TypedExpr)) TypedExpr CallTypes bool Copy))
+(defun (check-copy cx env tpl args kws e types suspending)
+  (def ch (ctx-checker cx))
+  (def c (ctx-cells cx))
+  (def reg (record-ref env registry))
+  (defun (pruned t)
+    (erase-units (prune ch reg t)))
+  (defun (bound? n)
+    (map-has-key? (record-ref env bindings) n))
+  (def qual (record-ref tpl qualification))
+  (def params (record-ref tpl params))
+  (def keywords (record-ref tpl keywords))
+  (def body (reach-hidden bound? qual (resolve-in suspending (record-ref tpl body))))
+  (def defaults (if (list-empty? keywords) Nil (record-ref tpl defaults)))
+  (def type-subst (splice-types ch reg (record-ref e range) types (Cons body defaults)))
+  (defun (at-call x)
+    (if (map-empty? type-subst) x (subst-body-types type-subst x)))
+  (def (Tuple fresh-body subst) (freshen (list-append params keywords) (at-call body)))
+  (defun (fresh-of p)
+    (match (map-try-ref subst p)
+      ((Some q) q)
+      (None p)))
+  (def fresh-params {listing (fresh-of p) (:for p params)})
+  (def n-params (list-length params))
+  ;; The callee's arrow lists the mandatory parameters, then the keyword ones
+  ;; in the order they were declared.
+  (: (-> int HMType))
+  (defun (keyword-type i)
+    (match (record-ref e node)
+      ((TApply callee _ _)
+       (def ps
+         (match (resolve-head c (record-ref callee type))
+           ((TFun ps _ _ _) ps)
+           (_ Nil)))
+       (if (> (list-length ps) (+ n-params i))
+           (pruned (list-ref ps (+ n-params i)))
+           (fail "the callee's type has no keyword parameters")))
+      (_ (fail "the splice is not of a call"))))
+  (defun (supplied? k)
+    (loop (:for (Tuple n _) kws) (:acc hit (oring (= n k))) => hit))
+  ;; The keyword parameters the call leaves out, each with its default
+  ;; freshened, reading the body's parameters.
+  (def missing
+    (if (list-empty? keywords)
+        Nil
+        (loop (:for k keywords)
+              (:for d (record-ref tpl defaults))
+              (:for i (range 0 (list-length keywords)))
+              (:when (not (supplied? k)))
+              (:let d1 (reach-hidden bound? qual (at-call d)))
+              (:let d2 (fst (freshen Nil d1)))
+              (:acc out (listing (Tuple i (fresh-of k) (rename-free subst d2))))
+          => out)))
+  (def parameter-types
+    (list-append (loop (:for n fresh-params) (:for a args) (:acc out (listing (Tuple n (record-ref a type)))) => out)
+                 (list-append {listing (Tuple (fresh-of k) (record-ref a type)) (:for (Tuple k a) kws)}
+                              {listing (Tuple n (keyword-type i)) (:for (Tuple i n _) missing)})))
+  (def splice-env
+    (loop (:for (Tuple name t) parameter-types)
+          (:acc acc (folding (record-set env (current-module (record-ref tpl origin-module)))
+                             (add-local-binding name
+                                                (Binding (scheme (make-scheme Nil Nil (pruned t))) (mutable #f))
+                                                acc)))
+      => acc))
+  ;; A body of another module may call a method of a trait this module does
+  ;; not import.
+  (def splice-env*
+    (if (= (record-ref tpl origin-module) (record-ref env current-module))
+        splice-env
+        (let ()
+          (def parameters {listing n (:for (Tuple n _) parameter-types)})
+          (loop (:for part (Cons fresh-body {listing d (:for (Tuple _ _ d) missing)}))
+                (:acc acc (folding splice-env (reach-trait-methods ch qual parameters part acc)))
+            => acc))))
+  (def caller-vars
+    (loop (:for t (list-append {listing t (:for (Tuple _ t) (record-ref types given))}
+                               {listing t (:for (Tuple _ t) parameter-types)}))
+          (:subloop)
+          (:for v (free-tvars ch reg t))
+          (:acc out (listing v))
+      => (list-distinct out)))
+  (def outer-scoped (scoped-type-vars ch))
+  (set-scoped-type-vars! ch (list-distinct (list-append outer-scoped caller-vars)))
+  (def (Tuple typed-body typed-defaults)
+    (try
+      (let ()
+        ;; Inferred directly, not as a lambda, which would bind each
+        ;; parameter to a fresh metavariable.
+        (def (Tuple body-type typed) (infer cx splice-env* fresh-body))
+        (unify ch reg (pruned body-type) (pruned (record-ref e type)))
+        (def typed-defaults
+          (loop (:for (Tuple i name d) missing)
+                (:let expected (keyword-type i))
+                (:let checked (infer-checked cx expected splice-env* d))
+                (:do (unify ch reg (pruned (fst checked)) expected))
+                (:acc out (listing (Tuple name (snd checked))))
+            => out))
+        ;; What the body raised is settled before anything reads it.
+        (solve-pending cx splice-env*)
+        (Tuple typed typed-defaults))
+      #:finally (set-scoped-type-vars! ch outer-scoped)))
+  (def typed-body* (resolve-open-case-names cx typed-body))
+  (Copy (copy-params fresh-params)
+        (copy-keywords (loop (:for k keywords) (:acc m (mapping (Tuple k (fresh-of k)))) => m))
+        (copy-body (apply-qualification qual typed-body*))
+        (copy-checked typed-body*)
+        (copy-defaults {listing (Tuple n (apply-qualification qual (resolve-open-case-names cx d)))
+                                (:for (Tuple n d) typed-defaults)})
+        (copy-roots (list-append fresh-params
+                                 (list-append {listing (fresh-of k) (:for (Tuple k _) kws)}
+                                              {listing n (:for (Tuple _ n _) missing)})))))
+
+;; `copy` with a fresh name for every binder and every parameter.
+(: (-> Copy Copy))
+(defun (renamed copy)
+  (def keyword-names
+    (loop (:for text (list-sort {listing (symbol->string k) (:for k (->list (map-keys (record-ref copy copy-keywords))))}))
+          (:when-let (Some n) (map-try-ref (record-ref copy copy-keywords) (string->symbol text)))
+          (:acc out (listing n))
+      => out))
+  (def names
+    (loop (:for n (list-distinct (list-append (record-ref copy copy-roots) keyword-names)))
+          (:acc m (mapping (Tuple n (gensym (base-name (symbol->string n))))))
+      => m))
+  (defun (rename n)
+    (match (map-try-ref names n)
+      ((Some m) m)
+      (None n)))
+  (Copy (copy-params {listing (rename n) (:for n (record-ref copy copy-params))})
+        (copy-keywords (loop (:for (Tuple k n) (map->list (record-ref copy copy-keywords)))
+                             (:acc m (mapping (Tuple k (rename n))))
+                         => m))
+        (copy-body (freshen-typed-with names (record-ref copy copy-body)))
+        (copy-checked (record-ref copy copy-checked))
+        (copy-defaults {listing (Tuple (rename n) (freshen-typed-with names d))
+                                (:for (Tuple n d) (record-ref copy copy-defaults))})
+        (copy-roots {listing (rename n) (:for n (record-ref copy copy-roots))})))
+
+;; The copy of `tpl` for this call: one kept from a call at the same ground
+;; types, renamed, or a new one (`copyAt`).
+(: (-> Inliner string InlineTemplate (List TypedExpr) (List (Tuple Symbol TypedExpr)) TypedExpr CallTypes bool Copy))
+(defun (copy-at ix key tpl args kws e types suspending)
+  (def cx (record-ref ix cx))
+  (def env (record-ref ix ienv))
+  (def ch (ctx-checker cx))
+  (def c (ctx-cells cx))
+  (def reg (record-ref env registry))
+  (defun (type-of t)
+    (ground-of c (erase-units (prune ch reg t))))
+  (def callee
+    (match (record-ref e node)
+      ((TApply callee _ _) (list (record-ref callee type)))
+      (_ Nil)))
+  (def given
+    {listing (type-of t)
+             (:for t (Cons (record-ref e type)
+                           (list-append {listing (record-ref a type) (:for a args)}
+                                        (list-append {listing (record-ref a type) (:for (Tuple _ a) kws)}
+                                                     (list-append {listing t (:for (Tuple _ t) (record-ref types given))}
+                                                                  callee)))))})
+  (if (loop (:for g given) (:acc ok (anding (some? g))) => ok)
+      (let ()
+        (def copy-key
+          (Tuple key
+                 suspending
+                 {listing t (:for g given) (:when-let (Some t) g)}
+                 (list-append {listing n (:for (Tuple n _) kws)} {listing n (:for (Tuple n _) (record-ref types given))})))
+        (def entries
+          (match (mutablemap-try-ref (record-ref ix kept) copy-key)
+            ((Some es) es)
+            (None Nil)))
+        (match (loop (:for (Tuple t en copy) entries)
+                     (:finish (and (eq? t tpl) (eq? en env)) (Some copy))
+                 => None)
+          ((Some kept) (renamed kept))
+          (None
+           (def copy (check-copy cx env tpl args kws e types suspending))
+           (when (and (ground-copy? c (record-ref copy copy-body))
+                      (loop (:for (Tuple _ d) (record-ref copy copy-defaults)) (:acc ok (anding (ground-copy? c d))) => ok))
+             (mutablemap-set! (record-ref ix kept) copy-key (Cons (Tuple tpl env copy) entries)))
+           copy)))
+      (check-copy cx env tpl args kws e types suspending)))
+
+;; The set sites of `e`: each `set!` with its name and range.
+(: (-> Expr (List (Tuple Symbol SrcRange)) (List (Tuple Symbol SrcRange))))
+(defun (set-sites e acc)
+  (def here
+    (match e
+      ((ESet n _ r) (Cons (Tuple n r) acc))
+      (_ acc)))
+  (loop (:for x (expr-children e)) (:acc out (folding here (set-sites x out))) => out))
+
+;; A variable of its own module that `tpl`'s body or a default sets, if any.
+;; Another module cannot set it, so the template is not spliced there.
+(: (-> InlineTemplate (Option Symbol)))
+(defun (module-variable-set tpl)
+  (def params (record-ref tpl params))
+  (def keywords (record-ref tpl keywords))
+  (: (-> (List Symbol) Expr (Option Symbol)))
+  (defun (in-part bound e)
+    (def sites (set-sites e Nil))
+    (if (list-empty? sites)
+        None
+        (let ()
+          (def/mutable found None)
+          (free-names-with (fun (n r _)
+                             (when (and (none? found)
+                                        (loop (:for (Tuple m at) sites) (:acc hit (oring (and (= m n) (= at r)))) => hit))
+                               (set! found (Some n))))
+                           #f
+                           (list->hashset bound)
+                           e)
+          found)))
+  (match (in-part (list-append params keywords) (record-ref tpl body))
+    ((Some n) (Some n))
+    (None
+     (loop (:for d (record-ref tpl defaults))
+           (:for i (range 0 (list-length (record-ref tpl defaults))))
+           (:let hit (in-part (list-append params (list-take keywords i)) d))
+           (:finish (some? hit) hit)
+       => None))))
+
+;; The variable of its own module that `tpl` sets, when it is spliced into
+;; another module, if any. Kept by `key`.
+(: (-> Inliner string InlineTemplate (Option Symbol)))
+(defun (sets-other-module ix key tpl)
+  (if (= (record-ref tpl origin-module) (record-ref ix into-module))
+      None
+      (match (mutablemap-try-ref (record-ref ix writes-module) key)
+        ((Some found) found)
+        (None
+         (def found (module-variable-set tpl))
+         (mutablemap-set! (record-ref ix writes-module) key found)
+         found))))
+
+(: (-> Inliner TypedExpr TypedExpr))
+(defun (inline-expr ix e)
+  (def c (cells-of ix))
+  (match (record-ref e node)
+    ((TTraitCall tref args kws)
+     (def args* {listing (inline-expr ix a) (:for a args)})
+     (def kws* {listing (Tuple n (inline-expr ix x)) (:for (Tuple n x) kws)})
+     ;; The first pass decided this call already. Only a body the second
+     ;; pass spliced has trait calls it has not seen.
+     (if (and (record-ref ix second-pass) (not (record-ref ix in-splice)))
+         (with-node e (TTraitCall tref args* kws*))
+         (match (record-ref tref resolved)
+           ;; An interface trait at a generic receiver: lowering passes a
+           ;; dictionary. This also keeps a blanket impl from being spliced
+           ;; where a specific one may apply.
+           (None (with-node e (TTraitCall tref args* kws*)))
+           ((Some (Tuple impl-key ty-args))
+            (def env (record-ref ix ienv))
+            (def reg (record-ref env registry))
+            (def trait (record-ref tref trait))
+            (def method (record-ref tref method))
+            (def key (inline-key trait method impl-key))
+            ;; `Written` and `Displayed` have static landing pads already, and
+            ;; their derived bodies nest without end.
+            (def template
+              (if (or (= (symbol->string trait) "Written") (= (symbol->string trait) "Displayed"))
+                  None
+                  (map-try-ref (record-ref reg inline-methods) (Tuple trait method impl-key))))
+            ;; A suspending method is never spliced: the call is what the
+            ;; suspend check reads.
+            (def mandatory
+              (match (map-try-ref (record-ref reg traits) trait)
+                ((Some info) (match (record-ref info kind) (InlineTrait #t) (_ #f)))
+                (None #f)))
+            (def spliceable
+              (match template
+                ((Some tpl)
+                 (and (or mandatory (not (record-ref ix mandatory-only)))
+                      (not (map-has-key? (record-ref ix active) key))
+                      (= (list-length (record-ref tpl params)) (list-length args*))
+                      (list-empty? kws*)
+                      (not (call-suspends? c (record-ref tref method-type)))
+                      (not (wants-suspending-copy? c (record-ref tref method-type)))))
+                (None #f)))
+            (match template
+              ((Some tpl)
+               #:when spliceable
+               (def fallback #(landing-pad env tref impl-key ty-args args* Nil e))
+               (match (sets-other-module ix key tpl)
+                 ((Some _) (fallback))
+                 (None
+                  (splice-template ix
+                                   key
+                                   (str "the '" (symbol->string method) "' implementation of '" (symbol->string trait)
+                                        "' for '" impl-key "'")
+                                   tpl
+                                   args*
+                                   Nil
+                                   e
+                                   TraitMethod
+                                   (impl-types c env trait impl-key ty-args)
+                                   fallback))))
+              (_ (landing-pad env tref impl-key ty-args args* kws* e)))))))
+    ((TApply callee args kws)
+     (match (record-ref callee node)
+       ((TIdent name _)
+        (def args* {listing (inline-expr ix a) (:for a args)})
+        (def kws* {listing (Tuple n (inline-expr ix x)) (:for (Tuple n x) kws)})
+        (def call (with-node e (TApply callee args* kws*)))
+        ;; Calls in loops in the first pass, the others in the second.
+        (def this-pass
+          (if (record-ref ix second-pass)
+              (or (not (record-ref ix in-loop)) (record-ref ix in-splice))
+              (record-ref ix in-loop)))
+        (if (or (record-ref ix in-guard) (not this-pass) (record-ref ix mandatory-only))
+            call
+            (match (inline-opted-in ix name callee args* kws* call)
+              ((Some inlined) inlined)
+              (None (if (list-empty? kws*) (inline-function-call ix name callee args* call) call)))))
+       (_ (map-children #(inline-expr ix &) e))))
+    ;; A lambda has the colour of its own type.
+    ((TLambda parameters body)
+     (with-node e (TLambda parameters (inline-expr (record-set ix (can-suspend (call-suspends? c (record-ref e type))))
+                                                   body))))
+    ;; A body-local function.
+    ((TLet name #t fn value body)
+     (match (record-ref value node)
+       ((TLambda _ _)
+        (def fn* (record-set fn (keyword-args {listing (Tuple k t (inline-expr ix d))
+                                                       (:for (Tuple k t d) (record-ref fn keyword-args))})))
+        (def value* (inline-bound-function ix value))
+        (with-node e (TLet name #t fn* value* (inline-expr ix body))))
+       (_ (map-children #(inline-expr ix &) e))))
+    ;; A `seq` body never suspends, and a hoisted form runs in a method of its
+    ;; own.
+    ((TSeq body) (with-node e (TSeq (inline-expr (record-set ix (can-suspend #f)) body))))
+    ((THoist body) (with-node e (THoist (inline-expr (record-set ix (can-suspend #f)) body))))
+    ;; A spawned call keeps its call, its operands bound in the parent. A body
+    ;; spliced here was checked after `SpawnSplit`, so it is split now.
+    ((TBjo body kind)
+     (def split (split-spawns e))
+     (if (not (eq? split e))
+         (inline-expr ix split)
+         (match (record-ref body node)
+           ((TTraitCall _ _ _) e)
+           ((TApply callee args kws)
+            (def callee*
+              (match (record-ref callee node)
+                ((TIdent _ _) callee)
+                (_ (inline-expr ix callee))))
+            (def args* {listing (inline-expr ix a) (:for a args)})
+            (def kws* {listing (Tuple n (inline-expr ix x)) (:for (Tuple n x) kws)})
+            (with-node e (TBjo (with-node body (TApply callee* args* kws*)) kind)))
+           ;; A spawned block runs on a fiber of its own.
+           (_ (with-node e (TBjo (inline-expr (record-set ix (can-suspend #f)) body) kind))))))
+    ;; The members of a group are loops.
+    ((TLetRec bindings body)
+     (def loop-ix (record-set ix (in-loop #t)))
+     (def bindings*
+       {listing (Tuple n fun? (record-set fn (keyword-args {listing (Tuple k t (inline-expr ix d))
+                                                                    (:for (Tuple k t d) (record-ref fn keyword-args))}))
+                       (if fun? (inline-bound-function loop-ix value) (inline-expr loop-ix value)))
+                (:for (Tuple n fun? fn value) bindings)})
+     (with-node e (TLetRec bindings* (inline-expr ix body))))
+    ;; A pattern's view step is emitted where a guard is.
+    ((TMatch target clauses)
+     (def guard-ix (record-set ix (in-guard #t)))
+     (: (-> TypedPattern TypedPattern))
+     (defun (map-pattern p)
+       (map-pattern-children-with #(inline-expr guard-ix &) map-pattern p))
+     (def clauses*
+       {listing (TMatchClause (pattern (map-pattern (record-ref cl pattern)))
+                              (guard (option-map #(inline-expr guard-ix &) (record-ref cl guard)))
+                              (body (inline-expr ix (record-ref cl body))))
+                (:for cl clauses)})
+     (with-node e (TMatch (inline-expr ix target) clauses*)))
+    (_ (map-children #(inline-expr ix &) e))))
+
+;; The lambda of a function-shaped binding, with the colour it is decided
+;; to have, or the colour of the code around it while it is not decided
+;; (`inlineBoundFunction`).
+(: (-> Inliner TypedExpr TypedExpr))
+(defun (inline-bound-function ix value)
+  (def c (cells-of ix))
+  (match (record-ref value node)
+    ((TLambda parameters body)
+     (def can-suspend
+       (match (resolve-head c (record-ref value type))
+         ((TFun _ _ eff _)
+          (match (prune-effect c eff)
+            (EAsync #t)
+            ((EMeta _) (record-ref ix can-suspend))
+            (_ #f)))
+         (_ #f)))
+     (with-node value (TLambda parameters (inline-expr (record-set ix (can-suspend can-suspend)) body))))
+    (_ (inline-expr ix value))))
+
+;; Whether `arg` is a function whose body is known here: a lambda without a
+;; yield point, or a top-level function that is not a `defbjouble`.
+(: (-> Inliner TypedExpr bool))
+(defun (known-function? ix arg)
+  (def c (cells-of ix))
+  (def env (record-ref ix ienv))
+  (match (record-ref arg node)
+    ((TLambda _ body)
+     (and (not (call-suspends? c (record-ref arg type)))
+          (not (yields? c body))
+          (not (calls-colour-chosen-double? env body))))
+    ((TIdent name _)
+     (match (top-level-function ix name)
+       ((Some (Tuple _ original))
+        (def doubles (record-ref (record-ref env registry) double-defs))
+        (and (function-type? c (record-ref arg type))
+             (not (map-has-key? doubles name))
+             (not (map-has-key? doubles original))))
+       (None #f)))
+    (_ #f)))
+
+;; The call of a top-level function given a known function, spliced when its
+;; body is published (`inlineFunctionCall`).
+(: (-> Inliner Symbol TypedExpr (List TypedExpr) TypedExpr TypedExpr))
+(defun (inline-function-call ix name callee args call)
+  (def c (cells-of ix))
+  (def env (record-ref ix ienv))
+  (def reg (record-ref env registry))
+  (def origin
+    (if (loop (:for a args) (:acc hit (oring (known-function? ix a))) => hit)
+        (top-level-function ix name)
+        None))
+  (def template
+    (match origin
+      ((Some (Tuple origin-module original))
+       (match (map-try-ref (record-ref reg constrained-bodies) original)
+         ((Some tpl) #:when (= (record-ref tpl origin-module) origin-module)
+          (Some (Tuple (function-key origin-module original) tpl)))
+         (_ None)))
+      (None None)))
+  ;; A spliced body calls a function by its qualified name, which is not a
+  ;; key in `bindings`; the name it was written as is.
+  (def binding
+    (match (map-try-ref (record-ref env bindings) name)
+      ((Some b) (Some b))
+      (None
+       (match origin
+         ((Some (Tuple _ original)) (map-try-ref (record-ref env bindings) original))
+         (None None)))))
+  (def unconstrained
+    (match binding
+      ((Some b) (list-empty? (scheme-constraints (record-ref b scheme))))
+      (None #f)))
+  (def t-args
+    (match (record-ref callee node)
+      ((TIdent _ t-args) t-args)
+      (_ Nil)))
+  (def spliceable
+    (match template
+      ((Some (Tuple key tpl))
+       (and (not (map-has-key? (record-ref ix active) key))
+            (= (list-length (record-ref tpl params)) (list-length args))
+            (list-empty? (record-ref tpl keywords))
+            unconstrained
+            (not (call-suspends? c (record-ref callee type)))
+            (not (wants-suspending-copy? c (record-ref callee type)))))
+      (None #f)))
+  (match template
+    ((Some (Tuple key tpl))
+     #:when spliceable
+     (match (sets-other-module ix key tpl)
+       ((Some _) call)
+       (None
+        (splice-template ix key (str "'" (symbol->string name) "'") tpl args Nil call GivenFunction
+                         (function-types (ctx-checker (record-ref ix cx)) binding t-args)
+                         (fun () call)))))
+    (_ call)))
+
+;; A plain call of a function written `#:inline`, spliced where it may be
+;; (`inlineOptedIn`). `None` when the function is not written `#:inline`.
+;; - A bjoroutine is spliced only where a yield point is allowed, and not
+;;   when it is given a function value.
+(: (-> Inliner Symbol TypedExpr (List TypedExpr) (List (Tuple Symbol TypedExpr)) TypedExpr (Option TypedExpr)))
+(defun (inline-opted-in ix name callee args kws call)
+  (def c (cells-of ix))
+  (def ch (ctx-checker (record-ref ix cx)))
+  (def env (record-ref ix ienv))
+  (def reg (record-ref env registry))
+  (def template
+    (if (in-set? (record-ref reg inline-copies) name)
+        ;; A copy `Monomorphise` made of a constrained function written
+        ;; `#:inline`, filed under its own name.
+        (match (map-try-ref (record-ref reg constrained-bodies) name)
+          ((Some tpl) (Some (Tuple (function-key (record-ref tpl origin-module) name) name tpl)))
+          (None None))
+        (match (top-level-function ix name)
+          ((Some (Tuple origin-module original))
+           (match (map-try-ref (record-ref reg constrained-bodies) original)
+             ((Some tpl) #:when (and (record-ref tpl inline) (= (record-ref tpl origin-module) origin-module))
+              (Some (Tuple (function-key origin-module original) original tpl)))
+             (_ None)))
+          (None None))))
+  (match template
+    (None None)
+    ((Some (Tuple key original tpl))
+     (def suspending (call-suspends? c (record-ref callee type)))
+     ;; A function constrained only over .NET interfaces is copied where it
+     ;; is called at known types.
+     (def unconstrained
+       (match (map-try-ref (record-ref env bindings) name)
+         ((Some b)
+          (or (list-empty? (scheme-constraints (record-ref b scheme)))
+              (and (only-clr-constraints? env name)
+                   (ground? c (prune ch reg (record-ref callee type))))))
+         (None #f)))
+     (def doubles (record-ref reg double-defs))
+     (def keywords (record-ref tpl keywords))
+     (if (and (not (map-has-key? (record-ref ix active) key))
+              (= (list-length (record-ref tpl params)) (list-length args))
+              (loop (:for (Tuple k _) kws) (:acc ok (anding (list-contains? keywords k))) => ok)
+              (or (list-empty? keywords) (not suspending))
+              unconstrained
+              (not (wants-suspending-copy? c (record-ref callee type)))
+              (not (map-has-key? doubles name))
+              (not (map-has-key? doubles original))
+              (or (not suspending)
+                  (and (record-ref ix can-suspend)
+                       (not (loop (:for a args) (:acc hit (oring (passes-function? c a))) => hit)))))
+         (match (sets-other-module ix key tpl)
+           ((Some variable)
+            (warn (ctx-diags (record-ref ix cx))
+                  (str "'" (symbol->string name) "' is written #:inline, but is not inlined at "
+                       (format-pos (record-ref call range)) ": it sets '" (symbol->string variable)
+                       "', a variable of the module it is written in, and this module cannot set it."))
+            (Some call))
+           (None
+            (def t-args
+              (match (record-ref callee node)
+                ((TIdent _ t-args) t-args)
+                (_ Nil)))
+            (def types (function-types ch (map-try-ref (record-ref env bindings) name) t-args))
+            (Some (splice-template ix key (str "'" (symbol->string name) "'") tpl args kws call (OptedIn suspending)
+                                   types (fun () call)))))
+         (Some call)))))
+
+;; The template's copy spliced at the call `e` (`spliceTemplate`), or
+;; `(fallback)`.
+;; - A trait method's splice is free. A function's costs the declaration's
+;;   budget its size, given back when the splice is given up; an ordinary
+;;   function written `#:inline` costs nothing.
+;; - Given up: a function given a function whose copy calls a `defbjouble`,
+;;   has a yield point, or does not fit the budget; one written `#:inline`
+;;   whose copy has a yield point where the function does not suspend, or
+;;   none where it does; a function given a lambda that the copy would only
+;;   bind to a local.
+;; - A copy that does not check warns and is given up.
+(: (-> Inliner string string InlineTemplate (List TypedExpr) (List (Tuple Symbol TypedExpr)) TypedExpr SpliceKind
+       CallTypes (-> TypedExpr) TypedExpr))
+(defun (splice-template ix key describe tpl args kws e kind types fallback)
+  (def c (cells-of ix))
+  (def diags (ctx-diags (record-ref ix cx)))
+  (def env (record-ref ix ienv))
+  (def budget (record-ref ix budget))
+  (def budget-at-start (record-ref budget left))
+  (def suspending
+    (match kind
+      ((OptedIn s) s)
+      (_ #f)))
+  (match (try
+           (let ()
+             (def copy (copy-at ix key tpl args kws e types suspending))
+             (def fresh-params (record-ref copy copy-params))
+             (defun (fresh-of k)
+               (def (Some n) (map-try-ref (record-ref copy copy-keywords) k) :panic)
+               n)
+             (def qualified (record-ref copy copy-body))
+             (def qualified-defaults (record-ref copy copy-defaults))
+             (def typed-body (record-ref copy copy-checked))
+             (def w (record-ref ix writable))
+             ;; The body's own mutable locals are new names, which a call in it
+             ;; can give as an argument.
+             (def inner-ix
+               (record-set ix
+                           (active (map-set (record-ref ix active) key #t))
+                           (in-splice #t)
+                           (writable (record-set w (w-vars (set-union (record-ref w w-vars) (written-in qualified)))))))
+             (def bindings
+               (list-append (loop (:for p fresh-params) (:for a args) (:acc out (listing (Tuple p a))) => out)
+                            {listing (Tuple (fresh-of k) a) (:for (Tuple k a) kws)}))
+             (def budget-before (record-ref budget left))
+             (def cost
+               (match kind
+                 (TraitMethod 0)
+                 ((OptedIn #f) 0)
+                 (_ (+ (guard-free-size typed-body)
+                       (loop (:for (Tuple _ d) qualified-defaults) (:acc n (summing (guard-free-size d))) => n)))))
+             (def parts (Cons qualified {listing d (:for (Tuple _ d) qualified-defaults)}))
+             ;; Read before qualification, which rewrites the names
+             ;; `double-defs` knows.
+             (def refused
+               (match kind
+                 (TraitMethod #f)
+                 (GivenFunction
+                  (or (calls-colour-chosen-double? env typed-body) (yields? c typed-body) (> cost budget-before)))
+                 ((OptedIn s)
+                  (or (loop (:for p parts) (:acc hit (oring (calls-colour-chosen-double? env p))) => hit)
+                      (not (= (yields? c typed-body) s))
+                      (loop (:for (Tuple _ d) qualified-defaults) (:acc hit (oring (yields? c d))) => hit)
+                      (> cost budget-before)))))
+             (if refused
+                 (fallback)
+                 (let ()
+                   (record-set! budget (left (- budget-before cost)))
+                   ;; This key is held down on the current path only.
+                   (def inlined (inline-expr inner-ix qualified))
+                   (def inlined-defaults {listing (Tuple n (inline-expr inner-ix d)) (:for (Tuple n d) qualified-defaults)})
+                   ;; A function is spliced for its lambdas: one that would only
+                   ;; be bound to a local keeps the call.
+                   (def lambda-kept
+                     (loop (:for (Tuple name arg) bindings)
+                           (:acc hit (oring (match (record-ref arg node)
+                                              ((TLambda _ _) (> (occurrences name inlined) 1))
+                                              (_ #f))))
+                       => hit))
+                   (if (and (match kind (GivenFunction #t) (_ #f)) lambda-kept)
+                       (let ()
+                         (record-set! budget (left budget-before))
+                         (fallback))
+                       (let ()
+                         ;; Nested splices added mutable locals `inner-ix`
+                         ;; does not know of.
+                         (def w* (record-set w (w-vars (set-union (record-ref (record-ref inner-ix writable) w-vars)
+                                                                  (written-in inlined)))))
+                         ;; A default is evaluated after the arguments, in the
+                         ;; order the parameters were declared. One that is
+                         ;; trivial and reads no parameter is substituted; any
+                         ;; other is bound around the body.
+                         (def roots (record-ref copy copy-roots))
+                         (defun (substituted? d)
+                           (and (trivial? w* d)
+                                (loop (:for r roots) (:acc ok (anding (= (occurrences r d) 0))) => ok)))
+                         (def trivial-defaults {listing x (:for x inlined-defaults) (:when (substituted? (snd x)))})
+                         (def bound-defaults {listing x (:for x inlined-defaults) (:when (not (substituted? (snd x))))})
+                         (def with-defaults
+                           (loop (:for (Tuple n d) (list-reverse bound-defaults))
+                                 (:acc acc (folding inlined
+                                                    (TypedExpr (type (record-ref acc type))
+                                                               (range (record-ref d range))
+                                                               (node (TLet n #f (no-params Nil) d acc)))))
+                             => acc))
+                         (beta-reduce c diags w*
+                                      (bind-arguments c diags w* describe (list-append bindings trivial-defaults)
+                                                      with-defaults)))))))
+           #:catch (System.Exception))
+    ((Ok result) result)
+    ((Err ex)
+     ;; The call is always a correct answer.
+     (warn diags (str "could not inline " describe " at " (format-pos (record-ref e range)) ": " (.-Message ex)
+                      ". Falling back to a call."))
+     (record-set! budget (left budget-at-start))
+     (fallback))))
+
+;; Union of two name sets.
+(: (-> NameSet NameSet NameSet))
+(defun (set-union a b)
+  (if (map-empty? b)
+      a
+      (loop (:for n (set-names b)) (:acc acc (folding a (set-add acc n))) => acc)))
+
+;; ---------------------------------------------------------------------------
+;; Declarations
+;; ---------------------------------------------------------------------------
+
+(: (-> Inliner TDecl TDecl))
+(defun (inline-decl ix d)
+  (def c (cells-of ix))
+  (def env (record-ref ix ienv))
+  (def reg (record-ref env registry))
+  (match d
+    ((TModule name decls r)
+     (def ix* (record-set ix (into-module (symbol->string name))))
+     (TModule name {listing (inline-decl ix* x) (:for x decls)} r))
+    ((TImpl trait kind arity target assocs dicts methods r)
+     (def key
+       (match (impl-key c target)
+         ((Some k) k)
+         (None "")))
+     ;; A splice is checked again in a body, under the pins of the where
+     ;; clause.
+     (def ix*
+       (match (map-try-ref (record-ref reg impl-targets) (Tuple trait key))
+         ((Some target) (record-set ix (ienv (record-set env (registry (with-pins-of (record-ref target constraints) reg))))))
+         (None ix)))
+     ;; A method holds its own key over its body, so that a call of itself
+     ;; stays a call, which loop lowering then reads.
+     (def methods*
+       {listing (match m
+                  ((TDefun n _ _ _ _ _ _ _ _)
+                   (inline-decl (record-set ix* (active (map-set (record-ref ix* active) (inline-key trait n key) #t))) m))
+                  (_ (inline-decl ix* m)))
+                (:for m methods)})
+     (TImpl trait kind arity target assocs dicts methods* r))
+    ;; A function holds its own key over its body.
+    ((TDefun name _ args kws rest _ effect body _)
+     (def active
+       (match (map-try-ref (record-ref ix module-of) name)
+         ((Some (Tuple m original)) (map-set (record-ref ix active) (function-key m original) #t))
+         (None (record-ref ix active))))
+     (def shadowed
+       (loop (:for n (list-append {listing n (:for (Tuple n _) args)}
+                                  (list-append {listing n (:for (Tuple n _ _) kws)}
+                                               (match rest
+                                                 ((Some (Tuple n _)) (list n))
+                                                 (None Nil)))))
+             (:acc acc (folding (local-binders body) (set-add acc n)))
+         => acc))
+     (def env*
+       (match (map-try-ref (record-ref env bindings) name)
+         ((Some b)
+          (record-set env (registry (with-pins-of (scheme-constraints (record-ref b scheme)) reg))))
+         (None env)))
+     (inline-in-two-passes (record-set ix
+                                       (ienv env*)
+                                       (active active)
+                                       (shadowed shadowed)
+                                       (can-suspend (match (prune-effect c effect) (EAsync #t) (_ #f))))
+                           d))
+    (_
+     (def shadowed (typed-fold-decl add-binders (map-empty) d))
+     (inline-in-two-passes (record-set ix (shadowed shadowed) (can-suspend #f)) d))))
+
+;; Inlines in one declaration, in two passes with one budget
+;; (`inlineInTwoPasses`): the calls in loops first, then the others with what
+;; is left.
+(: (-> Inliner TDecl TDecl))
+(defun (inline-in-two-passes ix d)
+  (def size (typed-fold-decl (fun (n e) (- (+ n 1) (guard-nodes-at e))) 0 d))
+  (def ix* (record-set ix (budget (Budget (left (max growth-floor (* growth-factor size)))))))
+  (def first (map-decl #(inline-expr (record-set ix* (second-pass #f)) &) d))
+  (map-decl #(inline-expr (record-set ix* (second-pass #t)) &) first))
+
+;; The copies of `#:inline` functions nothing names any longer, taken out
+;; (`dropUnusedInlineCopies`). A copy a kept copy names is kept.
+(: (-> NameSet (List TDecl) (List TDecl)))
+(defun (drop-unused-inline-copies copies decls)
+  (if (map-empty? copies)
+      decls
+      (let ()
+        (: (-> (List TDecl) (List TDecl)))
+        (defun (flatten ds)
+          (loop (:for d ds)
+                (:subloop)
+                (:for x (match d
+                          ((TModule _ inner _) (flatten inner))
+                          (_ (list d))))
+                (:acc out (listing x))
+            => out))
+        (defun (names-in d)
+          (typed-fold-decl (fun (acc e)
+                             (match (record-ref e node)
+                               ((TIdent n _) (set-add acc n))
+                               (_ acc)))
+                           (map-empty)
+                           d))
+        (: (-> TDecl (Option Symbol)))
+        (defun (copy-of d)
+          (match d
+            ((TDefun name _ _ _ _ _ _ _ _) #:when (in-set? copies name) (Some name))
+            (_ None)))
+        (def all (flatten decls))
+        (def copy-refs
+          (loop (:for d all)
+                (:when-let (Some n) (copy-of d))
+                (:acc m (mapping (Tuple n (names-in d))))
+            => m))
+        (def others
+          (loop (:for d all)
+                (:when (none? (copy-of d)))
+                (:acc acc (folding (map-empty) (set-union acc (names-in d))))
+            => acc))
+        (: (-> NameSet NameSet))
+        (defun (grow used)
+          (def next
+            (loop (:for (Tuple n refs) (map->list copy-refs))
+                  (:acc acc (folding used (if (in-set? used n) (set-union acc refs) acc)))
+              => acc))
+          (if (= (map-length next) (map-length used)) used (grow next)))
+        (def used (grow others))
+        (: (-> (List TDecl) (List TDecl)))
+        (defun (drop ds)
+          (loop (:for d ds)
+                (:let kept
+                      (match d
+                        ((TModule n inner r) (Some (TModule n (drop inner) r)))
+                        (_
+                         (match (copy-of d)
+                           ((Some n) #:when (not (in-set? used n)) None)
+                           (_ (Some d))))))
+                (:when-let (Some x) kept)
+                (:acc out (listing x))
+            => out))
+        (drop decls))))
+
+;; Every statically resolved trait call of `decls`, every call of a
+;; published function given a known function, and every plain call of a
+;; function written `#:inline` that may be copied, spliced (`run`).
+;; - `optimize` #f splices only an inline trait's methods.
+(: (-> Ctx bool Env (Map Symbol (Tuple string Symbol)) (List TDecl) (List TDecl)))
+(defun (inline-program cx optimize env module-of decls)
+  (def reg (record-ref env registry))
+  (def qualified
+    (loop (:for (Tuple _ origin) (map->list module-of))
+          (:let (Tuple m original) origin)
+          (:acc acc (folding (map-empty)
+                             (map-set acc
+                                      (string->symbol (qualified-binding m (symbol->string original)))
+                                      (Tuple m original))))
+      => acc))
+  ;; A module's `def/mutable` is named as its module wrote it, as an import
+  ;; made it visible, and qualified in a spliced body.
+  (def mutable-origins
+    (loop (:for origin (list-append
+                        (collect-decls (fun (d)
+                                         (match d
+                                           ((TModule m inner _)
+                                            (loop (:for x inner)
+                                                  (:when-let (TDefMutable n _ _ _) x)
+                                                  (:acc out (listing (Tuple (symbol->string m) n)))
+                                              => out))
+                                           (_ Nil)))
+                                       decls)
+                        (loop (:for (Tuple visible origin) (map->list module-of))
+                              (:when (match (map-try-ref (record-ref env bindings) visible)
+                                       ((Some b) (record-ref b mutable))
+                                       (None #f)))
+                              (:acc out (listing origin))
+                          => out)))
+          (:acc m (folding (map-empty) (map-set m origin #t)))
+      => m))
+  (defun (mutable-names names)
+    (loop (:for (Tuple n origin) (map->list names))
+          (:when (map-has-key? mutable-origins origin))
+          (:acc acc (folding (map-empty) (set-add acc n)))
+      => acc))
+  (def variables
+    (set-union (loop (:for d decls) (:acc acc (folding (map-empty) (typed-fold-decl written-here acc d))) => acc)
+               (set-union (mutable-names module-of)
+                          (set-union (mutable-names qualified)
+                                     (loop (:for (Tuple origin _) (map->list mutable-origins))
+                                           (:let (Tuple m n) origin)
+                                           (:acc acc (folding (map-empty)
+                                                              (set-add acc (string->symbol (qualified-binding m (symbol->string n))))))
+                                       => acc)))))
+  (def fields
+    (loop (:for (Tuple _ fs) (map->list (record-ref reg mutable-record-fields)))
+          (:subloop)
+          (:for f fs)
+          (:acc acc (folding (map-empty) (set-add acc f)))
+      => acc))
+  (def ix
+    (Inliner (cx cx)
+             (ienv env)
+             (active (map-empty))
+             (module-of module-of)
+             (qualified qualified)
+             (shadowed (map-empty))
+             (in-guard #f)
+             (in-loop #f)
+             (in-splice #f)
+             (second-pass #f)
+             (writable (Writable (w-vars variables) (w-fields fields)))
+             (budget (Budget (left 0)))
+             (can-suspend #f)
+             (mandatory-only (not optimize))
+             (into-module (record-ref env current-module))
+             (kept (mutablemap))
+             (writes-module (mutablemap))))
+  (drop-unused-inline-copies (record-ref reg inline-copies) {listing (inline-decl ix d) (:for d decls)}))

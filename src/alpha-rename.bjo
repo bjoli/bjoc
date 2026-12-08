@@ -1,13 +1,256 @@
-;; (bjoc alpha-rename) — renaming in typed trees (`AlphaRename`).
+;; (bjoc alpha-rename) — renaming in typed and untyped trees (`AlphaRename`).
 ;;
-;; - `apply-qualification`: the free names of a body written in another
-;;   module, rewritten to the names they have there.
+;; - Untyped: `freshen`, `qualification-of`, `reach-hidden`, and the type
+;;   substitutions a copy of a body at other types needs (`subst-body-types`,
+;;   `body-type-vars`).
+;; - Typed: `apply-qualification`, `rename-typed`, `freshen-typed` and
+;;   `freshen-typed-with`, all but the first through `rename-core`.
 
-(export apply-qualification)
+(export
+  freshen
+  qualification-of
+  reach-hidden
+  bare-var
+  subst-ftype
+  map-body-types
+  subst-body-types
+  subst-args
+  body-type-vars
+  pattern-names
+  apply-qualification
+  rename-typed
+  freshen-typed
+  freshen-typed-with)
 
 (import (std prelude))
+(import (std hashset))
+(import (bjoc ast))
+(import (except (bjoc ast-util) map-children))
+(import (bjoc gensym))
+(import (only (bjoc naming) qualified-binding))
 (import (bjoc typed-ast))
 (import (bjoc typed-map))
+
+;; ---------------------------------------------------------------------------
+;; Untyped
+;; ---------------------------------------------------------------------------
+
+;; `expr` with every renamable binder given a fresh name, and the free
+;; occurrences of `roots` renamed to fresh names (`Hygiene.freshen`).
+;; - Returns the expression and the roots' substitution.
+(: (-> (List Symbol) Expr (Tuple Expr (Map Symbol Symbol))))
+(defun (freshen roots expr)
+  (def root-subst
+    (loop (:for r roots)
+          (:when (is-renamable? r))
+          (:acc out (mapping (Tuple r (gensym (symbol->string r)))))
+      => out))
+  (Tuple (rename-with (hashset-empty)
+                      #(if (is-renamable? &) (gensym (symbol->string &)) &)
+                      root-subst
+                      expr)
+         root-subst))
+
+;; Whether `n` is a qualified reference, `Module::name`.
+(: (-> Symbol bool))
+(defun (qualified-reference? n)
+  (string-contains? (symbol->string n) "::"))
+
+;; The qualified references `body` names, free or resolved.
+(: (-> Expr (HashSet Symbol)))
+(defun (qualified-references body)
+  (: (-> (HashSet Symbol) Expr (HashSet Symbol)))
+  (defun (go acc e)
+    (def acc*
+      (match e
+        ((EIdent n _) (if (qualified-reference? n) (hashset-add acc n) acc))
+        ((EResolved n _) (if (qualified-reference? n) (hashset-add acc n) acc))
+        (_ acc)))
+    (loop (:for c (expr-children e)) (:acc a (folding acc* (go a c))) => a))
+  (go (hashset-empty) body))
+
+;; The qualification of a body a module publishes
+;; (`AlphaRename.qualificationOf`).
+;; - A free name `module-of` has maps to its module's qualified reference.
+;; - A qualified reference the body names maps to itself.
+;; - A name with no module of its own (a constructor, a builtin, a trait
+;;   method) is not in it.
+(: (-> (Map Symbol (Tuple string Symbol)) (List Symbol) Expr (Map Symbol Symbol)))
+(defun (qualification-of module-of parameters body)
+  (def from-free
+    (loop (:for n (free-names (list->hashset parameters) body))
+          (:when-let (Some (Tuple m original)) (map-try-ref module-of n))
+          (:acc out (folding (map-empty) (map-set out n (string->symbol (qualified-binding m (symbol->string original))))))
+      => out))
+  (loop (:for n (qualified-references body))
+        (:acc out (folding from-free (map-set out n n)))
+    => out))
+
+;; `body`, written in another module, with each name of `qualification` that
+;; this module binds only under its qualified reference renamed to that
+;; reference (`AlphaRename.reachHidden`).
+(: (-> (-> Symbol bool) (Map Symbol Symbol) Expr Expr))
+(defun (reach-hidden bound? qualification body)
+  (def hidden
+    (loop (:for (Tuple n q) (map->list qualification))
+          (:when (bound? q))
+          (:acc out (mapping (Tuple n q)))
+      => out))
+  (rename-free hidden body))
+
+;; A type variable's name without its `'`.
+(: (-> Symbol Symbol))
+(defun (bare-var v)
+  (: (-> string string))
+  (defun (trim t)
+    (if (string-starts-with? t "'")
+        (trim (substring t (string-cursor-forward t (string-cursor-start t) 1) (string-cursor-end t)))
+        t))
+  (def t (symbol->string v))
+  (if (string-starts-with? t "'") (string->symbol (trim t)) v))
+
+;; A written type with its type variables replaced by `subst`.
+(: (-> (Map Symbol FType) FType FType))
+(defun (subst-ftype subst ft)
+  (def go #(subst-ftype subst &))
+  (match ft
+    ((TName n _) #:when (string-starts-with? (symbol->string n) "'")
+     (match (map-try-ref subst (bare-var n)) ((Some t) t) (None ft)))
+    ((TName _ _) ft)
+    ((TApp n args r) (TApp n {listing (go a) (:for a args)} r))
+    ((TArrow mandatory keywords rest ret colour r)
+     (TArrow {listing (go a) (:for a mandatory)}
+             {listing (Tuple k (go t)) (:for (Tuple k t) keywords)}
+             (option-map go rest)
+             (go ret)
+             colour
+             r))))
+
+;; `expr` with `ty` applied to every type it writes: binding and parameter
+;; annotations, and cast targets (`AlphaRename.mapBodyTypes`).
+(: (-> (-> FType FType) Expr Expr))
+(defun (map-body-types ty expr)
+  (def go #(map-body-types ty &))
+  (def pattern #(map-pattern-steps go &))
+  (: (-> (List Expr) (List Expr)))
+  (defun (all xs) {listing (go x) (:for x xs)})
+  (: (-> (List (Tuple Symbol Expr)) (List (Tuple Symbol Expr))))
+  (defun (fields fs) {listing (Tuple k (go v)) (:for (Tuple k v) fs)})
+  (match expr
+    ((ETuple items r) (ETuple (all items) r))
+    ((EList items r) (EList (all items) r))
+    ((EVec items r) (EVec (all items) r))
+    ((EArray items r) (EArray (all items) r))
+    ((ESplice e r) (ESplice (go e) r))
+    ((EApp target args r) (EApp (go target) (all args) r))
+    ((ECast t e r) (ECast (ty t) (go e) r))
+    ((EDynPack trait-name e r) (EDynPack trait-name (go e) r))
+    ((ELet name fun? args ann value body r)
+     (ELet name fun? (map-arg-types ty args) (option-map ty ann) (go value) (go body) r))
+    ((ELetMono name value body r) (ELetMono name (go value) (go body) r))
+    ((ELetRec bindings body r)
+     (ELetRec {listing (Tuple n fun? (map-arg-types ty args) (option-map ty ann) (go value))
+                       (:for (Tuple n fun? args ann value) bindings)}
+              (go body)
+              r))
+    ((ELetTuple names value body r) (ELetTuple names (go value) (go body) r))
+    ((ELetMutable name ann value body r) (ELetMutable name (option-map ty ann) (go value) (go body) r))
+    ((ESet name value r) (ESet name (go value) r))
+    ((EIf c t f r) (EIf (go c) (go t) (go f) r))
+    ((EWhen c body negated r) (EWhen (go c) (go body) negated r))
+    ((EFun args body colour r) (EFun args (go body) colour r))
+    ((ERecordUpdate target fs r) (ERecordUpdate target (fields fs) r))
+    ((ERecordSet target fs r) (ERecordSet target (fields fs) r))
+    ((EGetField target field r) (EGetField (go target) field r))
+    ((EMatch target clauses r)
+     (EMatch (go target)
+             {listing (Tuple (pattern p) (option-map go g) (go b)) (:for (Tuple p g b) clauses)}
+             r))
+    ((ETryFinally body cleanup r) (ETryFinally (go body) (go cleanup) r))
+    ((ETryCatch body exceptions r) (ETryCatch (go body) exceptions r))
+    ((EHoist body r) (EHoist (go body) r))
+    ((ESeq body r) (ESeq (go body) r))
+    ((EBjo body kind r) (EBjo (go body) kind r))
+    ((ETaskEvent body r) (ETaskEvent (go body) r))
+    ((EYield value r) (EYield (go value) r))
+    ((EYieldFrom value r) (EYieldFrom (go value) r))
+    ((EWithReturn name body r) (EWithReturn name (go body) r))
+    ((EDefMatch binder scrutinee failure sequel r)
+     (EDefMatch (pattern binder) (go scrutinee) (map-def-failure go pattern failure) (go sequel) r))
+    (leaf leaf)))
+
+;; The parameters' annotations and keyword defaults with `ty` applied.
+(: (-> (-> FType FType) (List DefunArg) (List DefunArg)))
+(defun (map-arg-types ty args)
+  {listing (match a
+             ((MandatoryArg n (Some t)) (MandatoryArg n (Some (ty t))))
+             ((KeywordArg n value) (KeywordArg n (map-body-types ty value)))
+             (other other))
+           (:for a args)})
+
+;; `expr` with every type it writes at the types `subst` gives its type
+;; variables (`AlphaRename.substBodyTypes`).
+;; - A copy at other types has to name them: a local parameter annotated with
+;;   the signature's type variable is otherwise generalized on its own.
+(: (-> (Map Symbol FType) Expr Expr))
+(defun (subst-body-types subst expr)
+  (map-body-types #(subst-ftype subst &) expr))
+
+;; `subst-body-types` for an argument list.
+(: (-> (Map Symbol FType) (List DefunArg) (List DefunArg)))
+(defun (subst-args subst args)
+  (map-arg-types #(subst-ftype subst &) args))
+
+;; The type variables the types `expr` writes name, without their `'`.
+(: (-> Expr (HashSet Symbol)))
+(defun (body-type-vars expr)
+  (def found (transienthashset-empty))
+  (: (-> FType void))
+  (defun (visit ft)
+    (match ft
+      ((TName n _)
+       (when (string-starts-with? (symbol->string n) "'")
+         (transienthashset-add! found (bare-var n))))
+      ((TApp _ args _) (loop (:for a args) (:do (visit a))))
+      ((TArrow mandatory keywords rest ret _ _)
+       (loop (:for a mandatory) (:do (visit a)))
+       (loop (:for (Tuple _ t) keywords) (:do (visit t)))
+       (when (some? rest) (visit (option-ref rest)))
+       (visit ret))))
+  (ignore (map-body-types #(let () (visit &) &) expr))
+  (transienthashset->hashset found))
+
+;; ---------------------------------------------------------------------------
+;; Typed
+;; ---------------------------------------------------------------------------
+
+;; The names a typed pattern binds, in order (`AlphaRename.patternNames`).
+(: (-> TypedPattern (List Symbol)))
+(defun (pattern-names pat)
+  (: (-> (List Symbol) TypedPattern (List Symbol)))
+  (defun (go acc p)
+    (: (-> (List Symbol) (List TypedPattern) (List Symbol)))
+    (defun (all acc ps)
+      (loop (:for q ps) (:acc a (folding acc (go a q))) => a))
+    (: (-> (List TypedPattern) (Option TypedPattern) (List Symbol)))
+    (defun (spread items tail)
+      (def acc* (all acc items))
+      (match tail ((Some t) (go acc* t)) (None acc*)))
+    (match (record-ref p node)
+      ((TPIdent n) (Cons n acc))
+      ((TPTypeTest _ (Some n)) (Cons n acc))
+      ((TPList items tail) (spread items tail))
+      ((TPVec items tail) (spread items tail))
+      ((TPArray items tail) (spread items tail))
+      ((TPTuple items) (all acc items))
+      ((TPConstruct _ args) (all acc args))
+      ((TPRecord _ fields) (loop (:for (Tuple _ q) fields) (:acc a (folding acc (go a q))) => a))
+      ((TPApp _ inner) (go acc inner))
+      ((TPAs inner n) (go (Cons n acc) inner))
+      ((TPOr alts) (all acc alts))
+      ((TPAnd alts) (all acc alts))
+      (_ acc)))
+  (list-reverse (go Nil pat)))
 
 ;; `e` with each reference to a name `qualification` has, and each write to
 ;; one (`set!`, a record set), renamed to what it maps it to
@@ -38,3 +281,194 @@
            x*))
       (_ (map-children go x))))
   (if (map-empty? qualification) e (go e)))
+
+;; Whether two name lists are the same names in the same order.
+(: (-> (List Symbol) (List Symbol) bool))
+(defun (same-names? a b)
+  (match (Tuple a b)
+    ((Tuple Nil Nil) #t)
+    ((Tuple (Cons x xs) (Cons y ys)) (and (= x y) (same-names? xs ys)))
+    (_ #f)))
+
+;; `expr` renamed (`AlphaRename.renameCore`).
+;; - `rename-binder` returns each renamable binder's new name. A binder it
+;;   returns unchanged is dropped from the substitution, so it shadows.
+;; - `root-subst`: what the free names are renamed to.
+;; - A keyword parameter keeps its name, because it is the calling convention.
+;;   It is still dropped from the substitution.
+;; - A `TLoop` without a body is its function's own loop: its name and slots
+;;   follow the substitution and are not renamed.
+;; - Binders are renamed in source order, as F# renames them, so fresh names
+;;   are numbered alike.
+(: (-> (-> Symbol Symbol) (Map Symbol Symbol) TypedExpr TypedExpr))
+(defun (rename-core rename-binder root-subst expr)
+  (: (-> (Map Symbol Symbol) Symbol Symbol))
+  (defun (reference subst n)
+    (match (map-try-ref subst n) ((Some m) m) (None n)))
+  (: (-> Symbol (Map Symbol Symbol) (Tuple Symbol (Map Symbol Symbol))))
+  (defun (bind1 n subst)
+    (def n* (if (is-renamable? n) (rename-binder n) n))
+    (Tuple n* (if (= n n*) (map-remove subst n) (map-set subst n n*))))
+  (: (-> (List Symbol) (Map Symbol Symbol) (Tuple (List Symbol) (Map Symbol Symbol))))
+  (defun (bind names subst)
+    (loop (:for n names)
+          (:acc state (folding (Tuple Nil subst)
+                               (let ()
+                                 (def (Tuple out s) state)
+                                 (def (Tuple n* s*) (bind1 n s))
+                                 (Tuple (Cons n* out) s*))))
+      => (Tuple (list-reverse (fst state)) (snd state))))
+  ;; Follows the substitution without renaming.
+  (: (-> (List Symbol) (Map Symbol Symbol) (Tuple (List Symbol) (Map Symbol Symbol))))
+  (defun (keep names subst)
+    (Tuple {listing (reference subst n) (:for n names)} subst))
+  (: (-> LocalFun (Map Symbol Symbol) (Tuple LocalFun (Map Symbol Symbol))))
+  (defun (bind-params fn subst)
+    (def kws (record-ref fn keyword-args))
+    (defun (keyword? n)
+      (loop (:for (Tuple k _ _) kws) (:acc hit (oring (= k n))) => hit))
+    (def renamable {listing n (:for n (record-ref fn params)) (:when (not (keyword? n)))})
+    (def (Tuple renamed subst1) (bind renamable subst))
+    (def subst* (loop (:for (Tuple k _ _) kws) (:acc s (folding subst1 (map-remove s k))) => s))
+    (def new-names (loop (:for n renamable) (:for n* renamed) (:acc m (mapping (Tuple n n*))) => m))
+    (defun (param n) (reference new-names n))
+    (Tuple (LocalFun (params {listing (param n) (:for n (record-ref fn params))})
+                     (keyword-args {listing (Tuple k t (go subst* d)) (:for (Tuple k t d) kws)})
+                     (rest-arg (match (record-ref fn rest-arg)
+                                 ((Some (Tuple n t)) (Some (Tuple (param n) t)))
+                                 (None None))))
+           subst*))
+  ;; A function-shaped value renamed with its `LocalFun`: the parameters are
+  ;; bound once, here, for the lambda and the keyword defaults alike.
+  (: (-> bool LocalFun (Map Symbol Symbol) TypedExpr (Tuple LocalFun TypedExpr)))
+  (defun (fun-value fun? fn subst value)
+    (if (not fun?)
+        (Tuple fn (go subst value))
+        (let ()
+          (def (Tuple fn* vsubst) (bind-params fn subst))
+          (Tuple fn*
+                 (match (record-ref value node)
+                   ((TLambda _ body) (with-node value (TLambda (record-ref fn* params) (go vsubst body))))
+                   (_ (go vsubst value)))))))
+  ;; A pattern with its binders spelled as `inner` says. A view's step is in
+  ;; the scope around the pattern, `subst`.
+  (: (-> (Map Symbol Symbol) (Map Symbol Symbol) TypedPattern TypedPattern))
+  (defun (rename-pattern subst inner p)
+    (match (record-ref p node)
+      ((TPIdent n) (pattern-with p (TPIdent (reference inner n))))
+      ((TPTypeTest t binder) (pattern-with p (TPTypeTest t (option-map #(reference inner &) binder))))
+      ((TPAs q n) (pattern-with p (TPAs (rename-pattern subst inner q) (reference inner n))))
+      (_ (map-pattern-children-with #(go subst &) #(rename-pattern subst inner &) p))))
+  (: (-> (Map Symbol Symbol) TMatchClause TMatchClause))
+  (defun (clause subst c)
+    (def (Tuple _ inner) (bind (pattern-names (record-ref c pattern)) subst))
+    (def pat* (rename-pattern subst inner (record-ref c pattern)))
+    (def guard* (option-map #(go inner &) (record-ref c guard)))
+    (TMatchClause (pattern pat*) (guard guard*) (body (go inner (record-ref c body)))))
+  (: (-> (Map Symbol Symbol) TDefMatchArm TDefMatchArm))
+  (defun (arm subst a)
+    (def (Tuple _ inner) (bind (pattern-names (record-ref a pattern)) subst))
+    (def pat* (rename-pattern subst inner (record-ref a pattern)))
+    (TDefMatchArm (pattern pat*) (body (go inner (record-ref a body)))))
+  (: (-> (Map Symbol Symbol) (List (Tuple Symbol TypedExpr)) (List (Tuple Symbol TypedExpr))))
+  (defun (fields subst fs)
+    {listing (Tuple k (go subst v)) (:for (Tuple k v) fs)})
+  (: (-> (Map Symbol Symbol) TypedExpr TypedExpr))
+  (defun (go subst e)
+    (match (record-ref e node)
+      ((TIdent n targs)
+       (if (map-has-key? subst n) (with-node e (TIdent (reference subst n) targs)) e))
+      ((TSet n v) (with-node e (TSet (reference subst n) (go subst v))))
+      ((TRecordUpdate n fs) (with-node e (TRecordUpdate (reference subst n) (fields subst fs))))
+      ((TRecordSet n fs) (with-node e (TRecordSet (reference subst n) (fields subst fs))))
+      ((TLet n fun? fn v b)
+       (def (Tuple fn* v*) (fun-value fun? fn subst v))
+       (def (Tuple n* bsubst) (bind1 n subst))
+       (with-node e (TLet n* fun? fn* v* (go bsubst b))))
+      ((TLetRec bindings b)
+       (def (Tuple names* gsubst) (bind {listing n (:for (Tuple n _ _ _) bindings)} subst))
+       (def bindings*
+         (loop (:for (Tuple _ fun? fn v) bindings)
+               (:for n* names*)
+               (:let (Tuple fn* v*) (fun-value fun? fn gsubst v))
+               (:acc out (listing (Tuple n* fun? fn* v*)))
+           => out))
+       (with-node e (TLetRec bindings* (go gsubst b))))
+      ((TLetTuple names v b)
+       (def v* (go subst v))
+       (def (Tuple names* bsubst) (bind names subst))
+       (with-node e (TLetTuple names* v* (go bsubst b))))
+      ((TLetMutable n v b)
+       (def v* (go subst v))
+       (def (Tuple n* bsubst) (bind1 n subst))
+       (with-node e (TLetMutable n* v* (go bsubst b))))
+      ((TLambda args b)
+       (def (Tuple args* bsubst) (bind args subst))
+       (with-node e (TLambda args* (go bsubst b))))
+      ((TMatch target clauses)
+       (def target* (go subst target))
+       (with-node e (TMatch target* {listing (clause subst c) (:for c clauses)})))
+      ((TDefMatch binder scrutinee sequel arms)
+       (def (Tuple _ ssubst) (bind (pattern-names binder) subst))
+       (def binder* (rename-pattern subst ssubst binder))
+       (def scrutinee* (go subst scrutinee))
+       (def sequel* (go ssubst sequel))
+       (with-node e (TDefMatch binder* scrutinee* sequel* {listing (arm subst a) (:for a arms)})))
+      ((TLoop members body)
+       (def fresh? (some? body))
+       (defun (bind-or-keep names subst)
+         (if fresh? (bind names subst) (keep names subst)))
+       (def (Tuple names* gsubst) (bind-or-keep {listing (record-ref m loop-name) (:for m members)} subst))
+       (def members*
+         (loop (:for m members)
+               (:for name* names*)
+               (:let slot-names {listing n (:for (Tuple n _) (record-ref m slots))})
+               (:let (Tuple slot-names* s1) (bind-or-keep slot-names gsubst))
+               (:let (Tuple locals* s2)
+                     (if (same-names? (record-ref m locals) slot-names)
+                         (Tuple slot-names* s1)
+                         (bind (record-ref m locals) s1)))
+               (:let slots* (loop (:for n* slot-names*)
+                                  (:for (Tuple _ t) (record-ref m slots))
+                                  (:acc out (listing (Tuple n* t)))
+                              => out))
+               (:acc out (listing (record-set m
+                                              (loop-name name*)
+                                              (slots slots*)
+                                              (locals locals*)
+                                              (body (go s2 (record-ref m body))))))
+           => out))
+       (with-node e (TLoop members* (option-map #(go gsubst &) body))))
+      (_ (map-children #(go subst &) e))))
+  (go root-subst expr))
+
+;; `expr` with the free occurrences of the names in `subst` renamed, every
+;; binder respected (`AlphaRename.renameExpr`).
+(: (-> (Map Symbol Symbol) TypedExpr TypedExpr))
+(defun (rename-typed subst expr)
+  (if (map-empty? subst) expr (rename-core (fun (n) n) subst expr)))
+
+;; A fresh name with the base name of `n` (`Gensym.freshLike`).
+(: (-> Symbol Symbol))
+(defun (fresh-like n)
+  (gensym (base-name (symbol->string n))))
+
+;; `expr` with every binder given a fresh name, and the free occurrences of
+;; `roots` renamed to fresh names (`AlphaRename.freshenTyped`).
+;; - Returns the expression and the roots' substitution.
+(: (-> (List Symbol) TypedExpr (Tuple TypedExpr (Map Symbol Symbol))))
+(defun (freshen-typed roots expr)
+  (def root-subst
+    (loop (:for r roots)
+          (:when (is-renamable? r))
+          (:acc out (mapping (Tuple r (gensym (symbol->string r)))))
+      => out))
+  (Tuple (rename-core fresh-like root-subst expr) root-subst))
+
+;; `expr` with every binder given a fresh name, and its free names renamed by
+;; `root-subst` (`AlphaRename.freshenTypedWith`).
+;; - For parts that share free names, such as a body and its keyword
+;;   defaults: each gets its own binders, and all get the same roots.
+(: (-> (Map Symbol Symbol) TypedExpr TypedExpr))
+(defun (freshen-typed-with root-subst expr)
+  (rename-core fresh-like root-subst expr))
