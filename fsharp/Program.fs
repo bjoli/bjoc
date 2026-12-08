@@ -1351,10 +1351,13 @@ let private loadedStart (path: string) = loadedStartOf (Pipeline.loadModuleGraph
 /// With `onlyPasses`, writes `PASSED` and the own module after `SpawnSplit`
 /// in place of `INLINED` and `PUBLISHED`, and does not inline.
 ///
-/// With `fuse`, runs `SeqFusion.run` on the inlined program, as
-/// `runFrontend` does when optimizing, and writes `FUSED` in place of
-/// `INLINED`.
-let private inlined (out: TextWriter) (onlyPasses: bool) (fuse: bool) (paths: string list) =
+/// `stage` is `inline`, or:
+/// - `fuse`: also runs `SeqFusion.run` on the inlined program, as
+///   `runFrontend` does when optimizing, and writes `FUSED` in place of
+///   `INLINED`.
+/// - `simplify`: also runs `Simplify.run` and `Simplify.markYieldFlags`
+///   after `SeqFusion`, and writes `SIMPLIFIED` in place of `INLINED`.
+let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths: string list) =
     let firstLine (m: string) = m.Split('\n')[0]
     let pipeline = typeof<Pipeline.LoadedModule>.DeclaringType
     let flags = BindingFlags.Static ||| BindingFlags.NonPublic
@@ -1443,12 +1446,23 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (fuse: bool) (paths: st
                         else
                             let published = TraitInline.publishBodies env moduleOf decls typedAst
                             let result = TraitInline.run true published moduleOf typedAst
-                            let result = if fuse then SeqFusion.run result else result
+                            let result = if stage <> "inline" then SeqFusion.run result else result
+
+                            let result =
+                                if stage = "simplify" then
+                                    Simplify.run published result |> Simplify.markYieldFlags
+                                else
+                                    result
 
                             match ownOf result with
                             | None -> out.WriteLine("NO MODULE " + key)
                             | Some d ->
-                                out.WriteLine(if fuse then "FUSED" else "INLINED")
+                                out.WriteLine(
+                                    match stage with
+                                    | "fuse" -> "FUSED"
+                                    | "simplify" -> "SIMPLIFIED"
+                                    | _ -> "INLINED"
+                                )
                                 dumper.Write 0 "" (box d)
 
                             out.WriteLine "PUBLISHED"
@@ -1767,15 +1781,19 @@ let main args =
             0
         | "inline" :: paths ->
             Console.SetOut Console.Error
-            inlined out false false paths
+            inlined out false "inline" paths
             0
         | "fuse" :: paths ->
             Console.SetOut Console.Error
-            inlined out false true paths
+            inlined out false "fuse" paths
+            0
+        | "simplify" :: paths ->
+            Console.SetOut Console.Error
+            inlined out false "simplify" paths
             0
         | "passes" :: paths ->
             Console.SetOut Console.Error
-            inlined out true false paths
+            inlined out true "inline" paths
             0
         | "normalize" :: paths ->
             parsed (Normalize.normalizeModuleWith Prelude.builtinNames >> LetRecify.letrecifyModule) out paths

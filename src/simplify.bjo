@@ -1,0 +1,930 @@
+;; (bjoc simplify) — what trait inlining leaves around a local bound to a
+;; union case, cleaned up (`Simplify`).
+;;
+;; The rules, at each node, bottom-up:
+;; - A `match` on a local bound to a case picks its arm at compile time.
+;; - A local nothing reads, whose value has no effect, is dropped.
+;; - An `if` on a literal condition is the arm it takes.
+;; - `(if c #f #t)` is `(bool-not c)`, `(if c #t #f)` is `c`, and a double
+;;   `bool-not` is removed. An `if` on `(bool-not c)` keeps its arms in order.
+;; - `(and a b)` and `(or a b)` whose `b` is cheap and has no effect are
+;;   `bool-and` and `bool-or`, with no branch.
+;; - A loop guard whose cleanup does nothing is removed: the `try`, the
+;;   cells and the stores into them.
+;; - A local function that only returns its arguments, such as a loop's
+;;   `loopexit` for `folding`, is replaced by them at each call.
+;; - A record made at a binding and only read is a local per field.
+;; - A local that copies a name nothing assigns is that name.
+;;
+;; - Runs before dictionary lowering, which turns a match into type tests
+;;   that no longer name the case.
+;; - Names are not unique yet: a binding is only rewritten when nothing in
+;;   its scope binds the same name again.
+;; - Differs from F# only in the order of a rule's tests: the value's shape
+;;   is tested before its scope is traversed. The result is the same.
+;;
+;; `mark-yield-flags` sets each loop guard's yield flag around the yields in
+;; its `try`. It is required, not an optimization, and runs whether or not
+;; the rules do.
+
+(export simplify-program mark-yield-flags strict-and strict-or strict-not)
+
+(import (std prelude))
+(import (std hashset))
+(import (bjoc types))
+(import (bjoc typed-ast))
+(import (bjoc registry))
+(import (only (bjoc literals) unit-type bool-type))
+(import (only (bjoc loop-desugar) guard-cell? yield-flag?))
+(import (only (bjoc typed-map) map-children with-node map-decl))
+(import (only (bjoc typed-visit) exists-child forall-children typed-fold-decl))
+(import (bjoc gensym))
+
+(: underscore Symbol)
+(def underscore (string->symbol "_"))
+
+;; What `and`, `or` and `(if c #f #t)` become: C#'s `&`, `|` and `!`, with
+;; no branch.
+(: strict-and Symbol)
+(def strict-and (string->symbol "bool-and"))
+(: strict-or Symbol)
+(def strict-or (string->symbol "bool-or"))
+(: strict-not Symbol)
+(def strict-not (string->symbol "bool-not"))
+
+;; The comparisons and the arithmetic that cannot raise or do anything else
+;; at a primitive number type. Not division: an integer divided by 0 raises.
+(: cheap-comparisons (List string))
+(def cheap-comparisons (list "<" ">" "<=" ">=" "clr-eq"))
+(: cheap-arithmetic (List string))
+(def cheap-arithmetic (list "+" "-" "*"))
+
+;; The number types whose operators are C#'s own. Not `decimal`: its
+;; addition raises on overflow.
+(: primitive-numbers (List string))
+(def primitive-numbers (list "System.Int32" "System.Int64" "System.Double" "System.Single"))
+
+;; The most nodes a side of an `and` or `or` may have to be evaluated where
+;; it would not have been.
+(: cheap-nodes int)
+(def cheap-nodes 9)
+
+;; - `cases`: every union case of the registry.
+;; - `written`: the names a `set!` assigns or a `let/mutable` binds anywhere
+;;   in the program. Names are not unique here, so this is by name.
+;; - `cells`: the checker's, to follow solved metavariables.
+(type (: Ctx (Record (: cases (HashSet Symbol))
+                     (: written (HashSet Symbol))
+                     (: cells Cells))))
+
+;; ---------------------------------------------------------------------------
+;; Names
+;; ---------------------------------------------------------------------------
+
+;; Whether `fn` is the empty `LocalFun` of a binding that is not a function.
+(: (-> LocalFun bool))
+(defun (no-params? fn)
+  (and (list-empty? (record-ref fn params))
+       (list-empty? (record-ref fn keyword-args))
+       (none? (record-ref fn rest-arg))))
+
+;; Whether `e` is the name `name`.
+(: (-> Symbol TypedExpr bool))
+(defun (ident? name e)
+  (match (typed-node e)
+    ((TIdent n _) (= n name))
+    (_ #f)))
+
+;; Whether `e` reads, sets or updates `name` itself.
+(: (-> Symbol TypedExpr bool))
+(defun (refers? name e)
+  (match (typed-node e)
+    ((TIdent n _) (= n name))
+    ((TSet n _) (= n name))
+    ((TRecordUpdate n _) (= n name))
+    ((TRecordSet n _) (= n name))
+    (_ #f)))
+
+;; Whether `p` binds `name`.
+(: (-> Symbol TypedPattern bool))
+(defun (pattern-binds? name p)
+  (: (-> (List TypedPattern) bool))
+  (defun (any-in ps)
+    (loop (:for x ps) (:finish (pattern-binds? name x) #t) => #f))
+  (: (-> (Option TypedPattern) bool))
+  (defun (in-tail t)
+    (match t
+      ((Some x) (pattern-binds? name x))
+      (None #f)))
+  (match (record-ref p node)
+    ((TPIdent n) (= n name))
+    ((TPTypeTest _ binder) (= binder (Some name)))
+    ((TPList items tail) (or (any-in items) (in-tail tail)))
+    ((TPVec items tail) (or (any-in items) (in-tail tail)))
+    ((TPArray items tail) (or (any-in items) (in-tail tail)))
+    ((TPTuple items) (any-in items))
+    ((TPConstruct _ items) (any-in items))
+    ((TPOr items) (any-in items))
+    ((TPAnd items) (any-in items))
+    ((TPRecord _ fields) (loop (:for (Tuple _ x) fields) (:finish (pattern-binds? name x) #t) => #f))
+    ((TPApp _ inner) (pattern-binds? name inner))
+    ((TPAs inner n) (or (= n name) (pattern-binds? name inner)))
+    (_ #f)))
+
+;; Whether `fn` binds `name` as a parameter.
+(: (-> Symbol LocalFun bool))
+(defun (fun-binds? name fn)
+  (or (list-contains? (record-ref fn params) name)
+      (loop (:for (Tuple n _ _) (record-ref fn keyword-args)) (:finish (= n name) #t) => #f)
+      (match (record-ref fn rest-arg)
+        ((Some (Tuple n _)) (= n name))
+        (None #f))))
+
+;; Whether `e` binds `name` at its own node.
+(: (-> Symbol TypedExpr bool))
+(defun (binds-here? name e)
+  (match (typed-node e)
+    ((TLet n _ fn _ _) (or (= n name) (fun-binds? name fn)))
+    ((TLetRec bindings _)
+     (loop (:for (Tuple n _ fn _) bindings) (:finish (or (= n name) (fun-binds? name fn)) #t) => #f))
+    ((TLetTuple names _ _) (list-contains? names name))
+    ((TLetMutable n _ _) (= n name))
+    ((TLambda args _) (list-contains? args name))
+    ((TMatch _ clauses)
+     (loop (:for c clauses) (:finish (pattern-binds? name (record-ref c pattern)) #t) => #f))
+    ((TDefMatch binder _ _ arms)
+     (or (pattern-binds? name binder)
+         (loop (:for a arms) (:finish (pattern-binds? name (record-ref a pattern)) #t) => #f)))
+    ((TLoop members _)
+     (loop (:for m members)
+           (:finish (or (= (record-ref m loop-name) name)
+                        (loop (:for (Tuple n _) (record-ref m slots)) (:finish (= n name) #t) => #f)
+                        (list-contains? (record-ref m locals) name))
+                    #t)
+       => #f))
+    (_ #f)))
+
+;; Whether some node in `e` binds `name`.
+(: (-> Symbol TypedExpr bool))
+(defun (rebinds? name e)
+  (or (binds-here? name e) (exists-child #(rebinds? name &) e)))
+
+;; Whether `name` is referenced anywhere in `e`.
+(: (-> Symbol TypedExpr bool))
+(defun (mentions? name e)
+  (or (refers? name e) (exists-child #(mentions? name &) e)))
+
+;; ---------------------------------------------------------------------------
+;; Values
+;; ---------------------------------------------------------------------------
+
+;; `(K a ...)` or a bare nullary `K`: the case and its arguments.
+(: (-> Ctx TypedExpr (Option (Tuple Symbol (List TypedExpr)))))
+(defun (case-of ctx e)
+  (def cases (record-ref ctx cases))
+  (match (typed-node e)
+    ((TIdent k _) (if (hashset-contains? cases k) (Some (Tuple k '())) None))
+    ((TApply callee args Nil)
+     (match (typed-node callee)
+       ((TIdent k _) (if (hashset-contains? cases k) (Some (Tuple k args)) None))
+       (_ None)))
+    (_ None)))
+
+(: (-> TypedExpr bool))
+(defun (literal? e)
+  (match (typed-node e)
+    ((or (TInt _) (TBool _) (TString _) (TChar _) (TKeyword _) (TSymbol _)) #t)
+    (_ #f)))
+
+;; Whether `e` is the literal `b`.
+(: (-> TypedExpr bool bool))
+(defun (bool-literal? e b)
+  (match (typed-node e)
+    ((TBool v) (= v b))
+    (_ #f)))
+
+;; Whether evaluating `e` has no effect, so that it may be left out.
+(: (-> Ctx TypedExpr bool))
+(defun (pure? ctx e)
+  (or (literal? e)
+      (match (typed-node e)
+        ((TIdent _ _) #t)
+        ((TTupleMake items) (all-pure? ctx items))
+        ;; The empty `void`, which a no-op `iterable-end` or
+        ;; `iterable-cleanup` is once spliced.
+        ((TWhen c _ #f) (bool-literal? c #f))
+        (_ (match (case-of ctx e)
+             ((Some (Tuple _ args)) (all-pure? ctx args))
+             (None #f))))))
+
+(: (-> Ctx (List TypedExpr) bool))
+(defun (all-pure? ctx es)
+  (loop (:for e es) (:finish (not (pure? ctx e)) #f) => #t))
+
+;; `t` with its solved metavariables followed.
+(: (-> Ctx HMType HMType))
+(defun (settled ctx t)
+  (followed (record-ref ctx cells) t))
+
+(: (-> Ctx HMType bool))
+(defun (fun-type? ctx t)
+  (match (settled ctx t)
+    ((TFun _ _ _ _) #t)
+    (_ #f)))
+
+;; Whether `t` is a number type whose operators are C#'s own.
+(: (-> Ctx HMType bool))
+(defun (primitive-number? ctx t)
+  (match (settled ctx t)
+    ((TCon n Nil _) (list-contains? primitive-numbers (symbol->string n)))
+    (_ #f)))
+
+(: (-> Ctx HMType bool))
+(defun (bool? ctx t)
+  (match (settled ctx t)
+    ((TCon n Nil _) (= (symbol->string n) "System.Boolean"))
+    (_ #f)))
+
+;; Whether `e` cannot raise, has no effect, and costs a few instructions:
+;; variables, literals, and comparisons and arithmetic of them at primitive
+;; number types. Evaluating it where `and` would not have changes nothing a
+;; program can see.
+(: (-> Ctx TypedExpr bool))
+(defun (cheap-and-pure? ctx e)
+  (def budget (make-box cheap-nodes))
+  (: (-> TypedExpr bool))
+  (defun (go x)
+    (box-set! budget (- (box-ref budget) 1))
+    (and (>= (box-ref budget) 0)
+         (match (typed-node x)
+           ((or (TBool _) (TInt _)) #t)
+           ;; A variable or a value of the module. Not a function: a
+           ;; reference to one may make a delegate.
+           ((TIdent _ Nil) (not (fun-type? ctx (typed-type x))))
+           ((TApply callee args Nil)
+            (match (Tuple (typed-node callee) args)
+              ((Tuple (TIdent op _) (Cons a (Cons b Nil)))
+               (def text (symbol->string op))
+               (cond
+                 ((list-contains? cheap-comparisons text)
+                  (and (primitive-number? ctx (typed-type a)) (primitive-number? ctx (typed-type b)) (go a) (go b)))
+                 ((list-contains? cheap-arithmetic text)
+                  (and (primitive-number? ctx (typed-type x))
+                       (primitive-number? ctx (typed-type a))
+                       (primitive-number? ctx (typed-type b))
+                       (go a)
+                       (go b)))
+                 ((or (= op strict-and) (= op strict-or)) (and (go a) (go b)))
+                 (else #f)))
+              ((Tuple (TIdent op _) (Cons a Nil)) (and (= op strict-not) (go a)))
+              (_ #f)))
+           (_ #f))))
+  (go e))
+
+;; `(bool-not c)`, at the type and range of `whole`.
+(: (-> TypedExpr TypedExpr TypedExpr))
+(defun (not-of c whole)
+  (def callee (typed (tfun (list (typed-type c)) (typed-type whole) ESync) (typed-range whole) (TIdent strict-not '())))
+  (with-node whole (TApply callee (list c) '())))
+
+;; `c` when `e` is `(bool-not c)`.
+(: (-> TypedExpr (Option TypedExpr)))
+(defun (not-arg e)
+  (match (typed-node e)
+    ((TApply callee (Cons c Nil) Nil) (if (ident? strict-not callee) (Some c) None))
+    (_ None)))
+
+;; `(op a b)`, both sides evaluated, at the type and range of `whole`.
+(: (-> Symbol TypedExpr TypedExpr TypedExpr TypedExpr))
+(defun (strictly op a b whole)
+  (def callee (typed (tfun (list (typed-type a) (typed-type b)) (typed-type whole) ESync)
+                     (typed-range whole)
+                     (TIdent op '())))
+  (with-node whole (TApply callee (list a b) '())))
+
+;; Whether `p` matches every value of its type: a name, `_`, or a tuple of
+;; such patterns.
+(: (-> TypedPattern bool))
+(defun (irrefutable? p)
+  (match (record-ref p node)
+    ((or TPWildcard (TPIdent _)) #t)
+    ((TPTuple items) (loop (:for x items) (:finish (not (irrefutable? x)) #f) => #t))
+    (_ #f)))
+
+;; Whether `p` only takes a value apart: matching it runs no code.
+(: (-> TypedPattern bool))
+(defun (plain-pattern? p)
+  (match (record-ref p node)
+    ((or TPWildcard (TPIdent _)) #t)
+    ((TPTuple items) (loop (:for x items) (:finish (not (plain-pattern? x)) #f) => #t))
+    ((TPConstruct _ items) (loop (:for x items) (:finish (not (plain-pattern? x)) #f) => #t))
+    (_ #f)))
+
+;; Whether the clauses take every value: one without a guard is
+;; irrefutable, or they are `Some` and `None` with irrefutable parts, as in
+;; a loop guard's cleanup.
+(: (-> (List TMatchClause) bool))
+(defun (covers-all? clauses)
+  (def plain {listing c (:for c clauses) (:when (none? (record-ref c guard)))})
+  (: (-> TMatchClause (Option string)))
+  (defun (case-name c)
+    (match (record-ref (record-ref c pattern) node)
+      ((TPConstruct n items)
+       (if (loop (:for x items) (:finish (not (irrefutable? x)) #f) => #t)
+           (Some (symbol->string n))
+           None))
+      (_ None)))
+  (or (loop (:for c plain) (:finish (irrefutable? (record-ref c pattern)) #t) => #f)
+      (let ()
+        (def names {listing n (:for c plain) (:when-let (Some n) (case-name c))})
+        (and (list-contains? names "Some") (list-contains? names "None")))))
+
+;; The flag, when `e` is a loop guard cleanup's test of its yield flag,
+;; `(seq-stopped-at-yield? flag)`.
+(: (-> TypedExpr (Option Symbol)))
+(defun (yield-test e)
+  (match (typed-node e)
+    ((TApply callee (Cons arg Nil) Nil)
+     (match (Tuple (typed-node callee) (typed-node arg))
+       ((Tuple (TIdent f _) (TIdent flag _))
+        (if (and (= (symbol->string f) "seq-stopped-at-yield?") (yield-flag? flag)) (Some flag) None))
+       (_ None)))
+    (_ None)))
+
+;; Whether evaluating `e` has no effect and gives no value: the empty
+;; `void`, unit, and bindings, sequences and matches that cannot fail of
+;; such expressions. A no-op `iterable-cleanup` has this shape once spliced.
+(: (-> Ctx TypedExpr bool))
+(defun (noop? ctx e)
+  (match (typed-node e)
+    ((TWhen c _ #f) (bool-literal? c #f))
+    ((TTupleMake Nil) #t)
+    ((TLet n #f fn value body)
+     (and (no-params? fn)
+          (if (= n underscore) (noop? ctx value) (pure? ctx value))
+          (noop? ctx body)))
+    ((TLetTuple _ value body) (and (pure? ctx value) (noop? ctx body)))
+    ((TMatch scrutinee clauses)
+     (and (pure? ctx scrutinee)
+          (covers-all? clauses)
+          (loop (:for c clauses)
+                (:finish (not (and (none? (record-ref c guard))
+                                   (plain-pattern? (record-ref c pattern))
+                                   (noop? ctx (record-ref c body))))
+                         #f)
+            => #t)))
+    ;; A guard's cleanup on its yield flag.
+    ((TIf c a b)
+     (match (yield-test c)
+       ((Some _) (and (noop? ctx a) (noop? ctx b)))
+       (None #f)))
+    (_ #f)))
+
+;; Whether `e` is a value a loop guard stores in a cell: `None`, or `Some`
+;; of a tuple of names.
+(: (-> Ctx TypedExpr bool))
+(defun (guard-value? ctx e)
+  (match (typed-node e)
+    ((TIdent _ _) #t)
+    ((TApply callee (Cons arg Nil) Nil)
+     (match (Tuple (typed-node callee) (typed-node arg))
+       ((Tuple (TIdent _ _) (TTupleMake items)) (all-pure? ctx items))
+       (_ #f)))
+    (_ #f)))
+
+;; `body` without the statements that write `cell` and those that do
+;; nothing, or `None` when `cell` occurs in it otherwise.
+(: (-> Ctx Symbol TypedExpr (Option TypedExpr)))
+(defun (without-stores ctx cell body)
+  (: (-> TypedExpr bool))
+  (defun (store? value)
+    (match (typed-node value)
+      ((TSet n v) (and (= n cell) (guard-value? ctx v)))
+      (_ #f)))
+  (: (-> TypedExpr TypedExpr))
+  (defun (strip e)
+    (def e* (map-children strip e))
+    (match (typed-node e*)
+      ((TLet n #f fn value rest)
+       (if (and (= n underscore) (no-params? fn) (or (store? value) (pure? ctx value) (noop? ctx value)))
+           rest
+           e*))
+      (_ e*)))
+  (def stripped (strip body))
+  (if (mentions? cell stripped) None (Some stripped)))
+
+;; `e` at the type `t`.
+(: (-> TypedExpr HMType TypedExpr))
+(defun (with-type e t)
+  (record-set e (type t)))
+
+;; `(let ((name value)) body)`, at the type of `body` and the range of
+;; `value`.
+(: (-> Symbol TypedExpr TypedExpr TypedExpr))
+(defun (let-in name value body)
+  (typed (typed-type body) (typed-range value) (TLet name #f (no-params '()) value body)))
+
+;; ---------------------------------------------------------------------------
+;; A match on a known case
+;; ---------------------------------------------------------------------------
+
+;; What a clause does with a value known to be a case: takes its body,
+;; skips to the next clause, or gives up the match.
+(type (: Pick (Union (: Take TypedExpr) Skip GiveUp)))
+
+;; What clause `c` does with a value known to be `(k args ...)`, which
+;; `local` names (`pick`).
+(: (-> Ctx TypedExpr Symbol (List TypedExpr) TMatchClause Pick))
+(defun (pick ctx local k args c)
+  (def body (record-ref c body))
+  (def node (record-ref (record-ref c pattern) node))
+  (match node
+    ((TPConstruct n _) #:when (and (not (= n k)) (hashset-contains? (record-ref ctx cases) n)) Skip)
+    (_
+     (if (some? (record-ref c guard))
+         GiveUp
+         (match node
+           (TPWildcard (Take body))
+           ((TPIdent n) (Take (let-in n local body)))
+           ((TPConstruct n subs)
+            (if (and (= n k) (= (list-length subs) (list-length args)))
+                ;; Each sub-pattern a name or `_`, bound around the body,
+                ;; the first outermost.
+                (match (loop (:for (Tuple sub arg)
+                                   (list-reverse {listing (Tuple sub arg) (:for sub subs) (:for arg args)}))
+                             (:acc acc (folding (Some body)
+                                                (match acc
+                                                  ((Some b)
+                                                   (match (record-ref sub node)
+                                                     (TPWildcard (Some b))
+                                                     ((TPIdent s) (Some (let-in s arg b)))
+                                                     (_ None)))
+                                                  (None None))))
+                         => acc)
+                  ((Some b) (Take b))
+                  (None GiveUp))
+                GiveUp))
+           (_ GiveUp))))))
+
+;; The body of the first clause that takes the value, or `None` when a
+;; clause gives up or none takes it.
+(: (-> Ctx TypedExpr Symbol (List TypedExpr) (List TMatchClause) (Option TypedExpr)))
+(defun (first-taken ctx local k args clauses)
+  (match clauses
+    (Nil None)
+    ((Cons c rest)
+     (match (pick ctx local k args c)
+       ((Take body) (Some body))
+       (Skip (first-taken ctx local k args rest))
+       (GiveUp None)))))
+
+;; `e` with every `match` on `name` that can be decided rewritten, counted
+;; in `decided`.
+(: (-> Ctx (Box int) Symbol Symbol (List TypedExpr) TypedExpr TypedExpr))
+(defun (decide ctx decided name k args e)
+  (def e* (map-children #(decide ctx decided name k args &) e))
+  (match (typed-node e*)
+    ((TMatch local clauses)
+     (if (ident? name local)
+         (match (first-taken ctx local k args clauses)
+           ((Some body)
+            (box-set! decided (+ (box-ref decided) 1))
+            (record-set body (type (typed-type e*)) (range (typed-range e*))))
+           (None e*))
+         e*))
+    (_ e*)))
+
+;; Each `(fresh, arg)` bound around `inner`, the first outermost, so that
+;; the arguments are evaluated in the order they were written. One nothing
+;; reads is dropped when it has no effect.
+(: (-> Ctx (List (Tuple Symbol TypedExpr)) TypedExpr TypedExpr))
+(defun (wrap-in-order ctx named inner)
+  (loop (:for (Tuple fresh arg) (list-reverse named))
+        (:acc acc (folding inner (if (and (not (mentions? fresh acc)) (pure? ctx arg)) acc (let-in fresh arg acc))))
+    => acc))
+
+;; ---------------------------------------------------------------------------
+;; A local function that only returns its arguments
+;; ---------------------------------------------------------------------------
+
+;; Whether `body` only returns what the function was given: one of its
+;; parameters, a tuple of its parameters and literals, or something with no
+;; effect and no value.
+(: (-> Ctx (List Symbol) TypedExpr bool))
+(defun (forwarding? ctx ps body)
+  (: (-> TypedExpr bool))
+  (defun (param? e)
+    (match (typed-node e)
+      ((TIdent p Nil) (list-contains? ps p))
+      (_ #f)))
+  (match (typed-node body)
+    ((TIdent _ _) (param? body))
+    ((TTupleMake items) (loop (:for x items) (:finish (not (or (param? x) (literal? x))) #f) => #t))
+    (_ (and (noop? ctx body) (loop (:for p ps) (:finish (mentions? p body) #f) => #t)))))
+
+;; Whether every occurrence of `name` in `e` is the callee of a call with
+;; `arity` arguments, each with no effect and not mentioning `name`.
+(: (-> Ctx Symbol int TypedExpr bool))
+(defun (only-called? ctx name arity e)
+  (match (typed-node e)
+    ((TApply callee args kws)
+     (if (ident? name callee)
+         (and (list-empty? kws)
+              (= (list-length args) arity)
+              (loop (:for a args) (:finish (not (and (pure? ctx a) (not (mentions? name a)))) #f) => #t))
+         (forall-children #(only-called? ctx name arity &) e)))
+    (_ (and (not (refers? name e)) (forall-children #(only-called? ctx name arity &) e)))))
+
+;; `e` with each call of `name` replaced by `body`, its parameters `ps`
+;; replaced by the call's arguments.
+(: (-> Symbol (List Symbol) TypedExpr TypedExpr TypedExpr))
+(defun (inline-calls name ps body e)
+  (def e* (map-children #(inline-calls name ps body &) e))
+  (match (typed-node e*)
+    ((TApply callee args Nil)
+     (if (ident? name callee)
+         (let ()
+           (def arg-of (loop (:for p ps) (:for a args) (:acc m (folding (map-empty) (map-set m p a))) => m))
+           (: (-> TypedExpr TypedExpr))
+           (defun (substitute x)
+             (match (typed-node x)
+               ((TIdent p Nil)
+                (match (map-try-ref arg-of p)
+                  ((Some a) a)
+                  (None x)))
+               (_ x)))
+           (def replaced
+             (match (typed-node body)
+               ((TIdent _ _) (substitute body))
+               ((TTupleMake items) (with-node body (TTupleMake {listing (substitute x) (:for x items)})))
+               (_ body)))
+           (record-set replaced (type (typed-type e*)) (range (typed-range e*))))
+         e*))
+    (_ e*)))
+
+;; ---------------------------------------------------------------------------
+;; A record that is only read
+;; ---------------------------------------------------------------------------
+
+;; Whether every occurrence of `name` in `e` reads a field of it.
+(: (-> Symbol TypedExpr bool))
+(defun (only-field-reads? name e)
+  (match (typed-node e)
+    ((TGetField target _) (or (ident? name target) (forall-children #(only-field-reads? name &) e)))
+    (_ (and (not (refers? name e)) (forall-children #(only-field-reads? name &) e)))))
+
+;; `e` with each read of a field of `name` replaced by that field's local.
+(: (-> Symbol (Map Symbol TExprNode) TypedExpr TypedExpr))
+(defun (read-locals name locals e)
+  (match (typed-node e)
+    ((TGetField target field)
+     (match (if (ident? name target) (map-try-ref locals field) None)
+       ((Some local) (with-node e local))
+       (None (map-children #(read-locals name locals &) e))))
+    (_ (map-children #(read-locals name locals &) e))))
+
+;; A binding's value as the locals inlining put around it, and what is
+;; left. Only locals that `scope` does not mention.
+(: (-> TypedExpr TypedExpr (Tuple (List (Tuple Symbol TypedExpr)) TypedExpr)))
+(defun (peel-locals scope value)
+  (match (typed-node value)
+    ((TLet n #f fn v inner)
+     (if (and (no-params? fn) (not (mentions? n scope)))
+         (let ()
+           (def (Tuple outer core) (peel-locals scope inner))
+           (Tuple (Cons (Tuple n v) outer) core))
+         (Tuple '() value)))
+    (_ (Tuple '() value))))
+
+;; Whether `e` is a name with the one value in all of `scope`: nothing
+;; assigns it, `scope` does not bind it again, and it is not a union case or
+;; a function.
+(: (-> Ctx TypedExpr TypedExpr bool))
+(defun (steady-name? ctx scope e)
+  (match (typed-node e)
+    ((TIdent b Nil)
+     (and (not (hashset-contains? (record-ref ctx written) b))
+          (not (hashset-contains? (record-ref ctx cases) b))
+          (not (fun-type? ctx (typed-type e)))
+          (not (rebinds? b scope))))
+    (_ #f)))
+
+;; `e` with each reference to `a` made a reference to `b`.
+(: (-> Symbol Symbol TypedExpr TypedExpr))
+(defun (rename-refs a b e)
+  (match (typed-node e)
+    ((TIdent n tys) (if (= n a) (with-node e (TIdent b tys)) e))
+    ((TRecordSet n fields)
+     (if (= n a)
+         (with-node e (TRecordSet b {listing (Tuple k (rename-refs a b v)) (:for (Tuple k v) fields)}))
+         (map-children #(rename-refs a b &) e)))
+    ((TRecordUpdate n fields)
+     (if (= n a)
+         (with-node e (TRecordUpdate b {listing (Tuple k (rename-refs a b v)) (:for (Tuple k v) fields)}))
+         (map-children #(rename-refs a b &) e)))
+    (_ (map-children #(rename-refs a b &) e))))
+
+;; ---------------------------------------------------------------------------
+;; The rules
+;; ---------------------------------------------------------------------------
+
+(: (-> Ctx TypedExpr TypedExpr))
+(defun (simplify ctx e)
+  (simplify-node ctx (map-children #(simplify ctx &) e)))
+
+;; The rules at `e` itself, whose children are simplified already.
+(: (-> Ctx TypedExpr TypedExpr))
+(defun (simplify-node ctx e)
+  (def t (typed-type e))
+  (match (typed-node e)
+    ((TLet name fun? fn value body) (simplify-let ctx e name fun? fn value body))
+    ((TTryFinally body cleanup)
+     (cond
+       ;; A `try` whose cleanup does nothing, such as a loop guard whose
+       ;; every `iterable-cleanup` is a no-op: the loop is where it was
+       ;; before the guard, and loop lowering can emit it inline.
+       ((noop? ctx cleanup) (record-set body (type t)))
+       (else
+        ;; A last statement of a cleanup that does nothing is dropped.
+        (match (typed-node cleanup)
+          ((TLet n #f fn value last)
+           (if (and (= n underscore) (no-params? fn) (noop? ctx last))
+               (with-node e (TTryFinally body (record-set value (range (typed-range cleanup)))))
+               e))
+          (_ e)))))
+    ;; A loop guard cell that nothing reads once its cleanup is removed: its
+    ;; stores and its binding go too.
+    ((TLetMutable cell init body)
+     (cond
+       ((guard-cell? cell)
+        (if (and (guard-value? ctx init) (not (rebinds? cell body)))
+            (match (without-stores ctx cell body)
+              ((Some stripped) (record-set stripped (type t)))
+              (None e))
+            e))
+       ;; A yield flag that nothing reads once its guard's cleanup is
+       ;; removed. `mark-yield-flags` writes it only where the cleanup is.
+       ((and (yield-flag? cell) (not (mentions? cell body))) (record-set body (type t)))
+       (else e)))
+    ((TIf c yes no) (simplify-if ctx e c yes no))
+    (_ e)))
+
+;; The rules at an `if`.
+(: (-> Ctx TypedExpr TypedExpr TypedExpr TypedExpr TypedExpr))
+(defun (simplify-if ctx e c yes no)
+  (def t (typed-type e))
+  (cond
+    ;; A constant condition, as the type check of `(:finish test value)`
+    ;; leaves.
+    ((bool-literal? c #t) (record-set yes (type t)))
+    ((bool-literal? c #f) (record-set no (type t)))
+    ;; `(if c #f #t)`, as `(not c)` is once spliced, is `!c`, and
+    ;; `(if c #t #f)` is `c`. Before the `and` rule, which would make the
+    ;; second `c & true`. An `if` on `!c` keeps its arms in their order: C#
+    ;; tests `!c` with the opposite branch, and the order of the arms is the
+    ;; order the JIT lays them out in.
+    ((and (bool-literal? yes #f) (bool-literal? no #t) (bool? ctx t) (bool? ctx (typed-type c)))
+     (match (not-arg c)
+       ((Some inner) (record-set inner (type t)))
+       (None (not-of c e))))
+    ((and (bool-literal? yes #t) (bool-literal? no #f) (bool? ctx (typed-type c))) (record-set c (type t)))
+    ;; `(and a b)` is `(if a b #f)`, and `(or a b)` is `(if a #t b)`. When `b`
+    ;; is cheap and can neither raise nor do anything, both are evaluated:
+    ;; C#'s `a & b` or `a | b`, with no jump to mispredict.
+    ((and (bool-literal? no #f) (bool? ctx t) (bool? ctx (typed-type c)) (cheap-and-pure? ctx yes))
+     (strictly strict-and c yes e))
+    ((and (bool-literal? yes #t) (bool? ctx t) (bool? ctx (typed-type c)) (cheap-and-pure? ctx no))
+     (strictly strict-or c no e))
+    (else e)))
+
+;; The rules at `(let ((name value)) body)`, tried in order. The first that
+;; applies rewrites it.
+(: (-> Ctx TypedExpr Symbol bool LocalFun TypedExpr TypedExpr TypedExpr))
+(defun (simplify-let ctx e name fun? fn value body)
+  (def t (typed-type e))
+  (def plain? (and (not fun?) (no-params? fn)))
+  (def named? (not (= name underscore)))
+  (cond
+    ;; A local function that only returns its arguments, such as the
+    ;; `loopexit` of a loop whose collectors are `folding`: each call is
+    ;; replaced by what it returns. A C# local function and its call make
+    ;; the method larger, and the JIT inlines a larger method less often.
+    (fun?
+     (match (typed-node value)
+       ((TLambda ps lambda-body)
+        (if (and (list-empty? (record-ref fn keyword-args))
+                 (none? (record-ref fn rest-arg))
+                 (forwarding? ctx ps lambda-body)
+                 (not (rebinds? name body))
+                 (only-called? ctx name (list-length ps) body))
+            (with-type (inline-calls name ps lambda-body body) t)
+            e))
+       (_ e)))
+    ((not plain?) e)
+    ;; A local that is the whole of its scope, as `(: value Type)` writes:
+    ;; the value itself.
+    ((and named? (ident? name body)
+          (match (typed-node body)
+            ((TIdent _ Nil) #t)
+            (_ #f)))
+     value)
+    (else (simplify-plain-let ctx e name value body))))
+
+;; The rules at a `let` that is not of a function, after the one above.
+(: (-> Ctx TypedExpr Symbol TypedExpr TypedExpr TypedExpr))
+(defun (simplify-plain-let ctx e name value body)
+  (def t (typed-type e))
+  (def named? (not (= name underscore)))
+  (def written (record-ref ctx written))
+  (def cases (record-ref ctx cases))
+  (match (typed-node value)
+    ;; A binding whose value is a binding, `(let ((a (let ((x e)) v))) body)`:
+    ;; the inner binding goes first, `(let ((x e)) (let ((a v)) body))`. The
+    ;; rules then apply to `(let ((a v)) body)`, and `v` is often a name.
+    ((TLet x #f fnx xv rest)
+     #:when (and (no-params? fnx)
+                 (not (= x name))
+                 (or (= x underscore) (and (not (mentions? x body)) (not (rebinds? x body)))))
+     (def inner (simplify-node ctx (with-node e (TLet name #f (no-params '()) rest body))))
+     (simplify-node ctx (with-node e (TLet x #f fnx xv inner))))
+    ;; A local that is a copy of another name: each reference reads the
+    ;; other name. Neither name is assigned anywhere, so both have the one
+    ;; value, also in a closure. Not a union case, which a rule below
+    ;; decides matches on, and not a function, which a read of a module's
+    ;; function would make a delegate of each time. `name` may be `b`.
+    ((TIdent b Nil)
+     #:when (and named?
+                 (not (hashset-contains? cases b))
+                 (not (hashset-contains? written name))
+                 (not (hashset-contains? written b))
+                 (not (fun-type? ctx (typed-type value)))
+                 (not (rebinds? name body))
+                 (not (rebinds? b body)))
+     (with-type (rename-refs name b body) t))
+    (_
+     (cond
+       ;; A statement with no effect. `_` is never read, so a `_` bound
+       ;; again inside `body` does not matter.
+       ((and (not named?) (or (pure? ctx value) (noop? ctx value))) body)
+       (named? (simplify-named-let ctx e name value body))
+       (else (simplify-case-let ctx e name value body))))))
+
+;; The rules at a `let` of a name to a value that is not a name or a
+;; binding: a record only read, or a case.
+(: (-> Ctx TypedExpr Symbol TypedExpr TypedExpr TypedExpr))
+(defun (simplify-named-let ctx e name value body)
+  (def (Tuple outer core) (peel-locals body value))
+  (match (typed-node core)
+    ;; A record made here and only read, as the `Range` of
+    ;; `(:for i (range a b))` once `range` is inlined: each field is a local
+    ;; of its own. A literal field is read as the literal; any other value is
+    ;; evaluated once, in the order the fields were.
+    ((TRecordMake fields)
+     #:when (and (not (rebinds? name body)) (only-field-reads? name body))
+     (def named
+       {listing (Tuple field
+                       (if (or (literal? v) (steady-name? ctx body v)) None (Some (gensym (symbol->string field))))
+                       v)
+                (:for (Tuple field v) fields)})
+     (def locals
+       (loop (:for (Tuple field fresh v) named)
+             (:acc m (folding (map-empty)
+                              (map-set m field (match fresh
+                                                 ((Some f) (TIdent f '()))
+                                                 (None (typed-node v))))))
+         => m))
+     (def inner (read-locals name locals body))
+     (def bound (wrap-in-order ctx {listing (Tuple f v) (:for (Tuple _ fresh v) named) (:when-let (Some f) fresh)} inner))
+     (def wrapped (loop (:for (Tuple n v) (list-reverse outer)) (:acc acc (folding bound (let-in n v acc))) => acc))
+     (record-set wrapped (type (typed-type e))))
+    (_ (simplify-case-let ctx e name value body))))
+
+;; The last rule at a `let`: a local bound to a case, the matches on it
+;; decided. One nothing reads, whose value has no effect, is dropped.
+(: (-> Ctx TypedExpr Symbol TypedExpr TypedExpr TypedExpr))
+(defun (simplify-case-let ctx e name value body)
+  (match (case-of ctx value)
+    ((Some (Tuple k args))
+     (if (rebinds? name body)
+         e
+         (let ()
+           ;; Every argument that is not a literal or a steady name goes into
+           ;; a fresh local ahead of the case. A fresh name is not shadowed,
+           ;; so it can be copied into any arm.
+           (def named
+             {listing (if (or (literal? arg) (steady-name? ctx body arg))
+                          (Tuple None arg)
+                          (let ()
+                            (def fresh (gensym "case"))
+                            (Tuple (Some (Tuple fresh arg)) (with-node arg (TIdent fresh '())))))
+                      (:for arg args)})
+           (def arg-refs {listing r (:for (Tuple _ r) named)})
+           (def count (make-box 0))
+           (def decided (decide ctx count name k arg-refs body))
+           (if (= (box-ref count) 0)
+               (if (or (mentions? name body) (not (pure? ctx value))) e body)
+               (let ()
+                 (def case-value
+                   (match (typed-node value)
+                     ((TApply target _ kws) (with-node value (TApply target arg-refs kws)))
+                     (_ value)))
+                 (def inner
+                   (if (mentions? name decided)
+                       (with-node e (TLet name #f (no-params '()) case-value decided))
+                       decided))
+                 (with-type (wrap-in-order ctx {listing p (:for (Tuple fresh _) named) (:when-let (Some p) fresh)} inner)
+                            (typed-type e)))))))
+    (None
+     (if (and (pure? ctx value) (not (mentions? name body)) (not (rebinds? name body))) body e))))
+
+;; ---------------------------------------------------------------------------
+;; Yield flags
+;; ---------------------------------------------------------------------------
+
+;; `e` with each yield flag set around the yields in its guard's `try`:
+;; true from just before a yield until the sequence resumes. A consumer that
+;; stops at the yield disposes the sequence, which runs the guard's
+;; `finally` with the flag set.
+;; - A yielded value that is not a name is bound first, so that an
+;;   exception it raises runs the `finally` with the flag clear.
+;; - Nested guards each set their own flag.
+(: (-> TypedExpr TypedExpr))
+(defun (mark-yields e)
+  (def e* (map-children mark-yields e))
+  (match (typed-node e*)
+    ((TTryFinally body cleanup)
+     (match (typed-node cleanup)
+       ((TIf c _ _)
+        (match (yield-test c)
+          ((Some flag) (with-node e* (TTryFinally (flag-yields flag body) cleanup)))
+          (None e*)))
+       (_ e*)))
+    (_ e*)))
+
+;; `e` with `flag` set around each yield it holds outside a nested `seq`.
+(: (-> Symbol TypedExpr TypedExpr))
+(defun (flag-yields flag e)
+  (def r (typed-range e))
+  (def t (typed-type e))
+  (: (-> HMType TExprNode TypedExpr))
+  (defun (at ty node)
+    (typed ty r node))
+  (: (-> bool TypedExpr TypedExpr))
+  (defun (store value rest)
+    (def set (at unit-type (TSet flag (at bool-type (TBool value)))))
+    (at (typed-type rest) (TLet underscore #f (no-params '()) set rest)))
+  (: (-> (-> TypedExpr TExprNode) TypedExpr TypedExpr))
+  (defun (flagged yield-of value)
+    (: (-> TypedExpr TypedExpr))
+    (defun (around v)
+      (def unset (at unit-type (TSet flag (at bool-type (TBool #f)))))
+      (store #t (at t (TLet underscore #f (no-params '()) (at t (yield-of v)) unset))))
+    (match (typed-node value)
+      ((TIdent _ _) (around value))
+      (_
+       (def name (gensym "yielded"))
+       (at t (TLet name #f (no-params '()) value (around (with-node value (TIdent name '()))))))))
+  (match (typed-node e)
+    ((TYield value) (flagged (fun (v) (TYield v)) value))
+    ((TYieldFrom value) (flagged (fun (v) (TYieldFrom v)) value))
+    ((TSeq _) e)
+    (_ (map-children #(flag-yields flag &) e))))
+
+;; ---------------------------------------------------------------------------
+;; The pass
+;; ---------------------------------------------------------------------------
+
+;; The rules over the program (`Simplify.run`). `cells` are the checker's,
+;; and `reg` the registry after trait inlining's bodies are published.
+(: (-> Cells Registry (List TDecl) (List TDecl)))
+(defun (simplify-program cells reg decls)
+  (def cases
+    (loop (:for union (map-values (record-ref reg unions)))
+          (:subloop)
+          (:for (Tuple n _) (snd union))
+          (:acc s (folding (hashset-empty) (hashset-add s n)))
+      => s))
+  (def written
+    (loop (:for d decls)
+          (:acc s (folding (hashset-empty)
+                           (typed-fold-decl (fun (acc x)
+                                              (match (typed-node x)
+                                                ((TLetMutable n _ _) (hashset-add acc n))
+                                                ((TSet n _) (hashset-add acc n))
+                                                (_ acc)))
+                                            s
+                                            d)))
+      => s))
+  (def ctx (Ctx (cases cases) (written written) (cells cells)))
+  {listing (map-decl #(simplify ctx &) d) (:for d decls)})
+
+;; Each loop guard's yield flag set around the yields in its `try`
+;; (`markYieldFlags`).
+;; - Runs after `simplify-program`, or in its place when the optimizations
+;;   are off.
+;; - Without it, a consumer that stops a `seql` at a yield ends the walk
+;;   with `iterable-cleanup`, as if an exception had left it, instead of
+;;   `iterable-end`.
+(: (-> (List TDecl) (List TDecl)))
+(defun (mark-yield-flags decls)
+  {listing (map-decl mark-yields d) (:for d decls)})
