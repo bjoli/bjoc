@@ -193,12 +193,17 @@
 (defun (field-accessor-lambda env expr)
   (match expr
     ((EIdent name r)
-     #:when (and (dot-name? env name)
-                 (not (string-starts-with? (text name) ".-"))
-                 (map-has-key? (record-ref (reg-of env) record-fields) (string->symbol (string-drop (text name) 1))))
+     #:when (field-accessor-name? env name)
      (def p (gensym "record"))
      (EFun (list p) (EGetField (EIdent p r) (string->symbol (string-drop (text name) 1)) r) Ordinary r))
     (_ expr)))
+
+;; Whether `name` is a bare `.field` of a record type.
+(: (-> Env Symbol bool))
+(defun (field-accessor-name? env name)
+  (and (dot-name? env name)
+       (not (string-starts-with? (text name) ".-"))
+       (map-has-key? (record-ref (reg-of env) record-fields) (string->symbol (string-drop (text name) 1)))))
 
 ;; `Type.Member` of a class an `import/class` brought in.
 (: (-> Env Symbol bool))
@@ -3487,39 +3492,148 @@ call it directly."))))
                     (list-append (loop (:for (Tuple _ te) fixed-typed) (:acc out (listing te)) => out) (list rest-node))
                     (loop (:for (Tuple n kw) keyword-typed) (:acc out (listing (Tuple n (snd kw)))) => out))))
 
+;; How a call names its function in a message.
+(: (-> Expr string))
+(defun (app-callee target)
+  (match target
+    ((EIdent name _) (str "'" (text name) "'"))
+    (_ "the function")))
+
+;; The declared type of the `i`th parameter of `target-type`, of the first
+;; `mandatory-count`.
+(: (-> Checker Registry HMType int int (Option HMType)))
+(defun (app-declared-param ch reg target-type mandatory-count i)
+  (match (prune-head ch reg target-type)
+    ((TFun params _ _ _)
+     #:when (and (< i (list-length params)) (< i mandatory-count))
+     (Some (prune-head ch reg (list-ref params i))))
+    (_ None)))
+
+;; `app-declared-param`, but `None` for one that is still an open
+;; metavariable, which says nothing to the argument.
+(: (-> Checker Registry HMType int int (Option HMType)))
+(defun (app-expected-param ch reg target-type mandatory-count i)
+  (match (prune-head ch reg target-type)
+    ((TFun params _ _ _)
+     #:when (and (< i (list-length params)) (< i mandatory-count))
+     (match (prune ch reg (list-ref params i))
+       ((TMeta _) None)
+       ((TNum (TMeta _) _ _) None)
+       (param (Some param))))
+    (_ None)))
+
+;; An argument that is not a lambda, inferred where `expected` is the type
+;; of its parameter, if known.
+(: (-> Ctx Env Expr (Option HMType) (-> string) (Tuple HMType TypedExpr)))
+(defun (infer-app-arg cx env arg expected what)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (match (Tuple arg expected)
+    ;; At a parameter whose type is a production of a grammar, the argument
+    ;; is read as an element of a literal of it is.
+    ((Tuple _ (Some param))
+     #:when (grammar-type? cx env param)
+     (def read (match-grammar cx env param arg))
+     (Tuple (record-ref read type) read))
+    ((Tuple _ (Some param)) #:when (checked-literal? arg) (infer-checked cx param env arg))
+    ((Tuple _ (Some param))
+     #:when (and (passes-check-on? arg) (not (awaits-implementor? ch reg param)))
+     (check-against cx param what env arg))
+    ((Tuple _ (Some param))
+     #:when (and (tail-form? arg) (not (awaits-implementor? ch reg param)))
+     (infer-checked cx param env arg))
+    ((Tuple (EIdent name ir) (Some param))
+     (match (keyword-free-reference cx env param name ir)
+       ((Some typed) typed)
+       (None (infer cx env arg))))
+    (_ (infer cx env arg))))
+
+;; An argument's type unified with its parameter's, unless either awaits
+;; an implementor.
+(: (-> Checker Registry (Option HMType) HMType (-> string) SrcRange void))
+(defun (pin-app-arg ch reg expected arg-type what where)
+  (match expected
+    ((Some param)
+     #:when (not (or (awaits-implementor? ch reg param) (awaits-implementor? ch reg arg-type)))
+     (located-at where #(unify-expecting-lazily ch reg param arg-type what)))
+    (_ unit)))
+
+;; Whether `arg` is inferred where it is written: not a lambda, nor a bare
+;; `.field` that stands for one.
+(: (-> Env Expr bool))
+(defun (in-place-arg? env arg)
+  (match arg
+    ((EFun _ _ _ _) #f)
+    ((EIdent name _) (not (field-accessor-name? env name)))
+    (_ #t)))
+
+;; A call: of a function with keyword or rest parameters, or with a lambda
+;; argument, in `infer-full-app`; otherwise in `infer-plain-app`.
 (: (-> Ctx Env Expr (List Expr) SrcRange (Tuple HMType TypedExpr)))
 (defun (infer-general-app cx env target args r)
-  (def ch (ctx-checker cx))
-  (def c (ctx-cells cx))
-  (def reg (reg-of env))
-  (def (Tuple target-type typed-target) (infer cx env target))
+  (def typed-target (infer cx env target))
   (def fun-meta
     (match target
       ((EIdent name _) (map-try-ref (record-ref env fun-metas) name))
       (_ None)))
+  (if (and (match fun-meta
+             ((Some m) (and (list-empty? (record-ref m keyword-params)) (none? (record-ref m rest-param))))
+             (None #t))
+           (loop (:for a args) (:finish (not (in-place-arg? env a)) #f) => #t))
+      (infer-plain-app cx env target typed-target fun-meta args r)
+      (infer-full-app cx env target typed-target fun-meta args r)))
+
+;; A call with only positional arguments, none of them a lambda, of a
+;; function with neither keyword nor rest parameters.
+;; - Each argument is inferred and unified with its parameter in turn, as
+;;   `infer-full-app` does with such a call.
+(: (-> Ctx Env Expr (Tuple HMType TypedExpr) (Option FunMeta) (List Expr) SrcRange (Tuple HMType TypedExpr)))
+(defun (infer-plain-app cx env target typed-target fun-meta args r)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (def (Tuple target-type typed-fun) typed-target)
+  (def mandatory-count (match fun-meta ((Some m) (record-ref m mandatory-count)) (None 2147483647)))
+  (def typed-args
+    (loop (:for arg args)
+          (:with i 0 (+ i 1))
+          (:acc out (listing
+                     (let ()
+                       (def named (fun () (str "the " (ordinal (+ i 1)) " argument to " (app-callee target))))
+                       (def typed-arg
+                         (infer-app-arg cx env arg (app-expected-param ch reg target-type mandatory-count i) named))
+                       (pin-app-arg ch reg (app-declared-param ch reg target-type mandatory-count i) (fst typed-arg) named
+                                    (expr-range arg))
+                       typed-arg)))
+      => out))
+  (def ret-type (fresh-meta! (ctx-cells cx)))
+  (match (prune ch reg target-type)
+    ((TFun params _ _ _)
+     (defun (count n) (if (= n 1) "1 argument" (str (int->string n) " arguments")))
+     (unless (= (list-length params) (list-length typed-args))
+       (fail! (str "Type Error at " (format-pos r) ": " (app-callee target) " takes " (count (list-length params))
+                   ", and is given " (count (list-length typed-args)) " here."))))
+    (_ unit))
+  (unify-call ch reg target-type (tfun (loop (:for (Tuple t _) typed-args) (:acc out (listing t)) => out)
+                                       ret-type
+                                       (demanded-effect ch reg target-type)))
+  (typed-as ret-type r (TApply typed-fun (loop (:for (Tuple _ te) typed-args) (:acc out (listing te)) => out) '())))
+
+;; A call in general: keyword arguments, rest arguments, and lambdas
+;; inferred after the other arguments.
+(: (-> Ctx Env Expr (Tuple HMType TypedExpr) (Option FunMeta) (List Expr) SrcRange (Tuple HMType TypedExpr)))
+(defun (infer-full-app cx env target typed-target-pair fun-meta args r)
+  (def ch (ctx-checker cx))
+  (def c (ctx-cells cx))
+  (def reg (reg-of env))
+  (def (Tuple target-type typed-target) typed-target-pair)
   (def mandatory-count
     (match fun-meta
       ((Some m) (record-ref m mandatory-count))
       (None 2147483647)))
   (def keyword-params (match fun-meta ((Some m) (record-ref m keyword-params)) (None '())))
   (defun (declared-kw? k) (loop (:for (Tuple p _) keyword-params) (:finish (= p k) #t) => #f))
-  (defun (declared-param i)
-    (match (prune-head ch reg target-type)
-      ((TFun params _ _ _)
-       #:when (and (< i (list-length params)) (< i mandatory-count))
-       (Some (prune-head ch reg (list-ref params i))))
-      (_ None)))
-  (defun (open-param t)
-    (match t
-      ((TMeta _) None)
-      ((TNum (TMeta _) _ _) None)
-      (param (Some param))))
-  (defun (expected-param i)
-    (match (prune-head ch reg target-type)
-      ((TFun params _ _ _)
-       #:when (and (< i (list-length params)) (< i mandatory-count))
-       (open-param (prune ch reg (list-ref params i))))
-      (_ None)))
+  (defun (declared-param i) (app-declared-param ch reg target-type mandatory-count i))
+  (defun (expected-param i) (app-expected-param ch reg target-type mandatory-count i))
   (defun (keyword-position k)
     (loop (:for (Tuple p _) keyword-params)
           (:with j 0 (+ j 1))
@@ -3552,40 +3666,13 @@ call it directly."))))
   (def positional-exprs (loop (:for a written-positional) (:acc out (listing (field-accessor-lambda env a))) => out))
   (def keyword-exprs
     (loop (:for (Tuple k v) written-keywords) (:acc out (listing (Tuple k (field-accessor-lambda env v)))) => out))
-  (def callee
-    (match target
-      ((EIdent name _) (str "'" (text name) "'"))
-      (_ "the function")))
-  (defun (infer-arg arg expected what)
-    (match (Tuple arg expected)
-      ;; At a parameter whose type is a production of a grammar, the argument
-      ;; is read as an element of a literal of it is.
-      ((Tuple _ (Some param))
-       #:when (grammar-type? cx env param)
-       (def read (match-grammar cx env param arg))
-       (Tuple (record-ref read type) read))
-      ((Tuple _ (Some param)) #:when (checked-literal? arg) (infer-checked cx param env arg))
-      ((Tuple _ (Some param))
-       #:when (and (passes-check-on? arg) (not (awaits-implementor? ch reg param)))
-       (check-against cx param what env arg))
-      ((Tuple _ (Some param))
-       #:when (and (tail-form? arg) (not (awaits-implementor? ch reg param)))
-       (infer-checked cx param env arg))
-      ((Tuple (EIdent name ir) (Some param))
-       (match (keyword-free-reference cx env param name ir)
-         ((Some typed) typed)
-         (None (infer cx env arg))))
-      (_ (infer cx env arg))))
+  (def callee (app-callee target))
+  (defun (infer-arg arg expected what) (infer-app-arg cx env arg expected what))
   (defun (infer-lambda-arg arg expected)
     (match expected
       ((Some param) (infer-checked cx param env arg))
       (None (infer cx env arg))))
-  (defun (pin expected arg-type what where)
-    (match expected
-      ((Some param)
-       #:when (not (or (awaits-implementor? ch reg param) (awaits-implementor? ch reg arg-type)))
-       (located-at where #(unify-expecting-lazily ch reg param arg-type what)))
-      (_ unit)))
+  (defun (pin expected arg-type what where) (pin-app-arg ch reg expected arg-type what where))
   (defun (lambda? e) (match e ((EFun _ _ _ _) #t) (_ #f)))
   (defun (what i) (str "the " (ordinal (+ i 1)) " argument to " callee))
   (defun (kw-what k) (str "the #:" (text k) " argument to " callee))
