@@ -26,6 +26,8 @@
 ///   raw.
 /// - `imports FILE...`: the declarations and facts each file's imports carry
 ///   into its compilation, raw, for bjoc to read until it loads imports.
+/// - `metadata DLL...`: the Bjolang metadata in each assembly's `.bjoi`, as
+///   `ModuleMetadata.deserialize` reads it and ../src/main.bjo writes it.
 /// - `typed FILE...`: each file's module as the type checker returns it, the
 ///   schemes of its top-level names, and the diagnostics.
 module Program
@@ -108,14 +110,12 @@ let private range (r: Range) =
 
 let private freshName = Regex(@"^&\d+__\d+$")
 
-/// The forms of the file at `path`, a line per node, as ../src/main.bjo
-/// writes them. A fresh name `&N__M` is written `&N__gK`, K by the order the
-/// fresh names of the file first appear in.
-let private dumpForms (out: TextWriter) (path: string) =
-    out.WriteLine("== " + path)
+/// A namer of fresh names: a fresh name `&N__M` is written `&N__gK`, K by
+/// the order the fresh names first reach it.
+let private freshRenamer () : string -> string =
     let renamed = Dictionary<string, string>()
 
-    let rename (text: string) =
+    fun (text: string) ->
         if not (freshName.IsMatch text) then
             text
         else
@@ -126,28 +126,147 @@ let private dumpForms (out: TextWriter) (path: string) =
                 renamed[text] <- to'
                 to'
 
-    let rec write (s: SExpr) (depth: int) =
-        out.Write(String(' ', depth * 2))
+/// `s`, a line per node, indented by `depth`, as ../src/main.bjo writes it.
+let rec private writeForm (out: TextWriter) (rename: string -> string) (s: SExpr) (depth: int) =
+    out.Write(String(' ', depth * 2))
 
-        match s with
-        | SAtom t ->
-            let text =
-                match t.Token with
-                | Symbol n -> "Symbol " + rename (Name.text n)
-                | tok -> tokText tok
+    match s with
+    | SAtom t ->
+        let text =
+            match t.Token with
+            | Symbol n -> "Symbol " + rename (Name.text n)
+            | tok -> tokText tok
 
-            out.WriteLine $"%s{range t.Range} %s{text}"
-        | SList(items, r) ->
-            out.WriteLine $"%s{range r} List"
+        out.WriteLine $"%s{range t.Range} %s{text}"
+    | SList(items, r) ->
+        out.WriteLine $"%s{range r} List"
 
-            for item in items do
-                write item (depth + 1)
+        for item in items do
+            writeForm out rename item (depth + 1)
+
+/// The forms of the file at `path`, a line per node, as ../src/main.bjo
+/// writes them. A fresh name `&N__M` is written `&N__gK`, K by the order the
+/// fresh names of the file first appear in.
+let private dumpForms (out: TextWriter) (path: string) =
+    out.WriteLine("== " + path)
+    let rename = freshRenamer ()
 
     try
         let forms, _ = Pipeline.read (tokenize path (File.ReadAllText path))
 
         for f in forms do
-            write f 0
+            writeForm out rename f 0
+    with e ->
+        out.WriteLine("ERROR " + e.Message)
+
+/// The Bjolang metadata of the assembly at `dll`, as ../src/main.bjo writes
+/// it: each field's name and count, then its items. A code field is its line
+/// count, start and end, then its forms at shift 0.
+let private dumpMetadata (out: TextWriter) (dll: string) =
+    out.WriteLine("== " + dll)
+    let rename = freshRenamer ()
+
+    try
+        let mvid = Bjolang.Runtime.BjoInterfaceFile.MvidOf dll
+        let mutable section = ArraySegment<byte>()
+        let mutable docs = ""
+
+        match Bjolang.Runtime.BjoInterfaceFile.Read(dll, mvid, false, &section, &docs) with
+        | Bjolang.Runtime.BjoInterfaceFile.Status.Ok ->
+            let m = ModuleMetadata.deserialize dll section
+            let pos (p: Position) = $"%d{p.Line}:%d{p.Column}"
+
+            let code (indent: string) (c: ModuleMetadata.Code) =
+                out.WriteLine $"%s{indent}CODE %d{c.Lines} %s{pos c.Start} %s{pos c.End}"
+
+                for f in c.Forms 0 do
+                    writeForm out rename f (indent.Length / 2 + 1)
+
+            let field (name: string) (items: 'a list) (each: 'a -> unit) =
+                out.WriteLine $"%s{name} %d{items.Length}"
+
+                for item in items do
+                    each item
+
+            let str (s: string) = out.WriteLine("  " + quoted s)
+            let pair (a: string, b: string) = out.WriteLine $"  %s{quoted a} %s{quoted b}"
+            let pairs (indent: string) (ps: (string * string) list) =
+                out.WriteLine $"%s{indent}PAIRS %d{ps.Length}"
+
+                for (a, b) in ps do
+                    out.WriteLine $"%s{indent}  %s{quoted a} %s{quoted b}"
+
+            let strs (indent: string) (xs: string list) =
+                let joined = xs |> List.map quoted |> String.concat " "
+                out.WriteLine $"%s{indent}STRINGS %d{xs.Length} %s{joined}"
+
+            let reExported (t: ModuleMetadata.ReExportedType<ModuleMetadata.Code>) =
+                out.WriteLine $"  TYPE %s{quoted t.Name} %s{quoted t.Key} %s{quoted t.OriginModule}"
+                code "    " t.Decl
+
+            let macro (e: ModuleMetadata.MacroEntry) =
+                out.WriteLine $"  MACRO %s{quoted e.Name} %s{quoted e.ModuleName} %s{quoted e.Transformer}"
+
+            let flag b = if b then "1" else "0"
+
+            out.WriteLine $"VERSION %d{m.Version}"
+            field "DEPS" m.Deps str
+            field "TYPE-DECLS" m.TypeDecls (code "  ")
+            field "RE-EXPORTED-TYPES" m.ReExportedTypes reExported
+            field "CARRIED-TYPES" m.CarriedTypes reExported
+            field "EXTERN-DECLS" m.ExternDecls (code "  ")
+            field "TRAIT-DECLS" m.TraitDecls (code "  ")
+            field "TRAIT-ORIGINS" m.TraitOrigins pair
+            field "IMPL-DECLS" m.ImplDecls (code "  ")
+
+            field "DEFS" m.Defs (fun d ->
+                let origin =
+                    match d.Origin with
+                    | Some(a, b) -> $"%s{quoted a} %s{quoted b}"
+                    | None -> "-"
+
+                out.WriteLine
+                    $"  DEF %s{quoted d.Name} %s{origin} %s{flag d.IsMethod} %s{flag d.IsMutable} %s{flag d.IsImplicit} %s{quoted d.Deprecated}"
+
+                code "    " d.Signature)
+
+            field "INLINE-TEMPLATES" m.InlineTemplates (fun t ->
+                out.WriteLine
+                    $"  TEMPLATE %s{quoted t.TraitName} %s{quoted t.MethodName} %s{quoted t.ImplKey} %s{quoted t.OriginModule}"
+
+                strs "    " t.Params
+                code "    " t.Body
+                pairs "    " t.Qualification)
+
+            field "MACROS" m.Macros macro
+            field "PATTERN-MACROS" m.PatternMacros macro
+            field "HASH-MACROS" m.HashMacros macro
+            field "CLAUSE-MACROS" m.ClauseMacros macro
+            field "ACC-MACROS" m.AccMacros macro
+            field "MACRO-TRAIT-METHODS" m.MacroTraitMethods str
+            field "BLOCKING-DEFS" m.BlockingDefs str
+            field "WAITING-DEFS" m.WaitingDefs str
+            field "RUN-TIME-TYPE-PARAMS" m.RunTimeTypeParams str
+            field "ELSEWHERE-PARAMS" m.ElsewhereParams str
+            field "DOUBLE-DEFS" m.DoubleDefs str
+
+            field "CONSTRAINED-BODIES" m.ConstrainedBodies (fun b ->
+                out.WriteLine $"  BODY %s{quoted b.Name} %s{quoted b.OriginModule} %s{flag b.Inline}"
+                strs "    " b.Params
+                out.WriteLine $"    KEYWORDS %d{b.Keywords.Length}"
+
+                for (k, c) in b.Keywords do
+                    out.WriteLine $"      KEYWORD %s{quoted k}"
+                    code "      " c
+
+                code "    " b.Body
+                pairs "    " b.Qualification)
+
+            field "FRAMEWORKS" m.Frameworks str
+            field "UNIT-DECLS" m.UnitDecls (code "  ")
+            field "DEFECT-TYPES" m.DefectTypes str
+            field "RAISING-DEFS" m.RaisingDefs str
+        | status -> out.WriteLine $"STATUS %A{status}"
     with e ->
         out.WriteLine("ERROR " + e.Message)
 
@@ -1331,6 +1450,12 @@ let main args =
         | "read" :: paths ->
             for p in paths do
                 dumpForms out p
+
+            0
+        // `metadata DLL...`: the Bjolang metadata of each assembly.
+        | "metadata" :: paths ->
+            for p in paths do
+                dumpMetadata out p
 
             0
         | "bench-expansions" :: runs :: paths ->

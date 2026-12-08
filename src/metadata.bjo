@@ -1,0 +1,464 @@
+;; (bjoc metadata) — what a compiled module publishes to its importers, read
+;; from the `.bjoi` file beside its assembly: the F# compiler's
+;; `ModuleMetadata.deserialize` and `BjoInterfaceFile.Read`.
+;;
+;; - The file is a header line, `bjoi 2 MVID LENGTH`, the metadata section of
+;;   LENGTH bytes, and the module's docs, which are not read here.
+;; - The section is binary: every integer a LEB128 varint and every string an
+;;   index into its string table. `ModuleMetadata.fs` describes it.
+;; - A code field is kept as its encoded forms, and decoded by `code-forms`.
+
+(export Code
+        code-lines
+        code-start
+        code-end
+        code-forms
+        ExportedDef
+        InlineTemplateEntry
+        ConstrainedBodyEntry
+        ReExportedType
+        MacroEntry
+        Metadata
+        metadata-version
+        read-metadata)
+
+(import (std prelude))
+(import (bjoc lexer))
+(import (bjoc reader))
+(import (only (bjoc name) intern-string))
+(import (only (bjoc fail) fail))
+
+(import/class
+  (Guid (: System.Guid)))
+
+(import/extern
+  (read-all-bytes (: System.IO.File.ReadAllBytes (-> string (Array byte))))
+  (file-exists? (: System.IO.File.Exists (-> string bool)))
+  (change-extension (: System.IO.Path.ChangeExtension (-> string string string)))
+  (mvid-of (: Bjolang.Runtime.BjoInterfaceFile.MvidOf (-> string Guid))))
+
+;; The metadata version this reads (`ModuleMetadata.currentVersion`).
+(: metadata-version int)
+(def metadata-version 39)
+
+;; ---------------------------------------------------------------------------
+;; What is read
+;; ---------------------------------------------------------------------------
+
+;; A code field: its line count, where its first form starts and its last
+;; ends, and its forms, still encoded.
+;; - `strings`: the section's string table, which the forms index.
+(type (: Code (Record (: lines int)
+                      (: start (Tuple int int))
+                      (: end (Tuple int int))
+                      (: bytes (Array byte))
+                      (: at int)
+                      (: length int)
+                      (: strings (Array string)))))
+
+(: (-> Code int))
+(defun (code-lines c) (record-ref c lines))
+
+(: (-> Code (Tuple int int)))
+(defun (code-start c) (record-ref c start))
+
+(: (-> Code (Tuple int int)))
+(defun (code-end c) (record-ref c end))
+
+(type (: ExportedDef (Record (: name string)
+                             (: signature Code)
+                             (: origin (Option (Tuple string string)))
+                             (: method bool)
+                             (: mutable bool)
+                             (: implicit bool)
+                             (: deprecated string))))
+
+(type (: InlineTemplateEntry (Record (: trait-name string)
+                                     (: method-name string)
+                                     (: impl-key string)
+                                     (: origin-module string)
+                                     (: params (List string))
+                                     (: body Code)
+                                     (: qualification (List (Tuple string string))))))
+
+(type (: ConstrainedBodyEntry (Record (: name string)
+                                      (: origin-module string)
+                                      (: params (List string))
+                                      (: keywords (List (Tuple string Code)))
+                                      (: body Code)
+                                      (: qualification (List (Tuple string string)))
+                                      (: inline bool))))
+
+(type (: ReExportedType (Record (: name string)
+                                (: key string)
+                                (: origin-module string)
+                                (: decl Code))))
+
+(type (: MacroEntry (Record (: name string)
+                            (: module-name string)
+                            (: transformer string))))
+
+;; `ModuleMetadata.Metadata<Code>`, and `reserved`: the names of every code
+;; field, which an importer reserves.
+(type (: Metadata (Record (: version int)
+                          (: reserved (List string))
+                          (: deps (List string))
+                          (: type-decls (List Code))
+                          (: re-exported-types (List ReExportedType))
+                          (: carried-types (List ReExportedType))
+                          (: extern-decls (List Code))
+                          (: trait-decls (List Code))
+                          (: trait-origins (List (Tuple string string)))
+                          (: impl-decls (List Code))
+                          (: defs (List ExportedDef))
+                          (: inline-templates (List InlineTemplateEntry))
+                          (: macros (List MacroEntry))
+                          (: pattern-macros (List MacroEntry))
+                          (: hash-macros (List MacroEntry))
+                          (: clause-macros (List MacroEntry))
+                          (: acc-macros (List MacroEntry))
+                          (: macro-trait-methods (List string))
+                          (: blocking-defs (List string))
+                          (: waiting-defs (List string))
+                          (: run-time-type-params (List string))
+                          (: elsewhere-params (List string))
+                          (: double-defs (List string))
+                          (: constrained-bodies (List ConstrainedBodyEntry))
+                          (: frameworks (List string))
+                          (: unit-decls (List Code))
+                          (: defect-types (List string))
+                          (: raising-defs (List string)))))
+
+;; ---------------------------------------------------------------------------
+;; The cursor
+;; ---------------------------------------------------------------------------
+
+;; A position in a section, which every `get` moves past what it reads.
+;; - `line`, `col`: the position read last in the current code field.
+(type (: Cursor (Record (: bytes (Array byte))
+                        (: pos int #:mutable)
+                        (: limit int)
+                        (: strings (Array string) #:mutable)
+                        (: line int #:mutable)
+                        (: col int #:mutable))))
+
+(: (-> %a))
+(defun (malformed)
+  (fail "Malformed module metadata. Rebuild the module with this compiler version."))
+
+(: (-> Cursor int))
+(defun (get-byte c)
+  (def p (record-ref c pos))
+  (when (>= p (record-ref c limit)) (malformed))
+  (record-set! c (pos (+ p 1)))
+  (cast int (array-ref (record-ref c bytes) p)))
+
+;; An unsigned LEB128 varint that fits an `int`.
+(: (-> Cursor int))
+(defun (get-uint c)
+  (defun (go result shift)
+    (when (> shift 28) (malformed))
+    (def b (get-byte c))
+    (def value (bitwise-ior result (shift-left (bitwise-and b 127) shift)))
+    (cond
+      ((not (= (bitwise-and b 128) 0)) (go value (+ shift 7)))
+      ((< value 0) (malformed))
+      (else value)))
+  (go 0 0))
+
+(: (-> Cursor string))
+(defun (get-str c)
+  (def i (get-uint c))
+  (def strings (record-ref c strings))
+  (when (>= i (array-length strings)) (malformed))
+  (array-ref strings i))
+
+(: (-> Cursor bool))
+(defun (get-flag c)
+  (not (= (get-byte c) 0)))
+
+(: (-> (-> Cursor %a) Cursor (List %a)))
+(defun (get-list get-item c)
+  (loop (:for _ (range 0 (get-uint c))) (:acc out (listing (get-item c))) => out))
+
+(: (-> Cursor (Tuple string string)))
+(defun (get-pair c)
+  (def a (get-str c))
+  (Tuple a (get-str c)))
+
+(: (-> Cursor (Tuple int int)))
+(defun (get-position c)
+  (def line (get-uint c))
+  (Tuple line (get-uint c)))
+
+(: (-> int int))
+(defun (unzigzag n)
+  (bitwise-xor (shift-right n 1) (- 0 (bitwise-and n 1))))
+
+;; The position at the cursor, relative to the one read before it, every
+;; line moved down by `shift` (`getAt`).
+(: (-> int Cursor (Tuple int int)))
+(defun (get-at shift c)
+  (def v (get-uint c))
+  (if (= (bitwise-and v 1) 0)
+      (record-set! c (col (+ (record-ref c col) (unzigzag (shift-right v 1)))))
+      (let ()
+        (record-set! c (line (+ (record-ref c line) (unzigzag (shift-right v 1)))))
+        (record-set! c (col (get-uint c)))))
+  (Tuple (+ (record-ref c line) shift) (record-ref c col)))
+
+;; The token of the atom tag `tag` (`getForm`).
+(: (-> int Cursor Tok))
+(defun (get-tok tag c)
+  (case tag
+    (1 THash)
+    (2 TQuote)
+    (3 TLParen)
+    (4 TRParen)
+    (5 TLBracket)
+    (6 TRBracket)
+    (7 TLBrace)
+    (8 TRBrace)
+    (9 TComma)
+    (10 TCommaAt)
+    (11 TSynQuote)
+    (12 TColon)
+    (13 TDot)
+    (14 TSpread)
+    (15 (TString (get-str c)))
+    (16 (TChar (get-uint c)))
+    (17 (TBool (get-flag c)))
+    (18 (TResolved (intern-string (get-str c))))
+    (19 (TNumber (get-str c)))
+    (20 (TKeyword (intern-string (get-str c))))
+    (21 (TSymbol (intern-string (get-str c))))
+    (23 (TQuoted (intern-string (get-str c))))
+    (else (malformed))))
+
+;; The form at the cursor, every line moved down by `shift`.
+(: (-> int Cursor SExpr))
+(defun (get-form shift c)
+  (match (get-byte c)
+    (0
+     (def (Tuple sl sc) (get-at shift c))
+     (def items (get-list #(get-form shift &) c))
+     (def (Tuple el ec) (get-at shift c))
+     (SList items sl sc el ec))
+    (tag
+     (def tok (get-tok tag c))
+     (def (Tuple sl sc) (get-at shift c))
+     (def (Tuple el ec) (get-at shift c))
+     (SAtom (Token (tok tok) (sl sl) (sc sc) (el el) (ec ec))))))
+
+;; The forms of `code`, every line moved down by `shift`.
+(: (-> Code int (List SExpr)))
+(defun (code-forms code shift)
+  (def at (record-ref code at))
+  (def c (Cursor (bytes (record-ref code bytes))
+                 (pos at)
+                 (limit (+ at (record-ref code length)))
+                 (strings (record-ref code strings))
+                 (line 1)
+                 (col 0)))
+  (get-list #(get-form shift &) c))
+
+;; The code field at the cursor, its forms left encoded.
+(: (-> Cursor Code))
+(defun (get-code c)
+  (def lines (get-uint c))
+  (def start (get-position c))
+  (def end (get-position c))
+  (def length (get-uint c))
+  (def at (record-ref c pos))
+  (when (> length (- (record-ref c limit) at)) (malformed))
+  (record-set! c (pos (+ at length)))
+  (Code (lines lines)
+        (start start)
+        (end end)
+        (bytes (record-ref c bytes))
+        (at at)
+        (length length)
+        (strings (record-ref c strings))))
+
+(: (-> Cursor ExportedDef))
+(defun (get-def c)
+  (def name (get-str c))
+  (def signature (get-code c))
+  (def origin (if (get-flag c) (Some (get-pair c)) None))
+  (def method (get-flag c))
+  (def mutable (get-flag c))
+  (def implicit (get-flag c))
+  (ExportedDef (name name)
+               (signature signature)
+               (origin origin)
+               (method method)
+               (mutable mutable)
+               (implicit implicit)
+               (deprecated (get-str c))))
+
+(: (-> Cursor InlineTemplateEntry))
+(defun (get-template c)
+  (def trait-name (get-str c))
+  (def method-name (get-str c))
+  (def impl-key (get-str c))
+  (def origin-module (get-str c))
+  (def params (get-list get-str c))
+  (def body (get-code c))
+  (InlineTemplateEntry (trait-name trait-name)
+                       (method-name method-name)
+                       (impl-key impl-key)
+                       (origin-module origin-module)
+                       (params params)
+                       (body body)
+                       (qualification (get-list get-pair c))))
+
+(: (-> Cursor ConstrainedBodyEntry))
+(defun (get-constrained-body c)
+  (def name (get-str c))
+  (def origin-module (get-str c))
+  (def params (get-list get-str c))
+  (def keywords
+    (get-list (fun (c)
+                (def keyword (get-str c))
+                (Tuple keyword (get-code c)))
+              c))
+  (def body (get-code c))
+  (def qualification (get-list get-pair c))
+  (ConstrainedBodyEntry (name name)
+                        (origin-module origin-module)
+                        (params params)
+                        (keywords keywords)
+                        (body body)
+                        (qualification qualification)
+                        (inline (get-flag c))))
+
+(: (-> Cursor ReExportedType))
+(defun (get-re-exported-type c)
+  (def name (get-str c))
+  (def key (get-str c))
+  (def origin-module (get-str c))
+  (ReExportedType (name name) (key key) (origin-module origin-module) (decl (get-code c))))
+
+(: (-> Cursor MacroEntry))
+(defun (get-macro c)
+  (def name (get-str c))
+  (def module-name (get-str c))
+  (MacroEntry (name name) (module-name module-name) (transformer (get-str c))))
+
+;; ---------------------------------------------------------------------------
+;; The section
+;; ---------------------------------------------------------------------------
+
+;; The metadata section of `bytes`, from `from`, `length` bytes long.
+;; - Raises for a section of another version or a malformed one, naming
+;;   `assembly`: the fix is to rebuild that module.
+(: (-> string (Array byte) int int Metadata))
+(defun (deserialize assembly bytes from length)
+  (def c (Cursor (bytes bytes) (pos from) (limit (+ from length)) (strings (make-array 0 #:fill "")) (line 1) (col 0)))
+  (def version
+    (match (try (get-uint c) #:catch (System.Exception))
+      ((Ok v) v)
+      ((Err _) (fail (str "'" assembly "' has unreadable Bjolang metadata. Rebuild it with this compiler version.")))))
+  (unless (= version metadata-version)
+    (fail (str "'" assembly "' was built by a different version of the Bjolang compiler (metadata version "
+               (int->string version) ", this compiler reads " (int->string metadata-version)
+               "). Rebuild it with this compiler version.")))
+  (def strings
+    (vec->array (loop (:for _ (range 0 (get-uint c)))
+                       (:let n (get-uint c))
+                       (:let p (record-ref c pos))
+                       (:do (when (> n (- (record-ref c limit) p)) (malformed))
+                            (record-set! c (pos (+ p n))))
+                       (:acc out (vecing (bytes->string/lossy bytes #:start p #:end (+ p n))))
+                   => out)))
+  (record-set! c (strings strings))
+  (def reserved (get-list get-str c))
+  (def deps (get-list get-str c))
+  (def type-decls (get-list get-code c))
+  (def re-exported-types (get-list get-re-exported-type c))
+  (def carried-types (get-list get-re-exported-type c))
+  (def extern-decls (get-list get-code c))
+  (def trait-decls (get-list get-code c))
+  (def trait-origins (get-list get-pair c))
+  (def impl-decls (get-list get-code c))
+  (def defs (get-list get-def c))
+  (def templates (get-list get-template c))
+  (def macros (get-list get-macro c))
+  (def pattern-macros (get-list get-macro c))
+  (def hash-macros (get-list get-macro c))
+  (def clause-macros (get-list get-macro c))
+  (def acc-macros (get-list get-macro c))
+  (def macro-trait-methods (get-list get-str c))
+  (def blocking-defs (get-list get-str c))
+  (def waiting-defs (get-list get-str c))
+  (def run-time-type-params (get-list get-str c))
+  (def elsewhere-params (get-list get-str c))
+  (def double-defs (get-list get-str c))
+  (def constrained-bodies (get-list get-constrained-body c))
+  (def frameworks (get-list get-str c))
+  (def unit-decls (get-list get-code c))
+  (def defect-types (get-list get-str c))
+  (def raising-defs (get-list get-str c))
+  (unless (= (record-ref c pos) (record-ref c limit)) (malformed))
+  (Metadata (version version)
+            (reserved reserved)
+            (deps deps)
+            (type-decls type-decls)
+            (re-exported-types re-exported-types)
+            (carried-types carried-types)
+            (extern-decls extern-decls)
+            (trait-decls trait-decls)
+            (trait-origins trait-origins)
+            (impl-decls impl-decls)
+            (defs defs)
+            (inline-templates templates)
+            (macros macros)
+            (pattern-macros pattern-macros)
+            (hash-macros hash-macros)
+            (clause-macros clause-macros)
+            (acc-macros acc-macros)
+            (macro-trait-methods macro-trait-methods)
+            (blocking-defs blocking-defs)
+            (waiting-defs waiting-defs)
+            (run-time-type-params run-time-type-params)
+            (elsewhere-params elsewhere-params)
+            (double-defs double-defs)
+            (constrained-bodies constrained-bodies)
+            (frameworks frameworks)
+            (unit-decls unit-decls)
+            (defect-types defect-types)
+            (raising-defs raising-defs)))
+
+;; ---------------------------------------------------------------------------
+;; The file
+;; ---------------------------------------------------------------------------
+
+;; The metadata of the assembly at `assembly`, read from its `.bjoi`.
+;; - `(Err why)` for a missing file, one of another build of the assembly, or
+;;   one that is not an interface file (`BjoInterfaceFile.Status`).
+;; - Raises for a section it cannot read (`deserialize`).
+(: (-> string (Result string Metadata)))
+(defun (read-metadata assembly)
+  (def path (change-extension assembly ".bjoi"))
+  (if (not (file-exists? path))
+      (Err "Missing")
+      (let ()
+        (def bytes (read-all-bytes path))
+        (def end (loop (:for i (range 0 (array-length bytes)))
+                       (:finish (= (cast int (array-ref bytes i)) 10) (Some i))
+                   => None))
+        (def header
+          (match end
+            ((Some e) (vec->list (string-split (bytes->string/lossy bytes #:start 0 #:end e) " ")))
+            (None '())))
+        (match end
+          ((Some e)
+           #:when (and (= (list-length header) 4) (= (list-ref header 0) "bjoi") (= (list-ref header 1) "2"))
+           (match (string->int (list-ref header 3))
+             ((Some length)
+              #:when (and (>= length 0) (<= length (- (array-length bytes) (+ e 1))))
+              (if (= (string-downcase (list-ref header 2)) (string-downcase (.ToString (mvid-of assembly))))
+                  (Ok (deserialize assembly bytes (+ e 1) length))
+                  (Err "OtherBuild")))
+             (_ (Err "Malformed"))))
+          (_ (Err "Malformed"))))))
