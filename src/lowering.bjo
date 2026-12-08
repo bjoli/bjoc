@@ -1,0 +1,785 @@
+;; (bjoc lowering) — trait dispatch resolved after the type check
+;; (`Lowering`, `DictionaryLowering`).
+;;
+;; - A trait call on a concrete implementor becomes a direct call of its
+;;   landing pad. One on a type variable calls through the dictionary the
+;;   enclosing function or impl was given (`TInterfaceCall`).
+;; - A call of a constrained function gets its dictionaries as leading
+;;   arguments. The function itself gets them as leading parameters, and the
+;;   associated types of its constraints as type parameters.
+;; - A method of a trait that stands for a .NET interface is named on the
+;;   implementor (`TClrMemberCall`).
+;; - A constrained function named without being called is eta-expanded, so
+;;   that the call inside gets the dictionaries.
+;; - A `(dyn T x)` becomes a call of the box's factory.
+;; - A match is left as it is: the code generator emits it as a C# pattern.
+;;
+;; Differs from F# in what it allocates, not in what it returns:
+;; - An error message is built only when it is raised.
+;; - A call whose callee has no type arguments looks up no binding.
+;; - A node none of whose parts changed is returned itself.
+;;
+;; Error handling: raises (`fail`) where a dictionary cannot be built: no
+;; implementation, a type with no head, a missing dictionary parameter. A
+;; type with no head that is the result of a named let with no exit is
+;; reported as that loop.
+
+(export lower-program)
+
+(import (std prelude))
+(import (bjoc types))
+(import (bjoc typed-ast))
+(import (bjoc registry))
+(import (only (bjoc env) Env))
+(import (only (bjoc check-env) Ctx ctx-checker ctx-cells))
+(import (only (bjoc unify) Checker prune impl-for with-pins-of))
+(import (only (bjoc obligations) check-clr-constraint bare-trait-name))
+(import (only (bjoc trait-decl) impl-key dyn-superclasses))
+(import (only (bjoc trait-inline) impl-class-name landing-pad-name scheme-type-vars))
+(import (only (bjoc type-show) show-type show-type-name))
+(import (only (bjoc typed-map) map-children with-node))
+(import (only (bjoc fail) fail fail! format-pos))
+(import (bjoc gensym))
+(import (only (bjoc ast) SrcRange))
+
+;; ---------------------------------------------------------------------------
+;; Names
+;; ---------------------------------------------------------------------------
+
+;; The name a dictionary is passed and stored under: a parameter of a
+;; constrained function, a field of a conditional impl's class
+;; (`dictParamName`).
+(: (-> Symbol Symbol Symbol))
+(defun (dict-param-name trait var)
+  (string->symbol (str "_dict_" (symbol->string trait) "_" (symbol->string var))))
+
+;; The name a conditional impl reads its own dictionary under: a property
+;; returning `this` (`selfDictName`).
+(: (-> Symbol Symbol))
+(defun (self-dict-name trait)
+  (dict-param-name trait (string->symbol "self")))
+
+;; An implementation's dictionary singleton, `Foldable_Vec::Instance`
+;; (`implSingletonName`).
+(: (-> Symbol string Symbol))
+(defun (impl-singleton-name trait key)
+  (string->symbol (str (impl-class-name (symbol->string trait) key) "::Instance")))
+
+;; A conditional implementation's factory, `ToStr_List::Make`
+;; (`implFactoryName`).
+(: (-> Symbol string Symbol))
+(defun (impl-factory-name trait key)
+  (string->symbol (str (impl-class-name (symbol->string trait) key) "::Make")))
+
+;; The type parameter that stands for an associated type of a constrained
+;; variable (`assocTypeVar`).
+(: (-> Symbol Symbol Symbol))
+(defun (assoc-type-var var assoc)
+  (string->symbol (str (symbol->string var) "_" (symbol->string assoc))))
+
+;; A name an inlined body qualified, `core_Module::helper`, without its
+;; qualifier (`unqualify`).
+(: (-> Symbol Symbol))
+(defun (unqualify name)
+  (def text (symbol->string name))
+  (match (string-search-backward text "::")
+    ((Some at)
+     (def head (substring text (string-cursor-start text) at))
+     (if (string-ends-with? head "_Module")
+         (string->symbol (substring text (string-cursor-forward text at 2) (string-cursor-end text)))
+         name))
+    (None name)))
+
+;; The items of `xs` without repeats, in the order they first appear.
+(: (-> (List Symbol) (List Symbol)))
+(defun (distinct-names xs)
+  (list-reverse (loop (:for x xs)
+                      (:acc out (folding '() (if (list-contains? out x) out (Cons x out))))
+                  => out)))
+
+;; ---------------------------------------------------------------------------
+;; The registry
+;; ---------------------------------------------------------------------------
+
+;; What a lowering reads: the checker, and the environment with the pins of
+;; the enclosing `(where ...)` in force.
+(type (: Lower (Record (: cx Ctx)
+                       (: env Env))))
+
+(: (-> Lower Registry))
+(defun (reg-of lw)
+  (record-ref (record-ref lw env) registry))
+
+(: (-> Lower Checker))
+(defun (checker-of lw)
+  (ctx-checker (record-ref lw cx)))
+
+;; `t` with its solved metavariables and reducible projections resolved.
+(: (-> Lower HMType HMType))
+(defun (pruned lw t)
+  (prune (checker-of lw) (reg-of lw) t))
+
+;; `lw` with the pins of `constraints` in force (`withPinsOf`).
+(: (-> Lower (List TraitConstraint) Lower))
+(defun (with-pins lw constraints)
+  (def env (record-ref lw env))
+  (def reg (record-ref env registry))
+  (def reg* (with-pins-of constraints reg))
+  (if (eq? reg* reg) lw (record-set lw (env (record-set env (registry reg*))))))
+
+(: (-> Registry Symbol (Option TraitInfo)))
+(defun (trait-info reg trait)
+  (map-try-ref (record-ref reg traits) trait))
+
+;; The .NET interface `trait` stands for, if it stands for one
+;; (`clrConstraintOf`).
+(: (-> Registry Symbol (Option ClrConstraintInfo)))
+(defun (clr-constraint-of reg trait)
+  (match (trait-info reg trait)
+    ((Some info) (record-ref info clr-constraint))
+    (None None)))
+
+(: (-> Registry Symbol bool))
+(defun (clr-trait? reg trait)
+  (some? (clr-constraint-of reg trait)))
+
+;; The constraints of an implementation's `(where ...)` that are
+;; dictionaries: not those over a .NET interface (`dictionaryConstraints`).
+(: (-> Registry ImplTarget (List TraitConstraint)))
+(defun (dictionary-constraints reg target)
+  {listing c (:for c (record-ref target constraints)) (:when (not (clr-trait? reg (record-ref c trait))))})
+
+;; The constraints of an implementation's `(where ...)` over .NET interfaces
+;; (`clrConstraints`).
+(: (-> Registry ImplTarget (List TraitConstraint)))
+(defun (clr-constraints reg target)
+  {listing c (:for c (record-ref target constraints)) (:when (clr-trait? reg (record-ref c trait)))})
+
+;; Whether `c` pins the associated type `assoc`.
+(: (-> TraitConstraint Symbol bool))
+(defun (pins? c assoc)
+  (loop (:for (Tuple p _) (record-ref c pins)) (:finish (= p assoc) #t) => #f))
+
+;; The associated types of the dictionaries an implementation holds, as
+;; (trait, constrained variable, associated type) (`implAssocTypeArgs`).
+(: (-> Registry ImplTarget (List (Tuple Symbol Symbol Symbol))))
+(defun (impl-assoc-type-args reg target)
+  {listing (Tuple (record-ref c trait) v a)
+           (:for c (dictionary-constraints reg target))
+           (:when-let (TVar v) (record-ref c target))
+           (:when-let (Some info) (trait-info reg (record-ref c trait)))
+           (:subloop)
+           (:for a (record-ref info associated-types))
+           (:when (not (pins? c a)))})
+
+;; Whether the implementation `key` of `trait` stands on a `(where ...)` or
+;; on another type's: then it has no `Instance` (`isConditional`).
+(: (-> Registry Symbol string bool))
+(defun (conditional? reg trait key)
+  (match (map-try-ref (record-ref reg impl-targets) (Tuple trait key))
+    ((Some target) (or (some? (record-ref target via)) (not (list-empty? (dictionary-constraints reg target)))))
+    (None #f)))
+
+;; The binding a callee's name stands for: the name itself, then the name
+;; without its qualifier (`bindingOf`).
+(: (-> Lower Symbol (Option Binding)))
+(defun (binding-of lw name)
+  (def bindings (record-ref (record-ref lw env) bindings))
+  (match (map-try-ref bindings name)
+    ((Some b) (Some b))
+    (None (map-try-ref bindings (unqualify name)))))
+
+;; The type of a dictionary for `trait` at `impl-type`: the trait's
+;; interface over the implementor and each associated type
+;; (`dictionaryType`).
+(: (-> Lower Symbol HMType HMType))
+(defun (dictionary-type lw trait impl-type)
+  (def assoc-args
+    (match (trait-info (reg-of lw) trait)
+      ((Some info) {listing (pruned lw (tassoc trait a impl-type)) (:for a (record-ref info associated-types))})
+      (None '())))
+  (tcon trait (Cons impl-type assoc-args)))
+
+;; The type of the dictionary a function's constraint `c` takes, a pinned
+;; associated type as the pinned type (`pinnedDictionaryType`).
+(: (-> Lower TraitConstraint HMType))
+(defun (pinned-dictionary-type lw c)
+  (def t (dictionary-type lw (record-ref c trait) (record-ref c target)))
+  (if (list-empty? (record-ref c pins))
+      t
+      (match t
+        ((TCon trait (Cons impl-type assoc-args) _)
+         (def names
+           (match (trait-info (reg-of lw) trait)
+             ((Some info) (record-ref info associated-types))
+             (None '())))
+         (def pinned
+           {listing (loop (:for (Tuple p pin-t) (record-ref c pins)) (:finish (= p a) pin-t) => arg)
+                    (:for a names)
+                    (:for arg assoc-args)})
+         (tcon trait (Cons impl-type pinned)))
+        (_ t))))
+
+;; ---------------------------------------------------------------------------
+;; Evidence
+;; ---------------------------------------------------------------------------
+
+;; What the code being lowered proves things with (`Scope`).
+;; - `dicts`: the dictionaries that arrived by name: a constrained
+;;   function's parameters, or a conditional impl's fields.
+;; - `self`: the enclosing implementation's trait and target, when it has
+;;   dictionaries. Its dictionary is the object the method runs on. The
+;;   target is pruned on first use, as F# prunes it at each.
+;; - `self-call`: the function being lowered and its dictionary parameters,
+;;   for a direct recursive call, which forwards them.
+;; - `within`: the implementation a body belongs to, for messages.
+(type (: Scope (Record (: dicts (List Symbol))
+                       (: self (Option (Tuple Symbol (Box (Option HMType)) HMType)))
+                       (: self-call (Option (Tuple Symbol (List (Tuple Symbol HMType)))))
+                       (: within (Option (-> string))))))
+
+(: empty-scope Scope)
+(def empty-scope (Scope (dicts '()) (self None) (self-call None) (within None)))
+
+;; Whether the dictionary for `trait` at `resolved` is the enclosing
+;; implementation's own.
+(: (-> Lower Scope Symbol HMType bool))
+(defun (self? lw scope trait resolved)
+  (match (record-ref scope self)
+    ((Some (Tuple self-trait memo target))
+     (and (= self-trait trait)
+          (= (match (box-ref memo)
+               ((Some t) t)
+               (None
+                (def t (pruned lw target))
+                (box-set! memo (Some t))
+                t))
+             resolved)))
+    (None #f)))
+
+;; Checks the constraints over .NET interfaces of the implementation
+;; `target`, at the substitution `subst` a use gives it
+;; (`checkImplClrConstraints`).
+(: (-> Lower Symbol HMType ImplTarget (List (Tuple Symbol HMType)) SrcRange (-> string) void))
+(defun (check-clr-constraints-of lw trait impl-type target subst r describe)
+  (def reg (reg-of lw))
+  (unless (list-empty? (record-ref target constraints))
+    (loop (:for c (clr-constraints reg target))
+          (:do (match (clr-constraint-of reg (record-ref c trait))
+                 ((Some clr)
+                  (check-clr-constraint (record-ref lw cx) (record-ref lw env) clr (record-ref c trait)
+                                        (subst-type-vars subst (record-ref c target))
+                                        r
+                                        (str "by the implementation of '" (symbol->string trait) "' for '"
+                                             (show-type (ctx-cells (record-ref lw cx)) (pruned lw impl-type)) "', "
+                                             (describe))))
+                 (None unit))))))
+
+;; The same, for the implementation `trait` selects at `impl-type`.
+(: (-> Lower Symbol HMType SrcRange (-> string) void))
+(defun (check-impl-clr-constraints lw trait impl-type r describe)
+  (match (impl-for (checker-of lw) (reg-of lw) trait (pruned lw impl-type))
+    ((Some (Tuple target subst)) (check-clr-constraints-of lw trait impl-type target subst r describe))
+    (None unit)))
+
+;; The type variables of `t`, in the order the code generator gives a
+;; class's.
+(: (-> HMType (List Symbol)))
+(defun (vars-of t)
+  (match t
+    ((TVar v) (list v))
+    ((TCon _ args _) {listing v (:for a args) (:subloop) (:for v (vars-of a))})
+    ((TTuple args _) {listing v (:for a args) (:subloop) (:for v (vars-of a))})
+    ((TFun args ret _ _) (list-append {listing v (:for a args) (:subloop) (:for v (vars-of a))} (vars-of ret)))
+    ((TNum carrier _ _) (vars-of carrier))
+    (_ '())))
+
+;; The dictionary that proves `trait` at `impl-type`, as an expression
+;; (`buildEvidence`).
+;; - The enclosing impl's own dictionary is `_dict_Trait_self`.
+;; - At a type variable, the dictionary in scope; raises when there is none.
+;; - At a head, the implementation's `Instance`, or its `Make` over the
+;;   evidence for its `(where ...)`. A `#:via` implementation's is the via
+;;   type's.
+;; - At a type nothing pinned, the blanket's, where the trait has one.
+;; - Raises where no implementation is found. `describe` says what the
+;;   dictionary is needed for, and is called only for a message.
+(: (-> Lower Scope Symbol HMType SrcRange (-> string) TypedExpr))
+(defun (build-evidence lw scope trait impl-type r describe)
+  (def resolved (pruned lw impl-type))
+  ;; Computed ahead as F# does: the pruning may solve cells.
+  (def dict-type (dictionary-type lw trait resolved))
+  (: (-> string))
+  (defun (within)
+    (match (record-ref scope within)
+      ((Some w) (str "\n  in " (w)))
+      (None "")))
+  (if (self? lw scope trait resolved)
+      (typed dict-type r (TIdent (self-dict-name trait) '()))
+      (match resolved
+        ((TVar v)
+         (def name (dict-param-name trait v))
+         (unless (list-contains? (record-ref scope dicts) name)
+           (fail! (str "Missing dictionary '" (symbol->string name) "' " (describe) " at " (format-pos r))))
+         (typed dict-type r (TIdent name '())))
+        ;; A number with a unit has its carrier's implementations.
+        ((TNum carrier _ _) (build-evidence lw scope trait carrier r describe))
+        ((or (TCon _ _ _) (TTuple _ _) (TFun _ _ _ _)) (evidence-at-head lw scope trait resolved dict-type r describe within))
+        ;; A type nothing pinned is emitted as `object`, and no value of it
+        ;; exists: the blanket, where the trait has one, is named at it.
+        ((TMeta _)
+         (match (blanket-impl (reg-of lw) trait)
+           ((Some blanket) (blanket-evidence lw scope trait resolved blanket dict-type r describe))
+           (None (no-head lw trait resolved r describe within))))
+        (other (no-head lw trait other r describe within)))))
+
+;; The name and range of the named let with no exit whose result is `t`,
+;; when `t` is still an open cell (`loopWithoutExitFor`).
+(: (-> Ctx HMType (Option (Tuple Symbol SrcRange))))
+(defun (loop-without-exit-for cx t)
+  (def c (ctx-cells cx))
+  (match (followed c t)
+    ((TMeta m)
+     (loop (:for (Tuple result name loop-r) (list-reverse (record-ref cx loops-without-exit)))
+           (:finish (match (followed c (TMeta result))
+                      ((TMeta id) (= id m))
+                      (_ #f))
+                    (Some (Tuple name loop-r)))
+       => None))
+    (_ None)))
+
+;; Raises for a type with no head constructor. A loop with no exit is named
+;; when its result is the type.
+(: (-> Lower Symbol HMType SrcRange (-> string) (-> string) TypedExpr))
+(defun (no-head lw trait t r describe within)
+  (match (loop-without-exit-for (record-ref lw cx) t)
+    ((Some (Tuple loop-name loop-r))
+     (fail (str "Type Error at " (format-pos r) ": the loop '" (symbol->string loop-name) "' at " (format-pos loop-r)
+                " never returns, because each of its branches calls it again. Nothing gives its result a type, so there is no implementation of trait '"
+                (symbol->string trait) "' to find for it, needed " (describe)
+                ". Give the loop a branch that returns a value." (within))))
+    (None
+     (fail (str "Type Error at " (format-pos r) ": no implementation of trait '" (symbol->string trait) "' for '"
+                (show-type (ctx-cells (record-ref lw cx)) t) "', needed " (describe)
+                ". That type has no head constructor, so it cannot have one — and a blanket implementation is only reached through a head."
+                (within))))))
+
+;; The evidence at a type with a head: a tuple's arity, `Procedure` for a
+;; function type, or a constructor.
+(: (-> Lower Scope Symbol HMType HMType SrcRange (-> string) (-> string) TypedExpr))
+(defun (evidence-at-head lw scope trait resolved dict-type r describe within)
+  (def reg (reg-of lw))
+  (def c (ctx-cells (record-ref lw cx)))
+  (def (Some (Tuple type-name tcon-args)) (impl-head-of resolved) :panic)
+  ;; The exact head, then the trait's blanket, whose one class type
+  ;; parameter is the implementor itself.
+  (def specific? (has-impl-at-head? reg trait type-name))
+  (def head-ty-args (if specific? tcon-args (list resolved)))
+  (def (Tuple target subst)
+    (match (impl-for (checker-of lw) reg trait resolved)
+      ((Some found) found)
+      (None
+       (def shown (show-type c resolved))
+       (cond
+         (specific?
+          (def written
+            (string-join (list->vec {listing (str "'" (show-type c (impl-target-type type-name (record-ref t fixed-prefix))) "'")
+                                             (:for t (impls-at-head reg trait type-name))})
+                         " and "))
+          (fail (str "Type Error at " (format-pos r) ": no implementation of trait '" (symbol->string trait) "' for '"
+                     shown "', needed " (describe) ". The implementations for '"
+                     (show-type-name (symbol->string type-name)) "' are written for " written " only.")))
+         ((= type-name procedure-ctor)
+          (fail (str "Type Error at " (format-pos r) ": no implementation of trait '"
+                     (bare-trait-name (symbol->string trait)) "' for '" shown "', needed " (describe)
+                     ". A function type has the implementations written for Procedure and no others: a blanket implementation does not reach it."
+                     (within))))
+         (else
+          (fail (str "Type Error at " (format-pos r) ": no implementation of trait '" (symbol->string trait) "' for '"
+                     shown "', needed " (describe) ".")))))))
+  (match (record-ref target via)
+    ;; `#:via`: the via type's dictionary, the same value at run time.
+    ((Some via) (build-evidence lw scope trait (subst-type-vars subst via) r describe))
+    (None
+     (check-clr-constraints-of lw trait resolved target subst r describe)
+     (def constraints
+       {listing (Tuple (record-ref k trait) (subst-type-vars subst (record-ref k target)))
+                (:for k (dictionary-constraints reg target))})
+     ;; An implementation whose target is not all distinct variables is a
+     ;; class over the variables it has.
+     (def class-ty-args
+       (if (not specific?)
+           head-ty-args
+           (let ()
+             (def prefix (record-ref target fixed-prefix))
+             (def vars (distinct-names {listing v (:for t prefix) (:subloop) (:for v (vars-of t))}))
+             (def all-distinct-vars?
+               (and (loop (:for t prefix)
+                          (:finish (match t ((TVar _) #f) (_ #t)) #f)
+                      => #t)
+                    (= (list-length vars) (list-length prefix))))
+             (if all-distinct-vars?
+                 head-ty-args
+                 {listing (loop (:for (Tuple n t) subst) (:finish (= n v) t) => (TVar v)) (:for v vars)}))))
+     (def key (record-ref target key))
+     (if (list-empty? constraints)
+         (typed dict-type r (TIdent (impl-singleton-name trait key) class-ty-args))
+         (let ()
+           ;; A conditional implementation has no singleton: its factory
+           ;; builds it from the evidence for its `(where ...)`.
+           (def sub-evidence
+             {listing (build-evidence lw scope k-trait k-type r describe) (:for (Tuple k-trait k-type) constraints)})
+           (def callee-type (tfun-sync {listing (typed-type x) (:for x sub-evidence)} dict-type))
+           ;; The class also takes the associated types of the dictionaries it
+           ;; holds, each the projection at the type this use gives its
+           ;; variable.
+           (def assoc-ty-args
+             {listing (pruned lw (tassoc k-trait a (subst-type-vars subst (TVar v))))
+                      (:for (Tuple k-trait v a) (impl-assoc-type-args reg target))})
+           (def callee (typed callee-type r (TIdent (impl-factory-name trait key) (list-append class-ty-args assoc-ty-args))))
+           (typed dict-type r (TApply callee sub-evidence '())))))))
+
+;; The evidence of the blanket implementation at a type nothing pinned.
+(: (-> Lower Scope Symbol HMType ImplTarget HMType SrcRange (-> string) TypedExpr))
+(defun (blanket-evidence lw scope trait resolved blanket dict-type r describe)
+  (def key (record-ref blanket key))
+  (if (list-empty? (record-ref blanket constraints))
+      (typed dict-type r (TIdent (impl-singleton-name trait key) (list resolved)))
+      (let ()
+        ;; A blanket on its trait's superclasses is built from their
+        ;; evidence at the same type.
+        (def sub-evidence
+          {listing (build-evidence lw scope (record-ref k trait) resolved r describe)
+                   (:for k (record-ref blanket constraints))})
+        (def callee (typed (tfun-sync {listing (typed-type x) (:for x sub-evidence)} dict-type)
+                           r
+                           (TIdent (impl-factory-name trait key) (list resolved))))
+        (typed dict-type r (TApply callee sub-evidence '())))))
+
+;; Whether naming `name` here names a C# method with dictionary parameters,
+;; which is not the delegate its type says (`takesDictionaries`).
+(: (-> Lower Scope Symbol (List HMType) bool))
+(defun (takes-dictionaries? lw scope name t-args)
+  (match (record-ref scope self-call)
+    ((Some (Tuple self-name dicts)) #:when (= self-name name) (not (list-empty? dicts)))
+    (_
+     (and (not (list-empty? t-args))
+          (match (binding-of lw name)
+            ((Some b)
+             (loop (:for k (scheme-constraints (record-ref b scheme)))
+                   (:finish (not (clr-trait? (reg-of lw) (record-ref k trait))) #t)
+               => #f))
+            (None #f))))))
+
+;; ---------------------------------------------------------------------------
+;; Expressions
+;; ---------------------------------------------------------------------------
+
+;; Raises for a trait call with no implementor to dispatch on.
+(: (-> TraitRef SrcRange HMType))
+(defun (no-implementor tref r)
+  (fail (str "Trait method '" (symbol->string (record-ref tref method)) "' has no implementor to dispatch on at "
+             (format-pos r))))
+
+;; The first hole of a trait call, pruned.
+(: (-> Lower TraitRef SrcRange HMType))
+(defun (first-hole lw tref r)
+  (match (record-ref tref holes)
+    ((Cons h _) (pruned lw h))
+    (Nil (no-implementor tref r))))
+
+;; `e` with its trait dispatch resolved (`lowerExpr`).
+(: (-> Lower Scope TypedExpr TypedExpr))
+(defun (lower-expr lw scope e)
+  (: (-> TypedExpr TypedExpr))
+  (defun (recurse x)
+    (lower-expr lw scope x))
+  (match (typed-node e)
+    ((TTraitCall tref args kws)
+     (def lowered-args {listing (recurse a) (:for a args)})
+     (def lowered-kws {listing (Tuple k (recurse v)) (:for (Tuple k v) kws)})
+     (lower-trait-call lw scope e tref lowered-args lowered-kws))
+    ((TDynPack trait hole value) (lower-dyn-pack lw scope e trait hole value))
+    ((TApply target args kws) (lower-apply lw scope e target args kws))
+    ((TIdent name t-args)
+     (if (takes-dictionaries? lw scope name t-args) (eta-expand lw scope e) e))
+    (_ (map-children recurse e))))
+
+;; A trait call the inliner did not splice.
+(: (-> Lower Scope TypedExpr TraitRef (List TypedExpr) (List (Tuple Symbol TypedExpr)) TypedExpr))
+(defun (lower-trait-call lw scope e tref lowered-args lowered-kws)
+  (def reg (reg-of lw))
+  (def r (typed-range e))
+  (def trait (record-ref tref trait))
+  (def method (record-ref tref method))
+  (: (-> string))
+  (defun (to-call)
+    (str "to call '" (symbol->string method) "'"))
+  (match (clr-constraint-of reg trait)
+    ;; A method of a trait that stands for a .NET interface: named on the
+    ;; implementor, through the trait's generated helper.
+    ((Some clr)
+     (def hole (first-hole lw tref r))
+     (check-clr-constraint (record-ref lw cx) (record-ref lw env) clr trait hole r (to-call))
+     (unless (map-has-key? (record-ref clr members) method)
+       (fail! (str "Internal error: '" (symbol->string method) "' is a method of '" (symbol->string trait)
+                   "' with no #:clr-member at " (format-pos r))))
+     (with-node e (TClrMemberCall (symbol->string trait) (symbol->string method) hole lowered-args)))
+    (None
+     ;; A member-level `(where ...)`: a dictionary per constraint, ahead of
+     ;; the ordinary arguments on every route.
+     (def member-dict-args
+       {listing (build-evidence lw scope (record-ref k trait) (pruned lw (record-ref k target)) r
+                                (fun () (str "for the where clause of '" (symbol->string method) "'")))
+                (:for k (record-ref tref member-constraints))})
+     (def all-args (list-append member-dict-args lowered-args))
+     (def node
+       (match (record-ref tref resolved)
+         ((Some (Tuple key ty-args))
+          (if (conditional? reg trait key)
+              ;; A conditional implementation has no `Instance` for a landing
+              ;; pad: its dictionary is built here and called directly.
+              (let ()
+                (def dict (build-evidence lw scope trait (first-hole lw tref r) r to-call))
+                (TInterfaceCall (typed-type dict) method (record-ref tref method-type) dict all-args))
+              (let ()
+                (match (record-ref tref holes)
+                  ((Cons h _) (check-impl-clr-constraints lw trait h r to-call))
+                  (Nil unit))
+                ;; Static dispatch: the landing pad, at the method's own arrow
+                ;; and the call's result type.
+                (def kind
+                  (match (trait-info reg trait)
+                    ((Some info) (record-ref info kind))
+                    (None InterfaceTrait)))
+                (def callee-type
+                  (match (record-ref tref method-type)
+                    ((TFun params _ eff _) (tfun params (typed-type e) eff))
+                    (other other)))
+                (def callee (typed callee-type r (TIdent (landing-pad-name kind trait key method) ty-args)))
+                (TApply callee all-args lowered-kws))))
+         ;; Generic dispatch, through the dictionary the enclosing function
+         ;; was given.
+         (None
+          (def hole (first-hole lw tref r))
+          (def dict (build-evidence lw scope trait hole r (fun () "for trait dispatch")))
+          (TInterfaceCall (typed-type dict) method (record-ref tref method-type) dict all-args))))
+     (with-node e node))))
+
+;; `(dyn T x)`: a call of the box's factory, the dictionaries first and the
+;; value last.
+(: (-> Lower Scope TypedExpr Symbol HMType TypedExpr TypedExpr))
+(defun (lower-dyn-pack lw scope e trait hole value)
+  (def reg (reg-of lw))
+  (def r (typed-range e))
+  (def impl-type (pruned lw hole))
+  (def assoc-types
+    (match (pruned lw (typed-type e))
+      ((TCon _ args _) args)
+      (_ '())))
+  ;; The trait's dictionary, then one for each superclass the box implements.
+  (def supers
+    (match (trait-info reg trait)
+      ((Some info) (dyn-superclasses reg info))
+      (None '())))
+  (def dicts {listing (build-evidence lw scope t impl-type r (fun () "to pack it as a dyn")) (:for t (Cons trait supers))})
+  (def lowered (lower-expr lw scope value))
+  (def callee (typed (tfun-sync (list-append {listing (typed-type d) (:for d dicts)} (list (typed-type lowered)))
+                                (typed-type e))
+                     r
+                     (TIdent (string->symbol (str (symbol->string trait) "_DynBox::Make")) (Cons impl-type assoc-types))))
+  (with-node e (TApply callee (list-append dicts (list lowered)) '())))
+
+;; A call, with the dictionaries of a constrained callee ahead of its
+;; arguments.
+(: (-> Lower Scope TypedExpr TypedExpr (List TypedExpr) (List (Tuple Symbol TypedExpr)) TypedExpr))
+(defun (lower-apply lw scope e target args kws)
+  (def r (typed-range e))
+  ;; A callee that is a name is itself: the eta-expansion is for a name that
+  ;; is not called.
+  (def target*
+    (match (typed-node target)
+      ((TIdent _ _) target)
+      (_ (lower-expr lw scope target))))
+  (: (-> (List TypedExpr) TypedExpr))
+  (defun (call-with dict-args)
+    (def args* {listing (lower-expr lw scope a) (:for a args)})
+    (def kws* {listing (Tuple k (lower-expr lw scope v)) (:for (Tuple k v) kws)})
+    (if (and (list-empty? dict-args)
+             (eq? target* target)
+             (loop (:for a args) (:for a* args*) (:finish (not (eq? a a*)) #f) => #t)
+             (loop (:for (Tuple _ v) kws) (:for (Tuple _ v*) kws*) (:finish (not (eq? v v*)) #f) => #t))
+        e
+        (with-node e (TApply target* (list-append dict-args args*) kws*))))
+  (match (typed-node target)
+    ((TIdent callee t-args)
+     (match (record-ref scope self-call)
+       ;; A direct recursive call forwards the dictionaries this function was
+       ;; given. The name is compared as written.
+       ((Some (Tuple self-name self-dicts)) #:when (= callee self-name)
+        (call-with {listing (typed t r (TIdent n '())) (:for (Tuple n t) self-dicts)}))
+       (_
+        (match (if (list-empty? t-args) None (binding-of lw callee))
+          ((Some binding)
+           (def scheme (record-ref binding scheme))
+           (def constraints (scheme-constraints scheme))
+           (if (list-empty? constraints)
+               (call-with '())
+               (call-with (dict-args-of lw scope callee scheme constraints t-args r))))
+          (None (call-with '()))))))
+    (_ (call-with '()))))
+
+;; The dictionaries a call of the constrained `callee` at `t-args` passes. A
+;; constraint over a .NET interface passes none; it is checked here, where
+;; the implementor is concrete.
+(: (-> Lower Scope Symbol Scheme (List TraitConstraint) (List HMType) SrcRange (List TypedExpr)))
+(defun (dict-args-of lw scope callee scheme constraints t-args r)
+  (def reg (reg-of lw))
+  (def scheme-vars (scheme-type-vars (checker-of lw) scheme))
+  (def var-subst {listing (Tuple v (pruned lw t)) (:for v scheme-vars) (:for t t-args)})
+  (: (-> string))
+  (defun (to-call)
+    (str "to call '" (symbol->string callee) "'"))
+  (loop (:for k constraints)
+        (:let resolved
+              (match (record-ref k target)
+                ((TVar v)
+                 (match (loop (:for (Tuple n t) var-subst) (:finish (= n v) (Some t)) => None)
+                   ((Some t) (pruned lw t))
+                   (None (record-ref k target))))
+                (other (pruned lw other))))
+        (:when-let (Some x)
+          (match (clr-constraint-of reg (record-ref k trait))
+            ((Some clr)
+             (check-clr-constraint (record-ref lw cx) (record-ref lw env) clr (record-ref k trait) resolved r (to-call))
+             None)
+            (None (Some (build-evidence lw scope (record-ref k trait) resolved r to-call)))))
+        (:acc out (listing x))
+    => out))
+
+;; A constrained function named without being called, as a lambda that
+;; calls it.
+(: (-> Lower Scope TypedExpr TypedExpr))
+(defun (eta-expand lw scope e)
+  (def r (typed-range e))
+  (match (pruned lw (typed-type e))
+    ((TFun param-types ret _ _)
+     (def arg-names {listing (gensym "__eta") (:for _ param-types)})
+     (def arg-exprs {listing (typed t r (TIdent n '())) (:for n arg-names) (:for t param-types)})
+     (def call (typed ret r (TApply e arg-exprs '())))
+     (with-node e (TLambda arg-names (lower-expr lw scope call))))
+    ;; A constrained value that is not a function has no parameters to take
+    ;; a dictionary.
+    (_ e)))
+
+;; ---------------------------------------------------------------------------
+;; Declarations
+;; ---------------------------------------------------------------------------
+
+;; `value` lowered with nothing in scope.
+(: (-> Lower TypedExpr TypedExpr))
+(defun (lower-top lw value)
+  (lower-expr lw empty-scope value))
+
+;; `d` with its trait dispatch resolved (`lowerDecl`).
+(: (-> Lower TDecl TDecl))
+(defun (lower-decl lw d)
+  (match d
+    ((TDef n value t r) (rebuilt d value (lower-top lw value) (fun (v) (TDef n v t r))))
+    ((TDefTuple ns value t r) (rebuilt d value (lower-top lw value) (fun (v) (TDefTuple ns v t r))))
+    ((TDefPattern p value binders r) (rebuilt d value (lower-top lw value) (fun (v) (TDefPattern p v binders r))))
+    ((TDefMutable n value t r) (rebuilt d value (lower-top lw value) (fun (v) (TDefMutable n v t r))))
+    ((TDefun name ty-args args kws rest ret eff body r) (lower-defun lw name ty-args args kws rest ret eff body r))
+    ((TImpl trait kind arity target assocs dicts methods r)
+     (lower-impl lw trait kind arity target assocs dicts methods r))
+    ((TModule n decls r) (TModule n {listing (lower-decl lw x) (:for x decls)} r))
+    (_ d)))
+
+;; `d` when `value*` is `value`, otherwise `make` of `value*`.
+(: (-> TDecl TypedExpr TypedExpr (-> TypedExpr TDecl) TDecl))
+(defun (rebuilt d value value* make)
+  (if (eq? value value*) d (make value*)))
+
+;; A function: a dictionary parameter per constraint not over a .NET
+;; interface, and a type parameter per associated type of each.
+(: (-> Lower Symbol (List Symbol) (List (Tuple Symbol HMType)) (List (Tuple Symbol HMType TypedExpr))
+       (Option (Tuple Symbol HMType)) HMType Effect TypedExpr SrcRange TDecl))
+(defun (lower-defun lw0 name ty-args args kws rest ret eff body r)
+  ;; An inline trait's methods are bound under no scheme: no constraints.
+  (def constraints
+    (match (map-try-ref (record-ref (record-ref lw0 env) bindings) name)
+      ((Some b) (scheme-constraints (record-ref b scheme)))
+      (None '())))
+  ;; The body was checked with the pins of its `(where ...)` in force.
+  (def lw (with-pins lw0 constraints))
+  (def reg (reg-of lw))
+  (def dict-params
+    {listing (Tuple (dict-param-name (record-ref k trait)
+                                     (match (pruned lw (record-ref k target))
+                                       ((TVar n) n)
+                                       (_ (string->symbol "unknown"))))
+                    (pinned-dictionary-type lw k))
+             (:for k constraints)
+             (:when (not (clr-trait? reg (record-ref k trait))))})
+  ;; Each associated type of a constrained trait is a type parameter of the
+  ;; function; C# infers it from the dictionary argument.
+  (def assoc-ty-args
+    {listing (assoc-type-var v a)
+             (:for k constraints)
+             (:when-let (TVar v) (pruned lw (record-ref k target)))
+             (:when-let (Some info) (trait-info reg (record-ref k trait)))
+             (:subloop)
+             (:for a (record-ref info associated-types))
+             (:when (not (pins? k a)))})
+  ;; A recursive call forwards the dictionaries.
+  (def scope
+    (record-set empty-scope
+                (dicts {listing n (:for (Tuple n _) dict-params)})
+                (self-call (if (list-empty? dict-params) None (Some (Tuple name dict-params))))))
+  (def body* (lower-expr lw scope body))
+  (def kws* {listing (Tuple n t (lower-expr lw scope x)) (:for (Tuple n t x) kws)})
+  (TDefun name (distinct-names (list-append ty-args assoc-ty-args)) (list-append dict-params args) kws* rest ret eff body* r))
+
+;; An implementation: its methods dispatch through the class's dictionary
+;; fields, and its own trait at its own target through the class itself.
+(: (-> Lower Symbol TraitKind int HMType (List (Tuple Symbol HMType)) (List (Tuple Symbol HMType)) (List TDecl)
+       SrcRange TDecl))
+(defun (lower-impl lw0 trait kind arity target assocs dicts methods r)
+  (def c (ctx-cells (record-ref lw0 cx)))
+  ;; The bodies were checked with the pins of the `(where ...)` in force.
+  (def lw
+    (match (impl-key c target)
+      ((Some k)
+       (match (map-try-ref (record-ref (reg-of lw0) impl-targets) (Tuple trait k))
+         ((Some t) (with-pins lw0 (record-ref t constraints)))
+         (None lw0)))
+      (None lw0)))
+  (def scope
+    (Scope (dicts {listing n (:for (Tuple n _) dicts)})
+           (self (if (list-empty? dicts) None (Some (Tuple trait (make-box None) target))))
+           (self-call None)
+           (within (Some (fun () (str "the implementation of '" (symbol->string trait) "' for '" (show-type c target) "'"))))))
+  (: (-> TDecl TDecl))
+  (defun (lower-method m)
+    (match m
+      ((TDefun name ty-args args kws rest ret eff body mr)
+       ;; A member-level `(where ...)`'s dictionaries are leading parameters.
+       (def method-scope
+         (record-set scope (dicts (list-append (dict-arg-names args) (record-ref scope dicts)))))
+       (def kws* {listing (Tuple n t (lower-expr lw method-scope x)) (:for (Tuple n t x) kws)})
+       (def body* (lower-expr lw method-scope body))
+       (TDefun name ty-args args kws* rest ret eff body* mr))
+      (other (lower-decl lw other))))
+  (TImpl trait kind arity target assocs dicts {listing (lower-method m) (:for m methods)} r))
+
+;; The parameters of `args` that are dictionaries.
+(: (-> (List (Tuple Symbol HMType)) (List Symbol)))
+(defun (dict-arg-names args)
+  {listing n (:for (Tuple n _) args) (:when (string-starts-with? (symbol->string n) "_dict_"))})
+
+;; Every declaration's trait dispatch resolved (`lowerProgram`). `env` is
+;; the environment after trait inlining's bodies are published.
+(: (-> Ctx Env (List TDecl) (List TDecl)))
+(defun (lower-program cx env decls)
+  (def lw (Lower (cx cx) (env env)))
+  {listing (lower-decl lw d) (:for d decls)})

@@ -1449,8 +1449,20 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                             let result = if stage <> "inline" then SeqFusion.run result else result
 
                             let result =
-                                if stage = "simplify" then
+                                if stage = "simplify" || stage = "lower" then
                                     Simplify.run published result |> Simplify.markYieldFlags
+                                else
+                                    result
+
+                            // Lowering raises where no dictionary can be
+                            // built: the message stands for the module.
+                            let result =
+                                if stage = "lower" then
+                                    try
+                                        Lowering.lowerProgram published result
+                                    with ex ->
+                                        out.WriteLine("LOWER FAILED " + ex.Message)
+                                        []
                                 else
                                     result
 
@@ -1461,6 +1473,7 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                                     match stage with
                                     | "fuse" -> "FUSED"
                                     | "simplify" -> "SIMPLIFIED"
+                                    | "lower" -> "LOWERED"
                                     | _ -> "INLINED"
                                 )
                                 dumper.Write 0 "" (box d)
@@ -1790,6 +1803,10 @@ let main args =
         | "simplify" :: paths ->
             Console.SetOut Console.Error
             inlined out false "simplify" paths
+            0
+        | "lower" :: paths ->
+            Console.SetOut Console.Error
+            inlined out false "lower" paths
             0
         | "passes" :: paths ->
             Console.SetOut Console.Error
