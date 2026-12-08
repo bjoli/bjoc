@@ -508,7 +508,10 @@ let private expansions (out: TextWriter) (paths: string list) =
 /// - `ambiguous NAME module|alone MODULE...` per value name two imports offer
 ///   as different things (`Diagnostics.ambiguousImports`): whether it arrives
 ///   with its module, and the modules that offer it; `ambiguous-trait ...`
-///   the same per trait name.
+///   and `ambiguous-type ...` the same per trait and type name;
+/// - `withheld NAME MODULE [TYPE]` per bare type or constructor name an
+///   `only` or `except` leaves out (`Diagnostics.withheldNames`): the module,
+///   and a constructor's type.
 ///
 /// A file whose imports are not built is written `ERROR`.
 let private macros (out: TextWriter) (paths: string list) =
@@ -533,9 +536,15 @@ let private macros (out: TextWriter) (paths: string list) =
                                 match space with
                                 | Diagnostics.ValueName -> Some("ambiguous", name, entry)
                                 | Diagnostics.TraitName -> Some("ambiguous-trait", name, entry)
-                                | _ -> None)
+                                | Diagnostics.TypeName -> Some("ambiguous-type", name, entry))
 
-                        imports <- [ offered, List.ofSeq plain, ambiguous ]
+                        let withheld =
+                            Diagnostics.withheldNames.Value
+                            |> Map.tryFind (Naming.moduleKeyOfPath file)
+                            |> Option.defaultValue Map.empty
+                            |> Map.toList
+
+                        imports <- [ offered, List.ofSeq plain, ambiguous, withheld ]
 
             let state =
                 Compilation.inNew (fun () ->
@@ -566,7 +575,7 @@ let private macros (out: TextWriter) (paths: string list) =
             let names (ns: Name list) =
                 ns |> List.map (fun n -> " " + Name.text n) |> String.concat ""
 
-            for offered, plain, ambiguous in imports do
+            for offered, plain, ambiguous, withheld in imports do
                 for importPath, ns in offered do
                     let spelled =
                         match importPath with
@@ -580,6 +589,10 @@ let private macros (out: TextWriter) (paths: string list) =
                 for space, name, (modules, withModule) in ambiguous do
                     let arrives = if withModule then "module" else "alone"
                     out.WriteLine($"%s{space} %s{name} %s{arrives} " + String.concat " " modules)
+
+                for name, (provider, typeName) in withheld do
+                    let typePart = typeName |> Option.map (fun t -> " " + t) |> Option.defaultValue ""
+                    out.WriteLine($"withheld %s{name} %s{provider}%s{typePart}")
 
         with e ->
             let first = e.Message.Split('\n')[0]

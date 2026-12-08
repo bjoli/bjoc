@@ -12,6 +12,9 @@
 ;; - An imported source is taken to be built: its `.dll` is read as it is.
 ;; - `edges` holds each `(import ...)` of the file in order, for
 ;;   `import-macros`.
+;; - Raises on an import that cannot be resolved or read, one of a file under
+;;   a `_` directory the file may not import, and a spelling a modifier
+;;   invents that another import already produces (rule 5).
 
 (export ImportGraph ImportEdge import-graph)
 
@@ -26,7 +29,11 @@
 (import (only (bjoc imports) ImportedFacts))
 (import (only (bjoc syntax-reader) union-ranges file-start))
 (import (only (bjoc decl-parser) parse-module))
-(import (only (bjoc fail) fail format-pos))
+(import (only (bjoc fail) fail fail! format-pos))
+(import (only (bjoc module-key) maker-for import-refusal))
+(import (only (bjoc naming) bare-type-name module-name-of-key))
+(import (only (bjoc type-show) show-type-name))
+(import (only (bjoc obligations) bare-trait-name))
 
 (import/extern
   (file-exists? (: System.IO.File.Exists (-> string bool)))
@@ -52,6 +59,93 @@
                              (: facts ImportedFacts)
                              (: edges (List ImportEdge))
                              (: assemblies (List string)))))
+
+(defun (txt n) (symbol->string n))
+
+;; A name an import makes visible (`Pipeline.buildDecls`'s `spellings`):
+;; - `space`: `value`, `type` or `trait`;
+;; - `visible`: the name; `module`, `original`: the module key and the name
+;;   it has there, as the collision message shows it;
+;; - `renamed`: whether a modifier invented it; `range`: that import's.
+(type (: Spelling (Record (: space string)
+                          (: visible string)
+                          (: module string)
+                          (: original string)
+                          (: renamed bool)
+                          (: range SrcRange))))
+
+;; The names the edges `edges` of the module `module` make visible, each
+;; once (`makeView`).
+(: (-> string (List EdgeRecord) (List Spelling)))
+(defun (spellings-of module edges)
+  (def values
+    {listing (Tuple (str (txt original) " " (txt visible))
+                    (Spelling (space "value") (visible (txt visible)) (module module) (original (txt original))
+                              (renamed (not (= visible original))) (range (record-ref e range))))
+             (:for e edges)
+             (:subloop)
+             (:for (Tuple original visible) (entries-by-text (record-ref e renaming)))})
+  (def others
+    {listing (Tuple (str (txt key) " " (txt visible) " " kind-text)
+                    (Spelling (space space) (visible (txt visible)) (module module) (original readable)
+                              (renamed #t) (range (record-ref e range))))
+             (:for e edges)
+             (:subloop)
+             (:for (Tuple key visible kind) (record-ref e types))
+             (:let (Tuple space kind-text)
+                   (match kind
+                     (AliasType (Tuple "type" "type"))
+                     (AliasTrait (Tuple "trait" "trait"))
+                     (AliasMethod (Tuple "value" "method"))
+                     (AliasConstructor (Tuple "value" "constructor"))
+                     (AliasDef (Tuple "value" "def"))
+                     (AliasMacro (Tuple "value" "macro"))))
+             (:let readable
+                   (match kind
+                     ((or AliasTrait AliasMethod) (bare-trait-name (txt key)))
+                     (_ (match (bare-type-name module (txt key))
+                          (bare #:when (= bare (txt key)) (show-type-name bare))
+                          (bare bare)))))})
+  (defun (first-of-each pairs)
+    (loop (:for (Tuple k s) pairs)
+          (:acc st (folding (Tuple (: (hashset-empty) (HashSet string)) Nil)
+                            (match st
+                              ((Tuple seen out)
+                               (if (hashset-contains? seen k) st (Tuple (hashset-add seen k) (Cons s out)))))))
+      => (list-reverse (snd st))))
+  (list-append (first-of-each values) (first-of-each others)))
+
+;; Raises when a spelling a modifier invented names two different things
+;; (rule 5). Two plain imports offering one name is no collision: the later
+;; import wins.
+(: (-> (List Spelling) void))
+(defun (check-collisions! spellings)
+  (def invented
+    {listing (Tuple (record-ref s space) (record-ref s visible)) (:for s spellings) (:when (record-ref s renamed))})
+  (unless (list-empty? invented)
+    (def groups
+      (loop (:for s spellings)
+            (:let k (Tuple (record-ref s space) (record-ref s visible)))
+            (:when (list-contains? invented k))
+            (:acc keys (folding Nil (if (list-contains? keys k) keys (Cons k keys))))
+        => (list-reverse keys)))
+    (loop (:for k groups)
+          (:let group {listing s (:for s spellings) (:when (= (Tuple (record-ref s space) (record-ref s visible)) k))})
+          (:let origins
+                (loop (:for s group)
+                      (:let o (Tuple (record-ref s module) (record-ref s original)))
+                      (:acc out (folding Nil (if (list-contains? out o) out (Cons o out))))
+                  => (list-reverse out)))
+          (:when (> (list-length origins) 1))
+          (:when-let (Some first) (loop (:for s group) (:finish (record-ref s renamed) (Some s)) => None))
+          (:do
+           (fail! (str "Import collision at " (format-pos (record-ref first range)) ": '" (record-ref first visible)
+                       "' would name "
+                       (string-join (list->vec {listing (str "'" original "' from " (module-name-of-key module))
+                                                        (:for (Tuple module original) origins)})
+                                    " and ")
+                       ". A modifier or (:alias ...) that produces a name another import already produces is an \
+                        error, not a shadowing."))))))
 
 ;; A linked module's traits and implementations, each a `DModule` of
 ;; `DLinked`s if it has any, and how many modules it was built against.
@@ -178,12 +272,18 @@
   (def edges (: (mutablemap) (MutableMap string (List EdgeRecord))))
   (def/mutable edge-order Nil)
   (def/mutable import-edges Nil)
-  (loop (:for (Tuple spec r) imports)
+  ;; Every import is resolved, and checked against `_` directories, before
+  ;; any is loaded.
+  (def resolved
+    {listing (Tuple spec r (match (resolve-import home file spec)
+                             ((Ok p)
+                              (match (import-refusal (maker-for home) file p)
+                                ((Some why) (fail (str "Import Error at " (format-pos r) ": " why)))
+                                (None (full-path p))))
+                             ((Err why) (fail (str "Import Error at " (format-pos r) ": " why)))))
+             (:for (Tuple spec r) imports)})
+  (loop (:for (Tuple spec r dll) resolved)
         (:do
-         (def dll
-           (match (resolve-import home file spec)
-             ((Ok p) (full-path p))
-             ((Err why) (fail (str "Import Error at " (format-pos r) ": " why)))))
          (def dd (load! dll))
          (unless (list-contains? loaded dll)
            (set! loaded (Cons dll loaded))
@@ -245,6 +345,11 @@
                                                                      (module-view (record-ref dd key)
                                                                                   (record-ref dd decls)
                                                                                   (mutablemap-ref edges dll)))))))})
+  (check-collisions!
+   {listing s
+            (:for dll (list-reverse sorted))
+            (:subloop)
+            (:for s (spellings-of (record-ref (load! dll) key) (mutablemap-ref edges dll)))})
   (def linked
     (loop (:for dll (list-reverse dll-deps))
           (:let fl (full-path dll))
