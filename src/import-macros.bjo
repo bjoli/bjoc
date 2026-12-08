@@ -1,0 +1,377 @@
+;; (bjoc import-macros) — the macros a file's imports bind and what the
+;; imports offer, as `Pipeline.loadModuleGraph` registers and records them
+;; before the file is parsed.
+;;
+;; - `import-macros` returns, from the edges of one file in import order:
+;;   - each macro binding under the name its edge gives it (`macroBindingsOf`),
+;;     after the file's `(:alias new old)`s of macros;
+;;   - what each bound macro's module exports, each to its qualified name;
+;;   - the names `(everything-from ...)` re-exports from each edge
+;;     (`reExportableNames`);
+;;   - the names the imports bind as something other than a macro
+;;     (`plainNamesOf`);
+;;   - the value and trait names two imports offer as different things, less
+;;     the file's own macros (`offeredNames`, `ambiguousNames`).
+;; - `macros-lines` writes them as `LexBench macros` does.
+;; - Raises where a re-exported macro's module has no assembly in the graph.
+
+(export ImportMacros import-macros add-import-macros! macros-lines)
+
+(import (std prelude))
+(import (std hashset))
+(import (std mutable map))
+(import (bjoc ast))
+(import (bjoc metadata))
+(import (bjoc load-dll))
+(import (bjoc import-view))
+(import (bjoc import-graph))
+(import (only (bjoc expander) Kind))
+(import (only (bjoc macro-env) MacroTable Entry macros-defined macro-table-add!))
+(import (only (bjoc parse-forms) ident))
+(import (only (bjoc naming) sanitize module-name-of-key qualified-binding))
+(import (only (bjoc type-show) namespace-of-key))
+(import (only (bjoc type-decl) union-of-case-key))
+(import (only (bjoc fail) fail))
+
+;; - `entries`: the bindings, by kind in the order `macro`, `pattern`,
+;;   `hash`, `clause`, `acc`, each kind in registration order. A name bound
+;;   again keeps its place.
+;; - `exports`: each bound macro's module, in order, with what it exports.
+;; - `offered`: each edge's path, spelled `file PATH` or `module A/B`, and the
+;;   names `(everything-from ...)` re-exports from it.
+;; - `plain`: the names the imports bind as something other than a macro.
+;; - `ambiguous`: each value name offered as different things, the modules
+;;   that offer it, and whether it arrives with its module;
+;;   `ambiguous-traits` the same of trait names.
+(type (: ImportMacros (Record (: entries (List Entry))
+                              (: exports (List (Tuple string (Map Symbol Symbol))))
+                              (: offered (List (Tuple string (List Symbol))))
+                              (: plain (List Symbol))
+                              (: ambiguous (Map Symbol (Tuple (List string) bool)))
+                              (: ambiguous-traits (Map Symbol (Tuple (List string) bool))))))
+
+;; One offer of a name: its space (`value`, `type` or `trait`), the name, the
+;; thing it stands for, the module offering it, and whether it arrives with
+;; its module (`offeredNames`).
+(type (: Offer (Record (: space string)
+                       (: name string)
+                       (: thing string)
+                       (: provider string)
+                       (: with-module bool))))
+
+(defun (txt n) (symbol->string n))
+
+;; `xs` without the items an earlier one equals.
+(: (-> (List 'a) (List 'a)) (where (Eq 'a)))
+(defun (distinct xs)
+  (list-reverse (loop (:for x xs)
+                      (:acc acc (folding Nil (if (list-contains? acc x) acc (Cons x acc))))
+                  => acc)))
+
+;; The entries of `m`, by the text of their keys (`Name.entriesByText`).
+(: (-> (Map Symbol 'v) (List (Tuple Symbol 'v))))
+(defun (entries-by-text m)
+  (vec->list (vec-sort-by (fun (a b) (compare (txt (fst a)) (txt (fst b)))) (list->vec (map->list m)))))
+
+;; The class a module key's declarations are emitted into, namespace and all.
+(defun (module-class key)
+  (str (namespace-of-key key) "." (sanitize (module-name-of-key key)) "_Module"))
+
+;; The name reflection finds the module member `name` under
+;; (`Prelude.moduleClrMemberName`): a builtin's spelling is shadowed.
+;; - `builtins`: the builtins' names, and `spelled` the same sanitized.
+(defun (member-name builtins spelled name)
+  (def s (sanitize name))
+  (def chosen
+    (if (or (hashset-contains? builtins (string->symbol name)) (hashset-contains? spelled s) (= s "Main"))
+        (sanitize (str "shadowed__" name))
+        s))
+  (if (string-starts-with? chosen "@") (string-drop chosen 1) chosen))
+
+;; What a module's macros resolve their templates against, from its
+;; declarations: each export's name -> the module defining it, `""` for its
+;; own.
+(: (-> (List Decl) (Map Symbol string)))
+(defun (exports-of-decls decls)
+  (loop (:for d decls)
+        (:acc m (folding (map-empty)
+                         (match d
+                           ((DExtern _ origin _ _ _) (map-set m (record-ref origin original-name) (record-ref origin origin-module)))
+                           ((DDefun n _ _ _ _) (map-set m n ""))
+                           ((DDef n _ _) (map-set m n ""))
+                           ((DDefMutable n _ _) (map-set m n ""))
+                           (_ m))))
+    => m))
+
+;; The same from a module's metadata (`reExportSource`).
+(: (-> Metadata (Map Symbol string)))
+(defun (exports-of-metadata meta)
+  (loop (:for d (record-ref meta defs))
+        (:acc m (folding (map-empty)
+                         (match (record-ref d origin)
+                           ((Some (Tuple module original)) (map-set m (string->symbol original) module))
+                           (None (map-set m (string->symbol (record-ref d name)) "")))))
+    => m))
+
+;; `exports` of the module `module`, each to its qualified name.
+(: (-> string (Map Symbol string) (Map Symbol Symbol)))
+(defun (qualified-exports module exports)
+  (list->map {listing (Tuple n (string->symbol (qualified-binding (if (= home "") module home) (txt n))))
+                      (:for (Tuple n home) (map->list exports))}))
+
+;; The value in `alist` under `k`.
+(: (-> (List (Tuple 'k 'v)) 'k (Option 'v)) (where (Eq 'k)))
+(defun (list-assoc alist k)
+  (loop (:for (Tuple k2 v) alist) (:finish (= k2 k) (Some v)) => None))
+
+;; `items` with `(Tuple k v)` in place of the entry keyed `k`, or after.
+(defun (put items k v)
+  (if (loop (:for (Tuple k2 _) items) (:finish (= k2 k) #t) => #f)
+      {listing (if (= k2 k) (Tuple k2 v) (Tuple k2 v2)) (:for (Tuple k2 v2) items)}
+      (list-append items (list (Tuple k v)))))
+
+;; The names one edge offers, as what each stands for (`offeredNames`).
+(: (-> string (List Decl) ImportSurface (Map Symbol Symbol) (List ImportModifier) (List Offer)))
+(defun (offered-names module decls surface renaming modifiers)
+  (def provider (module-name-of-key module))
+  (def origins
+    (loop (:for d decls)
+          (:acc m (folding (map-empty)
+                           (match d
+                             ((DExtern visible origin _ _ _)
+                              (def home (if (= (record-ref origin origin-module) "") module (record-ref origin origin-module)))
+                              (map-set m visible (str home "::" (txt (record-ref origin original-name)))))
+                             ((DImportExtern specs _)
+                              (loop (:for s specs)
+                                    (:acc m2 (folding m (map-set m2 (record-ref s alias) (str "clr:" (record-ref s clr-target)))))
+                                => m2))
+                             (_ m))))
+      => m))
+  (def kept (kept-spellings surface modifiers))
+  (defun (offer space name thing with-module)
+    (Offer (space space) (name name) (thing thing) (provider provider) (with-module with-module)))
+  (concat
+   (list {listing (offer "value" (txt visible)
+                         (option-ref-or (map-try-ref origins original) (str module "::" (txt original)))
+                         #f)
+                  (:for (Tuple original visible) (entries-by-text renaming))}
+         {listing (offer "type" (txt n) (txt key) #t)
+                  (:for (Tuple n key) (entries-by-text (record-ref surface types)))
+                  (:when (hashset-contains? kept key))}
+         {listing (offer "value" (txt n) (txt key) #t)
+                  (:for (Tuple n key) (record-ref surface constructors))
+                  (:when (hashset-contains? kept key))}
+         {listing (offer "trait" (txt n) (txt key) #t)
+                  (:for (Tuple n key) (entries-by-text (record-ref surface traits)))
+                  (:when (hashset-contains? kept key))}
+         {listing (offer "value" (txt n) (txt (fst mk)) #t)
+                  (:for (Tuple n mk) (entries-by-text (record-ref surface trait-methods)))
+                  (:when (hashset-contains? kept (fst mk)))}
+         {listing (offer (match kind (AliasType "type") (AliasTrait "trait") (_ "value")) (txt visible) (txt key) #t)
+                  (:for (Tuple key visible kind) (type-renaming surface modifiers))
+                  (:when (match kind (AliasDef #f) (AliasMacro #f) (_ #t)))})))
+
+;; The names offered in `space` as two or more different things, each with
+;; who offers it and whether one offer arrives with its module, less `own`
+;; (`ambiguousNames`). Cases of different unions are told apart where they
+;; are used, so they are no ambiguity.
+(: (-> (List Offer) string (HashSet Symbol) (Map Symbol (Tuple (List string) bool))))
+(defun (ambiguous-names offers space own)
+  (def groups
+    (loop (:for o offers)
+          (:when (= (record-ref o space) space))
+          (:acc g (folding Nil (put g (record-ref o name)
+                                    (list-append (option-ref-or (list-assoc g (record-ref o name)) Nil) (list o)))))
+      => g))
+  (list->map
+   {listing (Tuple (string->symbol name)
+                   (Tuple (distinct {listing (record-ref o provider) (:for o group)})
+                          (loop (:for o group) (:finish (record-ref o with-module) #t) => #f)))
+            (:for (Tuple name group) groups)
+            (:let things (distinct {listing (record-ref o thing) (:for o group)}))
+            (:when (and (> (list-length things) 1)
+                        (not (loop (:for t things) (:finish (none? (union-of-case-key t)) #f) => #t))
+                        (not (hashset-contains? own (string->symbol name)))))}))
+
+;; The lists of `lists`, one after another.
+(: (-> (List (List 'a)) (List 'a)))
+(defun (concat lists)
+  {listing x (:for l lists) (:subloop) (:for x l)})
+
+
+;; The names one edge's `(everything-from ...)` re-exports
+;; (`reExportableNames`).
+(: (-> ImportSurface (Map Symbol Symbol) (List ImportModifier) (List Symbol)))
+(defun (re-exportable-names surface renaming modifiers)
+  (def kept (kept-spellings surface modifiers))
+  (distinct
+   (concat
+    (list {listing v (:for (Tuple _ v) (entries-by-text renaming))}
+          {listing v (:for (Tuple _ v) (entries-by-text (hash-renaming surface modifiers)))}
+          {listing n (:for (Tuple n key) (entries-by-text (record-ref surface types))) (:when (hashset-contains? kept key))}
+          {listing n
+                   (:for (Tuple n mk) (entries-by-text (record-ref surface trait-methods)))
+                   (:when (hashset-contains? kept (fst mk)))}
+          {listing visible (:for (Tuple _ visible kind) (type-renaming surface modifiers)) (:when (match kind (AliasType #t) (_ #f)))}))))
+
+;; An import path as the table spells it.
+(: (-> ImportPath string))
+(defun (path-text p)
+  (match p
+    ((RelativePath file) (str "file " file))
+    ((ModulePath parts) (str "module " (string-join (list->vec parts) "/")))))
+
+;; Whether `p` is the prelude or its core, whose names are no ambiguity.
+(: (-> ImportPath bool))
+(defun (prelude-path? p)
+  (match p
+    ((ModulePath (List "std" "prelude")) #t)
+    ((ModulePath (List "std" "prelude" "core")) #t)
+    (_ #f)))
+
+;; Whether `s` is the keyword `:name`.
+(: (-> Syntax string bool))
+(defun (key? s name)
+  (match s
+    ((SKey k) (= (keyword->string k) name))
+    (_ #f)))
+
+;; The `(:alias new old)`s among `forms`.
+(: (-> (List Syntax) (List (Tuple Symbol Symbol))))
+(defun (aliases-in forms)
+  {listing (Tuple new old)
+           (:for form forms)
+           (:when-let (SList (List k (:view ident (Some new)) (:view ident (Some old)))) form)
+           (:when (key? k "alias"))})
+
+(: (-> Kind int))
+(defun (kind-index kind)
+  (match kind (MacroKind 0) (PatternKind 1) (HashKind 2) (ClauseKind 3) (AccKind 4)))
+
+;; What the imports `g` of a file whose forms are `forms` bind as macros and
+;; offer. See the top of the file.
+;; - `key-of`: the module key of an assembly's path.
+;; - `builtins`: the builtins' names, for the members a transformer is under.
+(: (-> ImportGraph (List Syntax) (-> string string) (HashSet Symbol) ImportMacros))
+(defun (import-macros g forms key-of builtins)
+  (def spelled {hash-setting (sanitize (txt b)) (:for b (hashset->list builtins))})
+  (def by-key (: (mutablemap) (MutableMap string string)))
+  (loop (:for dll (record-ref g assemblies))
+        (:do (unless (mutablemap-contains? by-key (key-of dll)) (mutablemap-set! by-key (key-of dll) dll))))
+  ;; Each kind's bindings, as name -> entry.
+  (def tables (: (mutablemap) (MutableMap int (List (Tuple Symbol Entry)))))
+  (def/mutable exports Nil)
+  (defun (bind! kind name e)
+    (def i (kind-index kind))
+    (mutablemap-set! tables i (put (mutablemap-ref-or tables i Nil) name e)))
+  (defun (note-exports! module ex)
+    (unless (some? (list-assoc exports module))
+      (set! exports (list-append exports (list (Tuple module (qualified-exports module ex)))))))
+  (def/mutable offered Nil)
+  (def/mutable plain Nil)
+  (def/mutable offers Nil)
+  (loop (:for edge (record-ref g edges))
+        (:do
+         (def dd (get edge .dll-decls))
+         (def meta (record-ref dd metadata))
+         (def surface (record-ref edge surface))
+         (def modifiers (record-ref edge modifiers))
+         (def renaming (get edge .edge .renaming))
+         (def decls (record-ref dd decls))
+         (def own-key (assembly-key (record-ref edge dll)))
+         (def own-exports (exports-of-decls decls))
+         (: (-> Kind (List MacroEntry) (Map Symbol Symbol) void))
+         (defun (bind-all! kind entries names)
+           (loop (:for entry entries)
+                 (:when-let (Some visible) (map-try-ref names (string->symbol (record-ref entry name))))
+                 (:do
+                  (def module (record-ref entry module-name))
+                  (def (Tuple asm-path module-exports)
+                    (if (= module own-key)
+                        (Tuple (record-ref edge dll) own-exports)
+                        (match (mutablemap-try-ref by-key module)
+                          ((Some p)
+                           (match (read-metadata p)
+                             ((Ok m) (Tuple p (exports-of-metadata m)))
+                             ((Err e) (fail (str p ": " e)))))
+                          (None
+                           (fail (str own-key " exports a macro of the module " module
+                                      ", but this build has no assembly for it. Rebuild " own-key "."))))))
+                  (def transformer
+                    (match kind
+                      (HashKind (str "#" (record-ref entry transformer)))
+                      (_ (record-ref entry transformer))))
+                  (note-exports! module module-exports)
+                  (bind! kind visible (Entry (kind kind)
+                                             (name visible)
+                                             (module module)
+                                             (class (module-class module))
+                                             (method (member-name builtins spelled transformer))
+                                             (assembly asm-path))))))
+         (bind-all! MacroKind (record-ref meta macros) renaming)
+         (bind-all! PatternKind (record-ref meta pattern-macros) renaming)
+         (bind-all! ClauseKind (record-ref meta clause-macros) renaming)
+         (bind-all! AccKind (record-ref meta acc-macros) renaming)
+         (bind-all! HashKind (record-ref meta hash-macros) (hash-renaming surface modifiers))
+         (unless (prelude-path? (record-ref edge path))
+           (set! offers (list-append offers (offered-names (record-ref dd key) decls surface renaming modifiers))))
+         (set! offered (list-append offered (list (Tuple (path-text (record-ref edge path))
+                                                         (re-exportable-names surface renaming modifiers)))))
+         (set! plain (list-append plain (plain-names-of decls surface renaming)))))
+  ;; An alias of a macro is bound in every table that has the original.
+  (loop (:for (Tuple new old) (aliases-in forms))
+        (:do (loop (:for i (range 0 5))
+                   (:let table (mutablemap-ref-or tables i Nil))
+                   (:when-let (Some e) (list-assoc table old))
+                   (:do (mutablemap-set! tables i (put table new (record-set e (name new))))))))
+  (def own {hash-setting n (:for (Tuple _ n) (macros-defined forms))})
+  (ImportMacros (entries {listing e (:for i (range 0 5)) (:subloop) (:for (Tuple _ e) (mutablemap-ref-or tables i Nil))})
+                (exports exports)
+                (offered offered)
+                (plain (distinct plain))
+                (ambiguous (ambiguous-names offers "value" own))
+                (ambiguous-traits (ambiguous-names offers "trait" own))))
+
+;; `table` with `m` as the macros of the file at `path`.
+(: (-> MacroTable string ImportMacros void))
+(defun (add-import-macros! table path m)
+  (macro-table-add! table path (record-ref m entries) (record-ref m offered) (record-ref m plain)
+                    (record-ref m ambiguous) (record-ref m ambiguous-traits) (record-ref m exports)))
+
+;; The kind as the table spells it.
+(: (-> Kind string))
+(defun (kind-text kind)
+  (match kind (MacroKind "macro") (PatternKind "pattern") (HashKind "hash") (ClauseKind "clause") (AccKind "acc")))
+
+;; `m`'s lines in `LexBench macros`'s format, after `== path`, and
+;; `written` with the modules whose `exports` line they hold. An `exports`
+;; line is written for a module `written` does not hold yet.
+(: (-> ImportMacros (HashSet string) (Tuple (List string) (HashSet string))))
+(defun (macros-lines m written)
+  (defun (exports-line module)
+    (def ex (option-ref-or (list-assoc (record-ref m exports) module) (map-empty)))
+    (string-join (list->vec (Cons "exports" (Cons module {listing (str (txt n) " " (txt q)) (:for (Tuple n q) (map->list ex))})))
+                 " "))
+  (def bindings
+    (loop (:for e (record-ref m entries))
+          (:let module (record-ref e module))
+          (:acc st
+                (folding (Tuple Nil written)
+                         (match st
+                           ((Tuple out seen)
+                            (Tuple (Cons (str (kind-text (record-ref e kind)) " " (txt (record-ref e name)) " " module " "
+                                             (record-ref e class) " " (record-ref e method) " " (record-ref e assembly))
+                                        (if (hashset-contains? seen module) out (Cons (exports-line module) out)))
+                                   (hashset-add seen module))))))
+      => (Tuple (list-reverse (fst st)) (snd st))))
+  (defun (names ns) (string-join (list->vec {listing (str " " (txt n)) (:for n ns)}) ""))
+  (defun (ambiguous-lines label amb)
+    {listing (str label " " (txt n) " " (if with "module" "alone") " " (string-join (list->vec modules) " "))
+             (:for (Tuple n entry) (entries-by-text amb))
+             (:let (Tuple modules with) entry)})
+  (Tuple (concat (list (fst bindings)
+                       {listing (str "offered " p (names ns)) (:for (Tuple p ns) (record-ref m offered))}
+                       (list (str "plain" (names (record-ref m plain))))
+                       (ambiguous-lines "ambiguous" (record-ref m ambiguous))
+                       (ambiguous-lines "ambiguous-trait" (record-ref m ambiguous-traits))))
+         (snd bindings)))
