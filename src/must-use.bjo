@@ -1,0 +1,212 @@
+;; (bjoc must-use) — every value that is computed and then dropped has to
+;; say so (`MustUse`).
+;;
+;; - A value in statement position has type `Unit`, `System.Void` or `()`, or
+;;   is handed to `ignore`.
+;; - Statement position: a form in the middle of a body (`TLet` of `_`), a
+;;   `when`/`unless` body, and a `#:finally` clause.
+;; - Runs on the program as written, before inlining.
+;;
+;; Also `return-only-generics`, the bindings with a type variable no
+;; parameter mentions (`Inference.returnOnlyGenerics`), which a call of
+;; never returns from.
+
+(export check-must-use
+        return-only-generics)
+
+(import (std prelude))
+(import (std mutable map))
+(import (bjoc types))
+(import (bjoc registry))
+(import (bjoc env))
+(import (bjoc typed-ast))
+(import (bjoc typed-visit))
+(import (bjoc diagnostics))
+(import (only (bjoc fail) fail! format-pos))
+(import (only (bjoc unify) Checker prune))
+(import (only (bjoc type-show) show-type))
+(import (only (bjoc ast-util) def-panic-name def-panic-with-name))
+(import (only (bjoc alpha-rename) bare-var))
+(import (only (bjoc trait-inline) scheme-type-vars))
+(import (only (bjoc effect-graph) written-name-of))
+
+(: underscore Symbol)
+(def underscore (string->symbol "_"))
+
+;; The type variables C# can infer from an argument of type `t`
+;; (`inferableTypeVarsOf`): a newtype is its representation.
+(: (-> Checker Registry HMType (List Symbol)))
+(defun (inferable-vars ch reg t)
+  (def c (record-ref ch cells))
+  (def out (listbuilder-empty))
+  (: (-> HMType void))
+  (defun (go t)
+    (match t
+      ((TCon name args _)
+       (match (map-try-ref (record-ref reg newtypes) name)
+         ((Some (Tuple params rep))
+          (if (= (list-length params) (list-length args))
+              (go (subst-type-vars {listing (Tuple p a) (:for p params) (:for a args)} rep))
+              (loop (:for v (type-vars-of-hm c t)) (:do (listbuilder-add! out v)))))
+         (None (loop (:for a args) (:do (go a))))))
+      ((TVar n) (listbuilder-add! out (bare-var n)))
+      ((TFun args ret _ _) (go ret) (loop (:for a args) (:do (go a))))
+      ((TTuple args _) (loop (:for a args) (:do (go a))))
+      ((TMeta i) (when (meta-solved? c i) (go (meta-value c i))))
+      ((TAssoc _ _ impl _) (go impl))
+      ((TNum carrier _ _) (go carrier))))
+  (go t)
+  (listbuilder->list out))
+
+;; Every type variable `t` names, solved metavariables followed, bare.
+(: (-> Cells HMType (List Symbol)))
+(defun (type-vars-of-hm c t)
+  (: (-> HMType (List Symbol)))
+  (defun (go t)
+    (match t
+      ((TVar n) (list (bare-var n)))
+      ((TMeta i) (if (meta-solved? c i) (go (meta-value c i)) Nil))
+      ((TCon _ args _) {listing v (:for a args) (:subloop) (:for v (go a))})
+      ((TTuple args _) {listing v (:for a args) (:subloop) (:for v (go a))})
+      ((TFun args ret _ _) {listing v (:for a (Cons ret args)) (:subloop) (:for v (go a))})
+      ((TAssoc _ _ impl _) (go impl))
+      ((TNum carrier _ _) (go carrier))))
+  (go t))
+
+;; Whether the binding `name` quantifies a type variable that none of its
+;; parameters, nor a pin of a constraint that costs a dictionary, mentions.
+;; - #f for a name with no binding, and for a value that is not a function.
+(: (-> Checker Env Symbol bool))
+(defun (return-only? ch env name)
+  (match (map-try-ref (record-ref env bindings) name)
+    ((Some b)
+     (match (record-ref b scheme)
+       ((Mono _) #f)
+       ((Poly Nil _ _) #f)
+       ((Poly _ constraints t)
+        (def reg (record-ref env registry))
+        (match (prune ch reg t)
+          ((TFun args _ _ _)
+           (def pinned
+             {listing p
+                      (:for c constraints)
+                      (:when (match (map-try-ref (record-ref reg traits) (record-ref c trait))
+                               ((Some info) (none? (record-ref info clr-constraint)))
+                               (None #f)))
+                      (:for (Tuple _ p) (record-ref c pins))})
+           (def inferable
+             {listing v (:for a (list-append args pinned)) (:subloop) (:for v (inferable-vars ch reg a))})
+           (loop (:for v (scheme-type-vars ch (record-ref b scheme)))
+                 (:finish (not (list-contains? inferable (bare-var v))) #t)
+             => #f))
+          (_ #f)))))
+    (None #f)))
+
+;; The bindings of `env` that `return-only?` holds for, decided a name at a
+;; time and kept (`NameTest.Names`): a name is asked as it is and as
+;; written.
+(: (-> Checker Env (-> Symbol bool)))
+(defun (return-only-generics ch env)
+  (def kept (: (mutablemap) (MutableMap Symbol bool)))
+  (: (-> Symbol bool))
+  (defun (contains? n)
+    (match (mutablemap-try-ref kept n)
+      ((Some v) v)
+      (None
+       (def v (return-only? ch env n))
+       (mutablemap-set! kept n v)
+       v)))
+  (fun (n) (or (contains? n) (contains? (written-name-of n)))))
+
+;; Whether a value of type `t` may be dropped without saying so: `Unit`,
+;; `System.Void` or `()`.
+(: (-> Checker Registry HMType bool))
+(defun (carries-nothing? ch reg t)
+  (match (prune ch reg t)
+    ((TCon n Nil _) (let ((s (symbol->string n))) (or (= s "Unit") (= s "System.Void"))))
+    ((TTuple Nil _) #t)
+    (_ #f)))
+
+;; Whether `e` yields nothing to drop: a call of a return-only generic, or a
+;; `(ret ...)`.
+(: (-> (-> Symbol bool) TypedExpr bool))
+(defun (never-returns? return-only e)
+  (match (typed-node e)
+    ((TApply target _ _)
+     (match (typed-node target)
+       ((TIdent n _) (return-only n))
+       (_ #f)))
+    ((TReturn _ _) #t)
+    (_ #f)))
+
+;; The refutable `def` a body ends in, if it ends in one: one with an arm
+;; that does not panic.
+(: (-> TypedExpr (Option TypedExpr)))
+(defun (refutable-def e)
+  (: (-> TDefMatchArm bool))
+  (defun (panics? arm)
+    (match (typed-node (record-ref arm body))
+      ((TApply target _ _)
+       (match (typed-node target)
+         ((TIdent n _) (or (= n def-panic-name) (= n def-panic-with-name)))
+         (_ #f)))
+      (_ #f)))
+  (match (typed-node e)
+    ((TDefMatch _ _ _ arms)
+     (if (and (not (list-empty? arms)) (not (loop (:for a arms) (:finish (not (panics? a)) #f) => #t)))
+         (Some e)
+         None))
+    ((TLet _ _ _ _ body) (refutable-def body))
+    ((TLetRec _ body) (refutable-def body))
+    ((TLetTuple _ _ body) (refutable-def body))
+    ((TLetMutable _ _ body) (refutable-def body))
+    (_ None)))
+
+;; Raises at the first value one of `decls` drops, and warns of each body
+;; whose value goes nowhere and that ends in a refutable `def` (`MustUse.run`).
+;; - Each top-level declaration is checked on its own: a failure is recorded
+;;   under `must-use` and costs the rest of that declaration.
+(: (-> Checker Env Diags (List TDecl) void))
+(defun (check-must-use ch env diags decls)
+  (def reg (record-ref env registry))
+  (def c (record-ref ch cells))
+  (def return-only (return-only-generics ch env))
+  (: (-> string TypedExpr void))
+  (defun (check-discard what e)
+    (unless (or (never-returns? return-only e) (carries-nothing? ch reg (typed-type e)))
+      (fail! (str "Type Error at " (format-pos (typed-range e)) ": this value has type "
+                  (show-type c (typed-type e))
+                  " and is discarded.\n  " what
+                  "\n  Every value that is computed and then dropped has to say so: write `(ignore ...)` around \
+                   it. A value that goes missing without a word is the bug this rule exists to catch."))))
+  (: (-> string TypedExpr void))
+  (defun (warn-failure-discarded what e)
+    (when (carries-nothing? ch reg (typed-type e))
+      (match (refutable-def e)
+        ((Some node)
+         (warn! diags (humanize (str "Warning at " (format-pos (typed-range node)) ": a failing def here leaves "
+                                     what
+                                     ", not the function. Its failure value becomes that body's value and is \
+                                      discarded, and what follows the body still runs."))))
+        (None unit))))
+  (: (-> TypedExpr void))
+  (defun (check e)
+    (match (typed-node e)
+      ((TLet n #f _ value body) #:when (= n underscore)
+       (warn-failure-discarded "the body it stands in" value)
+       (check-discard "It is a form in the middle of a body, so its value is dropped." value)
+       (check value)
+       (check body))
+      ((TWhen cond body _)
+       (check cond)
+       (warn-failure-discarded "the (when ...) or (unless ...) body it stands in" body)
+       (check-discard "A (when ...) or (unless ...) body has no branch to return to, so its value is dropped." body)
+       (check body))
+      ((TTryFinally body cleanup)
+       (check body)
+       (check-discard "A #:finally clause runs for its effect, so its value is dropped." cleanup)
+       (check cleanup))
+      (_ (iter-children check e))))
+  (loop (:for d decls)
+        (:do (recover-with diags "must-use" (Some (tdecl-range d)) (fun () unit)
+                           #(loop (:for e (decl-exprs d)) (:do (check e)))))))

@@ -1,0 +1,1112 @@
+;; (bjoc exhaustiveness) — every `match` covers the values it can meet, and
+;; no clause is dead (`Exhaustiveness`).
+;;
+;; - Maranget's usefulness algorithm over the typed patterns: `useful` is his
+;;   `U`, `missing` is his `I`, which returns a value no clause matches.
+;; - A `(:view ...)`, an `(:is ...)` and a `#:when` guard decide by running
+;;   code, so they cover nothing.
+;; - A shape the algorithm does not model, such as a sequence whose rest is
+;;   refutable, raises `Undecidable` and leaves the match unchecked.
+;; - Also checks a `def` with a pattern, a top-level destructuring `def`, and
+;;   warns of an `(:is ...)` clause an earlier one covers.
+;; - Not here: `observe` and the clauses a match lacks, which only a tool
+;;   reads.
+
+(export check-exhaustiveness)
+
+(import (std prelude))
+(import (bjoc types))
+(import (bjoc registry))
+(import (bjoc typed-ast))
+(import (bjoc typed-map))
+(import (bjoc typed-visit))
+(import (bjoc diagnostics))
+(import (only (bjoc fail) fail! format-pos range-module))
+(import (only (bjoc unify) Checker prune))
+(import (only (bjoc literals) holds-fraction? literal-digits literal-value integer-range))
+(import (only (bjoc type-show) type-key-parts))
+(import (only (bjoc check-env) representation-visible?))
+(import (only (bjoc parser) pattern-parameter?))
+(import (only (bjoc clr-reflect) try-resolve-type))
+
+(import/class
+  (Exception (: System.Exception))
+  (Undecidable (: System.NotSupportedException (-> string Undecidable) #:no-raise))
+  (ClrString (: System.String))
+  (SrcRange (: Bjolang.Runtime.SrcRange (-> ClrString int int int int ClrString int int SrcRange) #:no-raise)))
+
+(import/extern
+  (clr-string (: BjolangRuntime.StringToClr (-> string ClrString) #:no-raise)))
+
+;; Raised for a match holding a shape the algorithm does not model.
+(: (-> %a))
+(defun (undecidable)
+  (raise (cast Exception (Undecidable. "undecidable"))))
+
+;; A range of an integer or char column. `shown` is set for a class worth
+;; printing in a counterexample: one value, or a gap between written ranges.
+(type (: IntRange (Record (: lo bigint) (: hi bigint) (: is-char bool) (: shown bool))))
+
+;; A head constructor of a pattern column.
+;; - `CRecord`: a record's only constructor, with its field names.
+;; - `CConst`: a literal of a type with no listable values.
+;; - `CLen`: a sequence of exactly this many elements; `CLenGe`, of at least
+;;   this many, its last field the remainder.
+(type (: Ctor (Union (: CCase Symbol)
+                     (: CBool bool)
+                     (: CTuple int)
+                     (: CRecord Symbol (List Symbol))
+                     (: CConst string)
+                     (: CLen int)
+                     (: CLenGe int)
+                     (: CRange IntRange))))
+
+(type (: SeqKind (Union VecSeq ArraySeq)))
+
+;; What the values of a column type can be taken apart into.
+;; - `SClosed`: every constructor, with the types of its fields.
+;; - `SOpen`: no listable values; only a binder covers one.
+;; - `SSequence`: a `Vec` or `Array` of these elements.
+;; - `SRanged`: an integer type or `Char`, its values from `lo` to `hi`.
+(type (: Signature (Union (: SClosed (List (Tuple Ctor (List HMType))))
+                          SOpen
+                          (: SSequence SeqKind HMType)
+                          (: SRanged bigint bigint bool))))
+
+;; A pattern's head.
+;; - `HSeq`: a sequence pattern's fixed leading elements and its rest.
+;; - `HNever`: refutable by code that runs; covers nothing.
+;; - `HEmpty`: an `and` whose parts no value matches together.
+(type (: Head (Union HWild
+                     (: HCtor Ctor (List TypedPattern))
+                     (: HOr (List TypedPattern))
+                     (: HSeq (List TypedPattern) (Option TypedPattern))
+                     HNever
+                     HEmpty)))
+
+;; A value that reaches past every clause. `WSeq`: the elements, and whether
+;; the last stands for a remainder.
+(type (: Witness (Union WAny
+                        (: WCase Symbol (List Witness))
+                        (: WBool bool)
+                        (: WTuple (List Witness))
+                        (: WRecord Symbol (List (Tuple Symbol Witness)))
+                        (: WSeq SeqKind (List Witness) bool)
+                        (: WValue string))))
+
+;; What the check reads: the checker, and the registry as the code being
+;; checked sees it.
+(type (: Ex (Record (: ch Checker) (: reg Registry))))
+
+(: nowhere SrcRange)
+(def nowhere (SrcRange. (clr-string "") 0 0 0 0 (clr-string "") -1 -1))
+
+(: none-name Symbol)
+(def none-name (string->symbol "None"))
+(: some-name Symbol)
+(def some-name (string->symbol "Some"))
+(: err-name Symbol)
+(def err-name (string->symbol "Err"))
+(: ok-name Symbol)
+(def ok-name (string->symbol "Ok"))
+(: nil-name Symbol)
+(def nil-name (string->symbol "Nil"))
+(: cons-name Symbol)
+(def cons-name (string->symbol "Cons"))
+(: list-name Symbol)
+(def list-name (string->symbol "List"))
+
+(: zero bigint)
+(def zero (cast bigint 0))
+(: one bigint)
+(def one (cast bigint 1))
+;; The highest Unicode scalar value.
+(: char-max bigint)
+(def char-max (cast bigint 1114111))
+
+(: (-> bigint bigint bigint))
+(defun (big-max a b) (if (> a b) a b))
+(: (-> bigint bigint bigint))
+(defun (big-min a b) (if (< a b) a b))
+
+(: (-> (List %a) int (List %a)))
+(defun (take xs n)
+  {listing x (:for x xs) (:for _ (range 0 n))})
+
+(: (-> (List %a) int (List %a)))
+(defun (drop xs n)
+  (match xs
+    (Nil Nil)
+    ((Cons _ rest) (if (<= n 0) xs (drop rest (- n 1))))))
+
+(: (-> int %a (List %a)))
+(defun (repeat n x)
+  {listing x (:for _ (range 0 n))})
+
+(: (-> (List int) int))
+(defun (int-max xs)
+  (loop (:for x xs) (:acc m (folding (list-head xs) (if (> x m) x m))) => m))
+
+(: (-> IntRange IntRange bool))
+(defun (range=? a b)
+  (and (= (record-ref a lo) (record-ref b lo))
+       (= (record-ref a hi) (record-ref b hi))
+       (= (record-ref a is-char) (record-ref b is-char))
+       (= (record-ref a shown) (record-ref b shown))))
+
+(: (-> Ctor Ctor bool))
+(defun (ctor=? a b)
+  (match (Tuple a b)
+    ((Tuple (CCase x) (CCase y)) (= x y))
+    ((Tuple (CBool x) (CBool y)) (= x y))
+    ((Tuple (CTuple x) (CTuple y)) (= x y))
+    ((Tuple (CRecord x fx) (CRecord y fy))
+     (and (= x y) (= (list-length fx) (list-length fy)) (loop (:for f fx) (:for g fy) (:finish (not (= f g)) #f) => #t)))
+    ((Tuple (CConst x) (CConst y)) (= x y))
+    ((Tuple (CLen x) (CLen y)) (= x y))
+    ((Tuple (CLenGe x) (CLenGe y)) (= x y))
+    ((Tuple (CRange x) (CRange y)) (range=? x y))
+    (_ #f)))
+
+(: (-> Ctor (List Ctor) bool))
+(defun (has-ctor? c cs)
+  (loop (:for x cs) (:finish (ctor=? x c) #t) => #f))
+
+(: (-> (List Ctor) (List Ctor)))
+(defun (distinct-ctors cs)
+  (loop (:for c cs)
+        (:acc kept (folding '() (if (has-ctor? c kept) kept (list-append kept (list c)))))
+    => kept))
+
+(: (-> HMType TypedPattern))
+(defun (wildcard t)
+  (TypedPattern (type t) (range nowhere) (node TPWildcard)))
+
+;; The column type with its metavariables followed. A type that cannot be
+;; pruned leaves the match unchecked.
+(: (-> Ex HMType HMType))
+(defun (settle x t)
+  (match (try (prune (record-ref x ch) (record-ref x reg) t) #:catch (System.Exception))
+    ((Ok t) t)
+    ((Err _) (undecidable))))
+
+;; A declared payload with the type's arguments put in.
+(: (-> (List Symbol) (List HMType) HMType HMType))
+(defun (substitute params args t)
+  (if (= (list-length params) (list-length args))
+      (subst-type-vars {listing (Tuple p a) (:for p params) (:for a args)} t)
+      t))
+
+;; What a column of type `t` is made of. A declared union wins over a
+;; builtin of the same name.
+(: (-> Ex HMType Signature))
+(defun (signature-of x t)
+  (def reg (record-ref x reg))
+  (match (settle x t)
+    ((TTuple items _) (SClosed (list (Tuple (CTuple (list-length items)) items))))
+    ((TCon name args _)
+     (match (map-try-ref (record-ref reg records) name)
+       ((Some (Tuple params fields))
+        (SClosed (list (Tuple (CRecord name {listing f (:for (Tuple f _) fields)})
+                              {listing (substitute params args ft) (:for (Tuple _ ft) fields)}))))
+       (None
+        (match (map-try-ref (record-ref reg newtypes) name)
+          ((Some (Tuple params under)) (SClosed (list (Tuple (CCase name) (list (substitute params args under))))))
+          (None
+           (match (map-try-ref (record-ref reg unions) name)
+             ((Some (Tuple params cases))
+              (SClosed {listing (Tuple (CCase c) {listing (substitute params args p) (:for p payloads)})
+                                (:for (Tuple c payloads) cases)}))
+             (None (builtin-signature name args))))))))
+    (_ SOpen)))
+
+(: (-> Symbol (List HMType) Signature))
+(defun (builtin-signature name args)
+  (match (Tuple (symbol->string name) args)
+    ((Tuple "System.Boolean" Nil) (SClosed (list (Tuple (CBool #f) '()) (Tuple (CBool #t) '()))))
+    ((Tuple "Option" (List a)) (SClosed (list (Tuple (CCase none-name) '()) (Tuple (CCase some-name) (list a)))))
+    ((Tuple "Result" (List e a)) (SClosed (list (Tuple (CCase err-name) (list e)) (Tuple (CCase ok-name) (list a)))))
+    ((Tuple "List" (List a))
+     (SClosed (list (Tuple (CCase nil-name) '()) (Tuple (CCase cons-name) (list a (tcon list-name (list a)))))))
+    ((Tuple "Vec" (List a)) (SSequence VecSeq a))
+    ((Tuple "Array" (List a)) (SSequence ArraySeq a))
+    ((Tuple "Char" Nil) (SRanged zero char-max #t))
+    (_
+     (match (integer-range (tcon name args))
+       ((Some (Tuple lo hi)) (SRanged lo hi #f))
+       (None SOpen)))))
+
+;; The types of the fields of `c`, in a column of type `t`.
+(: (-> Ex HMType Ctor (List HMType)))
+(defun (fields-of x t c)
+  (match c
+    ((CConst _) '())
+    ((CBool _) '())
+    ((CRange _) '())
+    (_
+     (match (Tuple c (signature-of x t))
+       ((Tuple (CLen n) (SSequence _ elem)) (repeat n elem))
+       ((Tuple (CLenGe n) (SSequence _ elem)) (list-append (repeat n elem) (list t)))
+       ((Tuple _ (SClosed cases))
+        (loop (:for (Tuple known fields) cases)
+              (:finish (ctor=? known c) fields)
+          => (undecidable)))
+       (_ (undecidable))))))
+
+;; ---------------------------------------------------------------------------
+;; Patterns as rows
+;; ---------------------------------------------------------------------------
+
+;; A list pattern written as its `Cons`/`Nil` chain, and an `as` as its
+;; pattern.
+(: (-> TypedPattern TypedPattern))
+(defun (normalize pat)
+  (match (record-ref pat node)
+    ((TPList items tail)
+     (let chain ((items items))
+       (match items
+         (Nil
+          (match tail
+            ((Some t) (normalize t))
+            (None (pattern-with pat (TPConstruct nil-name '())))))
+         ((Cons head rest) (pattern-with pat (TPConstruct cons-name (list (normalize head) (chain rest))))))))
+    ((TPAs inner _) (normalize inner))
+    (_ (map-pattern-children-with (fun (e) e) normalize pat))))
+
+;; The range of an integer or char column a literal or a comparison matches;
+;; `None` for a column of any other type.
+(: (-> Cells TypedPattern (Option IntRange)))
+(defun (range-of c pat)
+  (def domain
+    (match (resolve-head c (record-ref pat type))
+      ((TCon n Nil _) #:when (= (symbol->string n) "Char") (Some (Tuple zero char-max #t)))
+      (t
+       (match (integer-range t)
+         ((Some (Tuple lo hi)) (Some (Tuple lo hi #f)))
+         (None None)))))
+  (: (-> TypedPattern (Option bigint)))
+  (defun (value-of bound)
+    (match (record-ref bound node)
+      ((TPChar ch) (Some (cast bigint ch)))
+      ((TPInt v) (literal-value (literal-digits v)))
+      (_ None)))
+  (match domain
+    (None None)
+    ((Some (Tuple lo hi is-char))
+     (: (-> bigint bigint (Option IntRange)))
+     (defun (range* l h) (Some (IntRange (lo l) (hi h) (is-char is-char) (shown #f))))
+     (match (record-ref pat node)
+       ((TPInt _)
+        (match (value-of pat)
+          ((Some v) (range* v v))
+          (None None)))
+       ((TPChar _)
+        (match (value-of pat)
+          ((Some v) (range* v v))
+          (None None)))
+       ((TPCompare bounds)
+        (def narrowed
+          (loop (:for (Tuple op bound) bounds)
+                (:acc acc (folding (Some (Tuple lo hi))
+                                   (match (Tuple acc (value-of bound))
+                                     ((Tuple (Some (Tuple l h)) (Some b))
+                                      (case op
+                                        (">=" (Some (Tuple (big-max l b) h)))
+                                        (">" (Some (Tuple (big-max l (+ b one)) h)))
+                                        ("<=" (Some (Tuple l (big-min h b))))
+                                        ("<" (Some (Tuple l (big-min h (- b one)))))
+                                        (else None)))
+                                     (_ None))))
+            => acc))
+        (match narrowed
+          ((Some (Tuple l h)) (range* l h))
+          (None None)))
+       (_ None)))))
+
+;; The constant a number literal of a type with no modelled range stands for.
+;; A real is keyed by its value: `1.0` and `1.00` are one label in C#.
+(: (-> Cells TypedPattern string string))
+(defun (number-const c pat text)
+  (def digits (string-replace (literal-digits text) "_" ""))
+  (match (resolve-head c (record-ref pat type))
+    ((TCon n Nil _) #:when (= (symbol->string n) "System.Decimal")
+     (match (string->decimal digits)
+       ;; The division drops trailing zeros, which `decimal` keeps as scale.
+       ((Some v) (str "m:" (decimal->string (/ v 1.0000000000000000000000000000M))))
+       (None text)))
+    (t #:when (holds-fraction? t)
+     (match (string->double digits)
+       ((Some v) (str "d:" (double->string v)))
+       (None text)))
+    (_ text)))
+
+;; Both patterns at once, in the place of the first.
+(: (-> TypedPattern TypedPattern TypedPattern))
+(defun (both a b)
+  (pattern-with a (TPAnd (list a b))))
+
+;; The head of the values two heads both match. Neither is `HWild` or `HOr`.
+(: (-> Head Head Head))
+(defun (meet h1 h2)
+  (match (Tuple h1 h2)
+    ((Tuple HEmpty _) HEmpty)
+    ((Tuple _ HEmpty) HEmpty)
+    ((Tuple (HCtor (CRange a) _) (HCtor (CRange b) _))
+     (def lo (big-max (record-ref a lo) (record-ref b lo)))
+     (def hi (big-min (record-ref a hi) (record-ref b hi)))
+     (if (> lo hi) HEmpty (HCtor (CRange (record-set a (lo lo) (hi hi) (shown #f))) '())))
+    ((Tuple (HCtor c1 a1) (HCtor c2 a2))
+     (if (and (ctor=? c1 c2) (= (list-length a1) (list-length a2)))
+         (HCtor c1 {listing (both p q) (:for p a1) (:for q a2)})
+         HEmpty))
+    ;; A fixed length meets the other only at a length it allows.
+    ((Tuple (HSeq i1 t1) (HSeq i2 t2))
+     (def swap (> (list-length i1) (list-length i2)))
+     (def shorter (if swap i2 i1))
+     (def longer (if swap i1 i2))
+     (def shorter-open (some? (if swap t2 t1)))
+     (def longer-tail (if swap t1 t2))
+     (def met {listing (both p q) (:for p shorter) (:for q longer)})
+     (cond
+       (shorter-open (HSeq (list-append met (drop longer (list-length shorter))) longer-tail))
+       ((= (list-length shorter) (list-length longer)) (HSeq met None))
+       (else HEmpty)))
+    (_ HNever)))
+
+(: (-> Head bool))
+(defun (wild? h)
+  (match h
+    (HWild #t)
+    (_ #f)))
+
+(: (-> Ex TypedPattern Head))
+(defun (head-of x pat)
+  (def c (record-ref (record-ref x ch) cells))
+  (match (range-of c pat)
+    ((Some r) (HCtor (CRange r) '()))
+    (None
+     (match (record-ref pat node)
+       (TPWildcard HWild)
+       ((TPIdent _) HWild)
+       ((TPBool b) (HCtor (CBool b) '()))
+       ((TPInt v) (HCtor (CConst (number-const c pat v)) '()))
+       ((TPString v) (HCtor (CConst v) '()))
+       ((TPChar ch) (HCtor (CConst (int->string ch)) '()))
+       ((TPKeyword k) (HCtor (CConst (symbol->string k)) '()))
+       ((TPSymbol s) (HCtor (CConst (symbol->string s)) '()))
+       ((TPTuple items) (HCtor (CTuple (list-length items)) items))
+       ((TPConstruct name args) (HCtor (CCase name) args))
+       ((TPRecord name fields)
+        (HCtor (CRecord name {listing f (:for (Tuple f _) fields)}) {listing p (:for (Tuple _ p) fields)}))
+       ((TPOr alts) (HOr alts))
+       ((TPTypeTest _ _) HNever)
+       ((TPApp _ _) HNever)
+       ;; A comparison of a double or a decimal, emitted as a guard.
+       ((TPCompare _) HNever)
+       ((TPAnd alts) (and-head x pat alts))
+       ((TPVec items tail) (seq-head x items tail))
+       ((TPArray items tail) (seq-head x items tail))
+       ((TPList _ _) (undecidable))
+       ((TPAs _ _) (undecidable))))))
+
+;; A sequence pattern's head. A rest that is itself refutable constrains
+;; lengths this does not model.
+(: (-> Ex (List TypedPattern) (Option TypedPattern) Head))
+(defun (seq-head x items tail)
+  (match tail
+    ((Some t) (if (wild? (head-of x t)) (HSeq items tail) (undecidable)))
+    (None (HSeq items None))))
+
+;; The head of an `and`: what its refutable parts match together.
+;; - An `or` among the parts is distributed over the others.
+;; - Parts that are all modelled are met into one head; with a view or a
+;;   type test beside them, only an empty intersection is kept.
+(: (-> Ex TypedPattern (List TypedPattern) Head))
+(defun (and-head x pat alts)
+  (: (-> TypedPattern (List TypedPattern)))
+  (defun (flatten p)
+    (match (record-ref p node)
+      ((TPAnd inner) {listing q (:for i inner) (:subloop) (:for q (flatten i))})
+      (_ (list p))))
+  (def refutable
+    {listing a (:for p alts) (:subloop) (:for a (flatten p)) (:when (not (wild? (head-of x a))))})
+  (: (-> TypedPattern bool))
+  (defun (or? p)
+    (match (record-ref p node)
+      ((TPOr _) #t)
+      (_ #f)))
+  (match refutable
+    (Nil HWild)
+    ((List only) (head-of x only))
+    (_
+     (match (loop (:for p refutable) (:for i (range 0 (list-length refutable))) (:finish (or? p) (Some i)) => None)
+       ((Some i)
+        (def others {listing p (:for p refutable) (:for j (range 0 (list-length refutable))) (:when (not (= j i)))})
+        (match (record-ref (list-head (drop refutable i)) node)
+          ((TPOr ors) (HOr {listing (pattern-with pat (TPAnd (Cons o others))) (:for o ors)}))
+          (_ HNever)))
+       (None
+        (def heads {listing (head-of x p) (:for p refutable)})
+        (def modelled
+          {listing h
+                   (:for h heads)
+                   (:when (match h
+                            (HNever #f)
+                            (_ #t)))})
+        (match modelled
+          (Nil HNever)
+          ((Cons first rest)
+           (match (loop (:for h rest) (:acc met (folding first (meet met h))) => met)
+             (HEmpty HEmpty)
+             (met (if (< (list-length modelled) (list-length heads)) HNever met))))))))))
+
+;; The constructors written in the first column of `matrix`.
+(: (-> Ex (List (List TypedPattern)) (List Ctor)))
+(defun (column-ctors x matrix)
+  (distinct-ctors
+   {listing c
+            (:for row matrix)
+            (:subloop)
+            (:for c (match row
+                      (Nil '())
+                      ((Cons head _)
+                       (match (head-of x head)
+                         ((HCtor c _) (list c))
+                         ((HOr alts) (column-ctors x {listing (list a) (:for a alts)}))
+                         (_ '())))))}))
+
+;; The lengths written in the first column of a sequence: the exact ones,
+;; and the prefixes of the rest patterns.
+(: (-> Ex (List (List TypedPattern)) (Tuple (List int) (List int))))
+(defun (column-lengths x matrix)
+  (def fixed (listbuilder-empty))
+  (def rests (listbuilder-empty))
+  (: (-> TypedPattern void))
+  (defun (visit p)
+    (match (head-of x p)
+      ((HSeq items None) (listbuilder-add! fixed (list-length items)))
+      ((HSeq items (Some _)) (listbuilder-add! rests (list-length items)))
+      ((HOr alts) (loop (:for a alts) (:do (visit a))))
+      (_ unit)))
+  (loop (:for row matrix)
+        (:do (match row
+               (Nil unit)
+               ((Cons head _) (visit head)))))
+  (Tuple (listbuilder->list fixed) (listbuilder->list rests)))
+
+;; The length classes a sequence column splits into, or `None` when it has no
+;; rest pattern: `[]`, `[_]`, ... up to the longest fixed length written, then
+;; one class from the longest rest prefix on.
+(: (-> Ex (List (List TypedPattern)) (Option (List Ctor))))
+(defun (length-classes x matrix)
+  (def (Tuple fixed rests) (column-lengths x matrix))
+  (if (list-empty? rests)
+      None
+      (let ((longest (int-max rests)))
+        (def bound (if (list-empty? fixed) longest (max longest (+ (int-max fixed) 1))))
+        (Some (list-append {listing (CLen n) (:for n (range 0 bound))} (list (CLenGe bound)))))))
+
+;; The intervals an integer or char column splits into, or `None` when no
+;; range is written in it. Each class is inside a written range or outside
+;; it; the classes worth printing come first.
+(: (-> Ex bigint bigint bool (List (List TypedPattern)) (Option (List Ctor))))
+(defun (range-classes x lo hi is-char matrix)
+  (def written
+    {listing r
+             (:for c (column-ctors x matrix))
+             (:subloop)
+             (:for r (match c
+                       ((CRange r) (if (<= (record-ref r lo) (record-ref r hi)) (list r) '()))
+                       (_ '())))})
+  (if (list-empty? written)
+      None
+      (let ()
+        (def sorted
+          (list-sort {listing p
+                              (:for p (Cons lo {listing b
+                                                        (:for r written)
+                                                        (:subloop)
+                                                        (:for b (list (record-ref r lo) (+ (record-ref r hi) one)))}))
+                              (:when (and (>= p lo) (<= p hi)))}))
+        (def starts
+          (loop (:for p sorted)
+                (:acc kept (folding '() (match kept
+                                          ((Cons last _) (if (= last p) kept (Cons p kept)))
+                                          (Nil (list p)))))
+            => (list-reverse kept)))
+        (def ends (list-append {listing (- p one) (:for p (drop starts 1))} (list hi)))
+        (def classes
+          {listing (IntRange (lo l) (hi h) (is-char is-char) (shown (or (= l h) (and (> l lo) (< h hi)))))
+                   (:for l starts)
+                   (:for h ends)})
+        (Some (list-append {listing (CRange r) (:for r classes) (:when (record-ref r shown))}
+                           {listing (CRange r) (:for r classes) (:when (not (record-ref r shown)))})))))
+
+;; Whether the written constructor matches every value of the class `c`.
+(: (-> Ctor Ctor bool))
+(defun (covers? written c)
+  (match (Tuple written c)
+    ((Tuple (CRange w) (CRange r))
+     (and (<= (record-ref w lo) (record-ref w hi))
+          (<= (record-ref w lo) (record-ref r lo))
+          (<= (record-ref r hi) (record-ref w hi))))
+    (_ (ctor=? written c))))
+
+;; The constructors to recurse on when what is written in the column covers
+;; it completely, or `None`.
+(: (-> Ex HMType (List (List TypedPattern)) (Option (List Ctor))))
+(defun (complete-signature x t matrix)
+  (match (signature-of x t)
+    (SOpen None)
+    ((SSequence _ _) (length-classes x matrix))
+    ((SRanged lo hi is-char) (range-classes x lo hi is-char matrix))
+    ((SClosed cases)
+     (def written (column-ctors x matrix))
+     (def all {listing c (:for (Tuple c _) cases)})
+     (if (loop (:for c all) (:finish (not (has-ctor? c written)) #f) => #t) (Some all) None))))
+
+;; ---------------------------------------------------------------------------
+;; Matrix operations
+;; ---------------------------------------------------------------------------
+
+;; `S(c, row)`: what is left of a row once the value is known to be `c`. As
+;; a query, a view or a type test is read as a binder.
+(: (-> Ex bool Ctor (List HMType) (List TypedPattern) (List (List TypedPattern))))
+(defun (specialize-row x as-query c fields row)
+  (match row
+    (Nil '())
+    ((Cons head rest)
+     (: (-> (List TypedPattern)))
+     (defun (wilds) {listing (wildcard f) (:for f fields)})
+     (match (head-of x head)
+       (HWild (list (list-append (wilds) rest)))
+       (HNever (if as-query (list (list-append (wilds) rest)) '()))
+       (HEmpty '())
+       ((HOr alts) {listing r (:for alt alts) (:subloop) (:for r (specialize-row x as-query c fields (Cons alt rest)))})
+       ((HCtor written args) (if (covers? written c) (list (list-append args rest)) '()))
+       ((HSeq items tail)
+        (def len (list-length items))
+        (: (-> int (List TypedPattern)))
+        (defun (elem-wilds n) (if (<= n 0) '() (repeat n (wildcard (list-head fields)))))
+        (match (Tuple c tail)
+          ((Tuple (CLen n) None) (if (= len n) (list (list-append items rest)) '()))
+          ((Tuple (CLen n) (Some _))
+           (if (<= len n) (list (list-append items (list-append (elem-wilds (- n len)) rest))) '()))
+          ;; Only a rest pattern reaches the open class.
+          ((Tuple (CLenGe n) (Some _))
+           (if (<= len n)
+               (list (list-append items
+                                  (list-append (elem-wilds (- n len))
+                                               (Cons (wildcard (list-head (drop fields (- (list-length fields) 1))))
+                                                     rest))))
+               '()))
+          (_ '())))))))
+
+(: (-> Ex bool Ctor (List HMType) (List (List TypedPattern)) (List (List TypedPattern))))
+(defun (specialize x as-query c fields matrix)
+  {listing r (:for row matrix) (:subloop) (:for r (specialize-row x as-query c fields row))})
+
+;; `D(row)`: what is left of a row for the values whose constructor is
+;; written nowhere in the column.
+(: (-> Ex (List TypedPattern) (List (List TypedPattern))))
+(defun (default-row x row)
+  (match row
+    (Nil '())
+    ((Cons head rest)
+     (match (head-of x head)
+       (HWild (list rest))
+       ((HOr alts) {listing r (:for alt alts) (:subloop) (:for r (default-row x (Cons alt rest)))})
+       (_ '())))))
+
+(: (-> Ex (List (List TypedPattern)) (List (List TypedPattern))))
+(defun (default-matrix x matrix)
+  {listing r (:for row matrix) (:subloop) (:for r (default-row x row))})
+
+;; ---------------------------------------------------------------------------
+;; Usefulness
+;; ---------------------------------------------------------------------------
+
+;; Whether a value matches `query` and none of the rows of `matrix`, both
+;; aligned with `types`.
+(: (-> Ex (List HMType) (List (List TypedPattern)) (List TypedPattern) bool))
+(defun (useful x types matrix query)
+  (match (Tuple types query)
+    ((Tuple Nil _) (list-empty? matrix))
+    ((Tuple _ Nil) (list-empty? matrix))
+    ((Tuple (Cons column-type rest-types) (Cons head query-rest))
+     (: (-> Ctor bool))
+     (defun (try-class c)
+       (def fields (fields-of x column-type c))
+       (def rows (specialize-row x #t c fields query))
+       (if (list-empty? rows)
+           #f
+           (let ((spec (specialize x #f c fields matrix))
+                 (tys (list-append fields rest-types)))
+             (loop (:for r rows) (:finish (useful x tys spec r) #t) => #f))))
+     (match (head-of x head)
+       (HEmpty #f)
+       ((HOr alts) (loop (:for alt alts) (:finish (useful x types matrix (Cons alt query-rest)) #t) => #f))
+       (query-head
+        ;; The query's head joins the column: the length classes of a
+        ;; sequence have to hold it too.
+        (match (complete-signature x column-type (list-append matrix (list (list head))))
+          ((Some ctors) (loop (:for c ctors) (:finish (try-class c) #t) => #f))
+          (None
+           (match query-head
+             (HWild (useful x rest-types (default-matrix x matrix) query-rest))
+             (HNever (useful x rest-types (default-matrix x matrix) query-rest))
+             ((HCtor c _) (try-class c))
+             ((HSeq items None) (try-class (CLen (list-length items))))
+             (_ (undecidable))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Counterexamples
+;; ---------------------------------------------------------------------------
+
+;; A constructor as source writes it: a declared one without its module key.
+(: (-> Symbol string))
+(defun (written-case name)
+  (match (type-key-parts (symbol->string name))
+    ((Some (Tuple _ bare)) bare)
+    (None (symbol->string name))))
+
+(: (-> Witness bool))
+(defun (any? w)
+  (match w
+    (WAny #t)
+    (_ #f)))
+
+(: (-> (List string) string))
+(defun (spaced parts)
+  (string-join (list->vec parts) " "))
+
+(: (-> Witness string))
+(defun (show-witness w)
+  (match w
+    (WAny "_")
+    ((WValue v) v)
+    ((WBool b) (if b "#t" "#f"))
+    ((WCase name Nil) (written-case name))
+    ((WCase name args) (str "(" (written-case name) " " (spaced {listing (show-witness a) (:for a args)}) ")"))
+    ((WTuple args) (str "(Tuple " (spaced {listing (show-witness a) (:for a args)}) ")"))
+    ;; Only the fields that pin something down.
+    ((WRecord name fields)
+     (def pinned {listing (str "(" (symbol->string f) " " (show-witness v) ")") (:for (Tuple f v) fields) (:when (not (any? v)))})
+     (if (list-empty? pinned) (written-case name) (str "(" (written-case name) " " (spaced pinned) ")")))
+    ((WSeq kind items open-ended)
+     (def shown {listing (show-witness i) (:for i items)})
+     (str (match kind
+            (VecSeq "[")
+            (ArraySeq "#["))
+          (spaced (if open-ended (list-append shown (list "...")) shown))
+          "]"))))
+
+;; `c` applied to the witnesses of its fields. `kind` is read only for a
+;; sequence class.
+(: (-> SeqKind Ctor (List Witness) Witness))
+(defun (apply-ctor kind c args)
+  (match c
+    ((CCase name) (WCase name args))
+    ((CBool b) (WBool b))
+    ((CTuple _) (WTuple args))
+    ((CRecord name fields) (WRecord name {listing (Tuple f a) (:for f fields) (:for a args)}))
+    ((CConst _) WAny)
+    ((CRange r)
+     (cond
+       ((not (record-ref r shown)) WAny)
+       ((record-ref r is-char) (WValue (str "#\\x" (int->string (cast int (record-ref r lo)) #:radix 16 #:upper #t))))
+       (else (WValue (bigint->string (record-ref r lo))))))
+    ((CLen _) (WSeq kind args #f))
+    ((CLenGe _) (WSeq kind args #t))))
+
+(: (-> Ex HMType SeqKind))
+(defun (seq-kind-of x t)
+  (match (signature-of x t)
+    ((SSequence kind _) kind)
+    (_ VecSeq)))
+
+;; A value of column type `t` whose constructor is written nowhere in the
+;; column. A column that names no constructor is `_`.
+(: (-> Ex HMType (List (List TypedPattern)) Witness))
+(defun (missing-ctor x t matrix)
+  (match (signature-of x t)
+    (SOpen WAny)
+    ((SRanged _ _ _) WAny)
+    ((SSequence kind _)
+     (def (Tuple fixed _) (column-lengths x matrix))
+     (if (list-empty? fixed)
+         WAny
+         (let ((shortest (let go ((n 0)) (if (list-contains? fixed n) (go (+ n 1)) n))))
+           (WSeq kind (repeat shortest WAny) #f))))
+    ((SClosed cases)
+     (match (column-ctors x matrix)
+       (Nil WAny)
+       (written
+        (loop (:for (Tuple c fields) cases)
+              (:finish (not (has-ctor? c written)) (apply-ctor VecSeq c {listing WAny (:for _ fields)}))
+          => WAny))))))
+
+;; Algorithm `I`: a value no row of `matrix` matches, or `None` when the rows
+;; cover everything.
+(: (-> Ex (List HMType) (List (List TypedPattern)) (Option (List Witness))))
+(defun (missing x types matrix)
+  (match types
+    (Nil (if (list-empty? matrix) (Some '()) None))
+    ((Cons column-type rest-types)
+     (match (complete-signature x column-type matrix)
+       ((Some ctors)
+        (let pick ((cs ctors))
+          (match cs
+            (Nil None)
+            ((Cons c more)
+             (def fields (fields-of x column-type c))
+             (match (missing x (list-append fields rest-types) (specialize x #f c fields matrix))
+               ((Some ws)
+                (def arity (list-length fields))
+                (Some (Cons (apply-ctor (seq-kind-of x column-type) c (take ws arity)) (drop ws arity))))
+               (None (pick more)))))))
+       (None
+        (match (missing x rest-types (default-matrix x matrix))
+          ((Some rest) (Some (Cons (missing-ctor x column-type matrix) rest)))
+          (None None)))))))
+
+;; ---------------------------------------------------------------------------
+;; The check
+;; ---------------------------------------------------------------------------
+
+;; The direct sub-patterns of `pat`, in the order
+;; `map-pattern-children-with` visits them.
+(: (-> TypedPattern (List TypedPattern)))
+(defun (pattern-children pat)
+  (def out (listbuilder-empty))
+  (ignore (map-pattern-children-with (fun (e) e) (fun (p) (listbuilder-add! out p) p) pat))
+  (listbuilder->list out))
+
+;; `pat` with its `i`th direct sub-pattern replaced.
+(: (-> TypedPattern int TypedPattern TypedPattern))
+(defun (with-child pat i child)
+  (def k (make-box -1))
+  (map-pattern-children-with (fun (e) e)
+                             (fun (p)
+                               (box-set! k (+ (box-ref k) 1))
+                               (if (= (box-ref k) i) child p))
+                             pat))
+
+;; Whether a pattern decides anything by running code or by a type test.
+(: (-> TypedPattern bool))
+(defun (runs-code? pat)
+  (match (record-ref pat node)
+    ((TPApp _ _) #t)
+    ((TPTypeTest _ _) #t)
+    (_ (loop (:for p (pattern-children pat)) (:finish (runs-code? p) #t) => #f))))
+
+;; The sentences that explain a counterexample nobody expected.
+(: (-> Cells (List TMatchClause) string))
+(defun (coverage-note c clauses)
+  (: (-> TypedPattern bool))
+  (defun (compares? pat)
+    (match (record-ref pat node)
+      ((TPCompare _) (none? (range-of c pat)))
+      (_ (loop (:for p (pattern-children pat)) (:finish (compares? p) #t) => #f))))
+  (str (if (loop (:for cl clauses)
+                 (:finish (or (some? (record-ref cl guard)) (runs-code? (record-ref cl pattern))) #t)
+             => #f)
+           "\n  A clause with a #:when guard, a (:view ...) or a (:is ...) covers nothing: whether it matches is only known when it runs."
+           "")
+       (if (loop (:for cl clauses) (:finish (compares? (record-ref cl pattern)) #t) => #f)
+           "\n  A comparison of a double or a decimal, such as (:at-least 0.0), covers nothing: their ranges are not added up, and a double can be NaN, which no comparison matches. End the match with a clause that covers the rest, such as _."
+           "")))
+
+(: matches-no-value string)
+(def matches-no-value
+  "this pattern matches no value, so its clause can never run. An (and ...) whose parts cannot match the same value, or a comparison whose bounds leave no value between them, does this.")
+
+(: alternative-dead string)
+(def alternative-dead
+  "this alternative can never run — the clauses above and the alternatives before it already match everything it does.")
+
+;; Raises unless `row` is reachable at all, and past `above`.
+(: (-> Ex HMType (List (List TypedPattern)) (List TypedPattern) SrcRange void))
+(defun (check-alternative x t above row r)
+  (unless (useful x (list t) '() row)
+    (fail! (str "Pattern Error at " (format-pos r) ": " matches-no-value)))
+  (unless (useful x (list t) above row)
+    (fail! (str "Pattern Error at " (format-pos r) ": " alternative-dead))))
+
+;; Raises unless every alternative of a clause's top-level `or` is reachable
+;; past the clauses above and the alternatives before it.
+(: (-> Ex HMType (List (List TypedPattern)) TypedPattern void))
+(defun (check-alternatives x t covered pat)
+  (: (-> TypedPattern (List TypedPattern)))
+  (defun (flatten p)
+    (match (record-ref p node)
+      ((TPOr alts) {listing q (:for a alts) (:subloop) (:for q (flatten a))})
+      (_ (list p))))
+  (match (record-ref pat node)
+    ((TPOr _)
+     (ignore (loop (:for alt (flatten pat))
+                   (:acc above (folding covered
+                                        (let ((row (list (normalize alt))))
+                                          (check-alternative x t above row (record-ref alt range))
+                                          (list-append above (list row)))))
+               => above)))
+    (_ unit)))
+
+;; Puts a pattern in place of the `or` it was found for, below `pat`'s `i`th
+;; child.
+(: (-> TypedPattern int (-> TypedPattern TypedPattern) (-> TypedPattern TypedPattern)))
+(defun (plugged pat i plug)
+  (fun (p) (with-child pat i (plug p))))
+
+;; Each `or` inside `pat`, with a function that puts a pattern in its place
+;; and keeps, of each `or` it is nested in, only the alternative that holds
+;; it. Not under an `and`.
+(: (-> TypedPattern (List (Tuple TypedPattern (-> TypedPattern TypedPattern)))))
+(defun (ors-in pat)
+  (match (record-ref pat node)
+    ((TPOr alts) (Cons (Tuple pat (fun (p) p)) {listing o (:for a alts) (:subloop) (:for o (ors-in a))}))
+    ((TPAnd _) '())
+    (_
+     (def children (pattern-children pat))
+     {listing (Tuple or-pat (plugged pat i plug))
+              (:for child children)
+              (:for i (range 0 (list-length children)))
+              (:subloop)
+              (:for (Tuple or-pat plug) (ors-in child))})))
+
+;; Raises unless every alternative of an `or` below a clause's top level is
+;; reachable past the clauses above and the alternatives before it, with the
+;; rest of the clause as it is.
+(: (-> Ex HMType (List (List TypedPattern)) TypedPattern void))
+(defun (check-nested-alternatives x t covered pat)
+  (def nested
+    (match (record-ref pat node)
+      ((TPOr alts) {listing o (:for a alts) (:subloop) (:for o (ors-in a))})
+      (_ (ors-in pat))))
+  (loop (:for (Tuple or-pat plug) nested)
+        (:do (match (record-ref or-pat node)
+               ((TPOr alts)
+                (loop (:for alt alts)
+                      (:for i (range 0 (list-length alts)))
+                      (:do (def row (list (normalize (plug alt))))
+                           (unless (useful x (list t) '() row)
+                             (fail! (str "Pattern Error at " (format-pos (record-ref alt range)) ": " matches-no-value)))
+                           (def before
+                             (if (= i 0)
+                                 '()
+                                 (list (list (normalize (plug (pattern-with or-pat (TPOr (take alts i)))))))))
+                           (unless (useful x (list t) (list-append covered before) row)
+                             (fail! (str "Pattern Error at " (format-pos (record-ref alt range)) ": " alternative-dead))))))
+               (_ unit)))))
+
+(: (-> TypedPattern bool))
+(defun (has-type-test? pat)
+  (match (record-ref pat node)
+    ((TPTypeTest _ _) #t)
+    (_ (loop (:for p (pattern-children pat)) (:finish (has-type-test? p) #t) => #f))))
+
+;; Whether every value `q` matches is one `p` matches, as far as type tests
+;; and the shapes around them say; #f when unsure.
+(: (-> TypedPattern TypedPattern bool))
+(defun (subsumes? p q)
+  (: (-> (List TypedPattern) (List TypedPattern) bool))
+  (defun (all2 ps qs)
+    (and (= (list-length ps) (list-length qs))
+         (loop (:for a ps) (:for b qs) (:finish (not (subsumes? a b)) #f) => #t)))
+  (match (Tuple (record-ref p node) (record-ref q node))
+    ((Tuple TPWildcard _) #t)
+    ((Tuple (TPIdent _) _) #t)
+    ((Tuple _ (TPOr qs)) (loop (:for b qs) (:finish (not (subsumes? p b)) #f) => #t))
+    ((Tuple (TPOr ps) _) (loop (:for a ps) (:finish (subsumes? a q) #t) => #f))
+    ((Tuple (TPAnd ps) _) (loop (:for a ps) (:finish (not (subsumes? a q)) #f) => #t))
+    ((Tuple _ (TPAnd qs)) (loop (:for b qs) (:finish (subsumes? p b) #t) => #f))
+    ((Tuple (TPTypeTest a _) (TPTypeTest b _))
+     (match (Tuple (try-resolve-type a) (try-resolve-type b))
+       ((Tuple (Some ta) (Some tb)) (.IsAssignableFrom ta tb))
+       (_ #f)))
+    ((Tuple (TPTuple ps) (TPTuple qs)) (all2 ps qs))
+    ((Tuple (TPConstruct n ps) (TPConstruct m qs)) (and (= n m) (all2 ps qs)))
+    ((Tuple (TPRecord n pf) (TPRecord m qf))
+     (and (= n m)
+          (= (list-length pf) (list-length qf))
+          (loop (:for (Tuple f _) pf) (:for (Tuple g _) qf) (:finish (not (= f g)) #f) => #t)
+          (all2 {listing a (:for (Tuple _ a) pf)} {listing b (:for (Tuple _ b) qf)})))
+    ((Tuple (TPInt a) (TPInt b)) (= a b))
+    ((Tuple (TPString a) (TPString b)) (= a b))
+    ((Tuple (TPKeyword a) (TPKeyword b)) (= a b))
+    ((Tuple (TPSymbol a) (TPSymbol b)) (= a b))
+    ((Tuple (TPChar a) (TPChar b)) (= a b))
+    ((Tuple (TPBool a) (TPBool b)) (= a b))
+    (_ #f)))
+
+;; Warns of a clause with an `(:is ...)` that an earlier unguarded clause
+;; with one covers.
+(: (-> Diags (List TMatchClause) void))
+(defun (check-type-tests diags clauses)
+  (ignore
+   (loop (:for clause clauses)
+         (:acc above
+               (folding '()
+                        (let ((pat (normalize (record-ref clause pattern))))
+                          (when (has-type-test? pat)
+                            (match (loop (:for p above) (:finish (and (has-type-test? p) (subsumes? p pat)) (Some p)) => None)
+                              ((Some earlier)
+                               (warn! diags
+                                      (humanize (str "the clause at " (format-pos (record-ref (record-ref clause pattern) range))
+                                                     " can never run — the clause at " (format-pos (record-ref earlier range))
+                                                     " already matches every value it does."))))
+                              (None unit)))
+                          (if (none? (record-ref clause guard)) (list-append above (list pat)) above))))
+     => above)))
+
+;; Runs `f`, and returns as it does when it raises `Undecidable`.
+(: (-> (-> void) void))
+(defun (unless-undecidable f)
+  (match (try (f) #:catch (System.NotSupportedException))
+    ((Ok _) unit)
+    ((Err _) unit)))
+
+;; Raises at a clause no value reaches past the clauses above, and at a match
+;; that does not cover every value. A guarded clause covers nothing.
+(: (-> Ex Diags SrcRange HMType (List TMatchClause) void))
+(defun (check-match x diags r t clauses)
+  (check-type-tests diags clauses)
+  (unless-undecidable
+   (fun ()
+     (def covered
+       (loop (:for clause clauses)
+             (:acc covered
+                   (folding '()
+                            (let ((pat (record-ref clause pattern)))
+                              (def row (list (normalize pat)))
+                              (unless (useful x (list t) '() row)
+                                (fail! (str "Pattern Error at " (format-pos (record-ref pat range)) ": " matches-no-value)))
+                              (unless (useful x (list t) covered row)
+                                (fail! (str "Pattern Error at " (format-pos (record-ref pat range))
+                                            ": this clause can never run — the clauses above it already match everything it does.")))
+                              (check-alternatives x t covered pat)
+                              (check-nested-alternatives x t covered pat)
+                              (if (none? (record-ref clause guard)) (list-append covered (list row)) covered))))
+         => covered))
+     (match (missing x (list t) covered)
+       ((Some (List w))
+        (fail! (str "Pattern Error at " (format-pos r) ": this match does not cover every value. " (show-witness w)
+                    " reaches no clause." (coverage-note (record-ref (record-ref x ch) cells) clauses))))
+       (_ unit)))))
+
+;; A `def` with a pattern: a failure part needs a pattern that can fail,
+;; each arm has to be reachable, and every value has to be covered.
+(: (-> Ex SrcRange HMType TypedPattern (List TDefMatchArm) bool void))
+(defun (check-def-match x r t binder arms parameter)
+  (unless-undecidable
+   (fun ()
+     (def binder-row (list (normalize binder)))
+     (when (and (not (list-empty? arms)) (none? (missing x (list t) (list binder-row))))
+       (def what
+         (match (record-ref binder node)
+           ((TPIdent name) (str "`" (symbol->string name) "` is a plain variable and"))
+           (TPWildcard "a wildcard")
+           (_ "this pattern")))
+       (fail! (str "Pattern Error at " (format-pos (record-ref binder range)) ": " what
+                   " always matches, so the failure part of this def can never run. A binding that cannot fail takes none. If a constructor of that name was meant, it is not in scope here.")))
+     (def covered
+       (loop (:for arm arms)
+             (:acc covered
+                   (folding (list binder-row)
+                            (let ((row (list (normalize (record-ref arm pattern)))))
+                              (unless (useful x (list t) covered row)
+                                (fail! (str "Pattern Error at " (format-pos (record-ref (record-ref arm pattern) range))
+                                            ": this arm can never run — the binding pattern and the arms above it already match everything it does.")))
+                              (list-append covered (list row)))))
+         => covered))
+     (match (missing x (list t) covered)
+       ((Some (List w))
+        (cond
+          (parameter
+           (fail! (str "Pattern Error at " (format-pos (record-ref binder range))
+                       ": a parameter's pattern has to match every value, and this one does not: " (show-witness w)
+                       " reaches nothing. Take the parameter as a name, and match on it in the body.")))
+          ((list-empty? arms)
+           (fail! (str "Pattern Error at " (format-pos r) ": this def's pattern does not match every value. "
+                       (show-witness w)
+                       " reaches nothing, and a def with no failure part has nowhere to send it. Give it a failure part: :leave-with, :leave, :default, :panic or :propagate.")))
+          (else
+           (fail! (str "Pattern Error at " (format-pos r) ": this def does not cover every value. " (show-witness w)
+                       " matches neither the binding pattern nor any arm, and a def has nowhere to send it.")))))
+       (_ unit)))))
+
+;; A top-level destructuring `def` has to match every value.
+(: (-> Ex SrcRange HMType TypedPattern void))
+(defun (check-def-pattern x r t pattern)
+  (unless-undecidable
+   (fun ()
+     (match (missing x (list t) (list (list (normalize pattern))))
+       ((Some (List w))
+        (fail! (str "Pattern Error at " (format-pos r)
+                    ": this def's pattern does not match every value, and at the top level there is nowhere else for one to go. "
+                    (show-witness w)
+                    " reaches nothing. Give its one name a :default, give it :panic, or move the binding into a body, where it can also take :leave-with, :leave or :propagate."
+                    (if (runs-code? pattern)
+                        "\n  A (:view ...) or a (:is ...) covers nothing: whether it matches is only known when it runs."
+                        ""))))
+       (_ unit)))))
+
+;; The registry as the code at `r` sees it: an `#:opaque` union or newtype
+;; whose representation it may not use has no constructors.
+(: (-> Ex SrcRange Ex))
+(defun (seen-from x r)
+  (def reg (record-ref x reg))
+  (def module (range-module r))
+  (def hidden
+    (if (= module "")
+        '()
+        {listing k
+                 (:for k (->list (map-keys (record-ref reg opaque-types))))
+                 (:when (not (representation-visible? reg module k)))}))
+  (if (list-empty? hidden)
+      x
+      (record-set x
+                  (reg (record-set reg
+                                   (unions (loop (:for k hidden) (:acc m (folding (record-ref reg unions) (map-remove m k))) => m))
+                                   (newtypes (loop (:for k hidden) (:acc m (folding (record-ref reg newtypes) (map-remove m k))) => m)))))))
+
+(: (-> Ex Diags TypedExpr void))
+(defun (check-expr x diags e)
+  (def r (typed-range e))
+  (match (typed-node e)
+    ((TMatch target clauses) (check-match (seen-from x r) diags r (typed-type target) clauses))
+    ;; A parameter written as a pattern is read as such a def.
+    ((TDefMatch binder scrutinee _ arms)
+     (def parameter
+       (match (typed-node scrutinee)
+         ((TIdent n _) (pattern-parameter? n))
+         (_ #f)))
+     (check-def-match (seen-from x r) r (typed-type scrutinee) binder arms parameter))
+    (_ unit))
+  (iter-children #(check-expr x diags &) e))
+
+(: (-> Ex Diags TDecl void))
+(defun (check-decl x diags d)
+  (: (-> TDecl void))
+  (defun (declared-patterns d)
+    (match d
+      ((TDefPattern pattern scrutinee _ r) (check-def-pattern (seen-from x r) r (typed-type scrutinee) pattern))
+      ((TModule _ inner _) (loop (:for i inner) (:do (declared-patterns i))))
+      ((TImpl _ _ _ _ _ _ methods _) (loop (:for m methods) (:do (declared-patterns m))))
+      (_ unit)))
+  (declared-patterns d)
+  (loop (:for e (decl-exprs d)) (:do (check-expr x diags e))))
+
+;; Raises at each declaration of `decls` with a match that does not cover its
+;; type or has a clause that can never run (`Exhaustiveness.run`).
+;; - Each declaration of each module is checked on its own: a failure is
+;;   recorded under `exhaustiveness` and costs the rest of that declaration.
+(: (-> Checker Registry Diags (List TDecl) void))
+(defun (check-exhaustiveness ch reg diags decls)
+  (def x (Ex (ch ch) (reg reg)))
+  (: (-> TDecl void))
+  (defun (each d)
+    (match d
+      ((TModule _ inner _) (loop (:for i inner) (:do (each i))))
+      (_ (recover-with diags "exhaustiveness" (Some (tdecl-range d)) (fun () unit) (fun () (check-decl x diags d))))))
+  (loop (:for d decls) (:do (each d))))

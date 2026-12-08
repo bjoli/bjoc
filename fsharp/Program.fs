@@ -1363,6 +1363,7 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
     let flags = BindingFlags.Static ||| BindingFlags.NonPublic
     let moduleOfName = pipeline.GetMethod("moduleOfName", flags)
     let qualifyInlineTemplates = pipeline.GetMethod("qualifyInlineTemplates", flags)
+    let checkEntryPoint = pipeline.GetMethod("checkEntryPoint", flags)
 
     for path in paths do
         out.WriteLine("== " + path)
@@ -1400,8 +1401,35 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
 
                 match loaded with
                 | None -> out.WriteLine "NOT CHECKED"
-                | Some(decls, start, importedBodies, reExportedTraits, _) ->
+                | Some(decls, start, importedBodies, reExportedTraits, parsed) ->
                     let checkedProgram = recording (fun () -> Inference.checkProgram start decls)
+
+                    // As `runFrontend`: the checks that only report run on
+                    // the program as written, whatever the type check found,
+                    // and an error so far stops it before `Monomorphise`. A
+                    // raise from the entry point's check stops the rest.
+                    match checkedProgram with
+                    | Some(env, typedAst) ->
+                        recording (fun () ->
+                            try
+                                checkEntryPoint.Invoke(null, [| box env; box parsed |]) |> ignore
+                            with :? TargetInvocationException as e ->
+                                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(e.InnerException).Throw())
+                        |> Option.iter (fun () ->
+                            MustUse.run env.Registry typedAst
+                            Exhaustiveness.run env.Registry typedAst
+                            HoistCheck.run env.Registry env.Bindings typedAst
+                            RaiseGraph.checkedDecls.Value <- typedAst
+
+                            for name, err, set, r in RaiseGraph.mixedFunctions env.Registry typedAst do
+                                if not (Map.containsKey (Name.ofString name) env.DeprecatedNames) then
+                                    let types = set |> Map.toList |> List.map fst |> String.concat ", "
+                                    let first = set |> Map.toList |> List.head |> snd
+                                    let errName = DotNetInterop.showType err
+
+                                    Diagnostics.warn
+                                        $"%s{name} at %s{Lexer.formatPos r} returns a failure as an Err of %s{errName}, and raises %s{types}, which that Err holds, as well: by %s{RaiseGraph.pathText first}. Return it in the Err, or rescue it in %s{name}.")
+                    | None -> ()
 
                     match checkedProgram with
                     | _ when Diagnostics.hasErrors () -> out.WriteLine "NOT CHECKED"

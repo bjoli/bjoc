@@ -1,0 +1,296 @@
+;; (bjoc hoist-check) — whether each `(please-hoist-i-promise-i-am-not-naughty
+;; expr)` form can be hoisted (`HoistCheck`).
+;;
+;; - A hoisted form is evaluated once, in a method of its own, and every
+;;   later evaluation returns that first value.
+;; - Rejects a form that reads a local or a def of its own module or a
+;;   def/mutable, assigns a local, jumps out of itself, uses a type variable
+;;   of the function around it, is void, or produces a value that is written
+;;   in place.
+;; - Every reason for a form is reported at once, in one error per form,
+;;   under the phase `hoist`.
+;; - Runs on the program as written. A call that awaits is `ColourCheck`'s.
+
+(export check-hoists)
+
+(import (std prelude))
+(import (std mutable set))
+(import (bjoc types))
+(import (bjoc registry))
+(import (bjoc env))
+(import (bjoc typed-ast))
+(import (bjoc typed-visit))
+(import (bjoc diagnostics))
+(import (only (bjoc fail) fail! format-pos))
+(import (only (bjoc unify) Checker prune))
+(import (only (bjoc type-show) show-type))
+(import (only (bjoc ast-util) base-name))
+(import (only (bjoc alpha-rename) pattern-names bare-var))
+(import (only (bjoc effect-graph) written-name-of))
+
+;; `scope` with `names` added.
+(: (-> NameSet (List Symbol) NameSet))
+(defun (add-all scope names)
+  (loop (:for n names) (:acc s (folding scope (set-add s n))) => s))
+
+;; Calls `visit scope e` for `expr` and every expression under it, parents
+;; first; `scope` is the set of local names bound around `e`.
+;; - Handles every binder: `TLet`, `TLetRec`, `TLetTuple`, `TLetMutable`,
+;;   `TLambda`, the clauses of `TMatch` and `TDefMatch`, and a loop member's
+;;   slots and locals.
+;; - A local function's keyword defaults are traversed in its parameters'
+;;   scope.
+(: (-> (-> NameSet TypedExpr void) NameSet TypedExpr void))
+(defun (traverse visit scope expr)
+  (visit scope expr)
+  (: (-> NameSet TypedExpr void))
+  (defun (go s e) (traverse visit s e))
+  (: (-> LocalFun NameSet TypedExpr void))
+  (defun (fun-value fn s value)
+    (def inner
+      (let ((s (add-all (add-all s (record-ref fn params))
+                        {listing n (:for (Tuple n _ _) (record-ref fn keyword-args))})))
+        (match (record-ref fn rest-arg)
+          ((Some (Tuple n _)) (set-add s n))
+          (None s))))
+    (loop (:for (Tuple _ _ d) (record-ref fn keyword-args)) (:do (go inner d)))
+    (go inner value))
+  (match (typed-node expr)
+    ((TLet name fun? fn value body)
+     (if fun? (fun-value fn (set-add scope name) value) (go scope value))
+     (go (set-add scope name) body))
+    ((TLetRec bindings body)
+     (def all (add-all scope {listing n (:for (Tuple n _ _ _) bindings)}))
+     (loop (:for (Tuple _ fun? fn value) bindings)
+           (:do (if fun? (fun-value fn all value) (go all value))))
+     (go all body))
+    ((TLetTuple names value body)
+     (go scope value)
+     (go (add-all scope names) body))
+    ((TLetMutable name value body)
+     (go scope value)
+     (go (set-add scope name) body))
+    ((TLambda args body) (go (add-all scope args) body))
+    ((TMatch target clauses)
+     (go scope target)
+     (loop (:for c clauses)
+           (:do (def pattern (record-ref c pattern))
+                (loop (:for x (pattern-exprs pattern)) (:do (go scope x)))
+                (def inner (add-all scope (pattern-names pattern)))
+                (match (record-ref c guard)
+                  ((Some g) (go inner g))
+                  (None unit))
+                (go inner (record-ref c body)))))
+    ((TDefMatch binder scrutinee sequel arms)
+     (loop (:for x (pattern-exprs binder)) (:do (go scope x)))
+     (go scope scrutinee)
+     (go (add-all scope (pattern-names binder)) sequel)
+     (loop (:for a arms)
+           (:do (def pattern (record-ref a pattern))
+                (loop (:for x (pattern-exprs pattern)) (:do (go scope x)))
+                (go (add-all scope (pattern-names pattern)) (record-ref a body)))))
+    ((TLoop members body)
+     (loop (:for m members)
+           (:do (go (add-all (add-all scope {listing n (:for (Tuple n _) (record-ref m slots))})
+                             (record-ref m locals))
+                    (record-ref m body))))
+     (match body
+       ((Some b) (go scope b))
+       (None unit)))
+    (_ (iter-children #(go scope &) expr))))
+
+;; The rigid type variables in `t`, in order, repeats kept.
+(: (-> Checker Registry HMType (List Symbol)))
+(defun (type-vars ch reg t)
+  (match (prune ch reg t)
+    ((TVar n) (list n))
+    ((TCon _ args _) {listing v (:for a args) (:subloop) (:for v (type-vars ch reg a))})
+    ((TTuple args _) {listing v (:for a args) (:subloop) (:for v (type-vars ch reg a))})
+    ((TFun args ret _ _) {listing v (:for a (list-append args (list ret))) (:subloop) (:for v (type-vars ch reg a))})
+    ((TAssoc _ _ impl _) (type-vars ch reg impl))
+    ((TNum carrier _ _) (type-vars ch reg carrier))
+    ((TMeta _) '())))
+
+;; Why a value of type `t` cannot be shared between evaluations, if it
+;; cannot: a later evaluation could write to it.
+(: (-> Checker Registry HMType (Option string)))
+(defun (mutable-reason ch reg t)
+  (match (prune ch reg t)
+    ((TCon name _ _)
+     (def text (symbol->string name))
+     (def last (match (string-search-backward text ".")
+                 ((Some at) (substring text (string-cursor-forward text at 1) (string-cursor-end text)))
+                 (None text)))
+     (def fields (map-ref-or (record-ref reg mutable-record-fields) name '()))
+     (cond
+       ((= text "Array") (Some "an Array, which array-set! writes in place"))
+       ((= text "Box") (Some "a Box, which box-set! writes in place"))
+       ((or (string-starts-with? last "Mutable") (string-starts-with? last "Transient"))
+        (Some (str "a " last ", which is written in place")))
+       ((string-ends-with? last "Builder") (Some (str "a " last ", which is filled in place")))
+       ((not (list-empty? fields))
+        (def shown (string-join (list->vec {listing (str "`" (symbol->string f) "`") (:for f fields)}) ", "))
+        (Some (str "a " (symbol->string (written-name-of name)) ", whose #:mutable field " shown
+                   " can be written in place")))
+       (else None)))
+    (_ None)))
+
+;; Whether a value of type `t` is nothing: `Unit`, `System.Void` or `()`.
+(: (-> Checker Registry HMType bool))
+(defun (carries-nothing? ch reg t)
+  (match (prune ch reg t)
+    ((TCon n Nil _) (let ((s (symbol->string n))) (or (= s "Unit") (= s "System.Void"))))
+    ((TTuple Nil _) #t)
+    (_ #f)))
+
+;; Every reason the form `hoist`, holding `body`, cannot be hoisted.
+;; - `locals`: what is bound around the form.
+;; - `own-defs`: the module-level values of the module it is written in.
+;; - `bindings`: the module-level environment, which says whether a name is
+;;   a def/mutable.
+(: (-> Checker Registry (Map Symbol Binding) NameSet NameSet TypedExpr TypedExpr (List string)))
+(defun (reasons ch reg bindings locals own-defs hoist body)
+  (def found (listbuilder-empty))
+  (def seen (: (mutableset) (MutableSet string)))
+  (: (-> string string void))
+  (defun (add! key reason)
+    (when (ok? (mutableset-try-add-new! seen key)) (listbuilder-add! found reason)))
+  ;; As written: without a module qualifier or the mark of a renamed binder.
+  (: (-> Symbol string))
+  (defun (written n) (base-name (symbol->string (written-name-of n))))
+  (: (-> Symbol bool))
+  (defun (mutable-def? n)
+    (match (map-try-ref bindings n)
+      ((Some b) (record-ref b mutable))
+      (None #f)))
+  (: (-> Symbol void))
+  (defun (mutable-read! n)
+    (add! (str "def:" (symbol->string n))
+          (str "it cannot read `" (written n)
+               "`, a def/mutable: its value can change, and the form would keep the one it read first.")))
+  (traverse
+   (fun (inner e)
+     (match (typed-node e)
+       ((TIdent n _)
+        (unless (in-set? inner n)
+          (cond
+            ((in-set? locals n)
+             (add! (str "local:" (symbol->string n))
+                   (str "it cannot refer to the local `" (written n)
+                        "`: the form is evaluated once, so it would keep the `" (written n)
+                        "` of the first evaluation for every later one.")))
+            ((in-set? own-defs n)
+             (if (mutable-def? n)
+                 (mutable-read! n)
+                 (add! (str "def:" (symbol->string n))
+                       (str "it cannot read `" (written n)
+                            "`, a def of this module: the form may run while the module is still being \
+                             initialised, before `" (written n)
+                            "` has its value. Move the def to another module, or hoist the expression it is \
+                             defined by instead."))))
+            ((mutable-def? n) (mutable-read! n))
+            (else unit))))
+       ((TSet n _)
+        (when (and (not (in-set? inner n)) (in-set? locals n))
+          (add! (str "set:" (symbol->string n))
+                (str "it cannot assign the local `" (written n)
+                     "`: the form runs in a method of its own, where that local does not exist."))))
+       (_ unit)))
+   (map-empty)
+   body)
+  ;; Jumps: a `yield` to a sequence around the form, a `ret` to a block
+  ;; around it.
+  (: (-> NameSet TypedExpr void))
+  (defun (jumps labels e)
+    (match (typed-node e)
+      ((TSeq _) unit)
+      ((TYield _)
+       (add! "yield" "it cannot yield to the (seq ...) around it: the form runs in a method of its own, which is not the sequence's iterator."))
+      ((TYieldFrom _)
+       (add! "yield" "it cannot yield to the (seq ...) around it: the form runs in a method of its own, which is not the sequence's iterator."))
+      ((TWithReturn label inner) (jumps (set-add labels label) inner))
+      ((TReturn label _) #:when (not (in-set? labels label))
+       (add! (str "ret:" (symbol->string label))
+             "it cannot use the escape of a (with-return ...) around it: the form runs in a method of its own, and that block is not part of it."))
+      (_ (iter-children #(jumps labels &) e))))
+  (jumps (map-empty) body)
+  ;; Types: no variable of the function around the form, and a value that
+  ;; can be shared.
+  (def vars
+    (let ((kept (: (mutableset) (MutableSet Symbol))))
+      {listing v
+               (:for v (typed-fold (fun (acc x) (list-append acc (type-vars ch reg (typed-type x)))) '() body))
+               (:when (ok? (mutableset-try-add-new! kept v)))}))
+  (unless (list-empty? vars)
+    (def shown (string-join (list->vec {listing (str "%" (symbol->string (bare-var v))) (:for v vars)}) ", "))
+    (add! "tvars"
+          (str "it cannot use the type variable " shown
+               " of the function around it: the form is evaluated once for every type the function is called \
+                at, so it cannot depend on which.")))
+  (if (carries-nothing? ch reg (typed-type hoist))
+      (add! "void" "it cannot be void: hoisting keeps a value, and this form has none to keep.")
+      (match (mutable-reason ch reg (typed-type hoist))
+        ((Some what)
+         (add! "mutable"
+               (str "it cannot produce " what
+                    ": every evaluation would be handed the same one, so a write through one would be seen by all \
+                     the others. Its type is "
+                    (show-type (record-ref ch cells) (typed-type hoist)) ".")))
+        (None unit)))
+  (listbuilder->list found))
+
+;; The module-level values `decls` defines.
+(: (-> (List TDecl) NameSet))
+(defun (def-names decls)
+  (name-set {listing n
+                     (:for d decls)
+                     (:subloop)
+                     (:for n (match d
+                               ((TDef n _ _ _) (list n))
+                               ((TDefMutable n _ _ _) (list n))
+                               ((TDefTuple names _ _ _) names)
+                               ((TDefPattern _ _ binders _) {listing n (:for (Tuple n _) binders)})
+                               (_ '())))}))
+
+;; Rejects each hoisted form in `decls` that cannot be hoisted, each as an
+;; error of its own under `hoist` (`HoistCheck.run`).
+(: (-> Checker Env Diags (List TDecl) void))
+(defun (check-hoists ch env diags decls)
+  (def reg (record-ref env registry))
+  (def bindings (record-ref env bindings))
+  (: (-> NameSet NameSet TypedExpr void))
+  (defun (check-expr own-defs locals expr)
+    (traverse
+     (fun (scope e)
+       (match (typed-node e)
+         ((THoist body)
+          (recover-with diags "hoist" (Some (typed-range e)) (fun () unit)
+                        (fun ()
+                          (def found (reasons ch reg bindings scope own-defs e body))
+                          (unless (list-empty? found)
+                            (fail! (str "Type Error at " (format-pos (typed-range e))
+                                        ": this (please-hoist-i-promise-i-am-not-naughty ...) form cannot be hoisted:\n"
+                                        (string-join (list->vec {listing (str "  - " l) (:for l found)}) "\n")
+                                        "\n  A hoisted form is evaluated once, the first time it is reached, in a \
+                                         method of its own, and every later evaluation answers that first value. It \
+                                         may use literals, functions, and the defs of other modules."))))))
+         (_ unit)))
+     locals
+     expr))
+  (: (-> NameSet (List TDecl) void))
+  (defun (check-decls own-defs ds)
+    (loop (:for d ds)
+          (:do (match d
+                 ((TModule _ inner _) (check-decls (def-names inner) inner))
+                 ((TImpl _ _ _ _ _ _ methods _) (check-decls own-defs methods))
+                 ((TDefun _ _ args kws rest _ _ body _)
+                  (def locals
+                    (let ((s (add-all (add-all (map-empty) {listing n (:for (Tuple n _) args)})
+                                      {listing n (:for (Tuple n _ _) kws)})))
+                      (match rest
+                        ((Some (Tuple n _)) (set-add s n))
+                        (None s))))
+                  (loop (:for (Tuple _ _ x) kws) (:do (check-expr own-defs locals x)))
+                  (check-expr own-defs locals body))
+                 (_ (loop (:for x (decl-exprs d)) (:do (check-expr own-defs (map-empty) x))))))))
+  (check-decls (def-names decls) decls))

@@ -1,0 +1,547 @@
+;; (bjoc raise-graph) — which conditions can leave each function of a
+;; module: the exception types a caller could want to rescue, as against
+;; defects (`RaiseGraph`).
+;;
+;; - Nodes are top-level definitions; a lambda's, a local function's and a
+;;   keyword default's body belong to the definition they are written in.
+;; - Sources: `(raise e)` by the type of `e` when it is a condition;
+;;   `(raise-err r)` and `(raise (as-exception e))` by what the `Err` type
+;;   carries; a .NET call through an import with `#:raises`; a call of an
+;;   imported definition its module published as raising.
+;; - Edges: calls of the module's own definitions, and a definition named as
+;;   an argument.
+;; - `(try body #:catch (T ...))` stops each type under one of `T ...`.
+;; - Not here: the report of `bjo raises`, the published sets and the .NET
+;;   calls no import declares.
+
+(export Witness
+        mixed-functions
+        by-source-name
+        path-text)
+
+(import (std prelude))
+(import (std mutable map))
+(import (bjoc ast))
+(import (bjoc types))
+(import (bjoc registry))
+(import (bjoc typed-ast))
+(import (bjoc typed-visit))
+(import (only (bjoc fail) format-pos))
+(import (only (bjoc unify) Checker prune))
+(import (only (bjoc clr-reflect) ClrType try-resolve-type))
+(import (only (bjoc dotnet-interop) clr-type-name))
+(import (only (bjoc effect-graph) written-name-of))
+(import (only (std interop) clr-default))
+
+;; Why a definition can raise one type: the definitions called from it down
+;; to the leaf (`raise`, a .NET member or an imported definition), and where
+;; the leaf is called.
+(type (: Witness (Record (: path (List string)) (: where SrcRange))))
+
+;; What decides whether a type leaves a body: the catches around it and,
+;; inside a `try` body raised again, the types of each such `#:catch`.
+(type (: Guard (Record (: caught (List string)) (: only (List (List string))))))
+
+(type (: Source (Record (: types (List string)) (: leaf string) (: where SrcRange) (: guard Guard))))
+
+(type (: Call (Record (: callee Symbol) (: where SrcRange) (: guard Guard))))
+
+(type (: Scan (Record (: sources (List Source)) (: calls (List Call)))))
+
+;; Where a traversal is: the guard, the `try`s bound to a variable, and the
+;; `Err` variables that hold what a `try` caught.
+(type (: Context (Record (: guard Guard)
+                         (: tries (Map Symbol (Tuple (List string) TypedExpr)))
+                         (: rethrows (Map Symbol (Tuple (List string) TypedExpr))))))
+
+;; What the graph reads: the checker, the registry and the types marked
+;; `#:defect`.
+(type (: Rg (Record (: ch Checker) (: reg Registry) (: marked (List string)))))
+
+(def resolved (: (mutablemap) (MutableMap string (Option ClrType))))
+
+(: (-> string (Option ClrType)))
+(defun (resolve name)
+  (match (mutablemap-try-ref resolved name)
+    ((Some t) t)
+    (None
+     (def t (match (try (try-resolve-type name) #:catch (System.Exception))
+              ((Ok t) t)
+              ((Err _) None)))
+     (mutablemap-set! resolved name t)
+     t)))
+
+;; Whether `t` is `catcher` or a type under it.
+(: (-> string string bool))
+(defun (under? t catcher)
+  (or (= t catcher)
+      (match (Tuple (resolve t) (resolve catcher))
+        ((Tuple (Some t) (Some c)) (.IsAssignableFrom c t))
+        (_ #f))))
+
+(: (-> (List string) string bool))
+(defun (caught-by? caught t)
+  (loop (:for c caught) (:finish (under? t c) #t) => #f))
+
+;; Whether `t` gets past `g`.
+(: (-> Guard string bool))
+(defun (passes? g t)
+  (and (not (caught-by? (record-ref g caught) t))
+       (loop (:for o (record-ref g only)) (:finish (not (caught-by? o t)) #f) => #t)))
+
+;; The variable an `(Err e)` pattern binds.
+(: (-> TypedPattern (Option Symbol)))
+(defun (err-binding p)
+  (match (record-ref p node)
+    ((TPConstruct name (List q))
+     (def n (symbol->string name))
+     (match (record-ref q node)
+       ((TPIdent v) #:when (or (= n "Err") (string-ends-with? n ".Err")) (Some v))
+       (_ None)))
+    (_ None)))
+
+;; A raise its own runner takes: a scope's cancellation, and a generator's
+;; `Discarded`.
+(: (-> string bool))
+(defun (cancellation? t)
+  (or (under? t "Bjolang.Runtime.Cancelled")
+      (under? t "System.OperationCanceledException")
+      (under? t "Bjolang.Runtime.Discarded")))
+
+;; The .NET types that are defects (`Defects.builtIn`); a type under one is
+;; a defect too.
+(: built-in-defects (List string))
+(def built-in-defects
+  (list "System.ArgumentException"
+        "System.InvalidOperationException"
+        "System.IndexOutOfRangeException"
+        "System.NullReferenceException"
+        "System.InvalidCastException"
+        "System.NotSupportedException"
+        "System.NotImplementedException"
+        "System.ArithmeticException"
+        "System.StackOverflowException"
+        "System.OutOfMemoryException"
+        "Bjolang.Runtime.MissingKey"
+        "Bjolang.Runtime.ScopeEnded"))
+
+;; The types marked `#:defect`, in this module and in what it imports.
+(: (-> Registry (List string)))
+(defun (marked-defects reg)
+  {listing (record-ref info clr-name)
+           (:for info (->list (map-values (record-ref reg clr-classes))))
+           (:when (record-ref info defect))})
+
+;; Whether the exception type `t` is a condition: neither it nor a type it
+;; derives from is a defect (`Defects.kindOf`).
+(: (-> (List string) string bool))
+(defun (condition? marked t)
+  (match (resolve t)
+    ((Some clr)
+     (let go ((c clr))
+       (if (eq? c (clr-default))
+           #t
+           (let ((name (clr-type-name c)))
+             (if (or (list-contains? built-in-defects name) (list-contains? marked name))
+                 #f
+                 (go (.-BaseType c)))))))
+    (None (not (list-contains? marked t)))))
+
+;; The exception type `(raise e)` raises: the constructor under a cast, or
+;; the static type of `e`. `None` for `System.Exception`, an exception
+;; raised again.
+(: (-> Rg TypedExpr (Option string)))
+(defun (raised-type g e)
+  (match (typed-node e)
+    ((TNewObject clr _ _) (Some clr))
+    ((TCast inner _) (raised-type g inner))
+    ((TCaseCast inner _ _) (raised-type g inner))
+    (_
+     (match (prune (record-ref g ch) (record-ref g reg) (typed-type e))
+       ((TCon n Nil _) (if (= (symbol->string n) "System.Exception") None (Some (symbol->string n))))
+       (_ None)))))
+
+;; What an `Err` of type `t` holds, raised: a .NET exception type that is a
+;; condition is itself, and a type with `#:carries` the types it lists.
+(: (-> Rg HMType (List string)))
+(defun (carried-by g t)
+  (def reg (record-ref g reg))
+  (match (prune (record-ref g ch) reg t)
+    ((TCon n args _)
+     (def text (symbol->string n))
+     (cond
+       ((and (= text "System.Exception") (list-empty? args)) '())
+       (else
+        (match (map-try-ref (record-ref reg carried-exceptions) n)
+          ((Some types) types)
+          (None
+           (match (Tuple args (resolve text) (resolve "System.Exception"))
+             ((Tuple Nil (Some clr) (Some exn))
+              (if (and (.IsAssignableFrom exn clr) (condition? (record-ref g marked) text)) (list text) '()))
+             (_ '())))))))
+    (_ '())))
+
+;; `e` of `(as-exception e)`, called as the trait method or by its name.
+(: (-> TypedExpr (Option TypedExpr)))
+(defun (as-exception-of e)
+  (match (typed-node e)
+    ((TTraitCall tr (List held) Nil) #:when (= (symbol->string (record-ref tr method)) "as-exception") (Some held))
+    ((TApply target (List held) Nil)
+     (match (typed-node target)
+       ((TIdent n _) #:when (= (symbol->string n) "as-exception") (Some held))
+       (_ None)))
+    (_ None)))
+
+;; The `Err` type of a `Result`.
+(: (-> Rg HMType (Option HMType)))
+(defun (err-type-of g t)
+  (match (prune (record-ref g ch) (record-ref g reg) t)
+    ((TCon n (List e _) _) #:when (= (symbol->string n) "Result") (Some e))
+    (_ None)))
+
+;; The types an imported definition was published as raising, by the name
+;; a call writes: as is, as written, or through an import's alias.
+(: (-> Registry Symbol (Option (List string))))
+(defun (imported-set reg name)
+  (def raising (record-ref reg raising-names))
+  (def written (written-name-of name))
+  (match (map-try-ref raising name)
+    ((Some ts) (Some ts))
+    (None
+     (match (map-try-ref raising written)
+       ((Some ts) (Some ts))
+       (None
+        (match (map-try-ref (record-ref reg import-aliases) written)
+          ((Some alias) (map-try-ref raising (record-ref alias original-name)))
+          (None None)))))))
+
+;; What each property import of `member` declares: by type, or any instance
+;; one when `clr-type` is `None`. Sorted by alias.
+(: (-> Registry (Option string) string bool (List (Tuple RaisesDecl (List string)))))
+(defun (property-decls reg clr-type member get?)
+  (def matching
+    {listing (Tuple (symbol->string name) info)
+             (:for (Tuple name info) (map->list (record-ref reg clr-externs)))
+             (:when (and (= (record-ref info member-name) member)
+                         (match (record-ref info kind)
+                           (ExternGet get?)
+                           (ExternSet (not get?))
+                           (_ #f))
+                         (match clr-type
+                           ((Some t) (= (record-ref info clr-type) t))
+                           (None (record-ref info instance)))))})
+  {listing (Tuple (record-ref info raises) (record-ref info exceptions))
+           (:for k (list-sort {listing k (:for (Tuple k _) matching)}))
+           (:for (Tuple k* info) matching)
+           (:when (= k k*))})
+
+;; What can leave `body`.
+;; - `tasks`: whether a `(bjo ...)` body counts toward the definition it is
+;;   written in.
+(: (-> Rg bool TypedExpr Scan))
+(defun (scan-body g tasks body)
+  (def sources (listbuilder-empty))
+  (def calls (listbuilder-empty))
+  (: (-> Context string SrcRange RaisesDecl (List string) void))
+  (defun (foreign ctx leaf where raises exceptions)
+    (match raises
+      ((Raises ts)
+       (def guard (record-ref ctx guard))
+       (listbuilder-add! sources (Source (types ts) (leaf leaf) (where where)
+                                         (guard (record-set guard (caught (list-append exceptions (record-ref guard caught))))))))
+      (_ unit)))
+  (: (-> Context (Option string) string bool SrcRange void))
+  (defun (property ctx clr-type member get? where)
+    (def leaf (match clr-type
+                ((Some t) (str t "." member))
+                (None member)))
+    (loop (:for (Tuple raises exceptions) (property-decls (record-ref g reg) clr-type member get?))
+          (:do (foreign ctx leaf where raises exceptions))))
+  (: (-> Context Symbol SrcRange void))
+  (defun (call ctx name where)
+    (listbuilder-add! calls (Call (callee name) (where where) (guard (record-ref ctx guard)))))
+  (: (-> Context TypedExpr (Option (Tuple (List string) TypedExpr))))
+  (defun (try-of ctx scrutinee)
+    (match (typed-node scrutinee)
+      ((TTryCatch inner types) (Some (Tuple types inner)))
+      ((TIdent name _) (map-try-ref (record-ref ctx tries) name))
+      (_ None)))
+  (: (-> Context (Option (Tuple (List string) TypedExpr)) TypedPattern Context))
+  (defun (arm-context ctx caught pattern)
+    (match (Tuple caught (err-binding pattern))
+      ((Tuple (Some t) (Some v)) (record-set ctx (rethrows (map-set (record-ref ctx rethrows) v t))))
+      (_ ctx)))
+  (: (-> TypedExpr string bool))
+  (defun (named? target name)
+    (match (typed-node target)
+      ((TIdent n _) (= (symbol->string n) name))
+      (_ #f)))
+  (: (-> Context TypedExpr void))
+  (defun (walk ctx expr)
+    (: (-> TypedExpr void))
+    (defun (walk* e) (walk ctx e))
+    (: (-> TypedExpr TypedExpr (List (Tuple Symbol TypedExpr)) void))
+    (defun (walk-call target arg kw)
+      (walk* target)
+      (walk* arg)
+      (loop (:for (Tuple _ k) kw) (:do (walk* k))))
+    (def guard (record-ref ctx guard))
+    (match (typed-node expr)
+      ((TTryCatch inner types)
+       (walk (record-set ctx (guard (record-set guard (caught (list-append types (record-ref guard caught)))))) inner))
+      ((TApply target (List arg) kw)
+       #:when (named? target "raise")
+       (match (Tuple (typed-node arg) kw (as-exception-of arg))
+         ;; `(raise e)` of what a `try` caught raises again the conditions
+         ;; of its body that the `#:catch` took.
+         ((Tuple (TIdent v _) Nil _) #:when (map-has-key? (record-ref ctx rethrows) v)
+          (def (Tuple types inner) (map-ref (record-ref ctx rethrows) v))
+          (walk (record-set ctx (guard (record-set guard (only (Cons types (record-ref guard only)))))) inner))
+         ((Tuple _ _ (Some held))
+          (match (carried-by g (typed-type held))
+            (Nil unit)
+            (types (listbuilder-add! sources (Source (types types) (leaf "as-exception") (where (typed-range expr)) (guard guard)))))
+          (walk-call target arg kw))
+         (_
+          (match (raised-type g arg)
+            ((Some t) (listbuilder-add! sources (Source (types (list t)) (leaf "raise") (where (typed-range expr)) (guard guard))))
+            (None unit))
+          (walk-call target arg kw))))
+      ((TApply target (List arg) kw)
+       #:when (named? target "raise-err")
+       (match (err-type-of g (typed-type arg))
+         ((Some e)
+          (match (carried-by g e)
+            (Nil unit)
+            (types (listbuilder-add! sources (Source (types types) (leaf "raise-err") (where (typed-range expr)) (guard guard))))))
+         (None unit))
+       (walk-call target arg kw))
+      ((TApply target args kw)
+       (match (typed-node target)
+         ((TIdent name _) (call ctx name (typed-range expr)))
+         (_ (walk* target)))
+       ;; A definition named as an argument is counted as called.
+       (loop (:for a (list-append args {listing k (:for (Tuple _ k) kw)}))
+             (:do (match (typed-node a)
+                    ((TIdent name _) (call ctx name (typed-range a)))
+                    (_ (walk* a))))))
+      ((TLet name _ _ value rest)
+       #:when (match (typed-node value)
+                ((TTryCatch _ _) #t)
+                (_ #f))
+       (def (TTryCatch inner types) (typed-node value) :panic)
+       (walk* value)
+       (walk (record-set ctx (tries (map-set (record-ref ctx tries) name (Tuple types inner)))) rest))
+      ((TMatch scrutinee clauses)
+       (walk* scrutinee)
+       (def caught (try-of ctx scrutinee))
+       (loop (:for c clauses)
+             (:do (def arm (arm-context ctx caught (record-ref c pattern)))
+                  (match (record-ref c guard)
+                    ((Some gd) (walk arm gd))
+                    (None unit))
+                  (walk arm (record-ref c body)))))
+      ((TDefMatch _ scrutinee sequel arms)
+       (walk* scrutinee)
+       (walk* sequel)
+       (def caught (try-of ctx scrutinee))
+       (loop (:for a arms) (:do (walk (arm-context ctx caught (record-ref a pattern)) (record-ref a body)))))
+      ((TForeignStaticCall clr-type method args meta)
+       ;; With no metadata, the compiler made the call itself.
+       (match meta
+         ((Some m) (foreign ctx (str clr-type "." method) (typed-range expr) (record-ref m raises) (record-ref m exceptions)))
+         (None unit))
+       (loop (:for a args) (:do (walk* a))))
+      ((TDotMethodCall receiver method args meta)
+       (match meta
+         ((Some m)
+          (foreign ctx (str (record-ref m declaring-type) "." method) (typed-range expr) (record-ref m raises)
+                   (record-ref m exceptions)))
+         (None unit))
+       (walk* receiver)
+       (loop (:for a args) (:do (walk* a))))
+      ((TNewObject clr-type args meta)
+       (match meta
+         ((Some m) (foreign ctx clr-type (typed-range expr) (record-ref m raises) (record-ref m exceptions)))
+         (None unit))
+       (loop (:for a args) (:do (walk* a))))
+      ((TForeignStaticGet clr-type member _)
+       ;; A constant of an enum raises nothing.
+       (unless (match (resolve clr-type)
+                 ((Some t) (.-IsEnum t))
+                 (None #f))
+         (property ctx (Some clr-type) member #t (typed-range expr))))
+      ((TForeignStaticSet clr-type member value)
+       (property ctx (Some clr-type) member #f (typed-range expr))
+       (walk* value))
+      ((TDotPropertyGet receiver member _)
+       (property ctx None member #t (typed-range expr))
+       (walk* receiver))
+      ((TDotPropertySet receiver member value)
+       (property ctx None member #f (typed-range expr))
+       (walk* receiver)
+       (walk* value))
+      ((TBjo _ SpawnScoped) #:when (not tasks) unit)
+      (_ (iter-children walk* expr))))
+  (walk (Context (guard (Guard (caught '()) (only '()))) (tries (map-empty)) (rethrows (map-empty))) body)
+  (Scan (sources (listbuilder->list sources)) (calls (listbuilder->list calls))))
+
+;; Each definition of `d` with what its body and keyword defaults can do.
+(: (-> Rg bool TDecl (List (Tuple Symbol Scan))))
+(defun (collect-nodes g tasks d)
+  (match d
+    ((TDefun name _ _ kws _ _ _ body _)
+     (def scans (Cons (scan-body g tasks body) {listing (scan-body g tasks e) (:for (Tuple _ _ e) kws)}))
+     (list (Tuple name (Scan (sources {listing s (:for sc scans) (:subloop) (:for s (record-ref sc sources))})
+                             (calls {listing c (:for sc scans) (:subloop) (:for c (record-ref sc calls))})))))
+    ((TModule _ ds _) {listing n (:for x ds) (:subloop) (:for n (collect-nodes g tasks x))})
+    (_ '())))
+
+;; The entries of `m`, by key.
+(: (-> (Map string %v) (List (Tuple string %v))))
+(defun (sorted-entries m)
+  {listing (Tuple k (map-ref m k)) (:for k (list-sort (->list (map-keys m))))})
+
+(: (-> (MutableMap Symbol %v) Symbol %v))
+(defun (entry table k)
+  (def (Some v) (mutablemap-try-ref table k) :panic)
+  v)
+
+;; `m` with `t` added unless it has it.
+(: (-> (Map string Witness) string Witness (Map string Witness)))
+(defun (add-first m t w)
+  (if (map-has-key? m t) m (map-set m t w)))
+
+;; For each definition, each condition that can leave it, with the first
+;; witness found; a definition that raises none is left out.
+(: (-> Checker Registry bool (List TDecl) (Map Symbol (Map string Witness))))
+(defun (definition-sets ch reg tasks decls)
+  (def g (Rg (ch ch) (reg reg) (marked (marked-defects reg))))
+  (def nodes {listing n (:for d decls) (:subloop) (:for n (collect-nodes g tasks d))})
+  (def own (name-set {listing n (:for (Tuple n _) nodes)}))
+  (: (-> bool string bool))
+  (defun (counts? from-raise t)
+    (and (not (cancellation? t)) (or (not from-raise) (condition? (record-ref g marked) t))))
+  (: (-> Symbol Scan (Map string Witness)))
+  (defun (start name scan)
+    (def text (symbol->string name))
+    (def m
+      (loop (:for s (record-ref scan sources))
+            (:subloop)
+            (:for t (record-ref s types))
+            (:when (and (counts? (= (record-ref s leaf) "raise") t) (passes? (record-ref s guard) t)))
+            (:acc m (folding (map-empty) (add-first m t (Witness (path (list text (record-ref s leaf))) (where (record-ref s where))))))
+        => m))
+    ;; An imported definition is a leaf: its set is published whole.
+    (loop (:for c (record-ref scan calls))
+          (:when (not (in-set? own (record-ref c callee))))
+          (:subloop)
+          (:for t (match (imported-set reg (record-ref c callee))
+                    ((Some ts) ts)
+                    (None '())))
+          (:when (passes? (record-ref c guard) t))
+          (:acc m (folding m (add-first m t (Witness (path (list text (symbol->string (record-ref c callee))))
+                                                     (where (record-ref c where))))))
+      => m))
+  (def sets (: (mutablemap) (MutableMap Symbol (Map string Witness))))
+  (loop (:for (Tuple name scan) nodes) (:do (mutablemap-set! sets name (start name scan))))
+  ;; The fixpoint: a set only grows, and the types are finitely many.
+  (let again ()
+    (def changed (make-box #f))
+    (loop (:for (Tuple name scan) nodes)
+          (:do (def text (symbol->string name))
+               (def mine (make-box (entry sets name)))
+               (loop (:for c (record-ref scan calls))
+                     (:when (in-set? own (record-ref c callee)))
+                     (:subloop)
+                     (:for (Tuple t w) (sorted-entries (entry sets (record-ref c callee))))
+                     (:do (when (and (not (map-has-key? (box-ref mine) t)) (passes? (record-ref c guard) t))
+                            (box-set! mine (map-set (box-ref mine) t (record-set w (path (Cons text (record-ref w path))))))
+                            (box-set! changed #t))))
+               (mutablemap-set! sets name (box-ref mine))))
+    (when (box-ref changed) (again)))
+  (loop (:for (Tuple n _) nodes)
+        (:let s (entry sets n))
+        (:when (not (map-empty? s)))
+        (:acc out (folding (map-empty) (map-set out n s)))
+    => out))
+
+;; The name as the source writes it: without a module qualifier, or the mark
+;; of a suspending copy or of a copy for one instantiation.
+(: (-> string string))
+(defun (source-name name)
+  (def written (symbol->string (written-name-of (string->symbol name))))
+  (match (string-search written "__at_")
+    ((Some at) #:when (not (= at (string-cursor-start written))) (substring written (string-cursor-start written) at))
+    (_
+     (if (string-ends-with? written "__bjo")
+         (string-take written (- (string-length written) 5))
+         written))))
+
+;; Sets under the names the source writes: a definition and its copies are
+;; one, with the first witness of each type, in the order of their names.
+(: (-> (Map Symbol (Map string Witness)) (Map string (Map string Witness))))
+(defun (merged-by-source sets)
+  (loop (:for text (list-sort {listing (symbol->string n) (:for n (->list (map-keys sets)))}))
+        (:let set (map-ref sets (string->symbol text)))
+        (:let key (source-name text))
+        (:acc acc (folding (map-empty)
+                           (map-set acc key (match (map-try-ref acc key)
+                                              ((Some old)
+                                               (loop (:for (Tuple t w) (sorted-entries set))
+                                                     (:acc m (folding old (add-first m t w)))
+                                                 => m))
+                                              (None set)))))
+    => acc))
+
+;; For each definition, each condition that can leave it, under the names
+;; the source writes (`bySourceName`).
+(: (-> Checker Registry (List TDecl) (Map string (Map string Witness))))
+(defun (by-source-name ch reg decls)
+  (merged-by-source (definition-sets ch reg #t decls)))
+
+;; The definitions that return a failure as the `Err` of a `Result` and
+;; raise a failure the `Err` type carries as well (`mixedFunctions`).
+;; - Each once, under the name the source writes: the name, the `Err` type,
+;;   the types it raises that the `Err` could hold, and where it is defined.
+;; - An `Err` of `System.Exception` holds any.
+;; - A `(bjo ...)` body is not counted.
+(: (-> Checker Registry (List TDecl) (List (Tuple string HMType (Map string Witness) SrcRange))))
+(defun (mixed-functions ch reg decls)
+  (def g (Rg (ch ch) (reg reg) (marked (marked-defects reg))))
+  (def sets (merged-by-source (definition-sets ch reg #f decls)))
+  (: (-> TDecl (List (Tuple Symbol HMType SrcRange))))
+  (defun (defuns d)
+    (match d
+      ((TDefun name _ _ _ _ ret _ _ r) (list (Tuple name ret r)))
+      ((TModule _ ds _) {listing x (:for d ds) (:subloop) (:for x (defuns d))})
+      (_ '())))
+  (def seen (: (mutablemap) (MutableMap string bool)))
+  (def out (listbuilder-empty))
+  (loop (:for (Tuple name ret r) {listing x (:for d decls) (:subloop) (:for x (defuns d))})
+        (:let key (source-name (symbol->string name)))
+        (:do (match (Tuple (prune ch reg ret) (map-try-ref sets key))
+               ((Tuple (TCon n (List e _) _) (Some set)) #:when (= (symbol->string n) "Result")
+                (def err (prune ch reg e))
+                (def holds?
+                  (match err
+                    ((TCon x Nil _) #:when (= (symbol->string x) "System.Exception") (fun (_) #t))
+                    (_
+                     (let ((carried (carried-by g err)))
+                       (fun (t) (loop (:for c carried) (:finish (under? t c) #t) => #f))))))
+                (def same
+                  (loop (:for (Tuple t w) (map->list set))
+                        (:when (holds? t))
+                        (:acc m (folding (map-empty) (map-set m t w)))
+                    => m))
+                (when (and (not (map-empty? same)) (not (mutablemap-contains? seen key)))
+                  (mutablemap-set! seen key #t)
+                  (listbuilder-add! out (Tuple key err same r))))
+               (_ unit))))
+  (listbuilder->list out))
+
+;; A witness as the report writes it: `f -> g -> raise (file.bjo:3:5)`.
+(: (-> Witness string))
+(defun (path-text w)
+  (str (string-join (list->vec {listing (source-name p) (:for p (record-ref w path))}) " -> ")
+       " (" (format-pos (record-ref w where)) ")"))
