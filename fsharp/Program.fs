@@ -1449,7 +1449,7 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                             let result = if stage <> "inline" then SeqFusion.run result else result
 
                             let result =
-                                if stage = "simplify" || stage = "lower" then
+                                if stage = "simplify" || stage = "lower" || stage = "loop" then
                                     Simplify.run published result |> Simplify.markYieldFlags
                                 else
                                     result
@@ -1457,11 +1457,27 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                             // Lowering raises where no dictionary can be
                             // built: the message stands for the module.
                             let result =
-                                if stage = "lower" then
+                                if stage = "lower" || stage = "loop" then
                                     try
                                         Lowering.lowerProgram published result
                                     with ex ->
                                         out.WriteLine("LOWER FAILED " + ex.Message)
+                                        []
+                                else
+                                    result
+
+                            // Loop lowering, then its checks, as
+                            // `runFrontend` runs them.
+                            let result =
+                                if stage = "loop" then
+                                    let loops = LoopLowering.lowerProgram result
+
+                                    try
+                                        LoopLowering.assertLoopsPromoted loops
+                                        LoopLowering.checkEscapesFromFunctions loops
+                                        loops
+                                    with ex ->
+                                        out.WriteLine("LOOP FAILED " + ex.Message)
                                         []
                                 else
                                     result
@@ -1474,6 +1490,7 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                                     | "fuse" -> "FUSED"
                                     | "simplify" -> "SIMPLIFIED"
                                     | "lower" -> "LOWERED"
+                                    | "loop" -> "LOOPED"
                                     | _ -> "INLINED"
                                 )
                                 dumper.Write 0 "" (box d)
@@ -1807,6 +1824,10 @@ let main args =
         | "lower" :: paths ->
             Console.SetOut Console.Error
             inlined out false "lower" paths
+            0
+        | "loop" :: paths ->
+            Console.SetOut Console.Error
+            inlined out false "loop" paths
             0
         | "passes" :: paths ->
             Console.SetOut Console.Error
