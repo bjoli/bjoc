@@ -1777,6 +1777,86 @@ let private envSummary (out: TextWriter) (path: string) =
         for l in lines |> Seq.sortWith (fun a b -> String.CompareOrdinal(a, b)) do
             out.WriteLine l)
 
+/// `text` with each gensym counter of an identifier renumbered, as the dump
+/// comparison renumbers them: each `__N` is `__nK`, K by the order the
+/// counters after the same text first appear. `loopcur__42__122` carries two.
+///
+/// The two compilers count gensyms per prefix, and the names of imported
+/// modules leave the counters at different offsets, so only the order in
+/// which the names appear can be compared.
+let private renumberCounters (text: string) : string =
+    let seen = Dictionary<string, Dictionary<string, int>>()
+    let counter = Regex(@"__(\d+)(?!\d)")
+
+    let renumber (token: string) =
+        counter.Replace(
+            token,
+            MatchEvaluator(fun n ->
+                let before = token.Substring(0, n.Index)
+
+                let per =
+                    match seen.TryGetValue before with
+                    | true, p -> p
+                    | _ ->
+                        let p = Dictionary<string, int>()
+                        seen[before] <- p
+                        p
+
+                let k =
+                    match per.TryGetValue n.Groups[1].Value with
+                    | true, k -> k
+                    | _ ->
+                        let k = per.Count + 1
+                        per[n.Groups[1].Value] <- k
+                        k
+
+                $"__n%d{k}")
+        )
+
+    Regex.Replace(
+        text,
+        @"[A-Za-z_@][A-Za-z0-9_]*",
+        MatchEvaluator(fun m -> if m.Value.Contains "__" then renumber m.Value else m.Value)
+    )
+
+/// Each file compiled as `bjo` compiles it, and the C# code generation
+/// writes for it, its gensym counters renumbered (`renumberCounters`):
+/// `CSHARP`, then the code. A file the front end stops, or whose check made
+/// an error, is `NOT CHECKED`.
+let private csharp (out: TextWriter) (paths: string list) =
+    for path in paths do
+        out.WriteLine("== " + path)
+
+        try
+            inCompilation (fun () ->
+                Frameworks.startModule path
+
+                match Pipeline.runFrontend true path with
+                | Some(env, typedAst, dllDeps, macros, patternMacros, hashMacros, clauseMacros, accMacros) when
+                    not (Diagnostics.hasErrors ())
+                    ->
+                    let texts = List.map Name.text
+                    let isLibrary = not (NameMap.containsKey (Name.ofString "main") env.Bindings)
+
+                    let code =
+                        Build.generateSource
+                            env
+                            typedAst
+                            dllDeps
+                            (texts macros)
+                            (texts patternMacros)
+                            (texts hashMacros)
+                            (texts clauseMacros)
+                            (texts accMacros)
+                            path
+                            isLibrary
+
+                    out.WriteLine "CSHARP"
+                    out.WriteLine(renumberCounters code)
+                | _ -> out.WriteLine "NOT CHECKED")
+        with ex ->
+            out.WriteLine("ERROR " + ex.Message.Split('\n')[0])
+
 [<EntryPoint>]
 let main args =
     let out = new StreamWriter(Console.OpenStandardOutput(), UTF8Encoding false)
@@ -1919,6 +1999,10 @@ let main args =
         | "inline" :: paths ->
             Console.SetOut Console.Error
             inlined out false "inline" paths
+            0
+        | "csharp" :: paths ->
+            Console.SetOut Console.Error
+            csharp out paths
             0
         | "fuse" :: paths ->
             Console.SetOut Console.Error
