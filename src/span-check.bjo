@@ -21,20 +21,27 @@
 ;;
 ;; Error handling: `span-errors` returns, for each declaration, the first
 ;; error found in it.
+;;
+;; `keep-span-owners` keeps the objects spans are made from alive while the
+;; spans are used (`SpanCheck.keepSpanOwners`), for code generation. A node
+;; none of whose parts changed is returned itself.
 
-(export span-errors)
+(export span-errors keep-span-owners)
 
 (import (std prelude))
 (import (std mutable map))
 (import (bjoc types))
 (import (bjoc typed-ast))
 (import (bjoc registry))
-(import (only (bjoc ast) SrcRange TypeDef))
+(import (only (bjoc ast) SrcRange TypeDef RaisesDecl))
 (import (only (bjoc unify) Checker checker-cells prune))
 (import (only (bjoc typed-visit) iter-children exists-child))
 (import (only (bjoc type-show) show-type show-type-name module-key?))
-(import (only (bjoc fail) fail! format-pos))
-(import (only (bjoc clr-reflect) try-resolve-type))
+(import (only (bjoc fail) fail fail! format-pos))
+(import (only (bjoc clr-reflect) try-resolve-type try-clr-type-of))
+(import (only (bjoc literals) void-type obj-type))
+(import (only (bjoc typed-map) map-children map-decl with-node))
+(import (only (bjoc gensym) gensym))
 (import (only (bjoc loop-lowering) inlined-loop?))
 (import (only (bjoc effect-graph) call-suspends? reaches-await?))
 
@@ -582,3 +589,208 @@
            (:for d decls)
            (:when-let (Err ex) (try (check-decl ch reg d) #:catch (System.Exception)))
            (:let m (.-Message ex))})
+
+;; ---------------------------------------------------------------------------
+;; The owners of spans
+;; ---------------------------------------------------------------------------
+;;
+;; A span over memory a .NET object owns, as Arrow's native buffers, is valid
+;; only while the object is alive, and the span holds no reference to it. So
+;; the objects a span is made from are kept alive with `GC.KeepAlive`:
+;; - A span bound by a local: to the end of the local's scope, in a `finally`.
+;; - A span given to a call: until the call returns.
+;; - The objects are the .NET reference-type receiver and arguments of the
+;;   call that makes the span, and of each call that makes a span it is made
+;;   from.
+;; - An object made by an expression the binding or the call evaluates first
+;;   is bound to a temporary. Otherwise the variables the expression takes
+;;   its object from are kept.
+
+(: underscore Symbol)
+(def underscore (string->symbol "_"))
+
+;; Whether a value of type `t` is a .NET object a span can be made from. Not
+;; an array: a span over an array keeps it alive.
+(: (-> Checker Registry HMType bool))
+(defun (owner-type? ch reg t)
+  (match (try-clr-type-of (checker-cells ch) (prune ch reg t))
+    ((Some clr) (not (or (.-IsValueType clr) (.-IsByRefLike clr) (.-IsArray clr))))
+    (None #f)))
+
+;; The operands of a call, in the order they are evaluated.
+(: (-> TypedExpr (List TypedExpr)))
+(defun (operands e)
+  (match (typed-node e)
+    ((TDotPropertyGet receiver _ _) (list receiver))
+    ((TDotMethodCall receiver _ args _) (Cons receiver args))
+    ((TForeignStaticCall _ _ args _) args)
+    ((TApply target args kw)
+     (match (typed-node target)
+       ((TIdent _ _) (list-append args {listing v (:for (Tuple _ v) kw)}))
+       (_ '())))
+    ((TCast inner _) (list inner))
+    (_ '())))
+
+;; The expressions that give the objects the span `e` is made from.
+(: (-> Checker Registry Cells TypedExpr (List TypedExpr)))
+(defun (owner-exprs ch reg c e)
+  (loop (:for o (operands e))
+        (:subloop)
+        (:for x (cond ((ref-struct? c (typed-type o)) (owner-exprs ch reg c o))
+                      ((owner-type? ch reg (typed-type o)) (list o))
+                      (else '())))
+        (:acc out (listing x))
+    => out))
+
+;; The variables of .NET reference types `e` takes its value from, through
+;; calls and casts.
+(: (-> Checker Registry Cells TypedExpr (List TypedExpr)))
+(defun (owner-variables ch reg c e)
+  (match (typed-node e)
+    ((TIdent _ _) (if (owner-type? ch reg (typed-type e)) (list e) '()))
+    (_ (loop (:for o (operands e))
+             (:subloop)
+             (:for x (owner-variables ch reg c o))
+             (:acc out (listing x))
+         => out))))
+
+;; The object `e` evaluates first, when an expression that is not a variable
+;; makes it and `e` is made from it.
+(: (-> Checker Registry Cells TypedExpr (Option TypedExpr)))
+(defun (first-owner ch reg c e)
+  (match (operands e)
+    ((Cons first _)
+     (cond ((ref-struct? c (typed-type first)) (first-owner ch reg c first))
+           ((owner-type? ch reg (typed-type first))
+            (match (typed-node first)
+              ((TIdent _ _) None)
+              (_ (Some first))))
+           (else None)))
+    (Nil None)))
+
+;; `e` with `target`, found by reference, replaced by `by`.
+(: (-> TypedExpr TypedExpr TypedExpr TypedExpr))
+(defun (replace target by e)
+  (if (eq? e target) by (map-children #(replace target by &) e)))
+
+(: DotNetMethodMetadata)
+(def keep-alive-meta
+  (DotNetMethodMetadata (declaring-type "System.GC")
+                        (method-name "KeepAlive")
+                        (parameter-types (list obj-type))
+                        (return-type void-type)
+                        (static #t)
+                        (exceptions '())
+                        (await #f)
+                        (ambient-token #f)
+                        (blocking #f)
+                        (uses-type #f)
+                        (raises NoRaise)
+                        (type-arguments '())
+                        (declaring-type-arguments '())
+                        (outs None)
+                        (syntax ByName)))
+
+;; `GC.KeepAlive` of each of `variables` in turn, as one statement.
+;; - `variables` is not empty.
+(: (-> SrcRange (List TypedExpr) TypedExpr))
+(defun (keep-alive r variables)
+  (defun (call v)
+    (typed void-type r (TForeignStaticCall "System.GC" "KeepAlive" (list v) (Some keep-alive-meta))))
+  (match (list-reverse variables)
+    ((Cons last earlier)
+     (loop (:for v earlier)
+           (:acc rest (folding (call last) (typed void-type r (TLet underscore #f (no-params '()) (call v) rest))))
+       => rest))
+    (Nil (fail "keep-alive: no variables"))))
+
+;; The variables that keep the objects of `spans` alive, each name once,
+;; after `hoist-first-owner` has bound the first object an expression makes.
+(: (-> Checker Registry Cells (List TypedExpr) (List TypedExpr)))
+(defun (owners-of ch reg c spans)
+  (def all
+    (loop (:for s spans)
+          (:subloop)
+          (:for o (owner-exprs ch reg c s))
+          (:subloop)
+          (:for v (match (typed-node o)
+                    ((TIdent _ _) (list o))
+                    (_ (owner-variables ch reg c o))))
+          (:acc out (listing v))
+      => out))
+  (loop (:for v all)
+        (:acc state (folding (Tuple '() '())
+                             (let ()
+                               (def (Tuple seen out) state)
+                               (def key (match (typed-node v) ((TIdent n _) n) (_ underscore)))
+                               (if (list-contains? seen key) state (Tuple (Cons key seen) (Cons v out))))))
+    => (list-reverse (snd state))))
+
+;; `e` with the first object an expression makes bound to a temporary: the
+;; binding to put around `e`, and `e` reading the temporary.
+(: (-> Checker Registry Cells TypedExpr (Tuple (Option (Tuple Symbol TypedExpr)) TypedExpr)))
+(defun (hoist-first-owner ch reg c e)
+  (match (first-owner ch reg c e)
+    ((Some owner)
+     (def name (gensym "__owner"))
+     (Tuple (Some (Tuple name owner)) (replace owner (with-node owner (TIdent name '())) e)))
+    (None (Tuple None e))))
+
+(: (-> (Option (Tuple Symbol TypedExpr)) TypedExpr TypedExpr))
+(defun (wrap-binding binding e)
+  (match binding
+    ((Some (Tuple name value)) (with-node e (TLet name #f (no-params '()) value e)))
+    (None e)))
+
+(: (-> Checker Registry Cells TypedExpr TypedExpr))
+(defun (keep-owners ch reg c expr)
+  (defun (go x) (keep-owners ch reg c x))
+  (match (typed-node expr)
+    ;; A span bound by a local: its objects are kept to the end of its scope.
+    ((TLet name fun? lf value0 body0)
+     #:when (and (not fun?) (ref-struct? c (typed-type value0)))
+     (def value1 (go value0))
+     (def body (go body0))
+     (def (Tuple binding value) (hoist-first-owner ch reg c value1))
+     (match (owners-of ch reg c (list value))
+       (Nil
+        (wrap-binding binding
+                      (if (and (eq? value value0) (eq? body body0))
+                          expr
+                          (with-node expr (TLet name #f lf value body)))))
+       (owners
+        (def kept (with-node body (TTryFinally body (keep-alive (typed-range value) owners))))
+        (wrap-binding binding (with-node expr (TLet name #f lf value kept))))))
+    (_
+     (def e (map-children go expr))
+     ;; A span given to a call: its objects are kept until the call returns.
+     ;; A call that makes a span keeps nothing itself; the span's use does.
+     (def ops (operands e))
+     (if (and (not (ref-struct? c (typed-type e)))
+              (loop (:for o ops) (:finish (ref-struct? c (typed-type o)) #t) => #f))
+         (let ()
+           (def (Tuple binding call)
+             (match ops
+               ((Cons first _) (if (ref-struct? c (typed-type first)) (hoist-first-owner ch reg c e) (Tuple None e)))
+               (Nil (Tuple None e))))
+           (match (owners-of ch reg c {listing o (:for o (operands call)) (:when (ref-struct? c (typed-type o)))})
+             (Nil (wrap-binding binding call))
+             (owners
+              (def keep (keep-alive (typed-range call) owners))
+              (def kept
+                (if (= (prune ch reg (typed-type call)) void-type)
+                    (with-node call (TLet underscore #f (no-params '()) call keep))
+                    (let ()
+                      (def result (gensym "__kept"))
+                      (def read (with-node call (TIdent result '())))
+                      (with-node call (TLet result #f (no-params '()) call
+                                            (with-node read (TLet underscore #f (no-params '()) keep read)))))))
+              (wrap-binding binding kept))))
+         e))))
+
+;; `decls` with the objects spans are made from kept alive while the spans
+;; are used (`SpanCheck.keepSpanOwners`).
+(: (-> Checker Registry (List TDecl) (List TDecl)))
+(defun (keep-span-owners ch reg decls)
+  (def c (checker-cells ch))
+  {listing (map-decl #(keep-owners ch reg c &) d) (:for d decls)})

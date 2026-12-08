@@ -1449,7 +1449,7 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                             let result = if stage <> "inline" then SeqFusion.run result else result
 
                             let result =
-                                if stage = "simplify" || stage = "lower" || stage = "loop" || stage = "doubles" || stage = "checks" || stage = "rename" then
+                                if stage = "simplify" || stage = "lower" || stage = "loop" || stage = "doubles" || stage = "checks" || stage = "rename" || stage = "copies" then
                                     Simplify.run published result |> Simplify.markYieldFlags
                                 else
                                     result
@@ -1457,7 +1457,7 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                             // Lowering raises where no dictionary can be
                             // built: the message stands for the module.
                             let result =
-                                if stage = "lower" || stage = "loop" || stage = "doubles" || stage = "checks" || stage = "rename" then
+                                if stage = "lower" || stage = "loop" || stage = "doubles" || stage = "checks" || stage = "rename" || stage = "copies" then
                                     try
                                         Lowering.lowerProgram published result
                                     with ex ->
@@ -1469,7 +1469,7 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                             // Loop lowering, then its checks, as
                             // `runFrontend` runs them.
                             let result =
-                                if stage = "loop" || stage = "doubles" || stage = "checks" || stage = "rename" then
+                                if stage = "loop" || stage = "doubles" || stage = "checks" || stage = "rename" || stage = "copies" then
                                     let loops = LoopLowering.lowerProgram result
 
                                     try
@@ -1485,7 +1485,7 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                             // The copy of each double a call means, then the
                             // inferred copies that never suspend dropped.
                             let result, idle =
-                                if stage = "doubles" || stage = "checks" || stage = "rename" then
+                                if stage = "doubles" || stage = "checks" || stage = "rename" || stage = "copies" then
                                     EffectGraph.selectDoubles published.Registry result
                                     |> EffectGraph.pruneIdleCopies published.Registry
                                 else
@@ -1494,18 +1494,20 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                             // The checks that only report, on the registry
                             // without the idle copies, as `runFrontend` runs
                             // them.
-                            if stage = "checks" || stage = "rename" then
+                            let reg =
                                 let reg = published.Registry
 
-                                let reg =
-                                    if idle.IsEmpty then
-                                        reg
-                                    else
-                                        { reg with
-                                            DoubleDefs = reg.DoubleDefs |> Map.filter (fun _ copy -> not (Set.contains copy idle))
-                                            GeneratedCopies = Set.difference reg.GeneratedCopies idle
-                                            InferredCopies = Set.difference reg.InferredCopies idle }
+                                if idle.IsEmpty then
+                                    reg
+                                else
+                                    { reg with
+                                        DoubleDefs = reg.DoubleDefs |> Map.filter (fun _ copy -> not (Set.contains copy idle))
+                                        GeneratedCopies = Set.difference reg.GeneratedCopies idle
+                                        InferredCopies = Set.difference reg.InferredCopies idle }
 
+                            let renaming = stage = "rename" || stage = "copies"
+
+                            if stage = "checks" || renaming then
                                 ColourCheck.run reg result
                                 SpanCheck.run reg result
                                 ClrConstraints.run reg result
@@ -1513,13 +1515,21 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                                 EffectGraph.lint reg result
                                 EffectGraph.checkInitialisers reg result
 
-                            // Local function promotion and the renaming of
-                            // locals apart, as `runFrontend` runs them for
-                            // code generation. The span owners are not kept
-                            // alive first.
+                            // The passes `runFrontend` runs for code
+                            // generation: the span owners kept alive, local
+                            // function promotion, the renaming of locals
+                            // apart, then copy propagation.
                             let result =
-                                if stage = "rename" then
-                                    LocalFunPromotion.run result |> AlphaRename.uniquifyProgram Prelude.builtinNames
+                                if renaming then
+                                    SpanCheck.keepSpanOwners reg result
+                                    |> LocalFunPromotion.run
+                                    |> AlphaRename.uniquifyProgram Prelude.builtinNames
+                                else
+                                    result
+
+                            let result =
+                                if stage = "copies" then
+                                    Simplify.propagateCopies { published with Registry = reg } result
                                 else
                                     result
 
@@ -1535,11 +1545,12 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                                     | "doubles" -> "DOUBLED"
                                     | "checks" -> "CHECKED"
                                     | "rename" -> "RENAMED"
+                                    | "copies" -> "PROPAGATED"
                                     | _ -> "INLINED"
                                 )
                                 dumper.Write 0 "" (box d)
 
-                            if stage = "doubles" || stage = "checks" || stage = "rename" then
+                            if stage = "doubles" || stage = "checks" || stage = "rename" || stage = "copies" then
                                 out.WriteLine "IDLE"
 
                                 for n in idle |> Seq.map dumper.Name |> Seq.sort do
@@ -1890,6 +1901,10 @@ let main args =
         | "rename" :: paths ->
             Console.SetOut Console.Error
             inlined out false "rename" paths
+            0
+        | "copies" :: paths ->
+            Console.SetOut Console.Error
+            inlined out false "copies" paths
             0
         | "passes" :: paths ->
             Console.SetOut Console.Error
