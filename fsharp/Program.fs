@@ -1823,7 +1823,10 @@ let private renumberCounters (text: string) : string =
 /// writes for it, its gensym counters renumbered (`renumberCounters`):
 /// `CSHARP`, then the code. A file the front end stops, or whose check made
 /// an error, is `NOT CHECKED`.
+/// - A stale import is built to its `.dll`, by the backend `bjo` installs.
 let private csharp (out: TextWriter) (paths: string list) =
+    Build.installDependencyBackend ()
+
     for path in paths do
         out.WriteLine("== " + path)
 
