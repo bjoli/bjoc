@@ -44,6 +44,12 @@
 ;;   when START-ENV is a directory, `LexBench start-envs` wrote there, as
 ;;   `LexBench typed` writes it: `SCHEMES` and `DIAGNOSTICS` so far. With
 ;;   `BJOC_FULL` set, each diagnostic is written whole, not its first line.
+;; - `bjoc typed-loaded KEYS MACROS BUILTINS PRELUDE FILE...`: as `typed`,
+;;   each file's imports loaded and checked by bjoc, in the prelude `LexBench
+;;   prelude` wrote to PRELUDE.
+;; - `bjoc start-env-summary KEYS BUILTINS PRELUDE FILE...`: as `LexBench
+;;   env-summary`, of the environment `typed-loaded` checks each file in,
+;;   after a `DIAG` line for each diagnostic its imports' check made.
 ;; - `bjoc imports-roundtrip IMPORTS`: reads each declaration of what
 ;;   `LexBench imports` wrote, writes it raw again, and compares the two.
 
@@ -64,6 +70,7 @@
 (import (only (bjoc decl-parser) parse-errors))
 (import (only (bjoc parser) parse-warnings))
 (import (only (bjoc ast) Decl))
+(import (only (bjoc trait-decl) suspending-copy))
 (import (std hashset))
 (import (bjoc normalize))
 (import (bjoc letrecify))
@@ -538,25 +545,117 @@
 ;; what it binds, and the diagnostics.
 (: (-> string string string string (List string) void))
 (defun (report-typed keys-path macros-path builtins-path env-path paths)
+  (def env-dir? (directory-exists? env-path))
+  (report-typed-with keys-path macros-path builtins-path paths
+                     (fun (_ _ _ _ path)
+                       (def env-file
+                         (if env-dir? (str env-path "/" (string-join (string-split path "/") "_") ".env") env-path))
+                       (if (and (file-exists? env-file) (match (file-read-text env-file) ((Ok s) (not (string-empty? s))) (_ #f)))
+                           (Some (fun (_) (read-env-file env-file)))
+                           None))))
+
+;; As `report-typed`, each file's imports loaded and checked by bjoc in the
+;; environment `LexBench prelude` wrote to PRELUDE.
+(: (-> string string string string (List string) void))
+(defun (report-typed-loaded keys-path macros-path builtins-path prelude-path paths)
+  (def prelude (read-env-file prelude-path))
+  (report-typed-with keys-path macros-path builtins-path paths
+                     (fun (home keys load! builtins path)
+                       (match (try (load-imports home keys load! path) #:catch (System.Exception))
+                         ((Ok g) (Some #(loaded-start-env & builtins prelude g)))
+                         ((Err _) None)))))
+
+;; Checks each file's own module in the environment `env-for` gives it, given
+;; `BJOLANG_HOME`, the keys, an assembly loader, the builtins and the path;
+;; `None` is no environment.
+(: (-> string string string (List string)
+       (-> string (MutableMap string string) (-> string (Result string DllDecls)) (HashSet Symbol) string (Option (-> Ctx Env)))
+       void))
+(defun (report-typed-with keys-path macros-path builtins-path paths env-for)
   (def keys (read-keys keys-path))
   (def macros (read-macro-table macros-path))
   (def (Some home) (get-environment-variable "BJOLANG_HOME") :panic)
   (def (Ok lines) (file-read-lines builtins-path) :panic)
-  (def builtins
-    (loop (:for line lines)
-          (:acc out (hash-setting (string->symbol line)))
-      => out))
-  (def env-dir? (directory-exists? env-path))
+  (def builtins {hash-setting (string->symbol line) (:for line lines)})
+  (def load! (dll-loader keys))
   (loop (:for path paths)
         (:do (println (str "== " path))
-             (def env-file
-               (if env-dir? (str env-path "/" (string-join (string-split path "/") "_") ".env") env-path))
-             (match (try (if (and (file-exists? env-file) (match (file-read-text env-file) ((Ok s) (not (string-empty? s))) (_ #f)))
-                             (report-typed-file keys macros home builtins env-file path)
-                             (println "NO ENV"))
+             (match (try (match (env-for home keys load! builtins path)
+                           ((Some env-of) (report-typed-file keys macros home builtins env-of path))
+                           (None (println "NO ENV")))
                          #:catch (System.Exception))
                ((Ok _) unit)
                ((Err e) (println (str "CRASH " (first-line (.-Message e)) (match (get-environment-variable "BJOC_TRACE") ((Some _) (str "\n" (.-StackTrace e))) (None "")))))))))
+
+;; The key the keys file gives an assembly, else the one it was built under.
+(: (-> (MutableMap string string) string string))
+(defun (dll-key keys dll)
+  (match (mutablemap-try-ref keys dll) ((Some k) k) (None (assembly-key dll))))
+
+;; Loads an assembly's declarations once each.
+(: (-> (MutableMap string string) (-> string (Result string DllDecls))))
+(defun (dll-loader keys)
+  (def loaded (: (mutablemap) (MutableMap string (Result string DllDecls))))
+  (fun (dll)
+    (match (mutablemap-try-ref loaded dll)
+      ((Some r) r)
+      (None (def r (dll-decls dll (dll-key keys dll))) (mutablemap-set! loaded dll r) r))))
+
+;; The environment a file's own module is checked in, its imports loaded and
+;; checked by bjoc (`checkedStartEnvAndModule`): the prelude's, with the
+;; imports' facts in its registry, after the declarations they carry.
+;; - A fact about a name holds only while the name is still bound to what
+;;   the fact is about (`stillBound`).
+(: (-> Ctx (HashSet Symbol) Env ImportGraph Env))
+(defun (loaded-start-env cx builtins prelude g)
+  (def decls (record-ref g decls))
+  (def facts (record-ref g facts))
+  (def origins
+    (loop (:for d decls)
+          (:when-let (DModule module inner _) d)
+          (:subloop)
+          (:for x inner)
+          (:when-let (DExtern visible origin _ _ _) x)
+          (:let m (if (string-empty? (record-ref origin origin-module)) (symbol->string module) (record-ref origin origin-module)))
+          (:acc acc (folding (map-empty) (map-set acc visible (Tuple m (record-ref origin original-name)))))
+      => acc))
+  (defun (still-bound? n m o)
+    (match (map-try-ref origins n)
+      ((Some bound) (= bound (Tuple m o)))
+      (None #t)))
+  (def reg (record-ref prelude registry))
+  (defun (names-into set entries)
+    (loop (:for (Tuple n m o) entries)
+          (:when (still-bound? n m o))
+          (:acc acc (folding set (set-add acc n)))
+      => acc))
+  (def start
+    (record-set prelude
+                (registry
+                 (record-set reg
+                             (double-defs (loop (:for (Tuple n m o) (record-ref facts doubles))
+                                                (:when (still-bound? n m o))
+                                                (:acc acc (folding (record-ref reg double-defs) (map-set acc n (suspending-copy n))))
+                                            => acc))
+                             (blocking-names (names-into (record-ref reg blocking-names) (record-ref facts blocking)))
+                             (waiting-names (names-into (record-ref reg waiting-names) (record-ref facts waiting)))
+                             (raising-names (list->map {listing (Tuple n types)
+                                                                (:for (Tuple origin types) (record-ref facts raising))
+                                                                (:let (Tuple n m o) origin)
+                                                                (:when (still-bound? n m o))}))
+                             (run-time-type-params (list->map {listing (Tuple (Tuple m n) ps) (:for (Tuple m n ps) (record-ref facts run-time))}))
+                             (elsewhere-params (list->map {listing (Tuple (Tuple m n) ps) (:for (Tuple m n ps) (record-ref facts elsewhere))}))))))
+  (def env (check-imports cx start (letrecify-module (normalize-module builtins decls))))
+  (solve-pending cx env)
+  env)
+
+;; The import graph of the file at `path`; raises when its imports do not
+;; load.
+(: (-> string (MutableMap string string) (-> string (Result string DllDecls)) string ImportGraph))
+(defun (load-imports home keys load! path)
+  (def key (mutablemap-ref-or keys path ""))
+  (def imports (match (file-imports home path key) ((Ok i) i) ((Err e) (fail e))))
+  (import-graph home path imports #(dll-key keys &) load!))
 
 ;; The lines `imports` writes for `facts`, after `FACTS`.
 (: (-> ImportedFacts (List string)))
@@ -638,8 +737,8 @@
            (_ (println (str "skipped  " path))))))
   (println (str (int->string total) " us  " (long->string (/ total-bytes 1024)) " KB  total")))
 
-(: (-> (MutableMap string string) MacroTable string (HashSet Symbol) string string void))
-(defun (report-typed-file keys macros home builtins env-path path)
+(: (-> (MutableMap string string) MacroTable string (HashSet Symbol) (-> Ctx Env) string void))
+(defun (report-typed-file keys macros home builtins env-of path)
   (def key (mutablemap-ref-or keys path ""))
   (match (parse-file home path key #(install-macros! macros path &))
     ;; A form the parser dropped stops the compiler before the type check.
@@ -651,8 +750,6 @@
      (loop (:for message (parse-errors))
            (:do (println (str "ERROR [parse] " (first-line (humanize message)))))))
     ((Ok d)
-     (def module (list-head (letrecify-module (normalize-module builtins (list d)))))
-     (def env (read-env-file env-path))
      (def cx (make-ctx))
      ;; A name the module defines wins over an import, so it is no ambiguity.
      (def own (match d ((DModule _ decls _) (own-names decls)) (_ '())))
@@ -681,7 +778,14 @@
         (loop (:for message rest)
               (:do (record! diags (Diagnostic (severity Error) (message message) (where None) (phase "names")))))
         (record! diags (Diagnostic (severity Error) (message first) (where None) (phase "frontend"))))
-       (Nil (check-and-report cx diags env module key normal w)))
+       ;; The passes before the type check report as the front end.
+       (Nil
+        (match (try (list-head (letrecify-module (normalize-module builtins (list d)))) #:catch (System.Exception))
+          ((Ok module) (check-and-report cx diags (env-of cx) module key normal w))
+          ((Err e)
+           (if (diagnostic-exception? e)
+               (record! diags (Diagnostic (severity Error) (message (humanize (.-Message e))) (where None) (phase "frontend")))
+               (raise e))))))
      (println "DIAGNOSTICS")
      (loop (:for diagnostic (collected diags))
            (:do (println (str (match (record-ref diagnostic severity) (Error "ERROR") (Warning "WARN"))
@@ -1033,24 +1137,14 @@
        (loop (:for line lines)
              (:acc out (hash-setting (string->symbol line)))
          => out))
-     ;; The key the keys file gives an assembly, else the one it was built
-     ;; under.
-     (: (-> string string))
-     (defun (key-of dll)
-       (match (mutablemap-try-ref keys dll) ((Some k) k) (None (assembly-key dll))))
-     (def loaded (: (mutablemap) (MutableMap string (Result string DllDecls))))
-     (: (-> string (Result string DllDecls)))
-     (defun (load! dll)
-       (match (mutablemap-try-ref loaded dll)
-         ((Some r) r)
-         (None (def r (dll-decls dll (key-of dll))) (mutablemap-set! loaded dll r) r)))
+     (def load! (dll-loader keys))
      ;; Each distinct block's number, as `imports` numbers them.
      (def seen (: (mutablemap) (MutableMap string int)))
      (loop (:for path paths)
            (:do (match (try (let ()
                               (def key (mutablemap-ref-or keys path ""))
                               (def imports (match (file-imports home path key) ((Ok i) i) ((Err e) (fail e))))
-                              (import-graph home path imports key-of load!))
+                              (import-graph home path imports #(dll-key keys &) load!))
                             #:catch (System.Exception))
                   ((Ok g)
                    (def numbers
@@ -1163,6 +1257,28 @@
      0)
     ((Cons "bench-check" (Cons runs (Cons keys (Cons macros (Cons builtins-path (Cons env-path paths))))))
      (bench-check runs keys macros builtins-path env-path paths)
+     0)
+    ((Cons "typed-loaded" (Cons keys (Cons macros (Cons builtins-path (Cons prelude-path paths)))))
+     (report-typed-loaded keys macros builtins-path prelude-path paths)
+     0)
+    ((Cons "start-env-summary" (Cons keys-path (Cons builtins-path (Cons prelude-path paths))))
+     (def (Some home) (get-environment-variable "BJOLANG_HOME") :panic)
+     (def keys (read-keys keys-path))
+     (def (Ok lines) (file-read-lines builtins-path) :panic)
+     (def builtins {hash-setting (string->symbol line) (:for line lines)})
+     (def prelude (read-env-file prelude-path))
+     (def load! (dll-loader keys))
+     (loop (:for path paths)
+           (:do (println (str "== " path))
+                (match (try (let ()
+                              (def cx (make-ctx))
+                              (def env (loaded-start-env cx builtins prelude (load-imports home keys load! path)))
+                              (loop (:for d (collected (ctx-diags cx)))
+                                    (:do (println (str "DIAG " (first-line (record-ref d message))))))
+                              (env-summary-lines env))
+                            #:catch (System.Exception))
+                  ((Ok ls) (loop (:for l ls) (:do (println l))))
+                  ((Err e) (println (str "ERROR " (first-line (.-Message e))))))))
      0)
     ((Cons "typed" (Cons keys (Cons macros (Cons builtins-path (Cons env-path paths)))))
      (report-typed keys macros builtins-path env-path paths)
