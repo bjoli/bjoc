@@ -1,0 +1,570 @@
+;; (bjoc import-view) — an imported module's declarations as one importer's
+;; import edges see them, as `surfaceOf`, `defRenaming`, `typeRenaming`,
+;; `keptSpellings`, `applyDefRenaming` and `makeView` in `Pipeline.fs`.
+;;
+;; - `surface-of` returns what a module offers, by kind.
+;; - `edge-of` returns what one `(import ...)` of it makes of that: the name
+;;   each def is visible as, the extra spellings of its types and traits, and
+;;   the keys whose bare spellings it keeps. It raises where a modifier names
+;;   something it may not.
+;; - `module-view` returns the module's declarations under every edge that
+;;   reaches it, with a `DImportAlias` for each extra spelling ahead of them.
+;; - Not ported yet: the spellings and offers the ambiguity check reads, and
+;;   the names `(everything-from ...)` re-exports.
+
+(export ImportSurface
+        EdgeRecord
+        surface-of
+        def-renaming
+        hash-renaming
+        type-renaming
+        kept-spellings
+        plain-names-of
+        edge-of
+        apply-def-renaming
+        module-view)
+
+(import (std prelude))
+(import (std hashset))
+(import (bjoc ast))
+(import (only (bjoc metadata) MacroEntry))
+(import (only (bjoc naming) bare-type-name))
+(import (only (bjoc obligations) bare-trait-name))
+(import (only (bjoc trait-decl) trait-method-key))
+(import (only (bjoc fail) fail format-pos))
+(import (only (bjoc load-dll) qualified-binding))
+
+;; The prefix a foreign alias named by an exported body is published under.
+;; No modifier reaches it.
+(: published-alias-prefix string)
+(def published-alias-prefix "clr_import__")
+
+;; What a module offers, by kind (`ImportSurface`).
+;; - `defs`: its exported bindings, foreign aliases and macros, which a
+;;   modifier may filter or rename.
+;; - `hash-macros`: its `def/hash-extend`s, by bare name.
+;; - `types`: the spelling of each type -> its key.
+;; - `constructors`: the same for constructors, as pairs. A record's name is
+;;   among them.
+;; - `type-of-case`: a constructor's key -> its type's key.
+;; - `traits`: the spelling of each trait -> its key.
+;; - `trait-methods`: the spelling of each method -> its key and its trait's
+;;   key.
+(type (: ImportSurface (Record (: defs (List Symbol))
+                               (: hash-macros (List Symbol))
+                               (: types (Map Symbol Symbol))
+                               (: constructors (List (Tuple Symbol Symbol)))
+                               (: type-of-case (Map Symbol Symbol))
+                               (: traits (Map Symbol Symbol))
+                               (: trait-methods (Map Symbol (Tuple Symbol Symbol))))))
+
+;; One import edge: the name each def is visible as, the extra spellings of
+;; the types and traits as (key, spelling, kind), the keys whose bare
+;; spellings it keeps, and where the `(import ...)` is.
+(type (: EdgeRecord (Record (: renaming (Map Symbol Symbol))
+                            (: types (List (Tuple Symbol Symbol AliasKind)))
+                            (: kept (HashSet Symbol))
+                            (: range SrcRange))))
+
+(: (-> Symbol string))
+(defun (txt n) (symbol->string n))
+
+;; The entries of `m`, by the text of their keys (`Name.entriesByText`).
+(: (-> (Map Symbol 'v) (List (Tuple Symbol 'v))))
+(defun (entries-by-text m)
+  (vec->list (vec-sort-by (fun (a b) (compare (txt (fst a)) (txt (fst b)))) (list->vec (map->list m)))))
+
+;; `xs` without the items an earlier one equals.
+(: (-> (List 'a) (List 'a)))
+(defun (distinct xs)
+  (list-reverse (loop (:for x xs)
+                      (:acc acc (folding Nil (if (list-contains? acc x) acc (Cons x acc))))
+                  => acc)))
+
+(: (-> (List Decl) (List TypeDef)))
+(defun (type-defs decls)
+  (loop (:for d decls)
+        (:subloop)
+        (:for td (match d
+                   ((DType tds _) tds)
+                   ((DTypeRec tds _) tds)
+                   (_ Nil)))
+        (:acc out (listing td))
+    => out))
+
+;; The type definitions in `decls`, and in the modules among them.
+(: (-> (List Decl) (List TypeDef)))
+(defun (type-defs-in decls)
+  (loop (:for d decls)
+        (:subloop)
+        (:for td (match d
+                   ((DType tds _) tds)
+                   ((DTypeRec tds _) tds)
+                   ((DModule _ inner _) (type-defs-in inner))
+                   (_ Nil)))
+        (:acc out (listing td))
+    => out))
+
+;; What the module `module`, whose declarations are `decls` and who carries
+;; `carried`, offers (`surfaceOf`). The macro lists are its metadata's.
+(: (-> string (List Decl) (List Decl) (List MacroEntry) (List MacroEntry) (List MacroEntry) (List MacroEntry)
+       (List MacroEntry) ImportSurface))
+(defun (surface-of module decls carried macros pattern-macros hash-macros clause-macros acc-macros)
+  (: (-> Symbol Symbol))
+  (defun (bare n) (string->symbol (bare-type-name module (txt n))))
+  (: (-> (List MacroEntry) (List Symbol)))
+  (defun (names-of entries)
+    (loop (:for m entries) (:acc out (listing (string->symbol (record-ref m name)))) => out))
+  (def tds (type-defs decls))
+  (def type-of-case
+    (list->map
+     (loop (:for td (type-defs-in (list-append decls carried)))
+           (:subloop)
+           (:for pair (match (record-ref td kind)
+                        ((Union cases)
+                         (loop (:for c cases)
+                               (:acc out (listing (match c
+                                                    ((SimpleCase n _) (Tuple n (record-ref td name)))
+                                                    ((DataCase n _ _) (Tuple n (record-ref td name))))))
+                           => out))
+                        ((Record _ _) (list (Tuple (record-ref td name) (record-ref td name))))
+                        ((Newtype _) (list (Tuple (record-ref td name) (record-ref td name))))
+                        ((Alias _) Nil)))
+           (:acc out (listing pair))
+       => out)))
+  (def defs
+    (concat
+     (list (loop (:for d decls)
+                 (:subloop)
+                 (:for n (match d
+                           ((DExtern visible _ _ _ _)
+                            (if (string-contains? (txt visible) "::") Nil (list visible)))
+                           ((DImportExtern specs _)
+                            (loop (:for s specs)
+                                  (:let a (record-ref s alias))
+                                  (:when (not (string-starts-with? (txt a) published-alias-prefix)))
+                                  (:acc out (listing a))
+                              => out))
+                           (_ Nil)))
+                 (:acc out (listing n))
+             => out)
+           (names-of macros)
+           (names-of pattern-macros)
+           (names-of clause-macros)
+           (names-of acc-macros))))
+  (ImportSurface
+   (defs (distinct defs))
+   (hash-macros (distinct (names-of hash-macros)))
+   (types (list->map
+           (list-append
+            (loop (:for td tds) (:acc out (listing (Tuple (bare (record-ref td name)) (record-ref td name)))) => out)
+            (loop (:for d decls)
+                  (:when-let (DImportAlias visible keyed AliasType _) d)
+                  (:acc out (listing (Tuple visible keyed)))
+              => out))))
+   (constructors
+    (distinct
+     (list-append
+      (loop (:for td tds)
+            (:subloop)
+            (:for pair (match (record-ref td kind)
+                         ((Union cases)
+                          (loop (:for c cases)
+                                (:acc out (listing (match c
+                                                     ((SimpleCase n _) (Tuple (bare n) n))
+                                                     ((DataCase n _ _) (Tuple (bare n) n)))))
+                            => out))
+                         ((Record _ _) (list (Tuple (bare (record-ref td name)) (record-ref td name))))
+                         ((Newtype _) (list (Tuple (bare (record-ref td name)) (record-ref td name))))
+                         ((Alias _) Nil)))
+            (:acc out (listing pair))
+        => out)
+      (loop (:for d decls)
+            (:when-let (DImportAlias visible keyed AliasConstructor _) d)
+            (:acc out (listing (Tuple visible keyed)))
+        => out))))
+   (type-of-case type-of-case)
+   (traits (list->map
+            (loop (:for d decls)
+                  (:when-let (DTrait key _ _ _ _ _ _ _ _) d)
+                  (:acc out (listing (Tuple (string->symbol (bare-trait-name (txt key))) key)))
+              => out)))
+   (trait-methods
+    (list->map
+     (loop (:for d decls)
+           (:when-let (DTrait key _ _ _ signatures _ _ _ _) d)
+           (:subloop)
+           (:for (Tuple m _ _) signatures)
+           (:acc out (listing (Tuple m (Tuple (string->symbol (trait-method-key (txt key) (txt m))) key))))
+       => out)))))
+
+(: (-> (List (List 'a)) (List 'a)))
+(defun (concat lists)
+  (loop (:for l lists) (:subloop) (:for x l) (:acc out (listing x)) => out))
+
+;; Whether some entry of `m` has the value `v`.
+(: (-> (Map Symbol Symbol) Symbol bool))
+(defun (has-value? m v)
+  (loop (:for (Tuple _ x) (map->list m)) (:finish (= x v) #t) => #f))
+
+;; What each def of `surface` is visible as after `modifiers`, applied
+;; innermost first (`defRenaming`). A def absent from the result is filtered
+;; out. Raises where `only`, `except` or `rename` names something it may not,
+;; or something the module at `module-label` does not export. `r` is where
+;; the import is.
+(: (-> SrcRange string ImportSurface (List ImportModifier) (Map Symbol Symbol)))
+(defun (def-renaming r module-label surface modifiers)
+  (def where (format-pos r))
+  (: (-> string (Map Symbol Symbol) Symbol void))
+  (defun (check-touchable form visible name)
+    (def advice
+      (if (= form "rename")
+          (str "(rename ...) applies to defs and macros. Write (prefix-types ...) to rename a module's types, \
+                constructors and traits together, or a local (type (: new-name " (txt name) ")) for one of them.")
+          "A trait always arrives with its module, so (only ...) and (except ...) do not name one."))
+    (: (-> string void))
+    (defun (refuse what)
+      (fail (str "Invalid (" form " ...) at " where ": '" (txt name) "' " what ". " advice)))
+    (def filters-types (or (= form "only") (= form "except")))
+    (def types (record-ref surface types))
+    (def constructors (record-ref surface constructors))
+    (def constructor? (loop (:for (Tuple n _) constructors) (:finish (= n name) #t) => #f))
+    (cond
+      ((and (map-has-key? types name) filters-types) unit)
+      ((map-has-key? types name) (refuse "is a type"))
+      ((and constructor? filters-types)
+       (def owner
+         (match (loop (:for (Tuple n key) constructors)
+                      (:when (= n name))
+                      (:when-let (Some k) (map-try-ref (record-ref surface type-of-case) key))
+                      (:finish #t (Some k))
+                  => None)
+           ((Some key)
+            (loop (:for (Tuple n k) (entries-by-text types))
+                  (:finish (= k key) (Some n))
+              => None))
+           (None None)))
+       (match owner
+         ((Some type-name)
+          (fail (str "Invalid (" form " ...) at " where ": '" (txt name) "' is a constructor of '" (txt type-name)
+                     "', and a constructor follows its type. Name '" (txt type-name) "' in (" form
+                     " ...) to have or leave out the type and all its constructors.")))
+         (None (refuse "is a constructor"))))
+      (constructor? (refuse "is a constructor"))
+      ((map-has-key? (record-ref surface traits) name) (refuse "is a trait"))
+      (else
+       (match (map-try-ref (record-ref surface trait-methods) name)
+         ((Some (Tuple _ owner-key))
+          (fail (str "Invalid (" form " ...) at " where ": '" (txt name) "' is a method of the trait '"
+                     (bare-trait-name (txt owner-key))
+                     "'. A trait method is dispatched under the name it was declared with, so an individual \
+                      one cannot be remapped — prefix the module that declares the trait instead, which renames \
+                      its methods together and still dispatches.")))
+         (None
+          (unless (has-value? visible name)
+            (fail (str "Invalid (" form " ...) at " where ": '" (txt name) "' is not exported by "
+                       module-label "."))))))))
+  (: (-> (Map Symbol Symbol) (-> Symbol Symbol) (Map Symbol Symbol)))
+  (defun (map-values m f)
+    (list->map (loop (:for (Tuple k v) (map->list m)) (:acc out (listing (Tuple k (f v)))) => out)))
+  (: (-> (Map Symbol Symbol) (-> Symbol bool) (Map Symbol Symbol)))
+  (defun (keep-values m keep?)
+    (list->map (loop (:for (Tuple k v) (map->list m)) (:when (keep? v)) (:acc out (listing (Tuple k v))) => out)))
+  (: (-> (Map Symbol Symbol) ImportModifier (Map Symbol Symbol)))
+  (defun (step visible m)
+    (match m
+      ((Only names)
+       (loop (:for n names) (:do (check-touchable "only" visible n)))
+       (keep-values visible #(list-contains? names &)))
+      ((Except names)
+       (loop (:for n names) (:do (check-touchable "except" visible n)))
+       (keep-values visible #(not (list-contains? names &))))
+      ((Prefix a) (map-values visible #(string->symbol (str a (txt &)))))
+      ((PrefixDefs a) (map-values visible #(string->symbol (str a (txt &)))))
+      ((Postfix a) (map-values visible #(string->symbol (str (txt &) a))))
+      ((PostfixDefs a) (map-values visible #(string->symbol (str (txt &) a))))
+      ((Rename pairs)
+       (loop (:for (Tuple old _) pairs) (:do (check-touchable "rename" visible old)))
+       (map-values visible
+                   (fun (v)
+                     (loop (:for (Tuple old new) pairs)
+                           (:finish (= old v) new)
+                       => v))))
+      ((PrefixTypes _) visible)
+      ((PostfixTypes _) visible)))
+  (loop (:for m modifiers)
+        (:acc visible (folding (list->map (loop (:for n (record-ref surface defs)) (:acc out (listing (Tuple n n))) => out))
+                               (step visible m)))
+    => visible))
+
+;; What each hash macro of `surface` is called after `modifiers`, by bare
+;; name (`hashRenaming`). Only the affixes apply.
+(: (-> ImportSurface (List ImportModifier) (Map Symbol Symbol)))
+(defun (hash-renaming surface modifiers)
+  (: (-> Symbol ImportModifier Symbol))
+  (defun (step v m)
+    (match m
+      ((Prefix a) (string->symbol (str a (txt v))))
+      ((PrefixDefs a) (string->symbol (str a (txt v))))
+      ((Postfix a) (string->symbol (str (txt v) a)))
+      ((PostfixDefs a) (string->symbol (str (txt v) a)))
+      (_ v)))
+  (list->map
+   (loop (:for n (record-ref surface hash-macros))
+         (:acc out (listing (Tuple n (loop (:for m modifiers) (:acc v (folding n (step v m))) => v))))
+     => out)))
+
+;; The extra spellings `modifiers` give the types, constructors, traits and
+;; methods of `surface`, as (key, spelling, kind) (`typeRenaming`).
+(: (-> ImportSurface (List ImportModifier) (List (Tuple Symbol Symbol AliasKind))))
+(defun (type-renaming surface modifiers)
+  (def types (record-ref surface types))
+  (def start
+    (concat
+     (list (loop (:for (Tuple n key) (entries-by-text types)) (:acc out (listing (Tuple key n n AliasType))) => out)
+           (loop (:for (Tuple n key) (record-ref surface constructors))
+                 (:acc out (listing (Tuple key n n AliasConstructor)))
+             => out)
+           (loop (:for (Tuple n key) (entries-by-text (record-ref surface traits)))
+                 (:acc out (listing (Tuple key n n AliasTrait)))
+             => out)
+           (loop (:for (Tuple m mk) (entries-by-text (record-ref surface trait-methods)))
+                 (:acc out (listing (Tuple (fst mk) m m AliasMethod)))
+             => out))))
+  ;; The type's own name, for a type and for one of its constructors.
+  (: (-> Symbol AliasKind (Option Symbol)))
+  (defun (type-name-of key kind)
+    (def type-key
+      (match kind
+        (AliasConstructor (map-try-ref (record-ref surface type-of-case) key))
+        (_ (Some key))))
+    (match type-key
+      ((Some tk)
+       (loop (:for (Tuple n k) (map->list types))
+             (:finish (= k tk) (Some n))
+         => None))
+      (None None)))
+  (: (-> (List Symbol) (Tuple Symbol Symbol Symbol AliasKind) (Option bool)))
+  (defun (named names e)
+    (def (Tuple key _ _ kind) e)
+    (match kind
+      (AliasType (option-map #(list-contains? names &) (type-name-of key kind)))
+      (AliasConstructor (option-map #(list-contains? names &) (type-name-of key kind)))
+      (_ None)))
+  (: (-> (List (Tuple Symbol Symbol Symbol AliasKind)) (-> Symbol Symbol)
+         (List (Tuple Symbol Symbol Symbol AliasKind))))
+  (defun (respell visible f)
+    (loop (:for (Tuple key o v k) visible) (:acc out (listing (Tuple key o (f v) k))) => out))
+  (: (-> (List (Tuple Symbol Symbol Symbol AliasKind)) ImportModifier (List (Tuple Symbol Symbol Symbol AliasKind))))
+  (defun (step visible m)
+    (match m
+      ((Prefix a) (respell visible #(string->symbol (str a (txt &)))))
+      ((PrefixTypes a) (respell visible #(string->symbol (str a (txt &)))))
+      ((Postfix a) (respell visible #(string->symbol (str (txt &) a))))
+      ((PostfixTypes a) (respell visible #(string->symbol (str (txt &) a))))
+      ((Only names)
+       (loop (:for e visible)
+             (:when (match (named names e) ((Some b) b) (None #t)))
+             (:acc out (listing e))
+         => out))
+      ((Except names)
+       (loop (:for e visible)
+             (:when (match (named names e) ((Some b) (not b)) (None #t)))
+             (:acc out (listing e))
+         => out))
+      (_ visible)))
+  (def stepped (loop (:for m modifiers) (:acc visible (folding start (step visible m))) => visible))
+  (def changed
+    (loop (:for (Tuple key original visible kind) stepped)
+          (:when (not (= original visible)))
+          (:acc out (listing (Tuple key visible kind)))
+      => out))
+  ;; A record's name is both its type and its constructor.
+  (distinct changed))
+
+;; The types `modifiers` offer, as keys, after their `only` and `except`
+;; (`offeredTypes`).
+(: (-> ImportSurface (List ImportModifier) (List Symbol)))
+(defun (offered-types surface modifiers)
+  (def types (record-ref surface types))
+  (: (-> (List Symbol) (List Symbol)))
+  (defun (keys-of names)
+    (loop (:for n names) (:when-let (Some k) (map-try-ref types n)) (:acc out (listing k)) => out))
+  (loop (:for m modifiers)
+        (:acc kept (folding (distinct (loop (:for (Tuple _ k) (map->list types)) (:acc out (listing k)) => out))
+                            (match m
+                              ((Only names)
+                               (def keys (keys-of names))
+                               (loop (:for k kept) (:when (list-contains? keys k)) (:acc out (listing k)) => out))
+                              ((Except names)
+                               (def keys (keys-of names))
+                               (loop (:for k kept) (:when (not (list-contains? keys k))) (:acc out (listing k)) => out))
+                              (_ kept))))
+    => kept))
+
+;; Whether `modifiers` spell the types and traits their own way (`respells`).
+(: (-> (List ImportModifier) bool))
+(defun (respells? modifiers)
+  (loop (:for m modifiers)
+        (:finish (match m
+                   ((Prefix _) #t)
+                   ((Postfix _) #t)
+                   ((PrefixTypes _) #t)
+                   ((PostfixTypes _) #t)
+                   (_ #f))
+                 #t)
+    => #f))
+
+;; The keys whose bare spellings an edge with `modifiers` keeps: the kept
+;; types, their constructors, and the traits and methods unless the edge
+;; respells them (`keptSpellings`).
+(: (-> ImportSurface (List ImportModifier) (HashSet Symbol)))
+(defun (kept-spellings surface modifiers)
+  (def kept (if (respells? modifiers) Nil (offered-types surface modifiers)))
+  (def any-kept (not (list-empty? kept)))
+  (def traits
+    (if (respells? modifiers)
+        Nil
+        (list-append (loop (:for (Tuple _ k) (map->list (record-ref surface traits))) (:acc out (listing k)) => out)
+                     (loop (:for (Tuple _ mk) (map->list (record-ref surface trait-methods)))
+                           (:acc out (listing (fst mk)))
+                       => out))))
+  (def constructors
+    (loop (:for (Tuple _ key) (record-ref surface constructors))
+          (:when (match (map-try-ref (record-ref surface type-of-case) key)
+                   ((Some owner) (list-contains? kept owner))
+                   (None any-kept)))
+          (:acc out (listing key))
+      => out))
+  (loop (:for k (concat (list kept constructors traits)))
+        (:acc out (hash-setting k))
+    => out))
+
+;; The names one edge binds as something other than a macro: the bindings
+;; and foreign aliases of `decls` under `renaming`, and the types,
+;; constructors and methods of `surface` (`plainNamesOf`).
+(: (-> (List Decl) ImportSurface (Map Symbol Symbol) (List Symbol)))
+(defun (plain-names-of decls surface renaming)
+  (def bindings
+    (loop (:for d decls)
+          (:subloop)
+          (:for n (match d
+                    ((DExtern visible _ _ _ _) (list visible))
+                    ((DImportExtern specs _) (loop (:for s specs) (:acc out (listing (record-ref s alias))) => out))
+                    (_ Nil)))
+          (:when-let (Some v) (map-try-ref renaming n))
+          (:acc out (listing v))
+      => out))
+  (concat (list bindings
+                (loop (:for (Tuple n _) (entries-by-text (record-ref surface types))) (:acc out (listing n)) => out)
+                (loop (:for (Tuple n _) (record-ref surface constructors)) (:acc out (listing n)) => out)
+                (loop (:for (Tuple n _) (entries-by-text (record-ref surface trait-methods))) (:acc out (listing n)) => out))))
+
+;; What the `(import ...)` at `r` with `modifiers` makes of a module whose
+;; surface is `surface`. `module-label` names the module in a message.
+(: (-> SrcRange string ImportSurface (List ImportModifier) EdgeRecord))
+(defun (edge-of r module-label surface modifiers)
+  (EdgeRecord (renaming (def-renaming r module-label surface modifiers))
+              (types (type-renaming surface modifiers))
+              (kept (kept-spellings surface modifiers))
+              (range r)))
+
+;; `decls` of the module `module` with each binding under every name an edge
+;; keeps it as, `by-original` (`applyDefRenaming`).
+;; - An extern no edge keeps under its own name is also bound under its
+;;   qualified reference, which a published body may name.
+;; - A deprecation goes with the names; one of a trait method stays.
+;; - A foreign alias published for a body keeps its name.
+(: (-> string (Map Symbol (List Symbol)) (List Decl) (List Decl)))
+(defun (apply-def-renaming module by-original decls)
+  (: (-> Symbol (List Symbol)))
+  (defun (visible n) (match (map-try-ref by-original n) ((Some names) names) (None Nil)))
+  (def method-keys
+    (loop (:for d decls)
+          (:when-let (DTrait key _ _ _ signatures _ _ _ _) d)
+          (:subloop)
+          (:for (Tuple m _ _) signatures)
+          (:acc out (hash-setting (string->symbol (trait-method-key (txt key) (txt m)))))
+      => out))
+  (loop (:for d decls)
+        (:subloop)
+        (:for out-decl
+              (match d
+                ((DDeprecated name _ _) #:when (hashset-contains? method-keys name) (list d))
+                ((DExtern name origin t constraints r)
+                 (def spellings (visible name))
+                 (def hidden
+                   (if (list-contains? spellings name)
+                       Nil
+                       (let ((home (if (= (record-ref origin origin-module) "") module (record-ref origin origin-module))))
+                         (list (string->symbol (qualified-binding home (txt (record-ref origin original-name))))))))
+                 (loop (:for v (list-append spellings hidden))
+                       (:acc out (listing (DExtern v origin t constraints r)))
+                   => out))
+                ((DDeprecated name instead r)
+                 (loop (:for v (visible name)) (:acc out (listing (DDeprecated v instead r))) => out))
+                ((DImportExtern specs r)
+                 (def kept
+                   (loop (:for s specs)
+                         (:subloop)
+                         (:for k (if (string-starts-with? (txt (record-ref s alias)) published-alias-prefix)
+                                     (list s)
+                                     (loop (:for v (visible (record-ref s alias)))
+                                           (:acc out (listing (record-set s (alias v))))
+                                       => out)))
+                         (:acc out (listing k))
+                     => out))
+                 (if (list-empty? kept) Nil (list (DImportExtern kept r))))
+                (other (list other))))
+        (:acc out (listing out-decl))
+    => out))
+
+;; The declarations `decls` of the module `module` as the edges `edges` see
+;; them: a `DImportAlias` for each extra spelling an edge gives a type or a
+;; trait, at that edge's import, then the declarations with each binding
+;; renamed, and without the bare spellings no edge keeps (`makeView` and
+;; `viewOf`).
+(: (-> string (List Decl) (List EdgeRecord) (List Decl)))
+(defun (module-view module decls edges)
+  ;; Each original's spellings over the edges, each once, in edge order.
+  (def by-original
+    (loop (:for e edges)
+          (:subloop)
+          (:for (Tuple original visible) (entries-by-text (record-ref e renaming)))
+          (:acc m (folding (map-empty)
+                           (let ((now (match (map-try-ref m original) ((Some vs) vs) (None Nil))))
+                             (if (list-contains? now visible) m (map-set m original (list-append now (list visible)))))))
+      => m))
+  (def type-spellings
+    (loop (:for e edges)
+          (:subloop)
+          (:for (Tuple original visible kind) (record-ref e types))
+          (:acc seen (folding Nil
+                              (if (loop (:for (Tuple o v k _) seen)
+                                        (:finish (and (= o original) (= v visible) (= k kind)) #t)
+                                    => #f)
+                                  seen
+                                  (Cons (Tuple original visible kind (record-ref e range)) seen))))
+      => (list-reverse seen)))
+  (def kept
+    (loop (:for e edges)
+          (:subloop)
+          (:for k (hashset->list (record-ref e kept)))
+          (:acc out (hash-setting k))
+      => out))
+  (def kept-decls
+    (loop (:for d decls)
+          (:when (match d
+                   ((DImportAlias _ key kind _)
+                    (match kind
+                      (AliasDef #t)
+                      (AliasMacro #t)
+                      (_ (hashset-contains? kept key))))
+                   (_ #t)))
+          (:acc out (listing d))
+      => out))
+  (list-append
+   (loop (:for (Tuple original visible kind r) type-spellings)
+         (:acc out (listing (DImportAlias visible original kind r)))
+     => out)
+   (apply-def-renaming module by-original kept-decls)))

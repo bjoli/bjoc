@@ -1,0 +1,449 @@
+;; (bjoc load-dll) — the declarations an imported assembly makes, read from
+;; its metadata, as the `.dll` branch of `Pipeline.resolveDependency`.
+;;
+;; - `dll-decls` returns them before any import's modifiers: the module as it
+;;   describes itself.
+;; - An inline template's body is parsed when it is read, where the F#
+;;   compiler parses it when it is first spliced.
+;; - `dll-facts` returns what its metadata says about its exports beyond the
+;;   declarations.
+;; - `resolve-import` returns the assembly an import names, against the
+;;   standard library's packages only (no `--roots`), and without building a
+;;   source it finds.
+;; - Not ported yet: the macros a published body is parsed with
+;;   (`withMacrosOf`), the constrained bodies, the trait origins, and
+;;   reserving the names the metadata holds.
+
+(export DllDecls dll-decls dll-facts qualified-binding resolve-import codes-syntax assembly-key)
+
+(import (std prelude))
+(import (bjoc ast))
+(import (bjoc ast-util))
+(import (bjoc metadata))
+(import (bjoc syntax-reader))
+(import (only (bjoc decl-parser) parse-module))
+(import (only (bjoc parser) parse-expr))
+(import (only (bjoc letrecify) letrecify-expr))
+(import (only (bjoc naming) bare-type-name std-module-key? sanitize module-name-of-key))
+(import (only (bjoc type-show) namespace-of-key module-key?))
+(import (only (bjoc obligations) bare-trait-name))
+(import (only (bjoc trait-decl) trait-method-key))
+(import (only (bjoc fail) fail))
+(import (only (bjoc imports) ImportedFacts))
+
+(import/class
+  (AssemblyName (: System.Reflection.AssemblyName)))
+
+(import/extern
+  (assembly-name-of (: System.Reflection.AssemblyName.GetAssemblyName (-> string AssemblyName)))
+  (file-exists? (: System.IO.File.Exists (-> string bool)))
+  (directory-exists? (: System.IO.Directory.Exists (-> string bool)))
+  (full-path (: System.IO.Path.GetFullPath (-> string string)))
+  (path-combine (: System.IO.Path.Combine (-> string string string)))
+  (directory-of (: System.IO.Path.GetDirectoryName (-> string string)))
+  (change-extension (: System.IO.Path.ChangeExtension (-> string string string))))
+
+;; What an assembly's metadata declares.
+;; - `key`: its module key.
+;; - `decls`: its own declarations, in the order `resolveDependency` makes
+;;   them: the spellings of its types, its traits and the types it
+;;   re-exports, the declarations its code fields hold, its exported
+;;   bindings, and its inline templates.
+;; - `carried`: a `DModule` for each other module whose types or traits it
+;;   passes on.
+(type (: DllDecls (Record (: key string)
+                          (: decls (List Decl))
+                          (: carried (List Decl))
+                          (: metadata Metadata))))
+
+;; The name of the assembly at `path`, which is the module key it was built
+;; under. `Naming.moduleKeyOfPath` of the path is the key an importer uses,
+;; and differs where the directory is not the one it was built in.
+(: (-> string string))
+(defun (assembly-key path)
+  (.-Name (assembly-name-of path)))
+
+;; The reference a published body uses for `name` of the module `m`
+;; (`Naming.qualifiedBinding`).
+(: (-> string string string))
+(defun (qualified-binding m name)
+  (def cls (str (sanitize (module-name-of-key m)) "_Module"))
+  (str (if (module-key? m) (str (namespace-of-key m) "." cls) cls) "::" name))
+
+;; The forms of `codes` read as one text, each one's lines after the
+;; previous one's (`ModuleMetadata.formsOf`), as `Syntax`.
+(: (-> string (Option string) (List Code) (List Syntax)))
+(defun (codes-syntax file home codes)
+  (def/mutable shift 0)
+  (loop (:for c codes)
+        (:subloop)
+        (:for form (let ((forms (forms-syntax file home (code-forms c shift))))
+                     (set! shift (+ shift (code-lines c)))
+                     forms))
+        (:acc out (listing form))
+    => out))
+
+;; The lists of `lists`, one after another.
+(: (-> (List (List 'a)) (List 'a)))
+(defun (concat lists)
+  (loop (:for l lists) (:subloop) (:for x l) (:acc out (listing x)) => out))
+
+;; `items` grouped by `key-of`, the groups in the order their first item
+;; comes (`List.groupBy`).
+(: (-> (-> 'a string) (List 'a) (List (Tuple string (List 'a)))))
+(defun (group-by key-of items)
+  (def keys
+    (loop (:for item items)
+          (:acc seen (folding Nil (if (list-contains? seen (key-of item)) seen (Cons (key-of item) seen))))
+      => (list-reverse seen)))
+  (loop (:for k keys)
+        (:acc out (listing (Tuple k (loop (:for item items)
+                                          (:when (= (key-of item) k))
+                                          (:acc group (listing item))
+                                      => group))))
+    => out))
+
+(: (-> (List Decl) SrcRange))
+(defun (first-range decls)
+  (decl-range (list-head decls)))
+
+;; The bare spellings of the types `decls` declare, where a spelling differs
+;; from the key (`typeSpellingDecls`).
+(: (-> string (List Decl) (List Decl)))
+(defun (type-spellings key decls)
+  (: (-> AliasKind SrcRange Symbol (List Decl)))
+  (defun (spelling-of kind r keyed)
+    (def name (bare-type-name key (symbol->string keyed)))
+    (if (= name (symbol->string keyed)) Nil (list (DImportAlias (string->symbol name) keyed kind r))))
+  (: (-> SrcRange TypeDef (List Decl)))
+  (defun (of-type r td)
+    (list-append (spelling-of AliasType r (record-ref td name))
+                 (match (record-ref td kind)
+                   ((Union cases)
+                    (loop (:for c cases)
+                          (:subloop)
+                          (:for d (match c
+                                    ((SimpleCase n _) (spelling-of AliasConstructor r n))
+                                    ((DataCase n _ _) (spelling-of AliasConstructor r n))))
+                          (:acc out (listing d))
+                      => out))
+                   ((Record _ _) (spelling-of AliasConstructor r (record-ref td name)))
+                   ((Newtype _) (spelling-of AliasConstructor r (record-ref td name)))
+                   ((Alias _) Nil))))
+  (loop (:for d decls)
+        (:subloop)
+        (:for s (match d
+                  ((DType tds r) (loop (:for td tds) (:subloop) (:for s (of-type r td)) (:acc out (listing s)) => out))
+                  ((DTypeRec tds r) (loop (:for td tds) (:subloop) (:for s (of-type r td)) (:acc out (listing s)) => out))
+                  (_ Nil)))
+        (:acc out (listing s))
+    => out))
+
+;; The bare spellings of the traits `decls` declare and of their methods
+;; (`traitSpellingDecls`).
+(: (-> (List Decl) (List Decl)))
+(defun (trait-spellings decls)
+  (loop (:for d decls)
+        (:subloop)
+        (:for s (match d
+                  ((DTrait key _ _ _ signatures _ _ _ r)
+                   (def k (symbol->string key))
+                   (if (= (bare-trait-name k) k)
+                       Nil
+                       (Cons (DImportAlias (string->symbol (bare-trait-name k)) key AliasTrait r)
+                         (loop (:for (Tuple m _ _) signatures)
+                               (:acc out (listing (DImportAlias m
+                                                                (string->symbol (trait-method-key k (symbol->string m)))
+                                                                AliasMethod
+                                                                r)))
+                           => out))))
+                  (_ Nil)))
+        (:acc out (listing s))
+    => out))
+
+;; Each entry of `entries` with its declarations, if it has any
+;; (`reExportedGroups`, `carriedGroups`).
+(: (-> string (List ReExportedType) (List (Tuple ReExportedType (List Decl)))))
+(defun (type-groups file entries)
+  (loop (:for entry entries)
+        (:let decls (parse-module (forms-syntax file None (code-forms (record-ref entry decl) 0))))
+        (:when (not (list-empty? decls)))
+        (:acc out (listing (Tuple entry decls)))
+    => out))
+
+;; The spellings of the re-exported types of `groups` and of their
+;; constructors (`reExportedSpellings`).
+(: (-> (List (Tuple ReExportedType (List Decl))) (List Decl)))
+(defun (re-exported-spellings groups)
+  (loop (:for (Tuple entry decls) groups)
+        (:subloop)
+        (:for d (let ()
+                  (: (-> Symbol Symbol))
+                  (defun (bare n)
+                    (string->symbol (bare-type-name (record-ref entry origin-module) (symbol->string n))))
+                  (def r (first-range decls))
+                  (: (-> TypeDef (List (Tuple Symbol Symbol))))
+                  (defun (constructors td)
+                    (match (record-ref td kind)
+                      ((Union cs)
+                       (loop (:for c cs)
+                             (:acc out (listing (match c
+                                                  ((SimpleCase n _) (Tuple (bare n) n))
+                                                  ((DataCase n _ _) (Tuple (bare n) n)))))
+                         => out))
+                      ((Record _ _) #:when (= (symbol->string (record-ref td name)) (record-ref entry key))
+                       (list (Tuple (string->symbol (record-ref entry name)) (string->symbol (record-ref entry key)))))
+                      ((Newtype _) #:when (= (symbol->string (record-ref td name)) (record-ref entry key))
+                       (list (Tuple (string->symbol (record-ref entry name)) (string->symbol (record-ref entry key)))))
+                      (_ Nil)))
+                  (def pairs
+                    (loop (:for d decls)
+                          (:subloop)
+                          (:for td (match d
+                                     ((DType tds _) tds)
+                                     ((DTypeRec tds _) tds)
+                                     (_ Nil)))
+                          (:subloop)
+                          (:for p (constructors td))
+                          (:acc out (listing p))
+                      => out))
+                  (Cons (DImportAlias (string->symbol (record-ref entry name))
+                                      (string->symbol (record-ref entry key))
+                                      AliasType
+                                      r)
+                        (loop (:for (Tuple visible n) pairs)
+                              (:acc out (listing (DImportAlias visible n AliasConstructor r)))
+                          => out))))
+        (:acc out (listing d))
+    => out))
+
+;; An exported binding as an extern, and its `DDeprecated` after it
+;; (`externDecls`).
+(: (-> string string ExportedDef (List Decl)))
+(defun (extern-decls file key d)
+  (loop (:for decl (parse-module (forms-syntax file None (code-forms (record-ref d signature) 0))))
+        (:subloop)
+        (:for out-decl
+              (match decl
+                ((DSignature name t constraints r)
+                 (def origin
+                   (match (record-ref d origin)
+                     ((Some (Tuple m original))
+                      (ImportAlias (origin-module m)
+                                   (original-name (string->symbol original))
+                                   (kind AliasDef)
+                                   (method (record-ref d method))
+                                   (mutable (record-ref d mutable))))
+                     (None
+                      (ImportAlias (origin-module "")
+                                   (original-name name)
+                                   (kind AliasDef)
+                                   (method (record-ref d method))
+                                   (mutable (record-ref d mutable))))))
+                 (def declared
+                   (if (record-ref d implicit)
+                       (let ((home (if (= (record-ref origin origin-module) "") key (record-ref origin origin-module))))
+                         (string->symbol (qualified-binding home (symbol->string (record-ref origin original-name)))))
+                       name))
+                 (def ext (DExtern declared origin t constraints r))
+                 (if (= (record-ref d deprecated) "")
+                     (list ext)
+                     (list ext (DDeprecated declared (record-ref d deprecated) r))))
+                (other (list other))))
+        (:acc out (listing out-decl))
+    => out))
+
+;; An inline template as a `DInlineImpl` (`inlineImplDecl`).
+(: (-> string InlineTemplateEntry Decl))
+(defun (inline-impl-decl file entry)
+  (def body (record-ref entry body))
+  (def (Tuple sl sc) (code-start body))
+  (def (Tuple el ec) (code-end body))
+  (def range (metadata-range file sl sc el ec))
+  (def expr
+    (match (forms-syntax file (Some (record-ref entry origin-module)) (code-forms body 0))
+      ((List form) (letrecify-expr (parse-expr form)))
+      (_ (fail (str "Malformed inline template body in metadata for '" (record-ref entry trait-name)
+                    "." (record-ref entry method-name) "'.")))))
+  (DInlineImpl (string->symbol (record-ref entry trait-name))
+               (string->symbol (record-ref entry method-name))
+               (record-ref entry impl-key)
+               (record-ref entry origin-module)
+               (loop (:for p (record-ref entry params)) (:acc out (listing (string->symbol p))) => out)
+               expr
+               (loop (:for (Tuple k v) (record-ref entry qualification))
+                     (:acc out (listing (Tuple (string->symbol k) (string->symbol v))))
+                 => out)
+               range))
+
+;; The declarations of the assembly at `path`, whose module key is `key`, or
+;; why its metadata cannot be read.
+(: (-> string string (Result string DllDecls)))
+(defun (dll-decls path key)
+  (match (read-metadata path)
+    ((Err e) (Err e))
+    ((Ok meta)
+     (def decl-code
+       (concat (list (record-ref meta unit-decls)
+                           (record-ref meta type-decls)
+                           (record-ref meta extern-decls)
+                           (record-ref meta trait-decls)
+                           (record-ref meta impl-decls))))
+     (def all-from-text
+       (if (list-empty? decl-code) Nil (parse-module (codes-syntax path (Some key) decl-code))))
+     (def trait-origins (record-ref meta trait-origins))
+     (: (-> Symbol (Option string)))
+     (defun (trait-origin k)
+       (loop (:for (Tuple t m) trait-origins)
+             (:finish (= t (symbol->string k)) (Some m))
+         => None))
+     (def rekeys (not (std-module-key? key)))
+     (: (-> Decl bool))
+     (defun (carried-trait? d)
+       (match d
+         ((DTrait k _ _ _ _ _ _ _ _)
+          (and rekeys
+               (match (trait-origin k) ((Some _) #t) (None #f))
+               (= (bare-trait-name (symbol->string k)) (symbol->string k))))
+         (_ #f)))
+     (def carried-traits
+       (loop (:for (Tuple m decls)
+                   (group-by (fun (d)
+                               (match d
+                                 ((DTrait k _ _ _ _ _ _ _ _) (match (trait-origin k) ((Some m) m) (None "")))
+                                 (_ "")))
+                             (loop (:for d all-from-text) (:when (carried-trait? d)) (:acc out (listing d)) => out)))
+             (:acc out (listing (DModule (string->symbol m) decls (first-range decls))))
+         => out))
+     (def from-text
+       (loop (:for d all-from-text) (:when (not (carried-trait? d))) (:acc out (listing d)) => out))
+     (def re-exported (type-groups path (record-ref meta re-exported-types)))
+     (def carried-groups (type-groups path (record-ref meta carried-types)))
+     (def carried
+       (list-append
+        (loop (:for (Tuple m group) (group-by (fun (g) (match g ((Tuple e _) (record-ref e origin-module))))
+                                              (list-append re-exported carried-groups)))
+              (:let decls (loop (:for (Tuple _ ds) group) (:subloop) (:for d ds) (:acc out (listing d)) => out))
+              (:acc out (listing (DModule (string->symbol m) decls (first-range decls))))
+          => out)
+        carried-traits))
+     (def externs
+       (loop (:for d (record-ref meta defs))
+             (:subloop)
+             (:for e (extern-decls path key d))
+             (:acc out (listing e))
+         => out))
+     (def inline-impls
+       (loop (:for entry (record-ref meta inline-templates))
+             (:acc out (listing (inline-impl-decl path entry)))
+         => out))
+     (Ok (DllDecls (key key)
+                   (decls (concat (list (type-spellings key from-text)
+                                              (trait-spellings from-text)
+                                              (re-exported-spellings re-exported)
+                                              from-text
+                                              externs
+                                              inline-impls)))
+                   (carried carried)
+                   (metadata meta))))))
+
+;; What the metadata of `dd` says about its exports beyond the declarations,
+;; each name with its origin, in the order the metadata lists them (the
+;; `facts` of `resolveDependency`).
+;; - An origin is where the export's extern says it was defined: the module
+;;   a facade passes it on from, or this one.
+;; - Each entry of `raising-defs`, `run-time-type-params` and
+;;   `elsewhere-params` is `name|items`, the items separated by `,`, and a
+;;   run-time parameter is `position=name`.
+(: (-> DllDecls ImportedFacts))
+(defun (dll-facts dd)
+  (def meta (record-ref dd metadata))
+  (: (-> string (Tuple string string)))
+  (defun (origin-of name)
+    (match (loop (:for d (record-ref meta defs))
+                 (:finish (= (record-ref d name) name) (record-ref d origin))
+             => None)
+      ((Some o) o)
+      (None (Tuple (record-ref dd key) name))))
+  (: (-> string (Tuple Symbol string Symbol)))
+  (defun (named name)
+    (def (Tuple m o) (origin-of name))
+    (Tuple (string->symbol name) m (string->symbol o)))
+  (: (-> string (Tuple string (List string))))
+  (defun (entry-parts entry)
+    (def (Some (Tuple name items)) (string-split-once entry "|") :panic)
+    (Tuple name (vec->list (string-split items ","))))
+  (: (-> string (Tuple string string)))
+  (defun (position-name p)
+    (def (Some parts) (string-split-once p "=") :panic)
+    parts)
+  (: (-> (List string) (List (Tuple Symbol string Symbol))))
+  (defun (all-named names)
+    (loop (:for n names) (:acc out (listing (named n))) => out))
+  (ImportedFacts
+   (blocking (all-named (record-ref meta blocking-defs)))
+   (waiting (all-named (record-ref meta waiting-defs)))
+   (raising (loop (:for entry (record-ref meta raising-defs))
+                  (:let (Tuple name types) (entry-parts entry))
+                  (:acc out (listing (Tuple (named name) types)))
+              => out))
+   (run-time (loop (:for entry (record-ref meta run-time-type-params))
+                   (:let (Tuple name params) (entry-parts entry))
+                   (:let (Tuple m o) (origin-of name))
+                   (:acc out (listing
+                              (Tuple m
+                                     (string->symbol o)
+                                     (loop (:for p params)
+                                           (:let (Tuple i v) (position-name p))
+                                           (:acc ps (listing (Tuple (string->int/raise i) (string->symbol v))))
+                                       => ps))))
+               => out))
+   (elsewhere (loop (:for entry (record-ref meta elsewhere-params))
+                    (:let (Tuple name positions) (entry-parts entry))
+                    (:let (Tuple m o) (origin-of name))
+                    (:acc out (listing
+                               (Tuple m
+                                      (string->symbol o)
+                                      (loop (:for p positions) (:acc ps (listing (string->int/raise p))) => ps))))
+                => out))
+   (doubles (all-named (record-ref meta double-defs)))))
+
+;; The assembly an import of `spec` from the file at `base` names, or why
+;; there is none (`Pipeline.resolveImport` without building). `home` is the
+;; installation's directory, whose `lib` holds a package per directory.
+(: (-> string string ImportSpec (Result string string)))
+(defun (resolve-import home base spec)
+  (: (-> string (Option string)))
+  (defun (artefact-of raw)
+    (def bjo (if (string-ends-with? raw ".bjo") raw (str raw ".bjo")))
+    (def dll (change-extension bjo ".dll"))
+    (cond
+      ((file-exists? bjo) (Some dll))
+      ((file-exists? dll) (Some dll))
+      ((file-exists? raw) (Some raw))
+      (else None)))
+  (match (record-ref spec path)
+    ((RelativePath p)
+     (def raw (full-path (path-combine (directory-of base) p)))
+     (match (artefact-of raw)
+       ((Some a) (Ok a))
+       (None (Err (str "no such file: " p " (looked for " raw ").")))))
+    ((ModulePath parts)
+     (def shown (str "(" (string-join (list->vec parts) " ") ")"))
+     (match parts
+       ((Cons package (Cons first rest)) #:when (directory-exists? (str home "/lib/" package))
+        (def file (full-path (str home "/lib/" package "/" (string-join (list->vec (Cons first rest)) "/") ".bjo")))
+        (match (artefact-of file)
+          ((Some a) (Ok a))
+          (None (Err (str "no module " shown ": package (" package ") at " home "/lib/" package " has no "
+                          (string-join (list->vec (Cons first rest)) "/") ".bjo.")))))
+       ((List package) #:when (directory-exists? (str home "/lib/" package))
+        (Err (str "no module " shown ": " shown " is a package, not a module in one. Its modules are the files under "
+                  (full-path (str home "/lib/" package)) ", imported as (" package " name).")))
+       (_
+        ;; The package it would be in: all but the last part, or the one part.
+        (def owner (match parts
+                     ((List _) parts)
+                     (_ (list-reverse (list-tail (list-reverse parts))))))
+        (Err (str "no module " shown ": no package named (" (string-join (list->vec owner) " ")
+                  ") is known to this build.")))))))
