@@ -1,0 +1,899 @@
+;; (bjoc clr-constraints) — the constraints of .NET generics, checked where
+;; Bjolang uses them (`ClrConstraints.run` and `checkUndecided`).
+;;
+;; - A .NET generic method or type can require of a type argument a value
+;;   type, a reference type, a constructor of no parameters, or an interface
+;;   or base class. A call or a type that breaks one is rejected at the place
+;;   it was written, once the types are known.
+;; - A generic Bjolang function is a generic C# method: what the .NET
+;;   generics it uses require of its type variables is inferred, over the
+;;   calls between the module's generic functions, and checked at its calls.
+;; - A call that leaves undecided a type argument the callee uses at run time
+;;   is rejected.
+;;
+;; Differs from F# in what it allocates, not in what it returns:
+;; - A node's type is pruned and searched for a constrained .NET generic only
+;;   when a search of its unpruned form can find one.
+;; - Whether a type holds an undecided type prunes it once, not once per
+;;   level.
+;; - The constrained definitions are cached by the type's symbol.
+;;
+;; Error handling:
+;; - `constraint-errors` returns, for each declaration, the first broken
+;;   constraint in it.
+;; - `undecided-errors` returns every call that leaves a type used at run
+;;   time undecided.
+
+(export constraint-errors undecided-errors)
+
+(import (std prelude))
+(import (std mutable map))
+(import (bjoc types))
+(import (bjoc typed-ast))
+(import (bjoc registry))
+(import (only (bjoc ast) SrcRange))
+(import (only (bjoc unify) Checker checker-cells prune prune-flags))
+(import (only (bjoc typed-visit) iter-children decl-exprs))
+(import (only (bjoc type-show) show-type module-key?))
+(import (only (bjoc fail) fail fail! format-pos))
+(import (only (std interop) clr-default))
+(import (only (bjoc clr-reflect) ClrType try-resolve-type try-clr-type-of make-generic))
+(import (only (bjoc dotnet-interop) map-clr-type))
+(import (only (bjoc effect-graph) written-name-of))
+
+(import/class (MethodInfo (: System.Reflection.MethodInfo)))
+
+;; ---------------------------------------------------------------------------
+;; .NET generic parameters
+;; ---------------------------------------------------------------------------
+
+;; The special constraints of a generic parameter, by their names in the
+;; `GenericParameterAttributes` it prints.
+;; - `struct`: `NotNullableValueTypeConstraint`.
+;; - `class`: `ReferenceTypeConstraint`.
+;; - `new`: `DefaultConstructorConstraint`.
+(type (: Special (Record (: struct bool) (: class bool) (: new bool))))
+
+(: (-> ClrType Special))
+(defun (special-of p)
+  (def attrs (.ToString (.-GenericParameterAttributes p)))
+  (Special (struct (string-contains? attrs "NotNullableValueTypeConstraint"))
+           (class (string-contains? attrs "ReferenceTypeConstraint"))
+           (new (string-contains? attrs "DefaultConstructorConstraint"))))
+
+(: (-> ClrType bool))
+(defun (nullable? t)
+  (and (.-IsGenericType t)
+       (= (.-FullName (.GetGenericTypeDefinition t)) "System.Nullable`1")))
+
+;; Whether `t` has a public constructor of no parameters.
+(: (-> ClrType bool))
+(defun (default-constructor? t)
+  (not (eq? (.GetConstructor t (vec->array [])) (clr-default))))
+
+;; A .NET type as a reader of a constraint writes it:
+;; `System.Numerics.INumber<T>`.
+(: (-> ClrType string))
+(defun (show-clr t)
+  (cond
+    ((.-IsGenericParameter t) (.-Name t))
+    ((.-IsGenericType t)
+     (def name (.-FullName (.GetGenericTypeDefinition t)))
+     (def bare (match (string-search name "`") ((Some at) (substring name (string-cursor-start name) at)) (None name)))
+     (str bare "<" (string-join (list->vec (loop (:for a (array->list (.GetGenericArguments t)))
+                                                 (:acc out (listing (show-clr a)))
+                                             => out))
+                                ", ")
+          ">"))
+    ;; A type that holds a generic parameter has no full name.
+    ((.-ContainsGenericParameters t) (.-Name t))
+    (else (.-FullName t))))
+
+(: (-> (Array %a) (List %a)))
+(defun (array->list a)
+  (loop (:for i (range 0 (array-length a))) (:acc out (listing (array-ref a i))) => out))
+
+;; `c` with the generic parameters it names replaced by their arguments: a
+;; method's by `method-args`, a type's by `type-args` (`substitute`).
+;; - None when it names a parameter there is no argument for, or when the
+;;   result breaks a constraint of its own, as `INumber<string>` does.
+(: (-> (Array ClrType) (Array ClrType) ClrType (Option ClrType)))
+(defun (substitute method-args type-args c)
+  (cond
+    ((.-IsGenericParameter c)
+     (def args (if (eq? (.-DeclaringMethod c) (clr-default)) type-args method-args))
+     (def at (.-GenericParameterPosition c))
+     (if (< at (array-length args)) (Some (array-ref args at)) None))
+    ((.-IsArray c)
+     (match (substitute method-args type-args (.GetElementType c))
+       ((Some e) (Some (.MakeArrayType e)))
+       (None None)))
+    ((and (.-IsGenericType c) (.-ContainsGenericParameters c))
+     (def args (loop (:for a (array->list (.GetGenericArguments c)))
+                     (:acc out (listing (substitute method-args type-args a)))
+                 => out))
+     (if (loop (:for a args) (:finish (not (some? a)) #f) => #t)
+         (make-generic (.GetGenericTypeDefinition c)
+                       (loop (:for a args) (:when-let (Some x) a) (:acc out (listing x)) => out))
+         None))
+    (else (Some c))))
+
+;; What the generic parameter `p` requires and `arg` is not, as a phrase, or
+;; None when `arg` fits (`broken`). A constraint that names a parameter with
+;; no argument here is passed over.
+(: (-> (Array ClrType) (Array ClrType) ClrType ClrType (Option string)))
+(defun (broken method-args type-args p arg)
+  (def special (special-of p))
+  (cond
+    ((and (record-ref special struct) (or (not (.-IsValueType arg)) (nullable? arg)))
+     (Some "a value type (struct)"))
+    ((and (record-ref special class) (.-IsValueType arg))
+     (Some "a reference type (class)"))
+    ((and (record-ref special new) (not (.-IsValueType arg)) (not (default-constructor? arg)))
+     (Some "a type with a public constructor of no parameters (new())"))
+    (else
+     (def no-args (and (= (array-length method-args) 0) (= (array-length type-args) 0)))
+     (loop (:for c (array->list (.GetGenericParameterConstraints p)))
+           (:let fits (match (substitute method-args type-args c)
+                        ((Some concrete) (.IsAssignableFrom concrete arg))
+                        ;; The constraint names its own parameter with this
+                        ;; argument, and that breaks one of its constraints.
+                        (None (not (and (.-ContainsGenericParameters c) (not no-args))))))
+           (:finish (not fits) (Some (show-clr c)))
+       => None))))
+
+;; The first of `parameters` that its argument breaks: its index, the
+;; parameter and what it requires (`firstBroken`).
+(: (-> (Array ClrType) (Array ClrType) (Array ClrType) (Array ClrType) (Option (Tuple int ClrType string))))
+(defun (first-broken method-args type-args parameters args)
+  (loop (:for i (range 0 (min (array-length parameters) (array-length args))))
+        (:let p (array-ref parameters i))
+        (:when-let (Some what) (broken method-args type-args p (array-ref args i)))
+        (:finish #t (Some (Tuple i p what)))
+    => None))
+
+;; ---------------------------------------------------------------------------
+;; Methods
+;; ---------------------------------------------------------------------------
+
+;; The generic definitions named `name` on `declaring-type` with `arity` type
+;; parameters, in `GetMethods` order.
+(: (-> string string int (List MethodInfo)))
+(defun (generic-methods declaring-type name arity)
+  (match (try-resolve-type declaring-type)
+    ((Some t)
+     (loop (:for m (array->list (.GetMethods t)))
+           (:when (and (= (.-Name m) name)
+                       (.-IsGenericMethodDefinition m)
+                       (= (array-length (.GetGenericArguments m)) arity)))
+           (:acc out (listing m))
+       => out))
+    (None '())))
+
+;; The `index`th of `xs`.
+(: (-> (List %a) int %a))
+(defun (nth xs index)
+  (match xs
+    ((Cons x rest) (if (= index 0) x (nth rest (- index 1))))
+    (Nil (fail "internal: nth past the end"))))
+
+;; A generic method's call at `type-args`, checked (`checkCall`). None when
+;; it fits, or when it cannot be told: a type argument that is not known or
+;; has no .NET type yet. Several definitions of one arity are overloads; the
+;; call is wrong only when every one of them rejects the arguments.
+(: (-> Checker Registry string string (List HMType) (Option string)))
+(defun (check-call ch reg declaring-type name type-args)
+  (def c (checker-cells ch))
+  (def pruned (loop (:for t type-args) (:acc out (listing (prune ch reg t))) => out))
+  (def clr (loop (:for t pruned) (:acc out (listing (try-clr-type-of c t))) => out))
+  (if (or (list-empty? type-args) (loop (:for x clr) (:finish (not (some? x)) #t) => #f))
+      None
+      (let ()
+        (def args (vec->array (list->vec (loop (:for x clr) (:when-let (Some t) x) (:acc out (listing t)) => out))))
+        (def verdicts (loop (:for m (generic-methods declaring-type name (array-length args)))
+                            (:acc out (listing (first-broken args (vec->array []) (.GetGenericArguments m) args)))
+                        => out))
+        (def all-broken (loop (:for v verdicts) (:finish (not (some? v)) #f) => #t))
+        (match verdicts
+          ((Cons (Some (Tuple i p what)) _)
+           #:when all-broken
+           (Some (str "'" declaring-type "." name "' needs its type parameter " (.-Name p) " to be " what ", and here "
+                      (.-Name p) " is " (show-type c (nth pruned i)) ".")))
+          (_ None)))))
+
+;; ---------------------------------------------------------------------------
+;; Types
+;; ---------------------------------------------------------------------------
+
+;; Per type name, the arities asked about and the definition when some
+;; parameter of it is constrained.
+(def constrained-definitions (mutablemap))
+
+;; The definition of the generic .NET type `name` with `arity` arguments,
+;; when some parameter of it is constrained (`constrainedDefinition`). Most
+;; are not, and are passed over.
+(: (-> Symbol int (Option ClrType)))
+(defun (constrained-definition name arity)
+  (def known (match (mutablemap-try-ref constrained-definitions name) ((Some k) k) (None '())))
+  (match (loop (:for (Tuple a d) known) (:finish (= a arity) (Some d)) => None)
+    ((Some d) d)
+    (None
+     (def s (symbol->string name))
+     (def d
+       (if (or (not (string-contains? s ".")) (module-key? s))
+           None
+           (match (try-resolve-type (str s "`" (int->string arity)))
+             ((Some def)
+              (if (and (.-IsGenericTypeDefinition def)
+                       (loop (:for p (array->list (.GetGenericArguments def)))
+                             (:let sp (special-of p))
+                             (:finish (or (record-ref sp struct) (record-ref sp class) (record-ref sp new)
+                                          (> (array-length (.GetGenericParameterConstraints p)) 0))
+                                      #t)
+                         => #f))
+                  (Some def)
+                  None))
+             (None None))))
+     (mutablemap-set! constrained-definitions name (Cons (Tuple arity d) known))
+     d)))
+
+;; The first .NET generic type in `t`, pruned, whose arguments break its
+;; constraints (`checkType`).
+(: (-> Cells HMType (Option string)))
+(defun (check-type c t)
+  (: (-> (List HMType) (Option string)))
+  (defun (first ts)
+    (loop (:for x ts) (:when-let (Some m) (check-type c x)) (:finish #t (Some m)) => None))
+  (match t
+    ((TCon name args _)
+     #:when (not (list-empty? args))
+     (def own
+       (match (constrained-definition name (list-length args))
+         ((Some def)
+          (def clr (loop (:for a args) (:acc out (listing (try-clr-type-of c a))) => out))
+          (if (loop (:for x clr) (:finish (not (some? x)) #t) => #f)
+              None
+              (let ()
+                (def actual (vec->array (list->vec (loop (:for x clr) (:when-let (Some y) x) (:acc out (listing y)) => out))))
+                (match (first-broken (vec->array []) actual (.GetGenericArguments def) actual)
+                  ((Some (Tuple i p what))
+                   (Some (str (show-type c t) " is " (show-clr def) ", which needs " (.-Name p) " to be " what
+                              ", and here " (.-Name p) " is " (show-type c (nth args i)) ".")))
+                  (None None)))))
+         (None None)))
+     (match own
+       ((Some _) own)
+       (None (first args))))
+    ((TCon _ args _) (first args))
+    ((TTuple args _) (first args))
+    ((TFun ps r _ _) (first (Cons r ps)))
+    ((TNum carrier _ _) (check-type c carrier))
+    (_ None)))
+
+;; Whether pruned `t` has a .NET generic with constraints where `check-type`
+;; looks (`hasConstrained`).
+(: (-> HMType bool))
+(defun (has-constrained? t)
+  (match t
+    ((TCon name args _)
+     (and (not (list-empty? args))
+          (or (some? (constrained-definition name (list-length args)))
+              (loop (:for a args) (:finish (has-constrained? a) #t) => #f))))
+    ((TTuple args _) (loop (:for a args) (:finish (has-constrained? a) #t) => #f))
+    ((TFun ps r _ _) (or (has-constrained? r) (loop (:for a ps) (:finish (has-constrained? a) #t) => #f)))
+    ((TNum carrier _ _) (has-constrained? carrier))
+    (_ #f)))
+
+;; `t` with the solved metavariables at its head followed.
+(: (-> Cells HMType HMType))
+(defun (settle c t)
+  (match t
+    ((TMeta i)
+     (match (meta-value c i)
+       ((TMeta j) #:when (= i j) t)
+       (v (settle c v))))
+    (_ t)))
+
+;; Whether `t` pruned can have a .NET generic with constraints: as
+;; `has-constrained?`, through solved metavariables, and true at an
+;; associated type, which pruning can resolve to one.
+(: (-> Cells HMType bool))
+(defun (may-be-constrained? c t)
+  (match (settle c t)
+    ((TCon name args _)
+     (and (not (list-empty? args))
+          (or (some? (constrained-definition name (list-length args)))
+              (loop (:for a args) (:finish (may-be-constrained? c a) #t) => #f))))
+    ((TTuple args _) (loop (:for a args) (:finish (may-be-constrained? c a) #t) => #f))
+    ((TFun ps r _ _) (or (may-be-constrained? c r) (loop (:for a ps) (:finish (may-be-constrained? c a) #t) => #f)))
+    ((TNum carrier _ _) (may-be-constrained? c carrier))
+    ((TAssoc _ _ _ _) #t)
+    (_ #f)))
+
+;; ---------------------------------------------------------------------------
+;; Constraints of generic Bjolang functions
+;; ---------------------------------------------------------------------------
+
+;; What a type parameter of a generic Bjolang function is required to be.
+;; - `Implements`: an interface or a base class, in the function's own type
+;;   variables.
+(type (: Bound (Union ValueType ReferenceType Constructor (: Implements HMType))))
+
+;; `name` without its leading quotes (`Naming.typeParamKey`).
+(: (-> string string))
+(defun (param-key name)
+  (let next ((at (string-cursor-start name)))
+    (if (and (not (= at (string-cursor-end name))) (= (string-cursor-ref name at) #\'))
+        (next (string-cursor-next name at))
+        (substring name at (string-cursor-end name)))))
+
+(: (-> Symbol string))
+(defun (var-key v)
+  (param-key (symbol->string v)))
+
+(def value-type-type (try-resolve-type "System.ValueType"))
+
+;; What `p` requires, with the generic parameters of its method and type
+;; replaced by `args`, in Bjolang types (`boundsOf`).
+(: (-> ClrType (List (Tuple Symbol HMType)) (List Bound)))
+(defun (bounds-of p args)
+  (def special (special-of p))
+  (def struct (record-ref special struct))
+  (list-append
+   (list-append (cond (struct (list ValueType))
+                      ((record-ref special class) (list ReferenceType))
+                      (else '()))
+                (if (and (record-ref special new) (not struct)) (list Constructor) '()))
+   (loop (:for c (array->list (.GetGenericParameterConstraints p)))
+         (:when (match value-type-type ((Some v) (not (eq? c v))) (None #t)))
+         (:acc out (listing (Implements (subst-type-vars args (map-clr-type c)))))
+     => out)))
+
+;; The generic parameters `parameters` by the name `map-clr-type` gives them,
+;; with the arguments given for them, the last of a name first, as a map made
+;; from them would hold it (`argumentMap`).
+(: (-> (Array ClrType) (List HMType) (List (Tuple Symbol HMType))))
+(defun (argument-map parameters args)
+  (loop (:for i (range 0 (array-length parameters)))
+        (:for a args)
+        (:acc out (folding '() (Cons (Tuple (string->symbol (str "'" (.-Name (array-ref parameters i)))) a) out)))
+    => out))
+
+;; The bounds of `parameters` whose arguments in `args` are among `vars`, by
+;; the variable's key.
+(: (-> NameSet (Array ClrType) (List HMType) (List (Tuple string Bound))))
+(defun (bounds-at vars parameters args)
+  (def map (argument-map parameters args))
+  (loop (:for i (range 0 (array-length parameters)))
+        (:for a args)
+        (:when-let (TVar v) a)
+        (:let key (var-key v))
+        (:when (in-set? vars (string->symbol key)))
+        (:subloop)
+        (:for b (bounds-of (array-ref parameters i) map))
+        (:acc out (listing (Tuple key b)))
+    => out))
+
+;; The bounds `t` puts on `vars`: each constrained .NET generic in it whose
+;; argument is one of them (`typeBounds`).
+(: (-> NameSet HMType (List (Tuple string Bound))))
+(defun (type-bounds vars t)
+  (: (-> (List HMType) (List (Tuple string Bound))))
+  (defun (all ts)
+    (loop (:for x ts) (:subloop) (:for b (type-bounds vars x)) (:acc out (listing b)) => out))
+  (match t
+    ((TCon name args _)
+     #:when (not (list-empty? args))
+     (def own
+       (match (constrained-definition name (list-length args))
+         ((Some def) (bounds-at vars (.GetGenericArguments def) args))
+         (None '())))
+     (list-append own (all args)))
+    ((TCon _ args _) (all args))
+    ((TTuple args _) (all args))
+    ((TFun ps r _ _) (all (Cons r ps)))
+    ((TNum carrier _ _) (type-bounds vars carrier))
+    (_ '())))
+
+;; The bounds a call of a generic .NET method at `type-args` puts on `vars`
+;; (`callBounds`).
+(: (-> NameSet string string (List HMType) (List (Tuple string Bound))))
+(defun (call-bounds vars declaring-type name type-args)
+  (match (generic-methods declaring-type name (list-length type-args))
+    ((Cons m _) (bounds-at vars (.GetGenericArguments m) type-args))
+    (Nil '())))
+
+;; `t` with each type variable replaced by its entry in `m`, by key
+;; (`substituteKeys`).
+(: (-> (List (Tuple string HMType)) HMType HMType))
+(defun (substitute-keys m t)
+  (: (-> (List HMType) (List HMType)))
+  (defun (all ts)
+    (loop (:for x ts) (:acc out (listing (substitute-keys m x))) => out))
+  (match t
+    ((TVar v)
+     (def key (var-key v))
+     (loop (:for (Tuple k x) m) (:finish (= k key) x) => t))
+    ((TCon n args _) (tcon n (all args)))
+    ((TTuple ts _) (ttuple (all ts)))
+    ((TFun ps r e _) (tfun (all ps) (substitute-keys m r) e))
+    ((TNum carrier u _) (make-tnum (substitute-keys m carrier) u))
+    (_ t)))
+
+;; `keys` paired with `values`, the last of a key first, as a map made from
+;; them would hold it.
+(: (-> (List string) (List HMType) (List (Tuple string HMType))))
+(defun (by-key keys values)
+  (loop (:for k keys) (:for v values) (:acc out (folding '() (Cons (Tuple k v) out))) => out))
+
+(: (-> (List (Tuple string HMType)) string (Option HMType)))
+(defun (key-ref m key)
+  (loop (:for (Tuple k v) m) (:finish (= k key) (Some v)) => None))
+
+;; A generic function of the module: its type parameters, by key, and the
+;; declaration.
+(type (: Generic (Record (: params (List string)) (: decl TDecl))))
+
+;; The generic functions of `decls`, of nested modules included, in
+;; declaration order, a later one of a name replacing an earlier one.
+(: (-> (List TDecl) (Map Symbol Generic)))
+(defun (generics decls)
+  (: (-> (Map Symbol Generic) (List TDecl) (Map Symbol Generic)))
+  (defun (go acc ds)
+    (loop (:for d ds)
+          (:acc out (folding acc
+                             (match d
+                               ((TModule _ inner _) (go out inner))
+                               ((TDefun name targs _ _ _ _ _ _ _)
+                                #:when (not (list-empty? targs))
+                                (map-set out name (Generic (params (loop (:for a targs) (:acc ps (listing (var-key a))) => ps))
+                                                           (decl d))))
+                               (_ out))))
+      => out))
+  (go (map-empty) decls))
+
+(: (-> Generic NameSet))
+(defun (vars-of g)
+  (name-set (loop (:for p (record-ref g params)) (:acc out (listing (string->symbol p))) => out)))
+
+;; The bounds a generic function puts on its own type parameters before its
+;; calls are counted, and the calls of the module's generic functions in it
+;; with their type arguments (`direct`).
+(: (-> Checker Registry (Map Symbol Generic) Generic
+       (Tuple (List (Tuple string Bound)) (List (Tuple Symbol (List HMType))))))
+(defun (direct ch reg all g)
+  (def c (checker-cells ch))
+  (def vars (vars-of g))
+  (: (-> HMType (List (Tuple string Bound))))
+  (defun (bounds-of-type t)
+    (if (may-be-constrained? c t) (type-bounds vars (prune ch reg t)) '()))
+  (: (-> (List HMType) (List HMType)))
+  (defun (pruned ts)
+    (loop (:for t ts) (:acc out (listing (prune ch reg t))) => out))
+  (match (record-ref g decl)
+    ((TDefun _ _ args kws rest ret _ body _)
+     (def signature
+       (Cons ret (list-append (loop (:for (Tuple _ t) args) (:acc out (listing t)) => out)
+                              (list-append (loop (:for (Tuple _ t _) kws) (:acc out (listing t)) => out)
+                                           (match rest ((Some (Tuple _ t)) (list t)) (None '()))))))
+     (def bounds (listbuilder-empty))
+     (def calls (listbuilder-empty))
+     (loop (:for t signature) (:do (add-all! bounds (bounds-of-type t))))
+     (: (-> TypedExpr void))
+     (defun (walk e)
+       (add-all! bounds (bounds-of-type (typed-type e)))
+       (match (typed-node e)
+         ((TForeignStaticCall clr-type name _ (Some meta))
+          #:when (not (list-empty? (record-ref meta type-arguments)))
+          (add-all! bounds (call-bounds vars clr-type name (pruned (record-ref meta type-arguments)))))
+         ((TDotMethodCall _ name _ (Some meta))
+          #:when (not (list-empty? (record-ref meta type-arguments)))
+          (add-all! bounds (call-bounds vars (record-ref meta declaring-type) name
+                                                    (pruned (record-ref meta type-arguments)))))
+         ((TIdent name targs)
+          #:when (and (not (list-empty? targs)) (map-has-key? all name))
+          (listbuilder-add! calls (Tuple name (pruned targs))))
+         (_ unit))
+       (iter-children walk e))
+     (walk body)
+     (Tuple (listbuilder->list bounds) (listbuilder->list calls)))
+    (_ (Tuple '() '()))))
+
+;; `items` added to `b` in order.
+(: (-> (ListBuilder %a) (List %a) void))
+(defun (add-all! b items)
+  (loop (:for x items) (:do (listbuilder-add! b x))))
+
+;; `xs` without repeats, each where it first occurs, as `List.distinct`.
+(: (-> (List %a) (List %a)))
+(defun (distinct xs)
+  (loop (:for x xs)
+        (:acc seen (folding Nil (if (list-contains? seen x) seen (Cons x seen))))
+    => (list-reverse seen)))
+
+;; For each generic function of the module that has any: what its type
+;; parameters are required to be, by parameter key (`infer`).
+(: (-> Checker Registry (List TDecl) (Map Symbol (List (Tuple string Bound)))))
+(defun (infer-bounds ch reg decls)
+  (def all (generics decls))
+  (def directs (map-map (fun (_ g) (direct ch reg all g)) all))
+  ;; A call of `callee` at `targs` gives the caller each bound of the callee
+  ;; whose parameter it passes one of its own type variables for.
+  (: (-> Generic (Map Symbol (List (Tuple string Bound))) Symbol (List HMType) (List (Tuple string Bound))))
+  (defun (inherited caller known callee targs)
+    (def callee-params (record-ref (map-ref all callee) params))
+    (def vars (vars-of caller))
+    (if (not (= (list-length callee-params) (list-length targs)))
+        '()
+        (let ()
+          (def keyed (by-key callee-params targs))
+          (loop (:for (Tuple p b) (match (map-try-ref known callee) ((Some bs) bs) (None '())))
+                (:when-let (Some (TVar v)) (key-ref keyed p))
+                (:let key (var-key v))
+                (:when (in-set? vars (string->symbol key)))
+                (:acc out (listing (Tuple key (match b
+                                                ((Implements t) (Implements (substitute-keys keyed t)))
+                                                (other other)))))
+            => out))))
+  (def start (map-map (fun (_ d) (distinct (match d ((Tuple own _) own)))) directs))
+  (def result
+    (let fixpoint ((known start))
+      (def next
+        (map-map (fun (name g)
+                   (def (Tuple own calls) (map-ref directs name))
+                   (distinct (list-append own (loop (:for (Tuple callee targs) calls)
+                                                    (:subloop)
+                                                    (:for b (inherited g known callee targs))
+                                                    (:acc out (listing b))
+                                                => out))))
+                 all))
+      (if (same-bounds? next known) known (fixpoint next))))
+  (map-filter (fun (_ bs) (not (list-empty? bs))) result))
+
+(: (-> (Map Symbol (List (Tuple string Bound))) (Map Symbol (List (Tuple string Bound))) bool))
+(defun (same-bounds? a b)
+  (loop (:for (Tuple name bs) (map->list a))
+        (:finish (not (match (map-try-ref b name) ((Some other) (= bs other)) (None #f))) #f)
+    => #t))
+
+;; A bound as a reader of an error message writes it (`showBound`).
+(: (-> Cells Bound string))
+(defun (show-bound c b)
+  (match b
+    (ValueType "a value type (struct)")
+    (ReferenceType "a reference type (class)")
+    (Constructor "a type with a public constructor of no parameters (new())")
+    ((Implements t) (show-type c t))))
+
+;; Whether the .NET type `arg` meets `b`, with the function's type variables
+;; in `b` replaced by `args`, by key. True when it cannot be told (`meets`).
+(: (-> Cells (List (Tuple string HMType)) ClrType Bound bool))
+(defun (meets? c args arg b)
+  (match b
+    (ValueType (and (.-IsValueType arg) (not (nullable? arg))))
+    (ReferenceType (not (.-IsValueType arg)))
+    (Constructor (or (.-IsValueType arg) (default-constructor? arg)))
+    ((Implements t)
+     (match (try-clr-type-of c (substitute-keys args t))
+       ((Some clr) (.IsAssignableFrom clr arg))
+       (None #t)))))
+
+;; What the generic functions of the module require, for the calls of them.
+(type (: Known (Record (: inferred (Map Symbol (List (Tuple string Bound))))
+                       (: params (Map Symbol (List string))))))
+
+;; A call of the generic function `name` at `targs`, checked against what it
+;; requires (`checkGenericCall`). None when it meets it or that cannot be
+;; told.
+(: (-> Checker Registry Known Symbol (List HMType) (Option string)))
+(defun (check-generic-call ch reg known name targs)
+  (def c (checker-cells ch))
+  (match (Tuple (map-try-ref (record-ref known inferred) name) (map-try-ref (record-ref known params) name))
+    ((Tuple (Some bounds) (Some ps))
+     (if (not (= (list-length ps) (list-length targs)))
+         None
+         (let ()
+           (def keyed (by-key ps (loop (:for t targs) (:acc out (listing (prune ch reg t))) => out)))
+           (loop (:for (Tuple p b) bounds)
+                 (:let arg (match (key-ref keyed p) ((Some a) a) (None (fail "internal: a bound of no parameter"))))
+                 (:when-let (Some clr) (try-clr-type-of c arg))
+                 (:when (not (meets? c keyed clr b)))
+                 (:finish #t (Some (str "'" (symbol->string name) "' needs its type variable %" p " to be " (show-bound c b)
+                                        ", for the .NET generics it uses %" p " with, and here %" p " is " (show-type c arg) ".")))
+             => None))))
+    (_ None)))
+
+;; The first type parameter required to be a value type and a reference
+;; type at once (`conflict`).
+(: (-> (List (Tuple string Bound)) (Option string)))
+(defun (conflict bounds)
+  (: (-> string Bound bool))
+  (defun (has? p wanted)
+    (loop (:for (Tuple q b) bounds) (:finish (and (= q p) (= b wanted)) #t) => #f))
+  (loop (:for p (distinct (loop (:for (Tuple q _) bounds) (:acc out (listing q)) => out)))
+        (:finish (and (has? p ValueType) (has? p ReferenceType)) (Some p))
+    => None))
+
+;; ---------------------------------------------------------------------------
+;; The pass
+;; ---------------------------------------------------------------------------
+
+(: (-> SrcRange string void))
+(defun (refuse r message)
+  (fail! (str "Type Error at " (format-pos r) ": " message
+              "\n  .NET requires this of the generic, and Bjolang's types do not say it, so it is checked once the types are known.")))
+
+;; Raises at the first broken constraint in `e` (`check`). `seen` holds the
+;; types already checked in this declaration, as shown.
+(: (-> Checker Registry Known (MutableMap string bool) TypedExpr void))
+(defun (check ch reg known seen e)
+  (def c (checker-cells ch))
+  (def t (typed-type e))
+  (when (may-be-constrained? c t)
+    (def pt (prune ch reg t))
+    (when (and (has-constrained? pt) (ok? (mutablemap-try-add-new! seen (show-type c pt) #t)))
+      (match (check-type c pt)
+        ((Some m) (refuse (typed-range e) m))
+        (None unit))))
+  (def verdict
+    (match (typed-node e)
+      ((TForeignStaticCall clr-type name _ (Some meta))
+       #:when (not (list-empty? (record-ref meta type-arguments)))
+       (check-call ch reg clr-type name (record-ref meta type-arguments)))
+      ((TDotMethodCall _ name _ (Some meta))
+       #:when (not (list-empty? (record-ref meta type-arguments)))
+       (check-call ch reg (record-ref meta declaring-type) name (record-ref meta type-arguments)))
+      ((TIdent name targs)
+       #:when (not (list-empty? targs))
+       (check-generic-call ch reg known name targs))
+      (_ None)))
+  (match verdict
+    ((Some m) (refuse (typed-range e) m))
+    (None unit))
+  (iter-children (fun (x) (check ch reg known seen x)) e))
+
+;; The types a declaration states rather than an expression has
+;; (`declaredTypes`).
+(: (-> TDecl (List (Tuple HMType SrcRange))))
+(defun (declared-types d)
+  (match d
+    ((TDefun _ _ args kws rest ret _ _ r)
+     (loop (:for t (Cons ret (list-append (loop (:for (Tuple _ t) args) (:acc out (listing t)) => out)
+                                          (list-append (loop (:for (Tuple _ t _) kws) (:acc out (listing t)) => out)
+                                                       (match rest ((Some (Tuple _ t)) (list t)) (None '()))))))
+           (:acc out (listing (Tuple t r)))
+       => out))
+    ((TDef _ _ t r) (list (Tuple t r)))
+    ((TDefMutable _ _ t r) (list (Tuple t r)))
+    (_ '())))
+
+;; Raises at the first broken constraint of `d`, not a module or an impl.
+(: (-> Checker Registry Known TDecl void))
+(defun (check-decl ch reg known d)
+  (def c (checker-cells ch))
+  (match d
+    ((TDefun name _ _ _ _ _ _ _ r)
+     (match (map-try-ref (record-ref known inferred) name)
+       ((Some bounds)
+        (match (conflict bounds)
+          ((Some p)
+           (refuse r (str "'" (symbol->string name) "' uses its type variable %" p
+                          " with .NET generics that need it to be a value type (struct) and with ones that need it to be a reference type (class), and no type is both.")))
+          (None unit)))
+       (None unit)))
+    (_ unit))
+  (loop (:for (Tuple t r) (declared-types d))
+        (:do (match (check-type c (prune ch reg t))
+               ((Some m) (refuse r m))
+               (None unit))))
+  (def seen (mutablemap))
+  (loop (:for e (decl-exprs d)) (:do (check ch reg known seen e))))
+
+;; For each declaration in turn, nested modules' and impls' included, the
+;; first broken constraint in it.
+(: (-> Checker Registry (List TDecl) (List string)))
+(defun (constraint-errors ch reg decls)
+  (def known (Known (inferred (infer-bounds ch reg decls))
+                    (params (map-map (fun (_ g) (record-ref g params)) (generics decls)))))
+  (: (-> (List TDecl) (List string)))
+  (defun (run ds)
+    (loop (:for d ds)
+          (:subloop)
+          (:for m (match d
+                    ((TModule _ inner _) (run inner))
+                    ((TImpl _ _ _ _ _ _ methods _) (run methods))
+                    (_ (match (try (check-decl ch reg known d) #:catch (System.Exception))
+                         ((Ok _) '())
+                         ((Err ex) (list (.-Message ex)))))))
+          (:acc out (listing m))
+      => out))
+  (run decls))
+
+;; ---------------------------------------------------------------------------
+;; Type variables used at run time
+;; ---------------------------------------------------------------------------
+
+;; The keys of the variables of `vars` that `t` names (`named`).
+(: (-> NameSet HMType (List string)))
+(defun (named vars t)
+  (: (-> (List HMType) (List string)))
+  (defun (all ts)
+    (loop (:for x ts) (:subloop) (:for k (named vars x)) (:acc out (listing k)) => out))
+  (match t
+    ((TVar v)
+     (def key (var-key v))
+     (if (in-set? vars (string->symbol key)) (list key) '()))
+    ((TCon _ args _) (all args))
+    ((TTuple args _) (all args))
+    ((TFun ps r _ _) (all (Cons r ps)))
+    ((TNum carrier _ _) (named vars carrier))
+    (_ '())))
+
+;; Whether `t` holds a type that inference left undecided (`undecided`).
+(: (-> Checker Registry HMType bool))
+(defun (undecided? ch reg t)
+  (: (-> HMType bool))
+  (defun (holds-meta? x)
+    (and (has-flags? x flag-meta)
+         (match x
+           ((TMeta _) #t)
+           ((TCon _ args _) (loop (:for a args) (:finish (holds-meta? a) #t) => #f))
+           ((TTuple args _) (loop (:for a args) (:finish (holds-meta? a) #t) => #f))
+           ((TFun ps r _ _) (or (loop (:for a ps) (:finish (holds-meta? a) #t) => #f) (holds-meta? r)))
+           ((TNum carrier _ _) (holds-meta? carrier))
+           (_ #f))))
+  ;; Each part of a pruned type is pruned, so one prune serves every level.
+  (and (has-flags? t prune-flags) (holds-meta? (prune ch reg t))))
+
+;; The types `e` uses at run time: the type arguments of a call of a .NET
+;; method imported `#:uses-type`, and the type of a cast or a type test
+;; (`runTimeTypes`).
+(: (-> TypedExpr (List HMType)))
+(defun (run-time-types e)
+  (match (typed-node e)
+    ((TForeignStaticCall _ _ _ (Some meta)) #:when (record-ref meta uses-type) (record-ref meta type-arguments))
+    ((TDotMethodCall _ _ _ (Some meta)) #:when (record-ref meta uses-type) (record-ref meta type-arguments))
+    ((TCast _ t) (list t))
+    ((TIsInst _ t) (list t))
+    (_ '())))
+
+;; The type parameters of an imported generic function that it uses at run
+;; time, by index, when the registry knows them (`importedRunTime`).
+(: (-> Registry Symbol (List (Tuple int string))))
+(defun (imported-run-time reg name)
+  (match (map-try-ref (record-ref reg import-aliases) name)
+    ((Some alias)
+     (match (map-try-ref (record-ref reg run-time-type-params)
+                         (Tuple (record-ref alias origin-module) (record-ref alias original-name)))
+       ((Some ps) (loop (:for (Tuple i n) ps) (:acc out (listing (Tuple i (symbol->string n)))) => out))
+       (None '())))
+    (None '())))
+
+(: (-> (List %a) int (Option %a)))
+(defun (try-item xs index)
+  (match xs
+    ((Cons x rest) (if (= index 0) (Some x) (try-item rest (- index 1))))
+    (Nil None)))
+
+(type (: KeySet (Map string bool)))
+
+(: (-> KeySet (List string) KeySet))
+(defun (add-keys s keys)
+  (loop (:for k keys) (:acc acc (folding s (map-set acc k #t))) => acc))
+
+(: (-> KeySet KeySet bool))
+(defun (same-keys? a b)
+  (and (= (map-length a) (map-length b))
+       (loop (:for (Tuple k _) (map->list a)) (:finish (not (map-has-key? b k)) #f) => #t)))
+
+;; For each generic function of the module: the keys of the type parameters
+;; it uses at run time, itself or through the functions it calls
+;; (`runTimeParams`).
+(: (-> Checker Registry (Map Symbol Generic) (Map Symbol KeySet)))
+(defun (run-time-params ch reg all)
+  (: (-> Generic (Tuple KeySet (List (Tuple Symbol (List HMType))))))
+  (defun (direct-uses g)
+    (def vars (vars-of g))
+    (def own (make-box (map-empty)))
+    (def calls (listbuilder-empty))
+    (: (-> HMType void))
+    (defun (use! t)
+      (box-set! own (add-keys (box-ref own) (named vars (prune ch reg t)))))
+    (: (-> TypedExpr void))
+    (defun (walk e)
+      (loop (:for t (run-time-types e)) (:do (use! t)))
+      (match (typed-node e)
+        ((TIdent name targs)
+         #:when (not (list-empty? targs))
+         (if (map-has-key? all name)
+             (listbuilder-add! calls (Tuple name (loop (:for t targs) (:acc out (listing (prune ch reg t))) => out)))
+             (loop (:for (Tuple i _) (imported-run-time reg name))
+                   (:when-let (Some t) (try-item targs i))
+                   (:do (use! t)))))
+        (_ unit))
+      (iter-children walk e))
+    (match (record-ref g decl)
+      ((TDefun _ _ _ _ _ _ _ body _) (walk body))
+      (_ unit))
+    (Tuple (box-ref own) (listbuilder->list calls)))
+  (def directs (map-map (fun (_ g) (direct-uses g)) all))
+  (def result
+    (let fixpoint ((known (map-map (fun (_ d) (match d ((Tuple own _) own))) directs)))
+      (def next
+        (map-map (fun (name g)
+                   (def (Tuple own calls) (map-ref directs name))
+                   (def vars (vars-of g))
+                   (loop (:for (Tuple callee targs) calls)
+                         (:acc acc
+                               (folding own
+                                        (let ()
+                                          (def used (match (map-try-ref known callee) ((Some u) u) (None (map-empty))))
+                                          (def ps (record-ref (map-ref all callee) params))
+                                          (if (not (= (list-length ps) (list-length targs)))
+                                              acc
+                                              (loop (:for p ps) (:for t targs)
+                                                    (:when (map-has-key? used p))
+                                                    (:acc a (folding acc (add-keys a (named vars t))))
+                                                => a)))))
+                     => acc))
+                 all))
+      (if (loop (:for (Tuple name s) (map->list next))
+                (:finish (not (same-keys? s (map-ref known name))) #f)
+            => #t)
+          known
+          (fixpoint next))))
+  (map-filter (fun (_ s) (not (map-empty? s))) result))
+
+;; The first type parameter that a call leaves undecided and that the callee
+;; uses at run time: its name, or its number when the name is not known
+;; (`undecidedRunTime`).
+(: (-> Checker Registry (Map Symbol KeySet) (Map Symbol (List string)) Symbol (List HMType) (Option string)))
+(defun (undecided-run-time ch reg own params-of name targs)
+  (def used
+    (match (Tuple (map-try-ref own name) (map-try-ref params-of name))
+      ((Tuple (Some keys) (Some ps))
+       (loop (:for p ps) (:for i (range 0 (list-length ps)))
+             (:when (map-has-key? keys p))
+             (:acc out (listing (Tuple i p)))
+         => out))
+      (_ (imported-run-time reg name))))
+  (loop (:for (Tuple i p) used)
+        (:when-let (Some t) (try-item targs i))
+        (:finish (undecided? ch reg t) (Some p))
+    => None))
+
+;; Each call that leaves undecided a type that is used at run time
+;; (`checkUndecided`). A type that nothing uses at run time is not an error:
+;; `(vec-length [])` is the same program at any type.
+(: (-> Checker Registry (List TDecl) (List string)))
+(defun (undecided-errors ch reg decls)
+  (def all (generics decls))
+  (def own (run-time-params ch reg all))
+  (def params-of (map-map (fun (_ g) (record-ref g params)) all))
+  (def out (listbuilder-empty))
+  (: (-> SrcRange string void))
+  (defun (report! r what)
+    (listbuilder-add! out
+                      (str "Type Error at " (format-pos r) ": " what
+                           " is not decided by anything here, and the code uses it at run time: a .NET method imported #:uses-type acts on it, or a cast or a type test uses it. Bjolang would give it as object, which is not the type the program means. Give the type: with (: expression type) on a value that has it, or with a signature.")))
+  (: (-> TypedExpr void))
+  (defun (walk e)
+    (match (typed-node e)
+      ((TIdent name targs)
+       #:when (not (list-empty? targs))
+       (match (undecided-run-time ch reg own params-of name targs)
+         ((Some p)
+          (report! (typed-range e) (str "The type %" p " of this call of '" (symbol->string (written-name-of name)) "'")))
+         (None unit)))
+      ((TForeignStaticCall _ name _ (Some meta))
+       (when (and (record-ref meta uses-type)
+                  (loop (:for t (record-ref meta type-arguments)) (:finish (undecided? ch reg t) #t) => #f))
+         (report! (typed-range e) (str "A type argument of this call of '" name "'"))))
+      ((TDotMethodCall _ name _ (Some meta))
+       (when (and (record-ref meta uses-type)
+                  (loop (:for t (record-ref meta type-arguments)) (:finish (undecided? ch reg t) #t) => #f))
+         (report! (typed-range e) (str "A type argument of this call of '" name "'"))))
+      (_ unit))
+    (iter-children walk e))
+  (loop (:for d decls) (:subloop) (:for e (decl-exprs d)) (:do (walk e)))
+  (listbuilder->list out))

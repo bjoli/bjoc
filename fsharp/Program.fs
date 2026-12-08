@@ -1449,7 +1449,7 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                             let result = if stage <> "inline" then SeqFusion.run result else result
 
                             let result =
-                                if stage = "simplify" || stage = "lower" || stage = "loop" || stage = "doubles" then
+                                if stage = "simplify" || stage = "lower" || stage = "loop" || stage = "doubles" || stage = "checks" then
                                     Simplify.run published result |> Simplify.markYieldFlags
                                 else
                                     result
@@ -1457,7 +1457,7 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                             // Lowering raises where no dictionary can be
                             // built: the message stands for the module.
                             let result =
-                                if stage = "lower" || stage = "loop" || stage = "doubles" then
+                                if stage = "lower" || stage = "loop" || stage = "doubles" || stage = "checks" then
                                     try
                                         Lowering.lowerProgram published result
                                     with ex ->
@@ -1469,7 +1469,7 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                             // Loop lowering, then its checks, as
                             // `runFrontend` runs them.
                             let result =
-                                if stage = "loop" || stage = "doubles" then
+                                if stage = "loop" || stage = "doubles" || stage = "checks" then
                                     let loops = LoopLowering.lowerProgram result
 
                                     try
@@ -1485,11 +1485,33 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                             // The copy of each double a call means, then the
                             // inferred copies that never suspend dropped.
                             let result, idle =
-                                if stage = "doubles" then
+                                if stage = "doubles" || stage = "checks" then
                                     EffectGraph.selectDoubles published.Registry result
                                     |> EffectGraph.pruneIdleCopies published.Registry
                                 else
                                     result, Set.empty
+
+                            // The checks that only report, on the registry
+                            // without the idle copies, as `runFrontend` runs
+                            // them.
+                            if stage = "checks" then
+                                let reg = published.Registry
+
+                                let reg =
+                                    if idle.IsEmpty then
+                                        reg
+                                    else
+                                        { reg with
+                                            DoubleDefs = reg.DoubleDefs |> Map.filter (fun _ copy -> not (Set.contains copy idle))
+                                            GeneratedCopies = Set.difference reg.GeneratedCopies idle
+                                            InferredCopies = Set.difference reg.InferredCopies idle }
+
+                                ColourCheck.run reg result
+                                SpanCheck.run reg result
+                                ClrConstraints.run reg result
+                                ClrConstraints.checkUndecided reg result
+                                EffectGraph.lint reg result
+                                EffectGraph.checkInitialisers reg result
 
                             match ownOf result with
                             | None -> out.WriteLine("NO MODULE " + key)
@@ -1501,11 +1523,12 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                                     | "lower" -> "LOWERED"
                                     | "loop" -> "LOOPED"
                                     | "doubles" -> "DOUBLED"
+                                    | "checks" -> "CHECKED"
                                     | _ -> "INLINED"
                                 )
                                 dumper.Write 0 "" (box d)
 
-                            if stage = "doubles" then
+                            if stage = "doubles" || stage = "checks" then
                                 out.WriteLine "IDLE"
 
                                 for n in idle |> Seq.map dumper.Name |> Seq.sort do
@@ -1848,6 +1871,10 @@ let main args =
         | "doubles" :: paths ->
             Console.SetOut Console.Error
             inlined out false "doubles" paths
+            0
+        | "checks" :: paths ->
+            Console.SetOut Console.Error
+            inlined out false "checks" paths
             0
         | "passes" :: paths ->
             Console.SetOut Console.Error

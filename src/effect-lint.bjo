@@ -1,0 +1,535 @@
+;; (bjoc effect-lint) — what a body does with the thread it runs on
+;; (`EffectGraph.lint` and `EffectGraph.checkInitialisers`).
+;;
+;; - `parking-warnings`: each bjoroutine whose call can park its thread: a
+;;   blocking call reached through the module's definitions. A parked thread
+;;   runs no other fiber, so this is legal and warned about.
+;; - `initialiser-errors`: each module-level definition whose initialiser
+;;   waits for another thread while it gives code of the same module to one.
+;;   The initialiser runs in the module's static constructor, which .NET
+;;   holds every other thread that uses the module for: a deadlock.
+;;
+;; A definition's call graph is over the module's top-level functions. A
+;; lambda and a body-local function belong to the definition they are
+;; written in; an impl's methods are not nodes, so a path through a
+;; dictionary stops there.
+;;
+;; Differs from F# in what it computes, not in what it returns:
+;; - The call graph of the lint is built only for a module that has a
+;;   bjoroutine to report.
+;; - The waits of the module's functions, and the functions that hand code
+;;   to another thread, are found only once an initialiser waits.
+
+(export parking-warnings initialiser-errors)
+
+(import (std prelude))
+(import (bjoc types))
+(import (bjoc typed-ast))
+(import (bjoc registry))
+(import (only (bjoc ast) SrcRange))
+(import (only (bjoc typed-visit) iter-children))
+(import (only (bjoc fail) format-pos))
+(import (only (bjoc effect-graph) written-name-of))
+
+;; ---------------------------------------------------------------------------
+;; The call graph
+;; ---------------------------------------------------------------------------
+
+;; What an ordinary lambda's colour had to do with the parking, which decides
+;; the fix.
+;; - `NoLambda`: no lambda in the way.
+;; - `InsideOne`: the leaf is called inside an ordinary lambda written as an
+;;   argument.
+;; - `HandedOne`: the leaf is the call an ordinary lambda was handed to.
+(type (: Culprit (Union NoLambda InsideOne HandedOne)))
+
+;; Why a definition parks or waits.
+;; - `leaf`: the call that does it.
+;; - `where`: where the call of the leaf is written.
+;; - `path`: from the definition down to the leaf, in written names.
+(type (: Witness (Record (: leaf Symbol)
+                         (: where SrcRange)
+                         (: path (List string))
+                         (: culprit Culprit))))
+
+;; What one body does: the leaves it calls itself, and the definitions it
+;; calls that might reach one.
+(type (: Scan (Record (: leaves (List (Tuple Symbol SrcRange Culprit)))
+                      (: calls (List (Tuple Symbol SrcRange))))))
+
+(type (: Node (Record (: name Symbol) (: effect Effect) (: scan Scan))))
+
+;; `scans` as one, the leaves and calls of each in order.
+(: (-> (List Scan) Scan))
+(defun (joined scans)
+  (Scan (leaves (loop (:for s scans) (:subloop) (:for x (record-ref s leaves)) (:acc out (listing x)) => out))
+        (calls (loop (:for s scans) (:subloop) (:for x (record-ref s calls)) (:acc out (listing x)) => out))))
+
+;; The fixpoint over `nodes` (`reach`): a node with a leaf is reached by its
+;; first leaf, and a node that calls a reached node by the first such callee
+;; reached so far, in sweeps over the nodes in order.
+(: (-> (List Node) (Map Symbol Witness)))
+(defun (reach nodes)
+  (def start
+    (loop (:for n nodes)
+          (:acc acc (folding (map-empty)
+                             (match (record-ref (record-ref n scan) leaves)
+                               ((Cons (Tuple leaf where culprit) _)
+                                (map-set acc (record-ref n name)
+                                         (Witness (leaf leaf) (where where)
+                                                  (path (list (symbol->string (record-ref n name)) (symbol->string leaf)))
+                                                  (culprit culprit))))
+                               (Nil acc))))
+      => acc))
+  (let sweep ((reached start))
+    (def (Tuple next changed)
+      (loop (:for n nodes)
+            (:acc state
+                  (folding (Tuple reached #f)
+                           (let ()
+                             (def (Tuple acc changed) state)
+                             (def name (record-ref n name))
+                             (if (map-has-key? acc name)
+                                 state
+                                 (match (loop (:for (Tuple callee _) (record-ref (record-ref n scan) calls))
+                                              (:when-let (Some w) (map-try-ref acc callee))
+                                              (:finish #t (Some w))
+                                          => None)
+                                   ((Some w)
+                                    (Tuple (map-set acc name (record-set w (path (Cons (symbol->string name) (record-ref w path)))))
+                                           #t))
+                                   (None state))))))
+        => state))
+    (if changed (sweep next) next)))
+
+(: (-> NameSet Registry Symbol bool))
+(defun (named-in? names reg name)
+  (def written (written-name-of name))
+  (or (in-set? names written)
+      (match (map-try-ref (record-ref reg import-aliases) written)
+        ((Some alias) (in-set? names (record-ref alias original-name)))
+        (None #f))))
+
+;; ---------------------------------------------------------------------------
+;; Parking
+;; ---------------------------------------------------------------------------
+
+(: (-> TypedExpr bool))
+(defun (lambda? e)
+  (match (typed-node e) ((TLambda _ _) #t) (_ #f)))
+
+;; An ordinary lambda: one whose colour declined the suspending copy of what
+;; it calls.
+(: (-> Cells TypedExpr bool))
+(defun (sync-lambda? c e)
+  (match (Tuple (typed-node e) (typed-type e))
+    ((Tuple (TLambda _ _) (TFun _ _ eff _)) (match (prune-effect c eff) (ESync #t) (_ #f)))
+    (_ #f)))
+
+;; The name as source writes it: without the infix of a copy made for one
+;; instantiation, or else the suffix of a suspending copy (`sourceName`).
+(: (-> Symbol Symbol))
+(defun (source-name name)
+  (def written (symbol->string (written-name-of name)))
+  (match (string-search written "__at_")
+    ((Some at) #:when (not (= at (string-cursor-start written)))
+     (string->symbol (substring written (string-cursor-start written) at)))
+    (_
+     (match (string-search-backward written "__bjo")
+       ((Some at) #:when (string-ends-with? written "__bjo")
+        (string->symbol (substring written (string-cursor-start written) at)))
+       (_ (string->symbol written))))))
+
+;; The positions of the parameters of `name` that it runs on another thread,
+;; counted from the last positional parameter (`elsewhereParams`).
+(: (-> Registry Symbol (List int)))
+(defun (elsewhere-params reg name)
+  (def source (source-name name))
+  (def origin
+    (match (map-try-ref (record-ref reg import-aliases) source)
+      ((Some alias) (Tuple (record-ref alias origin-module) (record-ref alias original-name)))
+      (None (Tuple "" source))))
+  (match (map-try-ref (record-ref reg elsewhere-params) origin)
+    ((Some ps) ps)
+    (None '())))
+
+;; Whether an ordinary function `supplied` fills the suspending slot `wanted`
+;; (`TypeVisitor.liftsToSuspending`).
+(: (-> Cells HMType HMType bool))
+(defun (lifts-to-suspending? c wanted supplied)
+  (match (Tuple wanted supplied)
+    ((Tuple (TFun _ _ w _) (TFun _ _ s _))
+     (and (match (ground-effect c w) (EAsync #t) (_ #f))
+          (match (ground-effect c s) (ESync #t) (_ #f))))
+    (_ #f)))
+
+;; The blocking calls `body` makes on its own thread, and the names it calls
+;; (`scanBody`). `in-lambda`: the nearest enclosing lambda is an ordinary one
+;; written as a call argument.
+(: (-> Registry Cells TypedExpr Scan))
+(defun (scan-body reg c body)
+  (def leaves (listbuilder-empty))
+  (def calls (listbuilder-empty))
+  (: (-> Symbol bool))
+  (defun (blocking? name)
+    (named-in? (record-ref reg blocking-names) reg name))
+  (: (-> bool TypedExpr void))
+  (defun (walk in-lambda e)
+    (match (typed-node e)
+      ((TApply target args kws)
+       (def named (match (typed-node target) ((TIdent name _) (Some name)) (_ None)))
+       (def culprit
+         (cond
+           (in-lambda InsideOne)
+           ((or (loop (:for a args) (:finish (sync-lambda? c a) #t) => #f)
+                (loop (:for (Tuple _ v) kws) (:finish (sync-lambda? c v) #t) => #f))
+            HandedOne)
+           (else NoLambda)))
+       (match named
+         ((Some name)
+          (if (blocking? name)
+              (listbuilder-add! leaves (Tuple name (typed-range e) culprit))
+              (listbuilder-add! calls (Tuple name (typed-range e)))))
+         (None unit))
+       ;; An ordinary function lifted into a suspending slot is an edge: the
+       ;; lifted body runs on the caller's fiber.
+       (def param-types (match (typed-type target) ((TFun ps _ _ _) ps) (_ '())))
+       (loop (:for a args)
+             (:with rest param-types (match rest ((Cons _ t) t) (Nil Nil)))
+             (:do (match (Tuple rest (typed-node a))
+                    ((Tuple (Cons wanted _) (TIdent lifted _))
+                     (when (lifts-to-suspending? c wanted (typed-type a))
+                       (if (blocking? lifted)
+                           (listbuilder-add! leaves (Tuple lifted (typed-range a) NoLambda))
+                           (listbuilder-add! calls (Tuple lifted (typed-range a))))))
+                    (_ unit))))
+       ;; A lambda handed to `blocking`, `spawn-thunk` or an `#:elsewhere`
+       ;; parameter runs on another thread.
+       (def elsewhere
+         (match named
+           ((Some name) (or (= (symbol->string name) "blocking") (= (symbol->string name) "spawn-thunk")))
+           (None #f)))
+       (def elsewhere-at (match named ((Some name) (elsewhere-params reg name)) (None '())))
+       (walk in-lambda target)
+       (def last (- (list-length args) 1))
+       (loop (:for a args)
+             (:for i (range 0 (list-length args)))
+             (:do (unless (and (lambda? a) (or elsewhere (list-contains? elsewhere-at (- last i))))
+                    (walk (if (lambda? a) (sync-lambda? c a) in-lambda) a))))
+       (loop (:for (Tuple _ v) kws)
+             (:do (walk (if (lambda? v) (sync-lambda? c v) in-lambda) v))))
+      ((TForeignStaticCall clr-type method args (Some meta))
+       (if (record-ref meta blocking)
+           (let ()
+             (listbuilder-add! leaves (Tuple (string->symbol (str clr-type "." method)) (typed-range e)
+                                             (if in-lambda InsideOne NoLambda)))
+             (loop (:for a args) (:do (walk in-lambda a))))
+           (iter-children (fun (x) (walk in-lambda x)) e)))
+      ((TDotMethodCall receiver method args (Some meta))
+       (if (record-ref meta blocking)
+           (let ()
+             (listbuilder-add! leaves (Tuple (string->symbol (str (record-ref meta declaring-type) "." method)) (typed-range e)
+                                             (if in-lambda InsideOne NoLambda)))
+             (walk in-lambda receiver)
+             (loop (:for a args) (:do (walk in-lambda a))))
+           (iter-children (fun (x) (walk in-lambda x)) e)))
+      ;; A dispatched trait method is not an edge.
+      ((TInterfaceCall _ _ _ dict args)
+       (walk in-lambda dict)
+       (loop (:for a args) (:do (walk in-lambda a))))
+      (_ (iter-children (fun (x) (walk in-lambda x)) e))))
+  (walk #f body)
+  (Scan (leaves (listbuilder->list leaves)) (calls (listbuilder->list calls))))
+
+;; Every top-level function, of nested modules included, as a node of the
+;; parking graph (`collectNodes`). A `#:non-blocking` one has nothing in it.
+(: (-> Registry Cells TDecl (List Node)))
+(defun (parking-nodes reg c d)
+  (match d
+    ((TDefun name _ _ kws _ _ eff body _)
+     (list (Node (name name)
+                 (effect eff)
+                 (scan (if (in-set? (record-ref reg non-blocking-names) (source-name name))
+                           (Scan (leaves '()) (calls '()))
+                           (joined (Cons (scan-body reg c body)
+                                         (loop (:for (Tuple _ _ x) kws) (:acc out (listing (scan-body reg c x))) => out))))))))
+    ((TModule _ inner _) (loop (:for x inner) (:subloop) (:for n (parking-nodes reg c x)) (:acc out (listing n)) => out))
+    (_ '())))
+
+;; Whether `decls` define a bjoroutine, of nested modules included.
+(: (-> (List TDecl) bool))
+(defun (defines-bjoroutine? decls)
+  (loop (:for d decls)
+        (:finish (match d
+                   ((TDefun _ _ _ _ _ _ EAsync _ _) #t)
+                   ((TModule _ inner _) (defines-bjoroutine? inner))
+                   (_ #f))
+                 #t)
+    => #f))
+
+;; A warning for each bjoroutine whose call can park its thread (`lint`).
+(: (-> Registry Cells (List TDecl) (List string)))
+(defun (parking-warnings reg c decls)
+  (if (not (defines-bjoroutine? decls))
+      '()
+      (let ()
+        (def nodes (loop (:for d decls) (:subloop) (:for n (parking-nodes reg c d)) (:acc out (listing n)) => out))
+        (def blocked (reach nodes))
+        (loop (:for n nodes)
+              (:when (match (record-ref n effect) (EAsync #t) (_ #f)))
+              (:when-let (Some w) (map-try-ref blocked (record-ref n name)))
+              (:acc out (listing (parking-message reg (record-ref n name) w)))
+          => out))))
+
+(: (-> Registry Symbol Witness string))
+(defun (parking-message reg name w)
+  (def n (symbol->string name))
+  (def leaf (symbol->string (record-ref w leaf)))
+  (def where (format-pos (record-ref w where)))
+  (def path (string-join (list->vec (record-ref w path)) " -> "))
+  (def parks "A parked thread is one the scheduler cannot hand to another fiber: nothing else runs on it until the call returns.")
+  (def has-twin (map-has-key? (record-ref reg double-defs) (written-name-of (record-ref w leaf))))
+  (def why-the-lambda
+    "A lambda's colour is the keyword it was written with, never the colour of the body around it, so an ordinary one selects the parking copy of everything it reaches.")
+  (def lambda-fix
+    (match (record-ref w culprit)
+      (InsideOne
+       (if has-twin
+           (Some (str " The call is inside an ordinary (fun ...) written as an argument. " why-the-lambda
+                      " Writing (bjoroutine ...) there selects the suspending copy of '" leaf
+                      "' instead, wherever the parameter it fills is declared -?->."))
+           None))
+      (HandedOne
+       (Some (str " The call is given an ordinary (fun ...) as an argument, and that is what selected this copy of '" leaf
+                  "'. " why-the-lambda
+                  " Writing (bjoroutine ...) there selects the suspending copy instead, wherever the parameter it fills is declared -?->.")))
+      (NoLambda None)))
+  (cond
+    ((in-set? (record-ref reg generated-copies) name)
+     (str "'" n "' is not a bjoroutine, but the suspending copy of it that a bjoroutine's call reaches still parks the thread it runs on: calling '"
+          leaf "' at " where " does.\n  " path "\n  " parks
+          " The copy is this same body, and nothing along that path could be given its suspending form here — either a callee has none, or the call sits somewhere an await is illegal, such as a (seq ...) body. Move the call out of whatever sealed it, or write the suspending version by hand with (defbjo ...)."))
+    ((some? lambda-fix)
+     (str "'" n "' is a bjoroutine, and calling '" leaf "' at " where " parks the thread it runs on.\n  " path "\n  " parks
+          (match lambda-fix ((Some fix) fix) (None ""))
+          "\n  Failing that, move the wait off the fiber with (sync (blocking (fun () ...)))."))
+    (else
+     (str "'" n "' is a bjoroutine, and calling '" leaf "' at " where " parks the thread it runs on.\n  " path "\n  " parks
+          " Move the wait off the fiber with (sync (blocking (fun () ...))), or use an operation that suspends rather than waits."))))
+
+;; ---------------------------------------------------------------------------
+;; Module initialisers
+;; ---------------------------------------------------------------------------
+
+;; The waits for another thread that `e` does itself when it runs, and the
+;; names it calls (`scanWaits`). Not inside a lambda, which can be kept and
+;; run later, nor in the part of a `(bjo ...)` that runs in the fiber.
+(: (-> Registry TypedExpr Scan))
+(defun (scan-waits reg expr)
+  (def leaves (listbuilder-empty))
+  (def calls (listbuilder-empty))
+  (: (-> TypedExpr void))
+  (defun (walk e)
+    (match (typed-node e)
+      ((TLambda _ _) unit)
+      ((TBjo body _)
+       (match (typed-node body)
+         ((TApply callee args kws)
+          (match (typed-node callee)
+            ((TIdent _ _) unit)
+            (_ (walk callee)))
+          (loop (:for a args) (:do (walk a)))
+          (loop (:for (Tuple _ v) kws) (:do (walk v))))
+         (_ unit)))
+      ((TApply target args kws)
+       (match (typed-node target)
+         ((TIdent name _)
+          (if (named-in? (record-ref reg waiting-names) reg name)
+              (listbuilder-add! leaves (Tuple name (typed-range e) NoLambda))
+              (listbuilder-add! calls (Tuple name (typed-range e))))
+          (loop (:for a args) (:do (walk a)))
+          (loop (:for (Tuple _ v) kws) (:do (walk v))))
+         (_ (iter-children walk e))))
+      (_ (iter-children walk e))))
+  (walk expr)
+  (Scan (leaves (listbuilder->list leaves)) (calls (listbuilder->list calls))))
+
+;; Every top-level function, of nested modules included, as a node whose
+;; leaves are the waits its call does (`waitNodes`).
+(: (-> Registry TDecl (List Node)))
+(defun (wait-nodes reg d)
+  (match d
+    ((TDefun name _ _ kws _ _ eff body _)
+     (list (Node (name name)
+                 (effect eff)
+                 (scan (joined (Cons (scan-waits reg body)
+                                     (loop (:for (Tuple _ _ x) kws) (:acc out (listing (scan-waits reg x))) => out)))))))
+    ((TModule _ inner _) (loop (:for x inner) (:subloop) (:for n (wait-nodes reg x)) (:acc out (listing n)) => out))
+    (_ '())))
+
+;; Where code of a module can go to another thread: the first name of the
+;; module found inside a lambda or a `(bjo ...)`, or a function of the module
+;; given as a value, and the path of the module's functions to it.
+(type (: Handoff (Record (: name Symbol) (: where SrcRange) (: path (List string)))))
+
+;; The first handoff in `expr` itself, and the functions of the module that
+;; `expr` calls outside of a lambda, up to that handoff (`scanHandoff`). The
+;; arguments of `(bjo (f x))` are evaluated by the caller; only `f` is code
+;; given to the fiber.
+(: (-> NameSet NameSet TypedExpr (Tuple (Option (Tuple Symbol SrcRange)) (List Symbol))))
+(defun (scan-handoff own own-funs expr)
+  (def found (make-box None))
+  (def calls (listbuilder-empty))
+  (: (-> bool TypedExpr void))
+  (defun (walk in-closure e)
+    (when (not (some? (box-ref found)))
+      (match (typed-node e)
+        ((TBjo body _)
+         (match (typed-node body)
+           ((TApply callee args kws)
+            (match (typed-node callee)
+              ((TIdent _ _) (walk #t callee))
+              (_ (walk in-closure callee)))
+            (loop (:for a args) (:do (walk in-closure a)))
+            (loop (:for (Tuple _ v) kws) (:do (walk in-closure v))))
+           (_ (walk #t body))))
+        ((TLambda _ body) (walk #t body))
+        ((TIdent name _)
+         (when (and (in-set? own name) (or in-closure (in-set? own-funs name)))
+           (box-set! found (Some (Tuple name (typed-range e))))))
+        ((TApply target args kws)
+         (match (typed-node target)
+           ((TIdent name _)
+            (if (and (not in-closure) (in-set? own-funs name))
+                (let ()
+                  (listbuilder-add! calls name)
+                  (loop (:for a args) (:do (walk #f a)))
+                  (loop (:for (Tuple _ v) kws) (:do (walk #f v))))
+                (iter-children (fun (x) (walk in-closure x)) e)))
+           (_ (iter-children (fun (x) (walk in-closure x)) e))))
+        (_ (iter-children (fun (x) (walk in-closure x)) e)))))
+  (walk #f expr)
+  (Tuple (box-ref found) (listbuilder->list calls)))
+
+;; The module's functions that hand code to another thread, directly or
+;; through the functions they call.
+(: (-> NameSet NameSet (List TDecl) (Map Symbol Handoff)))
+(defun (handing-functions own own-funs inner)
+  (def scans
+    (loop (:for d inner)
+          (:when-let (TDefun n _ _ kws _ _ _ body _) d)
+          (:acc out (listing (Tuple n (loop (:for e (Cons body (loop (:for (Tuple _ _ x) kws) (:acc xs (listing x)) => xs)))
+                                            (:acc parts (listing (scan-handoff own own-funs e)))
+                                        => parts))))
+      => out))
+  (def start
+    (loop (:for (Tuple n parts) scans)
+          (:acc acc (folding (map-empty)
+                             (match (loop (:for (Tuple f _) parts) (:when-let (Some x) f) (:finish #t (Some x)) => None)
+                               ((Some (Tuple name where))
+                                (map-set acc n (Handoff (name name) (where where) (path (list (symbol->string n))))))
+                               (None acc))))
+      => acc))
+  (let sweep ((handing start))
+    (def (Tuple next changed)
+      (loop (:for (Tuple n parts) scans)
+            (:acc state
+                  (folding (Tuple handing #f)
+                           (let ()
+                             (def (Tuple acc _) state)
+                             (if (map-has-key? acc n)
+                                 state
+                                 (match (loop (:for (Tuple _ cs) parts)
+                                              (:subloop)
+                                              (:for callee cs)
+                                              (:when-let (Some h) (map-try-ref acc callee))
+                                              (:finish #t (Some h))
+                                          => None)
+                                   ((Some h)
+                                    (Tuple (map-set acc n (record-set h (path (Cons (symbol->string n) (record-ref h path))))) #t))
+                                   (None state))))))
+        => state))
+    (if changed (sweep next) next)))
+
+;; An error for each module-level definition whose initialiser waits for
+;; another thread and gives that thread code of the module
+;; (`checkInitialisers`).
+(: (-> Registry (List TDecl) (List string)))
+(defun (initialiser-errors reg decls)
+  (def waiting-memo (make-box None))
+  ;; The functions of the program whose call waits, found at the first need.
+  (: (-> (Map Symbol Witness)))
+  (defun (waiting)
+    (match (box-ref waiting-memo)
+      ((Some w) w)
+      (None
+       (def w (reach (loop (:for d decls) (:subloop) (:for n (wait-nodes reg d)) (:acc out (listing n)) => out)))
+       (box-set! waiting-memo (Some w))
+       w)))
+  (def out (listbuilder-empty))
+  (: (-> (List TDecl) void))
+  (defun (in-module inner)
+    (def own-funs (name-set (loop (:for d inner) (:when-let (TDefun n _ _ _ _ _ _ _ _) d) (:acc out (listing n)) => out)))
+    (def own
+      (loop (:for d inner)
+            (:acc acc (folding own-funs
+                               (match d
+                                 ((TDef n _ _ _) (set-add acc n))
+                                 ((TDefMutable n _ _ _) (set-add acc n))
+                                 ((TDefTuple ns _ _ _) (loop (:for n ns) (:acc a (folding acc (set-add a n))) => a))
+                                 ((TDefPattern _ _ binders _) (loop (:for (Tuple n _) binders) (:acc a (folding acc (set-add a n))) => a))
+                                 (_ acc))))
+        => acc))
+    (def handing-memo (make-box None))
+    (: (-> (Map Symbol Handoff)))
+    (defun (handing)
+      (match (box-ref handing-memo)
+        ((Some h) h)
+        (None
+         (def h (handing-functions own own-funs inner))
+         (box-set! handing-memo (Some h))
+         h)))
+    (: (-> (List Symbol) TypedExpr SrcRange void))
+    (defun (check names value r)
+      (def shown (string-join (list->vec (loop (:for n names) (:acc out (listing (symbol->string n))) => out)) ", "))
+      (def scan (scan-waits reg value))
+      (def wait
+        (match (record-ref scan leaves)
+          ((Cons (Tuple leaf where _) _) (Some (Tuple leaf where (list shown (symbol->string leaf)))))
+          (Nil
+           (loop (:for (Tuple callee _) (record-ref scan calls))
+                 (:when-let (Some w) (map-try-ref (waiting) callee))
+                 (:finish #t (Some (Tuple (record-ref w leaf) (record-ref w where) (Cons shown (record-ref w path)))))
+             => None))))
+      (match wait
+        ((Some (Tuple leaf waits-at wait-path))
+         (def handoff
+           (match (scan-handoff own own-funs value)
+             ((Tuple (Some (Tuple name where)) _) (Some (Handoff (name name) (where where) (path (list shown)))))
+             ((Tuple None calls)
+              (loop (:for callee calls)
+                    (:when-let (Some h) (map-try-ref (handing) callee))
+                    (:finish #t (Some (record-set h (path (Cons shown (record-ref h path))))))
+                => None))))
+         (match handoff
+           ((Some h)
+            (listbuilder-add!
+             out
+             (str "Error at " (format-pos r) ": the initialiser of '" shown
+                  "' waits for another thread, and gives that thread code of this module.\n  It waits in '"
+                  (symbol->string leaf) "' at " (format-pos waits-at) ": " (string-join (list->vec wait-path) " -> ")
+                  "\n  It gives '" (symbol->string (record-ref h name)) "' at " (format-pos (record-ref h where)) ": "
+                  (string-join (list->vec (record-ref h path)) " -> ")
+                  "\n  A module's definitions are initialised in the module's .NET static constructor. Until the constructor ends, .NET stops each other thread that uses the module. Thus the initialiser waits for the thread and the thread waits for the initialiser, and the program stops. Do this work in main, or in a function that main calls.")))
+           (None unit)))
+        (None unit)))
+    (loop (:for d inner)
+          (:do (match d
+                 ((TModule _ ds _) (in-module ds))
+                 ((TDef n value _ r) (check (list n) value r))
+                 ((TDefMutable n value _ r) (check (list n) value r))
+                 ((TDefTuple ns value _ r) (check ns value r))
+                 ((TDefPattern _ value binders r) (check (loop (:for (Tuple n _) binders) (:acc out (listing n)) => out) value r))
+                 (_ unit)))))
+  (in-module decls)
+  (listbuilder->list out))
