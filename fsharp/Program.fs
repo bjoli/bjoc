@@ -1427,6 +1427,16 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
 
                         let moduleOf = moduleOfName.Invoke(null, [| box typedAst |]) :?> Map<Name, string * Name>
                         let env = qualifyInlineTemplates.Invoke(null, [| box moduleOf; box env |]) :?> TypedAST.Env
+
+                        // The copies of the constrained generics, as
+                        // `runFrontend` makes them when it optimizes. Not for
+                        // `passes`. `checkedEnv` is what `PUBLISHED` is
+                        // compared against.
+                        let checkedEnv = env
+
+                        let env, typedAst =
+                            if onlyPasses then env, typedAst else Monomorphise.run true env moduleOf decls typedAst
+
                         let typedAst = EraseUnits.run typedAst
                         let typedAst = VectorMarks.run env typedAst
                         let typedAst = SpawnSplit.run typedAst
@@ -1561,7 +1571,7 @@ let private inlined (out: TextWriter) (onlyPasses: bool) (stage: string) (paths:
                             for n in
                                 published.Registry.ConstrainedBodies
                                 |> Map.toList
-                                |> List.filter (fun (n, _) -> not (Map.containsKey n env.Registry.ConstrainedBodies))
+                                |> List.filter (fun (n, _) -> not (Map.containsKey n checkedEnv.Registry.ConstrainedBodies))
                                 |> List.map (fst >> dumper.Name)
                                 |> List.sort do
                                 out.WriteLine n
