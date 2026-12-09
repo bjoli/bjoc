@@ -1,0 +1,290 @@
+;; The constraints of a module's generic methods and closures, from their IR
+;; (`ClrConstraints.infer`).
+;;
+;; - A type parameter given as the argument of a constrained .NET generic,
+;;   a type's or a method's, has that constraint, its types written in the
+;;   owner's type parameters: `IAdditionOperators<T,T,T>` needs
+;;   `T : IAdditionOperators<T,T,T>`.
+;; - A generic function or closure of the module it uses, at one of its own
+;;   type parameters, gives it that one's constraints too, to a fixpoint.
+;; - A function of another module is a .NET method by then, and its
+;;   constraints are read from it.
+
+(export Bound
+        module-bounds
+        function-key
+        closure-key
+        invoke-key)
+
+(import (std prelude))
+(import (std mutable map))
+(import (only (std interop) clr-default))
+(import (bjoc ir))
+(import (only (bjoc clr-reflect) ClrType))
+(import (only (bjoc resolve) ir-subst))
+
+(import/class
+  (MethodBase (: System.Reflection.MethodBase))
+  (MethodInfo (: System.Reflection.MethodInfo))
+  (MemberInfo (: System.Reflection.MemberInfo)))
+
+;; What a type parameter is required to be: a value type, a reference type,
+;; to have a constructor of no parameters, or to implement or derive from a
+;; type.
+(type (: Bound (Union BValue BReference BConstructor (: BImplements IrType))))
+
+;; The owners of type parameters, by key: a function, by its ID, a
+;; closure's class and its method `Invoke`, by the closure's name.
+(: (-> string string))
+(defun (function-key id) (str "f:" id))
+(: (-> string string))
+(defun (closure-key name) (str "c:" name))
+(: (-> string string))
+(defun (invoke-key name) (str "i:" name))
+
+(: (-> Bound string))
+(defun (bound-text b)
+  (match b
+    (BValue "struct")
+    (BReference "class")
+    (BConstructor "new()")
+    ((BImplements t) (canonical-type t))))
+
+;; What an owner requires directly, and the owners it uses, at their type
+;; arguments.
+(type (: Scan (Record (: vars (List string))
+                      (: bounds (List (Tuple string Bound)) #:mutable)
+                      (: uses (List (Tuple string (List IrType))) #:mutable))))
+
+;; How the scan reaches what is not in the IR: `resolve` gives a type of
+;; another module as a .NET one where it can, `member` a member of another
+;; module's class by its ID.
+(type (: Lookup (Record (: class string)
+                        (: resolve (-> IrType IrType))
+                        (: member (-> IrType string (Option MemberInfo))))))
+
+(: (-> (List %a) int (Option %a)))
+(defun (nth xs i)
+  (loop (:for x xs) (:with k 0 (+ k 1)) (:finish (= k i) (Some x)) => None))
+
+;; The .NET type `t` in IR, its method's type parameters `margs` and its
+;; type's `targs`.
+(: (-> ClrType (List IrType) (List IrType) IrType))
+(defun (clr-in t margs targs)
+  (cond
+    ((.-IsGenericParameter t)
+     (def args (if (eq? (.-DeclaringMethod t) (clr-default)) targs margs))
+     (match (nth args (.-GenericParameterPosition t))
+       ((Some a) a)
+       (None (IrParam (.-Name t)))))
+    ((.-IsByRef t) (IrByRef (clr-in (.GetElementType t) margs targs)))
+    ((.-IsArray t) (IrArray (clr-in (.GetElementType t) margs targs)))
+    ((.-IsConstructedGenericType t)
+     (IrClr (.GetGenericTypeDefinition t) {listing (clr-in a margs targs) (:for a (.GetGenericArguments t))}))
+    ;; A generic type names itself in its own constraints by its definition.
+    ((.-IsGenericTypeDefinition t) (IrClr t {listing (clr-in a margs targs) (:for a (.GetGenericArguments t))}))
+    (else (IrClr t Nil))))
+
+;; What the generic parameter `p` requires, in its arguments.
+(: (-> ClrType (List IrType) (List IrType) (List Bound)))
+(defun (bounds-of p margs targs)
+  (def attrs (cast int (.-GenericParameterAttributes p)))
+  (defun (has flag) (= (bitwise-and attrs flag) flag))
+  (list-append
+   (list-append (cond ((has 8) (list BValue)) ((has 4) (list BReference)) (else '()))
+                (if (and (has 16) (not (has 8))) (list BConstructor) '()))
+   {listing (BImplements (clr-in c margs targs))
+            (:for c (.GetGenericParameterConstraints p))
+            (:when (not (= (.-FullName c) "System.ValueType")))}))
+
+;; Notes the bounds the parameters `ps` put on those of `args` that are the
+;; scan's own type parameters.
+(: (-> Scan (List ClrType) (List IrType) (List IrType) (List IrType) Unit))
+(defun (bound-args! sc ps args margs targs)
+  (loop (:for p ps) (:for a args)
+        (:do (match a
+               ((IrParam v)
+                (when (list-contains? (record-ref sc vars) v)
+                  (loop (:for b (bounds-of p margs targs))
+                        (:do (record-set! sc (bounds (Cons (Tuple v b) (record-ref sc bounds))))))))
+               (_ (ignore 0))))))
+
+;; Whether `t` is the module's class.
+(: (-> Lookup IrType bool))
+(defun (own-class? lk t)
+  (match t
+    ((IrOwn "" name Nil) (= name (record-ref lk class)))
+    (_ #f)))
+
+;; Notes what the type `t` requires and uses.
+(: (-> Lookup Scan IrType Unit))
+(defun (scan-type lk sc t)
+  (defun (all xs) (loop (:for x xs) (:do (scan-type lk sc x))))
+  (match t
+    ((IrClr c args)
+     (when (and (not (list-empty? args)) (.-IsGenericTypeDefinition c))
+       (bound-args! sc (->list (.GetGenericArguments c)) args '() args))
+     (all args))
+    ((IrOwn _ _ args)
+     (match ((record-ref lk resolve) t)
+       ((IrClr c rargs) (scan-type lk sc (IrClr c rargs)))
+       (_ (all args))))
+    ((IrNested outer name args)
+     (if (own-class? lk outer)
+         (record-set! sc (uses (Cons (Tuple (closure-key name) args) (record-ref sc uses))))
+         (match ((record-ref lk resolve) t)
+           ((IrClr c rargs) (scan-type lk sc (IrClr c rargs)))
+           (_ (all args))))
+     (all args))
+    ((IrArray e) (scan-type lk sc e))
+    ((IrByRef e) (scan-type lk sc e))
+    ((IrParam _) (ignore 0))))
+
+;; Notes what a call of the .NET method `mb` on `on` at `targs` requires.
+(: (-> Lookup Scan MethodBase IrType (List IrType) Unit))
+(defun (scan-method lk sc mb on targs)
+  (scan-type lk sc on)
+  (loop (:for t targs) (:do (scan-type lk sc t)))
+  (when (and (.-IsGenericMethod mb) (not (list-empty? targs)))
+    (def d (if (.-IsGenericMethodDefinition mb) mb (cast MethodBase (.GetGenericMethodDefinition (cast MethodInfo mb)))))
+    (def oargs (match ((record-ref lk resolve) on) ((IrClr _ xs) xs) (_ '())))
+    (bound-args! sc (->list (.GetGenericArguments (cast MethodInfo d))) targs targs oargs)))
+
+;; Notes what the member `m` requires and uses.
+(: (-> Lookup Scan IrMember Unit))
+(defun (scan-member lk sc m)
+  (match m
+    ((IrMethod mb on targs) (scan-method lk sc mb on targs))
+    ((IrOwnMethod on _ id targs)
+     (loop (:for t targs) (:do (scan-type lk sc t)))
+     (match on
+       ((IrNested outer cname cargs)
+        #:when (own-class? lk outer)
+        (scan-type lk sc on)
+        (record-set! sc (uses (Cons (Tuple (invoke-key cname) targs) (record-ref sc uses)))))
+       (_
+        #:when (own-class? lk on)
+        (record-set! sc (uses (Cons (Tuple (function-key id) targs) (record-ref sc uses)))))
+       (_
+        (match ((record-ref lk member) on id)
+          ((Some mi)
+           (def kind (cast int (.-MemberType mi)))
+           (if (or (= kind 1) (= kind 8))
+               (scan-method lk sc (cast MethodBase mi) ((record-ref lk resolve) on) targs)
+               (scan-type lk sc on)))
+          (None (scan-type lk sc on))))))
+    ((IrField _ on) (scan-type lk sc on))
+    ((IrProperty _ on) (scan-type lk sc on))
+    ((IrOwnField on _) (scan-type lk sc on))
+    ((IrOwnProperty on _) (scan-type lk sc on))
+    ((IrOperator _ on) (scan-type lk sc on))
+    ((IrInvoke t) (scan-type lk sc t))
+    ((IrImplicit (Some inner)) (scan-member lk sc inner))
+    (_ (ignore 0))))
+
+;; Notes what `e` requires and uses, and what its parts do.
+(: (-> Lookup Scan IrExpr Unit))
+(defun (scan-expr lk sc e)
+  (defun (all xs) (loop (:for x xs) (:do (scan-expr lk sc x))))
+  (scan-type lk sc (record-ref e type))
+  (match (record-ref e node)
+    ((IDefault t) (scan-type lk sc t))
+    ((ISetLocal _ v) (scan-expr lk sc v))
+    ((ISetArg _ v) (scan-expr lk sc v))
+    ((ISeq xs) (all xs))
+    ((ICall m xs) (scan-member lk sc m) (all xs))
+    ((INew m xs) (scan-member lk sc m) (all xs))
+    ((INewArray t xs) (scan-type lk sc t) (all xs))
+    ((IRead m xs) (scan-member lk sc m) (all xs))
+    ((IWrite m xs) (scan-member lk sc m) (all xs))
+    ((IIf c a b) (all (list c a b)))
+    ((IJoin entry blocks) (scan-expr lk sc entry) (all {listing b (:for (Tuple _ b) blocks)}))
+    ((IIsInst t v) (scan-type lk sc t) (scan-expr lk sc v))
+    ((INonNull v) (scan-expr lk sc v))
+    ((ICast t v) (scan-type lk sc t) (scan-expr lk sc v))
+    ((IBox t v) (scan-type lk sc t) (scan-expr lk sc v))
+    ((IThrow v) (scan-expr lk sc v))
+    ((IReturn v) (scan-expr lk sc v))
+    ((ITryFinally a b) (all (list a b)))
+    ((ITryCatch a _ f b) (all (list a b)) (match f ((Some x) (scan-expr lk sc x)) (None (ignore 0))))
+    ((INewClosure t xs) (scan-type lk sc t) (all xs))
+    ((IDelegate t m x)
+     (scan-type lk sc t)
+     (scan-member lk sc m)
+     (match x ((Some v) (scan-expr lk sc v)) (None (ignore 0))))
+    (_ (ignore 0))))
+
+;; The scan of the function `f`, over the type parameters `vars`, with the
+;; extra types `extra`, a closure's fields'.
+(: (-> Lookup IrFunction (List string) (List IrType) Scan))
+(defun (scan-function lk f vars extra)
+  (def sc (Scan (vars vars) (bounds '()) (uses '())))
+  (loop (:for (Tuple _ t) (record-ref f params)) (:do (scan-type lk sc t)))
+  (scan-type lk sc (record-ref f result))
+  (loop (:for l (record-ref f locals)) (:do (scan-type lk sc (record-ref l type))))
+  (loop (:for t extra) (:do (scan-type lk sc t)))
+  (scan-expr lk sc (record-ref f body))
+  sc)
+
+;; `bs` without repeats.
+(: (-> (List (Tuple string Bound)) (List (Tuple string Bound))))
+(defun (distinct-bounds bs)
+  (def seen (mutablemap))
+  {listing b
+           (:for b bs)
+           (:let (Tuple v x) b)
+           (:let k (str v " " (bound-text x)))
+           (:when (not (mutablemap-contains? seen k)))
+           (:do (mutablemap-set! seen k #t))})
+
+;; For each owner of type parameters in `m` that has any: what each of its
+;; type parameters is required to be, by key and by parameter name.
+(: (-> IrModule (-> IrType IrType) (-> IrType string (Option MemberInfo)) (MutableMap string (List (Tuple string Bound)))))
+(defun (module-bounds m resolve member)
+  (def class (match (record-ref m class) ((IrOwn "" name _) name) (_ "")))
+  (def lk (Lookup (class class) (resolve resolve) (member member)))
+  ;; Each owner: its key, its type parameters and its scan.
+  (def owners
+    (list-append
+     {listing (Tuple (function-key (own-method-doc-id class '() (record-ref f name) (record-ref f type-params)
+                                                      {listing t (:for (Tuple _ t) (record-ref f params))}))
+                     (record-ref f type-params)
+                     (scan-function lk f (record-ref f type-params) '()))
+              (:for f (record-ref m functions))
+              (:when (not (list-empty? (record-ref f type-params))))}
+     (loop (:for c (record-ref m closures))
+           (:let f (record-ref c method))
+           (:let cps (record-ref c type-params))
+           (:let tps (record-ref f type-params))
+           (:when (not (and (list-empty? cps) (list-empty? tps))))
+           (:let sc (scan-function lk f (list-append cps tps) {listing t (:for (Tuple _ t) (record-ref c fields))}))
+           (:acc out (folding '() (Cons (Tuple (closure-key (record-ref c name)) cps sc)
+                                        (Cons (Tuple (invoke-key (record-ref c name)) tps sc) out))))
+       => out)))
+  (def params (mutablemap))
+  (loop (:for (Tuple k ps _) owners) (:do (mutablemap-set! params k ps)))
+  (def known (mutablemap))
+  (: (-> string (List string) Scan (List (Tuple string Bound))))
+  (defun (step k ps sc)
+    (def inherited
+      (loop (:for (Tuple callee args) (record-ref sc uses))
+            (:let cps (mutablemap-ref-or params callee '()))
+            (:when (= (list-length cps) (list-length args)))
+            (:acc out (folding '() (list-append out
+                       {listing (Tuple v (match b ((BImplements t) (BImplements (ir-subst cps args t))) (_ b)))
+                                (:for (Tuple p b) (mutablemap-ref-or known callee '()))
+                                (:let a (loop (:for k cps) (:for x args) (:finish (= k p) x) => (IrParam "")))
+                                (:when-let (IrParam v) a)
+                                (:when (list-contains? ps v))})))
+        => out))
+    (distinct-bounds {listing b (:for b (list-append (record-ref sc bounds) inherited)) (:let (Tuple v _) b) (:when (list-contains? ps v))}))
+  (let go ()
+    (def changed
+      (loop (:for (Tuple k ps sc) owners)
+            (:let next (step k ps sc))
+            (:let before (list-length (mutablemap-ref-or known k '())))
+            (:do (mutablemap-set! known k next))
+            (:acc any (folding #f (or any (not (= (list-length next) before)))))
+        => any))
+    (when changed (go)))
+  known)

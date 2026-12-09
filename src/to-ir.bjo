@@ -35,13 +35,15 @@
 (import (rename (only (bjoc literals) literal-value) (literal-value number-value)))
 (import (only (bjoc unit-table) exact-values))
 (import (only (bjoc naming) sanitize trim-at))
-(import (only (bjoc clr-reflect) try-resolve-type))
+(import (only (bjoc clr-reflect) ClrType try-resolve-type))
 (import (only (bjoc effect-graph) call-suspends?))
 (import (only (bjoc type-show) emitted-type-name))
 
 (import/class
   (MethodBase (: System.Reflection.MethodBase))
-  (MethodInfo (: System.Reflection.MethodInfo)))
+  (MethodInfo (: System.Reflection.MethodInfo))
+  (FieldInfo (: System.Reflection.FieldInfo))
+  (PropertyInfo (: System.Reflection.PropertyInfo)))
 
 ;; ---------------------------------------------------------------------------
 ;; State
@@ -1246,17 +1248,23 @@
           (:acc en (folding outer (bind (bind en n b) x b)))
       => en))
   (def blocks {listing (Tuple l (lower fx (inside m s) (record-ref m body))) (:for m members) (:for l labels) (:for s slots)})
+  ;; A call of a member that is not a jump (`TRecur`) needs a method.
+  (def called (loop (:for m members) (:finish (not (tail-calls-only? names (record-ref m body))) #t) => #f))
   (match body
+    (_ #:when called (hole fx e "a loop member called where its value is not the member's"))
     ((Some b)
      (if (tail-calls-only? names b)
          (mk t r (IJoin (lower fx outer b) blocks))
          (hole fx e "a loop entered where its value is not the loop's")))
     ;; The first member's slots that are not the parameters themselves
-    ;; take the arguments on entry.
+    ;; take, on entry, the values their names have: a parameter's, or a
+    ;; keyword parameter's local.
     (None
      (def entry
-       {listing (mk void-type r (ISetLocal n (mk (irt fx st) r (IArg i))))
-                (:for (Tuple _ st) (record-ref (list-head members) slots))
+       {listing (mk void-type r (ISetLocal n (match (map-try-ref (record-ref env names) name)
+                                               ((Some bound) (read-bound r bound (irt fx st)))
+                                               (None (mk (irt fx st) r (IArg i))))))
+                (:for (Tuple name st) (record-ref (list-head members) slots))
                 (:for b (list-head slots))
                 (:with i 0 (+ i 1))
                 (:when-let (BLocal n) b)})
@@ -1787,16 +1795,18 @@
                                         (lower fx (bind env name (BBox (BLocal k) vt)) body)))))
       (let-in fx env e name value body)))
 
-;; Whether the local function `name`, `value` of `params`, is a join point
-;; of `body`: synchronous, of no type variable the enclosing function lacks,
-;; and called only where `body`'s value is the call's.
-(: (-> Fx Symbol (List Symbol) TypedExpr TypedExpr bool))
-(defun (join-point? fx name params value body)
+;; Whether the local function `name`, `value` of `params` with the body
+;; `lbody`, is a join point of `body`: synchronous, of no type variable the
+;; enclosing function lacks, and called only where the value of `body`, or
+;; of its own body, is the call's.
+(: (-> Fx Symbol (List Symbol) TypedExpr TypedExpr TypedExpr bool))
+(defun (join-point? fx name params value lbody body)
   (def c (record-ref fx cells))
   (def scope (record-ref fx tvars))
   (and (not (call-suspends? c (record-ref value type)))
        (loop (:for v (type-vars c (record-ref value type))) (:finish (not (list-contains? scope v)) #f) => #t)
        (match (followed c (record-ref value type)) ((TFun ps _ _ _) (= (list-length ps) (list-length params))) (_ #f))
+       (tail-calls-only? (list name) lbody)
        (tail-calls-only? (list name) body)))
 
 ;; A local function as a join block: a call stores the arguments in its
@@ -1824,7 +1834,7 @@
        ((or (not (list-empty? (record-ref fn keyword-args))) (some? (record-ref fn rest-arg)))
         (hole fx e "a local function with keyword or rest parameters"))
        ((shares-parameter? params lbody) (hole fx e "a parameter a closure shares"))
-       ((join-point? fx name params value body) (join-local fx env e name params value lbody body))
+       ((join-point? fx name params value lbody body) (join-local fx env e name params value lbody body))
        (else
         (match (closure-of fx env r (record-ref value type) params lbody #t)
           ((Ok (Tuple ct m values own))
@@ -1856,7 +1866,7 @@
                     (: range SrcRange)
                     (: result IrType)
                     (: root IrExpr)
-                    (: occ-locals (MutableMap string int))
+                    (: occ-locals (MutableMap string (Tuple int IrType)))
                     (: labels (List int))
                     (: names (MutableMap string int))
                     (: reached (MutableMap int bool)))))
@@ -1873,12 +1883,18 @@
 ;; The local `key` is stored in, made the first time.
 (: (-> Mx string IrType int))
 (defun (occ-local mx key t)
+  (match (occ-slot mx key t) ((Tuple n _) n)))
+
+;; The local `key` is stored in and its type, made of type `t` the first
+;; time.
+(: (-> Mx string IrType (Tuple int IrType)))
+(defun (occ-slot mx key t)
   (match (mutablemap-try-ref (record-ref mx occ-locals) key)
-    ((Some n) n)
+    ((Some slot) slot)
     (None
-     (def n (new-local (record-ref mx fx) "part" t #t))
-     (mutablemap-set! (record-ref mx occ-locals) key n)
-     n)))
+     (def slot (Tuple (new-local (record-ref mx fx) "part" t #t) t))
+     (mutablemap-set! (record-ref mx occ-locals) key slot)
+     slot)))
 
 ;; The value of `o` on a path that has stored the parts `known`: the stores
 ;; it needs first, the value, and the parts then stored.
@@ -1891,15 +1907,33 @@
   (match (record-ref o parent)
     (None (Tuple '() (record-ref mx root) known))
     ((Some p)
+     ;; The local has the type the read gives, which a type test below it
+     ;; does not narrow.
      (if (list-contains? known key)
-         (Tuple '() (mk t r (ILocal (occ-local mx key t))) known)
+         (match (occ-slot mx key t) ((Tuple n lt) (Tuple '() (mk lt r (ILocal n)) known)))
          (let ((up (occ-value mx p known)))
            (match up
              ((Tuple stores pv known2)
-              (def n (occ-local mx key t))
-              (Tuple (list-append stores (list (mk void-type r (ISetLocal n (read-part mx o p pv)))))
-                     (mk t r (ILocal n))
-                     (Cons key known2)))))))))
+              (def x (read-part mx o p pv))
+              (match (occ-slot mx key (record-ref x type))
+                ((Tuple n lt)
+                 (Tuple (list-append stores (list (mk void-type r (ISetLocal n x))))
+                        (mk lt r (ILocal n))
+                        (Cons key known2)))))))))))
+
+;; The type the field or property `m` reads, at its type's arguments; `t`
+;; for another member.
+(: (-> IrMember IrType IrType))
+(defun (member-read-type m t)
+  (: (-> ClrType IrType IrType))
+  (defun (on-args declared on)
+    (match on
+      ((IrClr c args) (ir-subst {listing (.-Name a) (:for a (->list (.GetGenericArguments c)))} args (ir-of-member-type declared)))
+      (_ t)))
+  (match m
+    ((IrField f on) (on-args (.-FieldType (cast FieldInfo f)) on))
+    ((IrProperty p on) (on-args (.-PropertyType (cast PropertyInfo p)) on))
+    (_ t)))
 
 ;; `o` read from `pv`, the value of its parent `p`.
 (: (-> Mx Occ Occ IrExpr IrExpr))
@@ -1912,7 +1946,7 @@
   (: (-> (Result string IrMember) (List IrExpr) IrExpr))
   (defun (read m args)
     (match m
-      ((Ok member) (mk t r (IRead member args)))
+      ((Ok member) (mk (member-read-type member t) r (IRead member args)))
       ((Err why) (mk t r (INotLowered (str "unresolved: " why))))))
   (def key (match (union-key fx pt) ((Some k) k) (None "")))
   (match (record-ref o access)
@@ -2185,8 +2219,14 @@
      (def ct (clr-named name))
      (def part-key (str (int->string (record-ref o id)) "/" (access-key (ACast name))))
      (def n (occ-local mx part-key ct))
-     (in-order r (list (mk void-type r (ISetLocal n (mk ct r (IIsInst ct v))))
-                  (mk t r (IIf (mk ct r (ILocal n)) (decide mx yes (Cons part-key known)) (decide mx no known))))))))
+     (if (match ct ((IrClr c _) (.-IsValueType c)) (_ #f))
+         ;; A value type is tested on the boxed value, then unboxed.
+         (mk t r (IIf (mk (irt fx bool-type) r (INonNull (mk (clr-named "System.Object") r (IIsInst ct v))))
+                      (in-order r (list (mk void-type r (ISetLocal n (mk ct r (ICast ct v))))
+                                        (decide mx yes (Cons part-key known))))
+                      (decide mx no known)))
+         (in-order r (list (mk void-type r (ISetLocal n (mk ct r (IIsInst ct v))))
+                      (mk t r (IIf (mk ct r (ILocal n)) (decide mx yes (Cons part-key known)) (decide mx no known)))))))))
 
 ;; A match of `scrutinee` against `clauses`, of type `t`: its tree's tests,
 ;; then a block per clause a path reaches.
