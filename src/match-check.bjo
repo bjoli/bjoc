@@ -1,0 +1,673 @@
+;; (bjoc match-check) — the trees of `(bjoc match-tree)` checked against the
+;; clauses they are compiled from, on values made from the clauses' patterns.
+;;
+;; - `match-check-lines`: a line per match the check finds wrong, and a
+;;   summary.
+;; - Each value is matched twice: by the tree, and by trying the clauses in
+;;   order. The two must pick the same clause with the same values bound.
+;; - The tree reads a part of a value only where the part exists: a case's
+;;   field of a value of that case, an item a vector has. A read of a part
+;;   that does not exist is wrong too.
+;; - A view's result and a guard's outcome come from a hash of what they are
+;;   given, so both matchers see the same ones.
+
+(export match-check-lines)
+
+(import (std prelude))
+(import (std mutable map))
+(import (under (bjoc) types registry typed-ast typed-visit match-tree))
+(import (only (bjoc literals) literal-digits))
+(import (only (bjoc fail) format-pos))
+(import (only (bjoc ast) SrcRange))
+
+;; A value a match is checked on:
+;; - `VCon`: a case of a union and its fields. A list is `Cons` and `Nil`
+;;   cases, a `bool` the case `true` or `false`.
+;; - `VLit`: a number, a `char` (its code point), a string, a keyword or a
+;;   symbol.
+;; - `VTuple`, `VRecord`, and `VSeq`, a vector or an array.
+;; - `VClr`: a value of the .NET type named.
+;; - `VAny`: a value no pattern tests. A test of it makes the value's check
+;;   inconclusive.
+(type-rec
+  (: Val (Union (: VCon Symbol (List Val))
+                (: VLit Literal)
+                (: VTuple (List Val))
+                (: VRecord (List (Tuple Symbol Val)))
+                (: VSeq (List Val))
+                (: VClr string)
+                VAny)))
+
+;; What a match makes of a value: `Ok` of the clause that matches and the
+;; values its names are bound to, or of `None`; `Err` of `inconclusive`, or
+;; of what is wrong.
+(type (: Outcome (Result string (Option (Tuple int (List (Tuple Symbol Val)))))))
+
+;; What a pattern makes of a value: `Ok` of the values it binds, or of `None`.
+(type (: Bound (Result string (Option (List (Tuple Symbol Val))))))
+
+(def inconclusive "inconclusive")
+
+;; The state of one match's check: the values each view returns, by its
+;; step's position.
+(type (: Ctx (Record (: cells Cells)
+                     (: reg Registry)
+                     (: pools (MutableMap string (List Val))))))
+
+;; ---------------------------------------------------------------------------
+;; Values
+;; ---------------------------------------------------------------------------
+
+;; `v` as text, the same for equal values.
+(: (-> Val string))
+(defun (val-key v)
+  (: (-> (List string) string))
+  (defun (joined xs) (string-join (list->vec xs) " "))
+  (match v
+    ((VCon k Nil) (symbol->string k))
+    ((VCon k xs) (str "(" (symbol->string k) " " (joined {listing (val-key x) (:for x xs)}) ")"))
+    ((VLit l) (literal-key l))
+    ((VTuple xs) (str "<" (joined {listing (val-key x) (:for x xs)}) ">"))
+    ((VRecord fs) (str "{" (joined {listing (str (symbol->string f) "=" (val-key x)) (:for (Tuple f x) fs)}) "}"))
+    ((VSeq xs) (str "[" (joined {listing (val-key x) (:for x xs)}) "]"))
+    ((VClr t) (str "clr " t))
+    (VAny "_")))
+
+;; `binds` as text, the same for the same names bound to equal values.
+(: (-> (List (Tuple Symbol Val)) string))
+(defun (binds-key binds)
+  (string-join (list->vec (list-sort {listing (str (symbol->string n) "=" (val-key v)) (:for (Tuple n v) binds)})) ", "))
+
+;; A number from `s`, the same for the same text.
+(: (-> string int))
+(defun (hash s)
+  (string-fold (fun (ch h) (bitwise-and (+ (* h 31) (char->int ch)) 16777215)) 7 s))
+
+;; The result of the view `step` of `v`: one of the values made for the
+;; view's inner patterns.
+(: (-> Ctx TypedExpr Val Val))
+(defun (view-result ctx step v)
+  (def key (format-pos (record-ref step range)))
+  (match (mutablemap-try-ref (record-ref ctx pools) key)
+    ((Some (Cons x more))
+     (def xs (Cons x more))
+     (list-ref xs (% (hash (str key "|" (val-key v))) (list-length xs))))
+    (_ VAny)))
+
+;; Whether clause `i`'s guard holds with `binds`.
+(: (-> int (List (Tuple Symbol Val)) bool))
+(defun (guard-holds? i binds)
+  (= 0 (% (hash (str (int->string i) "|" (binds-key binds))) 2)))
+
+(: (-> Val bool))
+(defun (any-value? v) (match v (VAny #t) (_ #f)))
+
+;; ---------------------------------------------------------------------------
+;; Patterns
+;; ---------------------------------------------------------------------------
+
+;; `p` with the node `n`.
+(: (-> TypedPattern TPatternNode TypedPattern))
+(defun (with-node p n) (record-set p (node n)))
+
+;; The list pattern of `items` and `tail`, as `Cons` cells ending in `tail`
+;; or in `Nil`.
+(: (-> TypedPattern (List TypedPattern) (Option TypedPattern) TypedPattern))
+(defun (cons-pattern p items tail)
+  (match items
+    (Nil (match tail ((Some t) t) (None (with-node p (TPConstruct (string->symbol "Nil") '())))))
+    ((Cons h more) (with-node p (TPConstruct (string->symbol "Cons") (list h (with-node p (TPList more tail))))))))
+
+;; Whether `t` is a newtype, whose constructor is its value.
+(: (-> Ctx HMType bool))
+(defun (newtype? ctx t)
+  (match (followed (record-ref ctx cells) t)
+    ((TCon key _ _) (map-has-key? (record-ref (record-ref ctx reg) newtypes) key))
+    (_ #f)))
+
+;; The literal the pattern `p` equals, if it is one.
+(: (-> Ctx TypedPattern (Option Literal)))
+(defun (pattern-literal ctx p)
+  (match (record-ref p node)
+    ((TPInt text) (Some (number-literal (record-ref ctx cells) (record-ref ctx reg) (record-ref p type) text)))
+    ((TPString s) (Some (LString s)))
+    ((TPKeyword k) (Some (LKeyword k)))
+    ((TPSymbol s) (Some (LSymbol s)))
+    ((TPChar v) (Some (LInt (cast bigint v))))
+    (_ None)))
+
+;; `l` as a number, where it is one.
+(: (-> Literal (Option double)))
+(defun (literal-number l)
+  (match l
+    ((LInt v) (string->double (bigint->string v)))
+    ((LNumber _ text) (string->double (string-replace (literal-digits text) "_" "")))
+    (_ None)))
+
+;; Whether `l` compares with each of `bounds` by its operator, where both
+;; are numbers.
+(: (-> Literal (List (Tuple string Literal)) (Option bool)))
+(defun (in-bounds? l bounds)
+  (loop (:for (Tuple op bound) bounds)
+        (:acc r (folding (Some #t)
+                         (match (Tuple r l bound)
+                           ((Tuple (Some #f) _ _) (Some #f))
+                           ((Tuple None _ _) None)
+                           ((Tuple _ (LInt v) (LInt w))
+                            (case op ((">=") (Some (>= v w))) ((">") (Some (> v w))) (("<=") (Some (<= v w))) (("<") (Some (< v w))) (else None)))
+                           (_
+                            (match (Tuple (literal-number l) (literal-number bound))
+                              ((Tuple (Some v) (Some w))
+                               (case op ((">=") (Some (>= v w))) ((">") (Some (> v w))) (("<=") (Some (<= v w))) (("<") (Some (< v w))) (else None)))
+                              (_ None))))))
+    => r))
+
+;; The values of `xs` from item `i` on.
+(: (-> (List Val) int (List Val)))
+(defun (drop-items xs i)
+  {listing x (:for x xs) (:with j 0 (+ j 1)) (:when (>= j i))})
+
+;; `pairs` matched in order, each bound name after those of `acc`.
+(: (-> Ctx (List (Tuple TypedPattern Val)) (List (Tuple Symbol Val)) Bound))
+(defun (match-all ctx pairs acc)
+  (match pairs
+    (Nil (Ok (Some acc)))
+    ((Cons (Tuple p v) rest)
+     (match (match-pattern ctx p v)
+       ((Ok (Some bs)) (match-all ctx rest (list-append acc bs)))
+       (other other)))))
+
+;; The first of `alts` that matches `v`.
+(: (-> Ctx (List TypedPattern) Val Bound))
+(defun (match-any ctx alts v)
+  (match alts
+    (Nil (Ok None))
+    ((Cons p rest)
+     (match (match-pattern ctx p v)
+       ((Ok None) (match-any ctx rest v))
+       (other other)))))
+
+;; `ps` matched with `vs`, item by item.
+(: (-> Ctx (List TypedPattern) (List Val) Bound))
+(defun (match-items ctx ps vs)
+  (if (= (list-length ps) (list-length vs))
+      (match-all ctx {listing (Tuple p v) (:for p ps) (:for v vs)} '())
+      (Err (str "arity " (int->string (list-length ps)) " against " (val-key (VTuple vs))))))
+
+;; What `p` makes of `v`, the clauses' own way.
+(: (-> Ctx TypedPattern Val Bound))
+(defun (match-pattern ctx p v)
+  (match (record-ref p node)
+    (TPWildcard (Ok (Some '())))
+    ((TPIdent n) (Ok (Some (list (Tuple n v)))))
+    ((TPAs q n)
+     (match (match-pattern ctx q v)
+       ((Ok (Some bs)) (Ok (Some (Cons (Tuple n v) bs))))
+       (other other)))
+    ((TPAnd qs) (match-all ctx {listing (Tuple q v) (:for q qs)} '()))
+    ((TPOr qs) (match-any ctx qs v))
+    ((TPApp step inner) (match-pattern ctx inner (view-result ctx step v)))
+    ((TPList items tail) (match-pattern ctx (cons-pattern p items tail) v))
+    ((TPConstruct _ (Cons q Nil)) #:when (newtype? ctx (record-ref p type)) (match-pattern ctx q v))
+    (_ (if (any-value? v) (Err inconclusive) (match-test ctx p v)))))
+
+;; What `p`, a pattern that tests, makes of `v`.
+(: (-> Ctx TypedPattern Val Bound))
+(defun (match-test ctx p v)
+  (: (-> bool Bound))
+  (defun (holds? b) (Ok (if b (Some '()) None)))
+  (def wrong (Err (str "the value " (val-key v) " for a pattern at " (format-pos (record-ref p range)))))
+  (match (Tuple (record-ref p node) v)
+    ((Tuple (TPTuple qs) (VTuple xs)) (match-items ctx qs xs))
+    ((Tuple (TPRecord _ fields) (VRecord xs))
+     (match-all ctx
+                {listing (Tuple q (loop (:for (Tuple g x) xs) (:finish (= g f) x) => VAny)) (:for (Tuple f q) fields)}
+                '()))
+    ((Tuple (TPConstruct k args) (VCon k2 xs)) (if (= k k2) (match-items ctx args xs) (Ok None)))
+    ((Tuple (TPBool b) (VCon k Nil)) (holds? (= (symbol->string k) (if b "true" "false"))))
+    ((Tuple (TPCompare bounds) (VLit l))
+     (match (in-bounds? l {listing (Tuple op (bound-literal (record-ref ctx cells) (record-ref ctx reg) q))
+                                   (:for (Tuple op q) bounds)})
+       ((Some b) (holds? b))
+       (None (Err inconclusive))))
+    ((Tuple (TPVec items tail) (VSeq xs)) (match-seq ctx items tail xs))
+    ((Tuple (TPArray items tail) (VSeq xs)) (match-seq ctx items tail xs))
+    ((Tuple (TPTypeTest name binder) (VClr t))
+     (Ok (if (= name t)
+             (Some (match binder ((Some n) (list (Tuple n v))) (None '())))
+             None)))
+    ((Tuple _ (VLit l))
+     (match (pattern-literal ctx p)
+       ((Some k) (holds? (= (literal-key k) (literal-key l))))
+       (None wrong)))
+    (_ wrong)))
+
+;; What the sequence pattern of `items` and `tail` makes of `xs`.
+(: (-> Ctx (List TypedPattern) (Option TypedPattern) (List Val) Bound))
+(defun (match-seq ctx items tail xs)
+  (def m (list-length items))
+  (def n (list-length xs))
+  (match tail
+    (None (if (= m n) (match-items ctx items xs) (Ok None)))
+    ((Some t)
+     (if (>= n m)
+         (match-all ctx
+                    (list-append {listing (Tuple q x) (:for q items) (:for x xs)} (list (Tuple t (VSeq (drop-items xs m)))))
+                    '())
+         (Ok None)))))
+
+;; The clause of `clauses` that matches `v`, tried in order.
+(: (-> Ctx (List (Tuple TypedPattern (Option TypedExpr))) Val Outcome))
+(defun (match-clauses ctx clauses v)
+  (: (-> (List (Tuple TypedPattern (Option TypedExpr))) int Outcome))
+  (defun (from cs i)
+    (match cs
+      (Nil (Ok None))
+      ((Cons (Tuple p g) rest)
+       (match (match-pattern ctx p v)
+         ((Err e) (Err e))
+         ((Ok None) (from rest (+ i 1)))
+         ((Ok (Some bs))
+          (if (or (none? g) (guard-holds? i bs))
+              (Ok (Some (Tuple i bs)))
+              (from rest (+ i 1))))))))
+  (from clauses 0))
+
+;; ---------------------------------------------------------------------------
+;; Trees
+;; ---------------------------------------------------------------------------
+
+;; The part `a` reads of `v`.
+(: (-> Ctx Access Val (Result string Val)))
+(defun (read-part ctx a v)
+  (def wrong (Err (str "a read of " (access-key a) " of " (val-key v))))
+  (match (Tuple a v)
+    ((Tuple (AView _ step) _) (Ok (view-result ctx step v)))
+    ((Tuple _ VAny) (Err inconclusive))
+    ((Tuple (ACase k) (VCon k2 _)) (if (= k k2) (Ok v) wrong))
+    ((Tuple (AField k i) (VCon k2 xs)) (if (and (= k k2) (< i (list-length xs))) (Ok (list-ref xs i)) wrong))
+    ((Tuple AHead (VCon k (Cons h (Cons _ Nil)))) (if (= (symbol->string k) "Cons") (Ok h) wrong))
+    ((Tuple ATail (VCon k (Cons _ (Cons t Nil)))) (if (= (symbol->string k) "Cons") (Ok t) wrong))
+    ((Tuple (AItem i) (VTuple xs)) (if (< i (list-length xs)) (Ok (list-ref xs i)) wrong))
+    ((Tuple (ARecord f) (VRecord fs)) (Ok (loop (:for (Tuple g x) fs) (:finish (= g f) x) => VAny)))
+    ((Tuple (AIndex i) (VSeq xs)) (if (< i (list-length xs)) (Ok (list-ref xs i)) wrong))
+    ((Tuple (ASlice i) (VSeq xs)) (if (<= i (list-length xs)) (Ok (VSeq (drop-items xs i))) wrong))
+    ((Tuple ACode (VLit _)) (Ok v))
+    ((Tuple (ACast t) (VClr t2)) (if (= t t2) (Ok v) wrong))
+    (_ wrong)))
+
+;; The value of the occurrence `o` of `root`.
+(: (-> Ctx Occ Val (Result string Val)))
+(defun (occ-value ctx o root)
+  (match (record-ref o parent)
+    (None (Ok root))
+    ((Some up)
+     (match (occ-value ctx up root)
+       ((Ok v) (read-part ctx (record-ref o access) v))
+       (e e)))))
+
+;; The values of `binds`'s occurrences.
+(: (-> Ctx (List (Tuple Symbol Occ)) Val (Result string (List (Tuple Symbol Val)))))
+(defun (bound-values ctx binds root)
+  (match binds
+    (Nil (Ok '()))
+    ((Cons (Tuple n o) rest)
+     (match (occ-value ctx o root)
+       ((Ok v) (match (bound-values ctx rest root) ((Ok more) (Ok (Cons (Tuple n v) more))) (e e)))
+       ((Err e) (Err e))))))
+
+;; What the tree `d` makes of `root`.
+(: (-> Ctx Decision Val Outcome))
+(defun (run-tree ctx d root)
+  (: (-> Occ (-> Val Outcome) Outcome))
+  (defun (at o k)
+    (match (occ-value ctx o root)
+      ((Ok VAny) (Err inconclusive))
+      ((Ok v) (k v))
+      ((Err e) (Err e))))
+  (match d
+    ((DLeaf i binds)
+     (match (bound-values ctx binds root)
+       ((Ok bs) (Ok (Some (Tuple i bs))))
+       ((Err e) (Err e))))
+    ((DGuard i binds _ else)
+     (match (bound-values ctx binds root)
+       ((Ok bs) (if (guard-holds? i bs) (Ok (Some (Tuple i bs))) (run-tree ctx else root)))
+       ((Err e) (Err e))))
+    ((DView o next)
+     (match (occ-value ctx o root)
+       ((Ok _) (run-tree ctx next root))
+       ((Err e) (Err e))))
+    ((DSwitch o cases other)
+     (at o (fun (v)
+             (match v
+               ((VCon k _)
+                (match (loop (:for (Tuple k2 x) cases) (:finish (= k2 k) (Some x)) => other)
+                  ((Some x) (run-tree ctx x root))
+                  (None (Err (str "no branch for " (val-key v))))))
+               (_ (Err (str "a switch on " (val-key v))))))))
+    ((DLiteral o cases other)
+     (at o (fun (v)
+             (match v
+               ((VLit l)
+                (run-tree ctx (loop (:for (Tuple l2 x) cases) (:finish (= (literal-key l2) (literal-key l)) x) => other) root))
+               (_ (Err (str "a literal test of " (val-key v))))))))
+    ((DTest o test yes no)
+     (at o (fun (v)
+             (: (-> bool Outcome))
+             (defun (go b) (run-tree ctx (if b yes no) root))
+             (match (Tuple test v)
+               ((Tuple (TRange bounds) (VLit l))
+                (match (in-bounds? l bounds) ((Some b) (go b)) (None (Err inconclusive))))
+               ((Tuple (TLength exact? n) (VSeq xs))
+                (go (if exact? (= (list-length xs) n) (>= (list-length xs) n))))
+               ((Tuple (TType t) (VClr t2)) (go (= t t2)))
+               (_ (Err (str "a test of " (val-key v))))))))
+    (DFail (Ok None))))
+
+;; ---------------------------------------------------------------------------
+;; Values to check on
+;; ---------------------------------------------------------------------------
+
+;; The patterns `p` is made of that test, of the value `p` matches.
+(: (-> TypedPattern (List TypedPattern)))
+(defun (atoms p)
+  (match (record-ref p node)
+    (TPWildcard '())
+    ((TPIdent _) '())
+    ((TPAs q _) (atoms q))
+    ((TPAnd qs) {listing a (:for q qs) (:subloop) (:for a (atoms q))})
+    ((TPOr qs) {listing a (:for q qs) (:subloop) (:for a (atoms q))})
+    ((TPList items tail) (atoms (cons-pattern p items tail)))
+    (_ (list p))))
+
+;; `vs` without repeats, and no more than `cap` of them.
+(: (-> (List Val) int (List Val)))
+(defun (distinct vs cap)
+  (def seen (: (mutablemap) (MutableMap string bool)))
+  (loop (:for v vs)
+        (:when (and (< (mutablemap-length seen) cap) (none? (mutablemap-try-ref seen (val-key v)))))
+        (:do (mutablemap-set! seen (val-key v) #t))
+        (:acc out (listing v))
+    => out))
+
+;; Lists of a value from each of `cands`: all of them when there are few,
+;; else each value of each list with the first of the others, and the lists'
+;; values side by side.
+(: (-> (List (List Val)) (List (List Val))))
+(defun (combos cands)
+  (def total (loop (:for c cands) (:acc n (folding 1 (* n (max 1 (list-length c))))) => n))
+  (: (-> (List (List Val)) (List (List Val))))
+  (defun (product cs)
+    (match cs
+      (Nil (list '()))
+      ((Cons c more) {listing (Cons x rest) (:for x c) (:subloop) (:for rest (product more))})))
+  (cond
+    ((<= total 48) (product cands))
+    (else
+     (def base {listing (list-head c) (:for c cands)})
+     (def widest (loop (:for c cands) (:acc m (folding 0 (max m (list-length c)))) => m))
+     (list-append
+      {listing {listing (if (= k j) x y) (:for y base) (:with k 0 (+ k 1))}
+               (:for c cands)
+               (:with j 0 (+ j 1))
+               (:subloop)
+               (:for x c)}
+      {listing {listing (list-ref c (% i (list-length c))) (:for c cands)} (:for i (range 0 widest))}))))
+
+;; The number of fields of the case `k` of the union `t`.
+(: (-> Ctx HMType Symbol int))
+(defun (case-arity ctx t k)
+  (case (symbol->string k)
+    (("Some" "Ok" "Err") 1)
+    (("Cons") 2)
+    (("None" "Nil" "true" "false") 0)
+    (else
+     (match (runtime-type (record-ref ctx cells) (record-ref ctx reg) t)
+       ((TCon key _ _)
+        (match (map-try-ref (record-ref (record-ref ctx reg) unions) key)
+          ((Some (Tuple _ cases)) (loop (:for (Tuple k2 fs) cases) (:finish (= k2 k) (list-length fs)) => 0))
+          (None 0)))
+       (_ 0)))))
+
+;; Values of type `t` for the patterns `ps`: values each matches, and values
+;; close to those that do not.
+(: (-> Ctx HMType (List TypedPattern) (List Val)))
+(defun (values-for ctx t ps)
+  (def c (record-ref ctx cells))
+  (def reg (record-ref ctx reg))
+  (def all (loop (:for p ps) (:subloop) (:for a (atoms p)) (:acc out (listing a)) => out))
+  ;; A newtype's constructor is its value.
+  (def flat {listing q
+                     (:for a all)
+                     (:subloop)
+                     (:for q (match (record-ref a node)
+                               ((TPConstruct _ (Cons q Nil)) #:when (newtype? ctx (record-ref a type)) (atoms q))
+                               (_ (list a))))})
+  (: (-> (List Val)))
+  (defun (cases)
+    (def named
+      (loop (:for a flat)
+            (:acc ks (folding '()
+                              (match (record-ref a node)
+                                ((TPConstruct k _) #:when (not (list-contains? ks k)) (list-append ks (list k)))
+                                (_ ks))))
+        => ks))
+    (def made
+      {listing (VCon k xs)
+               (:for k named)
+               (:let argss {listing args (:for a flat) (:when-let (TPConstruct k2 args) (record-ref a node)) (:when (= k2 k))})
+               (:let arity (list-length (list-head argss)))
+               (:let cands {listing (values-for ctx
+                                                (record-ref (list-ref (list-head argss) j) type)
+                                                {listing (list-ref args j) (:for args argss) (:when (> (list-length args) j))})
+                                    (:for j (range 0 arity))})
+               (:subloop)
+               (:for xs (combos cands))})
+    (def others
+      (match (signature-of c reg t)
+        ((Some ks)
+         {listing (VCon k {listing VAny (:for _ (range 0 (case-arity ctx t k)))}) (:for k ks) (:when (not (list-contains? named k)))})
+        (None '())))
+    (list-append made others))
+  (: (-> (List Val)))
+  (defun (literals)
+    {listing v
+             (:for a flat)
+             (:when-let (Some l) (pattern-literal ctx a))
+             (:subloop)
+             (:for v (list-append (list (VLit l))
+                                  (match l
+                                    ((LInt n) (list (VLit (LInt (+ n (cast bigint 1)))) (VLit (LInt (- n (cast bigint 1))))))
+                                    ((LNumber _ _)
+                                     (list (VLit (number-literal c reg (record-ref a type) "0.25"))
+                                           (VLit (number-literal c reg (record-ref a type) "7777.75"))))
+                                    ((LString s) (list (VLit (LString (str s "~")))))
+                                    ((LKeyword k) (list (VLit (LKeyword (string->symbol (str (symbol->string k) "~"))))))
+                                    ((LSymbol k) (list (VLit (LSymbol (string->symbol (str (symbol->string k) "~")))))))))})
+  (: (-> (List Val)))
+  (defun (ranges)
+    {listing v
+             (:for a flat)
+             (:when-let (TPCompare bounds) (record-ref a node))
+             (:subloop)
+             (:for (Tuple _ q) bounds)
+             (:let l (bound-literal c reg q))
+             (:subloop)
+             (:for v (match l
+                       ((LInt n) (list (VLit l) (VLit (LInt (+ n (cast bigint 1)))) (VLit (LInt (- n (cast bigint 1))))))
+                       (_ (list (VLit l)
+                                (VLit (number-literal c reg (record-ref q type) "-7777.75"))
+                                (VLit (number-literal c reg (record-ref q type) "7777.75"))))))})
+  (: (-> (List Val)))
+  (defun (tuples)
+    (def items {listing qs (:for a flat) (:when-let (TPTuple qs) (record-ref a node))})
+    (match items
+      (Nil '())
+      ((Cons first _)
+       {listing (VTuple xs)
+                (:for xs (combos {listing (values-for ctx
+                                                      (record-ref (list-ref first j) type)
+                                                      {listing (list-ref qs j) (:for qs items)})
+                                          (:for j (range 0 (list-length first)))}))})))
+  (: (-> (List Val)))
+  (defun (records)
+    (def fields {listing fs (:for a flat) (:when-let (TPRecord _ fs) (record-ref a node))})
+    (def names
+      (loop (:for fs fields)
+            (:subloop)
+            (:for (Tuple f q) fs)
+            (:acc out (folding '() (if (loop (:for (Tuple g _) out) (:finish (= g f) #t) => #f)
+                                       out
+                                       (list-append out (list (Tuple f (record-ref q type)))))))
+        => out))
+    (if (list-empty? fields)
+        '()
+        {listing (VRecord {listing (Tuple f x) (:for (Tuple f _) names) (:for x xs)})
+                 (:for xs (combos {listing (values-for ctx ft {listing q (:for fs fields) (:subloop) (:for (Tuple g q) fs) (:when (= g f))})
+                                           (:for (Tuple f ft) names)}))}))
+  (: (-> (List Val)))
+  (defun (seqs)
+    (def shapes
+      {listing (Tuple items (record-ref a type))
+               (:for a flat)
+               (:when-let (Some items) (match (record-ref a node)
+                                         ((TPVec items _) (Some items))
+                                         ((TPArray items _) (Some items))
+                                         (_ None)))})
+    (def lengths
+      (loop (:for (Tuple items _) shapes)
+            (:subloop)
+            (:for n (list (- (list-length items) 1) (list-length items) (+ (list-length items) 1)))
+            (:acc out (folding '() (if (or (< n 0) (list-contains? out n)) out (list-append out (list n)))))
+        => out))
+    {listing (VSeq xs)
+             (:for n lengths)
+             (:subloop)
+             (:for xs (combos {listing (match {listing (list-ref items i) (:for (Tuple items _) shapes) (:when (> (list-length items) i))}
+                                         (Nil (list VAny))
+                                         ((Cons q more) (values-for ctx (record-ref q type) (Cons q more))))
+                                       (:for i (range 0 n))}))})
+  (: (-> (List Val)))
+  (defun (types)
+    (def named {listing (VClr name) (:for a flat) (:when-let (TPTypeTest name _) (record-ref a node))})
+    (if (list-empty? named) '() (list-append named (list (VClr "Miss~")))))
+  (def found (distinct (list-append (cases) (literals) (ranges) (tuples) (records) (seqs) (types)) 40))
+  (if (list-empty? found) (list VAny) found))
+
+;; ---------------------------------------------------------------------------
+;; Checks
+;; ---------------------------------------------------------------------------
+
+;; The inner patterns of the views `p` holds, by their step's position.
+(: (-> (MutableMap string (List TypedPattern)) TypedPattern void))
+(defun (collect-views acc p)
+  (: (-> (Option TypedPattern) (List TypedPattern)))
+  (defun (opt t) (match t ((Some q) (list q)) (None '())))
+  (def parts
+    (match (record-ref p node)
+      ((TPApp step inner)
+       (def key (format-pos (record-ref step range)))
+       (def old (match (mutablemap-try-ref acc key) ((Some xs) xs) (None '())))
+       (mutablemap-set! acc key (list-append old (list inner)))
+       (list inner))
+      ((TPAs q _) (list q))
+      ((TPAnd qs) qs)
+      ((TPOr qs) qs)
+      ((TPTuple qs) qs)
+      ((TPConstruct _ qs) qs)
+      ((TPRecord _ fs) {listing q (:for (Tuple _ q) fs)})
+      ((TPList items tail) (list-append items (opt tail)))
+      ((TPVec items tail) (list-append items (opt tail)))
+      ((TPArray items tail) (list-append items (opt tail)))
+      (_ '())))
+  (loop (:for q parts) (:do (collect-views acc q))))
+
+;; What a match's check finds: the tree's size, the values checked, those
+;; whose check was inconclusive, and a line per value the tree gets wrong.
+(type (: Report (Record (: nodes int) (: checked int) (: unsure int) (: wrong (List string)))))
+
+(: (-> Outcome string))
+(defun (outcome-text o)
+  (match o
+    ((Ok None) "no clause")
+    ((Ok (Some (Tuple i bs))) (str "clause " (int->string i) " {" (binds-key bs) "}"))
+    ((Err e) e)))
+
+;; The check of a match of a value of type `t` against `clauses`.
+(: (-> Cells Registry HMType (List (Tuple TypedPattern (Option TypedExpr))) Report))
+(defun (check-match c reg t clauses)
+  (def tree (compile-match c reg t clauses))
+  (def inners (: (mutablemap) (MutableMap string (List TypedPattern))))
+  (loop (:for (Tuple p _) clauses) (:do (collect-views inners p)))
+  (def ctx (Ctx (cells c) (reg reg) (pools (mutablemap))))
+  (loop (:for (Tuple key qs) (mutablemap->list inners))
+        (:do (mutablemap-set! (record-ref ctx pools) key (values-for ctx (record-ref (list-head qs) type) qs))))
+  (def vals (values-for ctx t {listing p (:for (Tuple p _) clauses)}))
+  (def/mutable unsure 0)
+  (def wrong
+    {listing line
+             (:for v vals)
+             (:let by-tree (run-tree ctx (record-ref tree decision) v))
+             (:let by-clauses (match-clauses ctx clauses v))
+             (:let unsure? (or (= (outcome-text by-tree) inconclusive) (= (outcome-text by-clauses) inconclusive)))
+             (:do (when unsure? (set! unsure (+ unsure 1))))
+             (:when (and (not unsure?) (not (= (outcome-text by-tree) (outcome-text by-clauses)))))
+             (:let line (str (val-key v) ": the tree " (outcome-text by-tree) ", the clauses " (outcome-text by-clauses)))})
+  (Report (nodes (tree-size (record-ref tree decision))) (checked (list-length vals)) (unsure unsure) (wrong wrong)))
+
+;; The matches `decls` hold: where each is, the type of its value, and its
+;; clauses.
+(: (-> (List TDecl) (List (Tuple SrcRange HMType (List (Tuple TypedPattern (Option TypedExpr)))))))
+(defun (matches-in decls)
+  (: (-> (List (Tuple SrcRange HMType (List (Tuple TypedPattern (Option TypedExpr))))) TypedExpr
+         (List (Tuple SrcRange HMType (List (Tuple TypedPattern (Option TypedExpr)))))))
+  (defun (add acc e)
+    (match (record-ref e node)
+      ((TMatch scrutinee clauses)
+       (Cons (Tuple (record-ref e range)
+                    (record-ref scrutinee type)
+                    {listing (Tuple (record-ref cl pattern) (record-ref cl guard)) (:for cl clauses)})
+             acc))
+      ((TDefMatch p value _ arms)
+       (Cons (Tuple (record-ref e range)
+                    (record-ref value type)
+                    (Cons (Tuple p None) {listing (Tuple (record-ref a pattern) None) (:for a arms)}))
+             acc))
+      (_ acc)))
+  (: (-> TDecl (List (Tuple SrcRange HMType (List (Tuple TypedPattern (Option TypedExpr)))))))
+  (defun (def-patterns d)
+    (match d
+      ((TDefPattern p value _ r) (list (Tuple r (record-ref value type) (list (Tuple p None)))))
+      ((TModule _ ds _) {listing x (:for d2 ds) (:subloop) (:for x (def-patterns d2))})
+      ((TImpl _ _ _ _ _ _ ds _) {listing x (:for d2 ds) (:subloop) (:for x (def-patterns d2))})
+      (_ '())))
+  (list-append
+   (list-reverse (loop (:for d decls) (:acc acc (folding '() (typed-fold-decl add acc d))) => acc))
+   {listing x (:for d decls) (:subloop) (:for x (def-patterns d))}))
+
+;; A line per value a match's tree gets wrong, the largest trees, and a
+;; summary of the matches `decls` hold.
+(: (-> Cells Registry (List TDecl) (List string)))
+(defun (match-check-lines c reg decls)
+  (def reports
+    {listing (Tuple r (check-match c reg t clauses))
+             (:for (Tuple r t clauses) (matches-in decls))})
+  (def wrong
+    {listing (str "WRONG " (format-pos r) " " line)
+             (:for (Tuple r rep) reports)
+             (:subloop)
+             (:for line (record-ref rep wrong))})
+  (def sizes
+    (list-sort {listing (str (string-pad-left (int->string (record-ref rep nodes)) 6) " nodes " (format-pos r))
+                        (:for (Tuple r rep) reports)}))
+  (def largest {listing (str "LARGE " s) (:for s (list-reverse sizes)) (:with i 0 (+ i 1)) (:while (< i 5))})
+  (def total (fun (f) (loop (:for (Tuple _ rep) reports) (:acc n (folding 0 (+ n (f rep)))) => n)))
+  (list-append
+   wrong
+   largest
+   (list (str "MATCHES " (int->string (list-length reports))
+              " nodes " (int->string (total #(record-ref & nodes)))
+              " values " (int->string (total #(record-ref & checked)))
+              " inconclusive " (int->string (total #(record-ref & unsure)))
+              " wrong " (int->string (list-length wrong))))))

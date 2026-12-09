@@ -10,6 +10,9 @@
 ;;   the simplifier's `bool-not`; the comparison patterns it writes as
 ;;   guards; and the module functions a call, a value or a view pattern
 ;;   binds.
+;; - A match's tests and reads are its decision tree's (`(bjoc
+;;   match-tree)`), as the IL backend writes them, not those of the C#
+;;   Codegen writes. Their lines start `pattern `.
 
 (export binding-lines)
 
@@ -24,7 +27,8 @@
 (import (only (bjoc type-show) show-type emitted-type-name))
 (import (only (bjoc naming) sanitize trim-at))
 (import (only (bjoc clr-reflect) try-resolve-type))
-(import (only (bjoc codegen-shape) merge-shared-jumps switch-expressions))
+(import (only (bjoc codegen-shape) merge-shared-jumps))
+(import (only (bjoc match-tree) MatchTree Decision Occ Access Literal Test compile-match runtime-type))
 
 ;; The C# token of each binary operator Codegen writes for a call of the
 ;; builtin `name` (`Codegen.infixOperators` and the comparisons).
@@ -133,178 +137,6 @@
       (_ '())))
   (list-append own {listing x (:for q (sub-patterns p)) (:subloop) (:for x (pattern-comparisons c q))}))
 
-;; The fields and properties Codegen's pattern `p` reads, each as whether it
-;; is a field, its name and the type it is read on
-;; (`Codegen.generatePatternIn`):
-;; - a `char` its code point, `Value`; a keyword or symbol its `Name`;
-;; - a case of `Option` or `Result` its `Tag`, and the field of its payload;
-;; - a record the fields it matches, a `#:mutable` one as a field;
-;; - a case of a struct union its `Tag` field, and the properties of the
-;;   fields it matches;
-;; - a vec its `Count`, an array its `Length`.
-;; Those of its parts follow.
-(: (-> Cells Registry TypedPattern (List (Tuple bool string IrType))))
-(defun (pattern-reads c reg p)
-  (def t (erase-newtypes reg (followed c (record-ref p type))))
-  (defun (on) (ir-type c reg t))
-  (: (-> TypedPattern bool))
-  (defun (wild? q) (match (record-ref q node) (TPWildcard #t) (_ #f)))
-  (def own
-    (match (record-ref p node)
-      ((TPChar _) (list (Tuple #f "Value" (ir-type c reg char-type))))
-      ((TPCompare bounds)
-       (if (and (not (list-empty? bounds))
-                (loop (:for (Tuple _ b) bounds) (:finish (match (record-ref b node) ((TPChar _) #f) (_ #t)) #f) => #t))
-           (list (Tuple #f "Value" (ir-type c reg char-type)))
-           '()))
-      ((TPKeyword _) (list (Tuple #f "Name" (ir-type c reg keyword-type))))
-      ((TPSymbol _) (list (Tuple #f "Name" (ir-type c reg symbol-type))))
-      ((TPConstruct name args)
-       (def text (symbol->string name))
-       (cond
-         ((= text "None") (list (Tuple #f "Tag" (on))))
-         ((and (= text "Some") (= (list-length args) 1)) (list (Tuple #f "Tag" (on)) (Tuple #t "Value" (on))))
-         ((or (= text "Ok") (= text "Err"))
-          (Cons (Tuple #f "Tag" (on))
-                (if (= (list-length args) 1) (list (Tuple #t (if (= text "Ok") "OkValue" "ErrValue") (on))) '())))
-         ((struct-case? reg name t)
-          (def case (trim-at (sanitize (emitted-type-name text))))
-          (Cons (Tuple #t "Tag" (on))
-                (loop (:for q args)
-                      (:with i 1 (+ i 1))
-                      (:when (not (wild? q)))
-                      (:acc out (listing (Tuple #f (str case "_Item" (int->string i)) (on))))
-                  => out)))
-         (else '())))
-      ((TPRecord record fields)
-       (def mutables (match (map-try-ref (record-ref reg mutable-record-fields) record) ((Some fs) fs) (None '())))
-       {listing (Tuple (list-contains? mutables f) (trim-at (sanitize (symbol->string f))) (on))
-                (:for (Tuple f q) fields)
-                (:when (not (wild? q)))})
-      ((TPVec _ _) (list (Tuple #f "Count" (on))))
-      ((TPArray _ _) (list (Tuple #f "Length" (clr-named "System.Array"))))
-      (_ '())))
-  (list-append own {listing x (:for q (sub-patterns p)) (:subloop) (:for x (pattern-reads c reg q))}))
-
-;; Whether `p` matches every value of its type
-;; (`Codegen.isIrrefutablePattern`):
-;; - a name or `_`;
-;; - a tuple or a record whose parts are irrefutable;
-;; - a conjunction whose parts all are, an alternation one of whose parts is.
-(: (-> TypedPattern bool))
-(defun (irrefutable? p)
-  (match (record-ref p node)
-    (TPWildcard #t)
-    ((TPIdent _) #t)
-    ((TPTuple items) (loop (:for x items) (:finish (not (irrefutable? x)) #f) => #t))
-    ((TPRecord _ fields) (loop (:for (Tuple _ x) fields) (:finish (not (irrefutable? x)) #f) => #t))
-    ((TPAnd alts) (loop (:for x alts) (:finish (not (irrefutable? x)) #f) => #t))
-    ((TPOr alts) (loop (:for x alts) (:finish (irrefutable? x) #t) => #f))
-    (_ #f)))
-
-;; The cases of the union `t`, `Option` and `Result` too.
-(: (-> Registry HMType (Option (List Symbol))))
-(defun (union-cases-of reg t)
-  (match t
-    ((TCon key _ _)
-     (def text (symbol->string key))
-     (cond
-       ((= text "Option") (Some (list (string->symbol "Some") (string->symbol "None"))))
-       ((= text "Result") (Some (list (string->symbol "Ok") (string->symbol "Err"))))
-       (else (match (map-try-ref (record-ref reg unions) key)
-               ((Some (Tuple _ cases)) (Some {listing k (:for (Tuple k _) cases)}))
-               (None None)))))
-    (_ None)))
-
-;; The last of `clauses`, a match's, when the clauses before it cover every
-;; other case of its union, so that only its case reaches it: a case whose
-;; fields are names or `_`, with no guard (`Codegen.impliedLastCase`).
-;; Codegen writes it as the `default:` section, which tests nothing.
-(: (-> Cells Registry (List TMatchClause) (Option TMatchClause)))
-(defun (implied-last c reg clauses)
-  (: (-> TypedPattern bool))
-  (defun (binder? q) (match (record-ref q node) (TPWildcard #t) ((TPIdent _) #t) (_ #f)))
-  (match (list-reverse clauses)
-    ((Cons last earlier)
-     (def p (record-ref last pattern))
-     (match (record-ref p node)
-       ((TPConstruct name args)
-        (def text (symbol->string name))
-        (def cases (union-cases-of reg (erase-newtypes reg (followed c (record-ref p type)))))
-        (def covered
-          {listing n
-                   (:for cl earlier)
-                   (:when (none? (record-ref cl guard)))
-                   (:subloop)
-                   (:for q (match (record-ref (record-ref cl pattern) node)
-                             ((TPOr alts) alts)
-                             (_ (list (record-ref cl pattern)))))
-                   (:when-let (TPConstruct n qs) (record-ref q node))
-                   (:when (loop (:for x qs) (:finish (not (irrefutable? x)) #f) => #t))})
-        (match cases
-          ((Some cs)
-           (if (and (none? (record-ref last guard))
-                    (not (= text "Cons"))
-                    (not (= text "Nil"))
-                    (loop (:for a args) (:finish (not (binder? a)) #f) => #t)
-                    (list-contains? cs name)
-                    (loop (:for k cs) (:finish (not (or (= k name) (list-contains? covered k))) #f) => #t))
-               (Some last)
-               None))
-          (None None)))
-       (_ None)))
-    (Nil None)))
-
-;; Whether the labels of `clauses` without a guard hold both `#t` and `#f`
-;; (`Codegen.coversBool`).
-(: (-> (List TMatchClause) bool))
-(defun (covers-bool? clauses)
-  (def labels
-    {listing q
-             (:for cl clauses)
-             (:when (none? (record-ref cl guard)))
-             (:subloop)
-             (:for q (match (record-ref (record-ref cl pattern) node)
-                       ((TPOr alts) alts)
-                       (_ (list (record-ref cl pattern)))))})
-  (defun (has? b) (loop (:for q labels) (:finish (match (record-ref q node) ((TPBool v) (= v b)) (_ #f)) #t) => #f))
-  (and (has? #t) (has? #f)))
-
-;; Whether a `switch` expression writes the implied last case `p` as `_`,
-;; its fields all `_`, or as a property pattern on the payload of `Option` or
-;; `Result` that binds it.
-(: (-> TypedPattern bool))
-(defun (silent-default? p)
-  (match (record-ref p node)
-    ((TPConstruct name args)
-     (def text (symbol->string name))
-     (or (loop (:for a args) (:finish (match (record-ref a node) (TPWildcard #f) (_ #t)) #f) => #t)
-         (and (or (= text "Some") (= text "Ok") (= text "Err"))
-              (match args ((Cons q Nil) (match (record-ref q node) ((TPIdent _) #t) (_ #f))) (_ #f)))))
-    (_ #f)))
-
-;; What the `default:` section of an implied last case `p` reads to bind its
-;; fields: the payload of `Option` or `Result`, or a struct union's fields.
-(: (-> Cells Registry TypedPattern (List (Tuple bool string IrType))))
-(defun (implied-reads c reg p)
-  (def t (erase-newtypes reg (followed c (record-ref p type))))
-  (match (record-ref p node)
-    ((TPConstruct name args)
-     (def text (symbol->string name))
-     (cond
-       ((and (or (= text "Some") (= text "Ok") (= text "Err"))
-             (match args ((Cons q Nil) (match (record-ref q node) ((TPIdent _) #t) (_ #f))) (_ #f)))
-        (list (Tuple #t (cond ((= text "Some") "Value") ((= text "Ok") "OkValue") (else "ErrValue")) (ir-type c reg t))))
-       ((struct-case? reg name t)
-        (def case (trim-at (sanitize (emitted-type-name text))))
-        (loop (:for q args)
-              (:with i 1 (+ i 1))
-              (:when (match (record-ref q node) ((TPIdent _) #t) (_ #f)))
-              (:acc out (listing (Tuple #f (str case "_Item" (int->string i)) (ir-type c reg t))))
-          => out))
-       (else '())))
-    (_ '())))
-
 ;; The class of a record or a union's case, with what its constructor and
 ;; `Deconstruct` take: the C# names of the type parameters of the record or
 ;; the union, and the types of the fields, in terms of those.
@@ -327,49 +159,137 @@
        (None (DataClass (on on) (type-params '()) (fields {listing (ir-type c reg g) (:for g given)})))))
     (_ (DataClass (on on) (type-params '()) (fields {listing (ir-type c reg g) (:for g given)})))))
 
-;; The classes whose `Deconstruct` Codegen's pattern `p` calls
-;; (`Codegen.generatePatternIn`): a case of a union that is a class at run
-;; time, with fields, its case's class; a list's `Cons` and each item of a
-;; list pattern, `SchemeList`'s. Those of its parts follow.
-(: (-> Cells Registry TypedPattern (List DataClass)))
-(defun (pattern-deconstructs c reg p)
-  (def t (erase-newtypes reg (followed c (record-ref p type))))
-  ;; A newtype's constructor is its value.
-  (def newtype? (match (followed c (record-ref p type)) ((TCon key _ _) (map-has-key? (record-ref reg newtypes) key)) (_ #f)))
-  (def list-class #(DataClass (on (ir-type c reg t)) (type-params '()) (fields (list (ir-type c reg &) (ir-type c reg t)))))
-  (: (-> HMType HMType))
-  (defun (element t) (match t ((TCon _ (Cons x Nil) _) x) (_ t)))
-  (def own
-    (match (Tuple (record-ref p node) t)
-      (_ #:when newtype? '())
-      ((Tuple (TPConstruct _ Nil) _) '())
-      ((Tuple (TPConstruct _ _) (TCon key _ _))
-       #:when (list-contains? (list "Option" "Result") (symbol->string key))
-       '())
-      ((Tuple (TPConstruct _ _) (TCon key _ _)) #:when (= (symbol->string key) "List")
-       (list (list-class (element t))))
-      ((Tuple (TPConstruct name args) _) #:when (not (struct-case? reg name t))
-       (list (case-class c reg t name {listing (record-ref a type) (:for a args)})))
-      ((Tuple (TPList items _) _) {listing (list-class (element t)) (:for _ items)})
-      (_ '())))
-  (list-append own {listing x (:for q (sub-patterns p)) (:subloop) (:for x (pattern-deconstructs c reg q))}))
-
-;; The class whose `Deconstruct` the `default:` section of an implied last
-;; case `p` calls, through `Unsafe.As`, to bind its fields: a case of a
-;; union that is a class at run time, with a field that is a name.
-(: (-> Cells Registry TypedPattern (Option DataClass)))
-(defun (implied-deconstruct c reg p)
-  (def t (erase-newtypes reg (followed c (record-ref p type))))
-  (: (-> (List TypedPattern) bool))
-  (defun (binds? args) (loop (:for a args) (:finish (match (record-ref a node) ((TPIdent _) #t) (_ #f)) #t) => #f))
-  (match (Tuple (record-ref p node) t)
-    ((Tuple (TPConstruct name args) (TCon key _ _))
-     (if (and (not (list-contains? (list "Option" "Result" "List") (symbol->string key)))
-              (not (struct-case? reg name t))
-              (binds? args))
-         (Some (case-class c reg t name {listing (record-ref a type) (:for a args)}))
-         None))
-    (_ None)))
+;; The members the IL of the match tree `tree` reads, a match of a value
+;; of type `t`, each once:
+;; - a test of `Option` its `IsSome` field, of `Result` its `IsOk` field, of
+;;   a list its `IsEmpty`, of a struct union its `Tag` field; a class union's
+;;   case is a type test, and a `bool` is a branch, which bind nothing;
+;; - a payload `Value`, `OkValue` or `ErrValue`, a class case's `ItemN`, a
+;;   struct case's `Case_ItemN`, a list's `Car` and `Cdr`, a tuple's `ItemN`
+;;   (through `Rest` past the seventh), a record's field, a `char`'s `Value`;
+;; - a vector's `Count`, its indexer and `Slice`; an array's length and items
+;;   are instructions, and its rest `AsSpan(int)` and `ToArray`;
+;; - a string literal's `==`, a `decimal`'s or a `bigint`'s;
+;; - `Unsafe.As` for the case of a class union that a switch that covers the
+;;   union reaches without a test, where its fields are read.
+;; A keyword or a symbol is compared by reference, an integer or a float
+;; with an instruction.
+(: (-> Cells Registry MatchTree (List (Result string IrMember))))
+(defun (tree-lines c reg tree)
+  (def occs (: (mutablemap) (MutableMap int Occ)))
+  (def untested (: (mutablemap) (MutableMap string bool)))
+  (def/mutable tests (: '() (List (Result string IrMember))))
+  (defun (runtime t) (runtime-type c reg t))
+  (: (-> HMType string))
+  (defun (key-of t) (match (runtime t) ((TCon key _ _) (symbol->string key)) (_ "")))
+  (: (-> Occ void))
+  (defun (note o)
+    (mutablemap-set! occs (record-ref o id) o)
+    (match (record-ref o parent) ((Some up) (note up)) (None (when #f ()))))
+  (: (-> (Result string IrMember) void))
+  (defun (test! m) (set! tests (Cons m tests)))
+  (: (-> Decision void))
+  (defun (visit d)
+    (match d
+      ((DLeaf _ binds) (loop (:for (Tuple _ o) binds) (:do (note o))))
+      ((DGuard _ binds _ else)
+       (loop (:for (Tuple _ o) binds) (:do (note o)))
+       (visit else))
+      ((DView o next) (note o) (visit next))
+      ((DSwitch o cases other)
+       (note o)
+       (def t (runtime (record-ref o type)))
+       (def on (ir-type c reg t))
+       (case (key-of t)
+         (("Option") (test! (resolve-data-member #t "IsSome" on)))
+         (("Result") (test! (resolve-data-member #t "IsOk" on)))
+         (("List") (test! (resolve-data-member #f "IsEmpty" on)))
+         (("System.Boolean") (when #f ()))
+         (else
+          (match t
+            ((TCon key _ _) #:when (struct-union? reg key) (test! (resolve-data-member #t "Tag" on)))
+            (_ (match (Tuple other (list-reverse cases))
+                 ((Tuple None (Cons (Tuple k _) _))
+                  (mutablemap-set! untested (str (int->string (record-ref o id)) "/" (symbol->string k)) #t))
+                 (_ (when #f ())))))))
+       (loop (:for (Tuple _ x) cases) (:do (visit x)))
+       (match other ((Some x) (visit x)) (None (when #f ()))))
+      ((DLiteral o cases other)
+       (note o)
+       (def t (runtime (record-ref o type)))
+       (match cases
+         ((Cons (Tuple (LString _) _) _)
+          (test! (resolve-operator c reg "op_Equality" (list t t) bool-type)))
+         ((Cons (Tuple (LNumber _ _) _) _) #:when (not (list-contains? (list "System.Double" "System.Single") (key-of t)))
+          (test! (resolve-operator c reg "op_Equality" (list t t) bool-type)))
+         (_ (when #f ())))
+       (loop (:for (Tuple _ x) cases) (:do (visit x)))
+       (visit other))
+      ((DTest o test yes no)
+       (note o)
+       (match test
+         ((TLength _ _) #:when (not (= (key-of (record-ref o type)) "Array"))
+          (test! (resolve-data-member #f "Count" (ir-type c reg (runtime (record-ref o type))))))
+         (_ (when #f ())))
+       (visit yes)
+       (visit no))
+      (DFail (when #f ()))))
+  (visit (record-ref tree decision))
+  ;; The `ItemN` of a tuple of type `on`, through `Rest` past the seventh.
+  (: (-> IrType int (List (Result string IrMember))))
+  (defun (item on i)
+    (if (< i 7)
+        (list (resolve-data-member #t (str "Item" (int->string (+ i 1))) on))
+        (Cons (resolve-data-member #t "Rest" on)
+              (match on
+                ((IrClr _ args) #:when (> (list-length args) 7) (item (list-ref args 7) (- i 7)))
+                (_ (list (Err (str "item " (int->string i) " of " (canonical-type on)))))))))
+  (: (-> Occ (List (Result string IrMember))))
+  (defun (read o)
+    (match (record-ref o parent)
+      (None '())
+      ((Some up)
+       (def t (runtime (record-ref up type)))
+       (def on (ir-type c reg t))
+       (match (record-ref o access)
+         ((ACase k)
+          (if (mutablemap-has-key? untested (str (int->string (record-ref up id)) "/" (symbol->string k)))
+              (list (resolve-unsafe-as (case-type on k)))
+              '()))
+         ((AField k i)
+          (case (key-of t)
+            (("Option") (list (resolve-data-member #t "Value" on)))
+            (("Result") (list (resolve-data-member #t (if (= (symbol->string k) "Ok") "OkValue" "ErrValue") on)))
+            (else
+             (if (struct-case? reg k t)
+                 (list (resolve-data-member #f (str (trim-at (sanitize (emitted-type-name (symbol->string k)))) "_Item" (int->string (+ i 1))) on))
+                 (list (resolve-data-member #f (str "Item" (int->string (+ i 1))) (case-type on k)))))))
+         (AHead (list (resolve-data-member #f "Car" on)))
+         (ATail (list (resolve-data-member #f "Cdr" on)))
+         ((AItem i) (item on i))
+         ((ARecord f)
+          (def mutables
+            (match t
+              ((TCon record _ _) (match (map-try-ref (record-ref reg mutable-record-fields) record) ((Some fs) fs) (None '())))
+              (_ '())))
+          (list (resolve-data-member (list-contains? mutables f) (trim-at (sanitize (symbol->string f))) on)))
+         ((AIndex _) (if (= (key-of t) "Array") '() (list (resolve-data-member #f "Item" on))))
+         ((ASlice _)
+          (match (Tuple (key-of t) on)
+            ((Tuple "Array" (IrArray e))
+             (def span (resolve-static-method "System.MemoryExtensions" "AsSpan" (list "T[]" "Int32") (list e)))
+             (list span
+                   (match (try-resolve-type "System.Span`1")
+                     ((Some def) (resolve-instance-method (IrClr def (list e)) "ToArray" '()))
+                     (None (Err "no System.Span`1")))))
+            ((Tuple "Array" _) (list (Err (str "a slice of " (canonical-type on)))))
+            (_ (list (resolve-data-member #f "Count" on) (resolve-instance-method on "Slice" (list (clr-named "System.Int32") (clr-named "System.Int32")))))))
+         (ACode (list (resolve-data-member #f "Value" (ir-type c reg char-type))))
+         (_ '())))))
+  (list-append
+   (list-reverse tests)
+   (let ((top (loop (:for (Tuple i _) (mutablemap->list occs)) (:acc n (folding 0 (max n (+ i 1)))) => n)))
+     {listing m (:for i (range 0 top)) (:when-let (Some o) (mutablemap-try-ref occs i)) (:subloop) (:for m (read o))})))
 
 ;; The members of its loop scope that the jumps in `e` go to
 ;; (`LoopLowering.recurTargetsIn`). `level` is how many loops in `e` is.
@@ -575,9 +495,6 @@
   (def hoisted (: (mutablemap) (MutableMap string bool)))
   ;; The expressions the function being read returns (`returned`).
   (def/mutable returns (: '() (List TypedExpr)))
-  ;; The matches of the declaration being read that Codegen writes as
-  ;; `switch` expressions (`switch-expressions`).
-  (def/mutable switches (: '() (List TypedExpr)))
   (defun (runtime t) (erase-newtypes reg (followed c t)))
   (: (-> HMType IrType))
   (defun (type-arg t)
@@ -595,10 +512,6 @@
       (_ {listing (type-arg t) (:for t targs)})))
   (: (-> SrcRange string string))
   (defun (placed r line) (if where? (str line " @ " (format-pos r)) line))
-  ;; The line of the `Deconstruct` of `d`, at `r`.
-  (: (-> SrcRange DataClass string))
-  (defun (deconstruct-line r d)
-    (placed r (line-of (resolve-deconstruct (record-ref d on) (record-ref d type-params) (record-ref d fields)))))
   ;; The line of the constructor of `d`, at `r`.
   (: (-> SrcRange DataClass string))
   (defun (constructor-line r d)
@@ -739,20 +652,20 @@
          ((Tuple (Some m) _) #:when (inlined? m args) (Some (Tuple '() args)))
          ((Tuple (Some m) (Cons a (Cons b Nil)))
           #:when (and (= (symbol->string m) "clr-equals") (or (nullary-case? a) (nullary-case? b)))
-          ;; The test is the case's pattern: `None` reads the tag property,
-          ;; a struct union's case its tag field.
+          ;; The test is the case's, as a match tree makes it: `None` reads
+          ;; the `IsSome` field, a struct union's case its `Tag` field.
           (def case (if (nullary-case? a) a b))
           (def t (runtime (record-ref case type)))
           (def reads
             (match (record-ref case node)
               ((TIdent name _)
                (cond
-                 ((= (symbol->string name) "None") (list (Tuple #f "Tag" (type-arg t))))
-                 ((struct-case? reg name t) (list (Tuple #t "Tag" (type-arg t))))
+                 ((= (symbol->string name) "None") (list "IsSome"))
+                 ((struct-case? reg name t) (list "Tag"))
                  (else '())))
               (_ '())))
-          (Some (Tuple {listing (placed (record-ref e range) (line-of (resolve-data-member field? name on)))
-                                (:for (Tuple field? name on) reads)}
+          (Some (Tuple {listing (placed (record-ref e range) (str "pattern " (line-of (resolve-data-member #t name (type-arg t)))))
+                                (:for name reads)}
                        (list (if (nullary-case? a) b a)))))
          ((Tuple (Some m) (Cons only Nil))
           (def text (symbol->string m))
@@ -815,11 +728,14 @@
                                                                         (runtime bool-type))))
                                      acc)))
         => acc))
-    (def deconstructed
-      (loop (:for d (pattern-deconstructs c reg p))
-            (:acc acc (folding compared (Cons (deconstruct-line (record-ref p range) d) acc)))
-        => acc))
-    (read-lines (record-ref p range) (pattern-reads c reg p) deconstructed))
+    compared)
+  ;; `out` with a `pattern` line at `r` for each member the IL of `tree`
+  ;; reads (`tree-lines`).
+  (: (-> SrcRange MatchTree (List string) (List string)))
+  (defun (tree-sites r tree out)
+    (loop (:for m (tree-lines c reg tree))
+          (:acc acc (folding out (Cons (placed r (str "pattern " (line-of m))) acc)))
+      => acc))
   ;; `out` with a line for each of `reads`, at `r`.
   (: (-> SrcRange (List (Tuple bool string IrType)) (List string) (List string)))
   (defun (read-lines r reads out)
@@ -833,41 +749,14 @@
   (: (-> (Option (Tuple Symbol (List Symbol))) (List Symbol) (List string) TypedExpr (List string)))
   (defun (site self shadow out e)
     (match (record-ref e node)
-      ((TMatch _ clauses)
-       ;; A last clause that only its case reaches is read, not tested. As
-       ;; a `switch` expression's last arm, it is `_` or a property pattern
-       ;; on the payload, which reads nothing, and only that.
-       (def implied
-         (if (loop (:for s switches) (:finish (eq? s e) #t) => #f)
-             (if (or (loop (:for cl clauses)
-                           (:finish (and (none? (record-ref cl guard)) (irrefutable? (record-ref cl pattern))) #t)
-                       => #f)
-                     (covers-bool? clauses))
-                 None
-                 (match (implied-last c reg clauses)
-                   ((Some last) #:when (silent-default? (record-ref last pattern)) (Some last))
-                   (_ None)))
-             (implied-last c reg clauses)))
-       (def reads
-         (match implied
-           ((Some last) (if (loop (:for s switches) (:finish (eq? s e) #t) => #f) '() (implied-reads c reg (record-ref last pattern))))
-           (None '())))
-       (loop (:for cl clauses)
-             (:acc acc (folding out
-                                (match implied
-                                  ((Some last) #:when (eq? last cl)
-                                   (def r (record-ref (record-ref cl pattern) range))
-                                   (def cast
-                                     (match (if (loop (:for s switches) (:finish (eq? s e) #t) => #f)
-                                                None
-                                                (implied-deconstruct c reg (record-ref cl pattern)))
-                                       ((Some d)
-                                        (list (deconstruct-line r d)
-                                              (placed r (line-of (resolve-unsafe-as (record-ref d on))))))
-                                       (None '())))
-                                   (read-lines r reads (list-append cast acc)))
-                                  (_ (pattern-sites self shadow acc (record-ref cl pattern))))))
-         => acc))
+      ((TMatch scrutinee clauses)
+       (def tree (compile-match c reg (record-ref scrutinee type)
+                                {listing (Tuple (record-ref cl pattern) (record-ref cl guard)) (:for cl clauses)}))
+       (tree-sites (record-ref e range)
+                   tree
+                   (loop (:for cl clauses)
+                         (:acc acc (folding out (pattern-sites self shadow acc (record-ref cl pattern))))
+                     => acc)))
       ;; A `char` is a `BjoChar` made from its code point.
       ((TChar _)
        (def d (DataClass (on (clr-named "Bjolang.Runtime.BjoChar")) (type-params '()) (fields (list (clr-named "System.UInt32")))))
@@ -928,10 +817,14 @@
                       (list (Tuple (list-contains? mutables field) (trim-at (sanitize (symbol->string field))) (ir-type c reg t)))
                       out))
          (_ out)))
-      ((TDefMatch p _ _ arms)
-       (loop (:for a arms)
-             (:acc acc (folding (pattern-sites self shadow out p) (pattern-sites self shadow acc (record-ref a pattern))))
-         => acc))
+      ((TDefMatch p value _ arms)
+       (def tree (compile-match c reg (record-ref value type)
+                                (Cons (Tuple p None) {listing (Tuple (record-ref a pattern) None) (:for a arms)})))
+       (tree-sites (record-ref e range)
+                   tree
+                   (loop (:for a arms)
+                         (:acc acc (folding (pattern-sites self shadow out p) (pattern-sites self shadow acc (record-ref a pattern))))
+                     => acc)))
       ((TApply callee args kws)
        (match (record-ref callee node)
          ((TIdent name _) #:when (list-contains? shadow name) out)
@@ -1083,7 +976,6 @@
          (match shaped
            ((TDefun _ _ _ kws* _ _ _ body _)
             (set! returns (returned body))
-            (set! switches (switch-expressions c body #t '()))
             (scoped '() {listing p (:for (Tuple p _) params)} kws* body))
            (_ '())))
        (defun (all acc) (loop (:for (Tuple x seen) parts) (:acc a (folding acc (walk self seen a x))) => a))
@@ -1098,19 +990,17 @@
                                    (match m
                                      ((TDefun _ _ _ _ _ _ _ body _)
                                       (set! returns (returned body))
-                                      (set! switches (switch-expressions c body #t '()))
                                       (loop (:for x (decl-exprs m)) (:acc a (folding acc (walk None '() a x))) => a))
                                      (_ (loop (:for x (decl-exprs m)) (:acc a (folding acc (walk None '() a x))) => a)))))
             => acc))
          (_ out)))
       ;; A module's `def` of a pattern tests its value against the pattern.
-      ((TDefPattern p _ _ _)
+      ((TDefPattern p value _ r)
        (def shaped (merge-shared-jumps c d))
-       (set! switches (loop (:for x (decl-exprs shaped)) (:acc a (folding '() (switch-expressions c x #t a))) => a))
-       (loop (:for x (decl-exprs shaped)) (:acc a (folding (pattern-sites None '() out p) (walk None '() a x))) => a))
+       (def tested (tree-sites r (compile-match c reg (record-ref value type) (list (Tuple p None))) (pattern-sites None '() out p)))
+       (loop (:for x (decl-exprs shaped)) (:acc a (folding tested (walk None '() a x))) => a))
       (_
        (def shaped (merge-shared-jumps c d))
-       (set! switches (loop (:for x (decl-exprs shaped)) (:acc a (folding '() (switch-expressions c x #t a))) => a))
        (loop (:for x (decl-exprs shaped)) (:acc a (folding out (walk None '() a x))) => a))))
   (list-reverse
    (loop (:for d decls)

@@ -7,7 +7,13 @@ KIND is ops (operators), modfun (module functions), builtins (methods of
 BjolangRuntime), traits (the other methods of module assemblies: of impl
 classes, trait interfaces and .NET traits' helpers, and the factories of
 struct unions' cases), fields (fields and properties), ctors (constructors
-and Deconstruct methods) or all.
+and Deconstruct methods), all, or patterns.
+
+A line that starts `pattern ` is a member a pattern reads. The F#
+compiler's are what Roslyn lowers a C# pattern to, and bjoc's what the IL
+of its decision trees reads, so the two are not compared: the other kinds
+leave them out, and `patterns` lists bjoc's, with those it could not
+resolve.
 
 FS_DIR holds one ASSEMBLY.txt per compilation (BJOLANG_BINDINGS_OUT).
 BJOC_OUT is `main.exe bindings FILE...` output. Each file's lines are
@@ -54,6 +60,8 @@ def wanted_one(line, kind):
 
 
 def wanted(line, kind):
+    if line.startswith("pattern "):
+        return False
     if line.startswith("UNRESOLVED"):
         return True
     return any(wanted_one(line, k) for k in kind.split(","))
@@ -84,6 +92,21 @@ def read_bjoc(path):
     return files
 
 
+def report_patterns(files, show):
+    """bjoc's `pattern` lines, by member, and those it could not resolve."""
+    lines = collections.Counter(
+        normal(re.sub(r" @ .*$", "", l))[len("pattern "):]
+        for f in files for l in f["lines"] if l.startswith("pattern "))
+    unresolved = {l: n for l, n in lines.items() if l.startswith("UNRESOLVED")}
+    print(f"{sum(lines.values())} pattern lines, {len(lines)} distinct; "
+          f"{sum(unresolved.values())} unresolved")
+    for l, n in sorted(unresolved.items(), key=lambda x: -x[1])[:max(show, 15)]:
+        print(f"  {n:6} {l}")
+    print("top members:")
+    for l, n in lines.most_common(max(show, 15)):
+        print(f"  {n:6} {l}")
+
+
 def main():
     args = sys.argv[1:]
     kind = "ops"
@@ -95,6 +118,9 @@ def main():
     fs_dir, bjoc_out = args
 
     files = read_bjoc(bjoc_out)
+    if kind == "patterns":
+        report_patterns(files, show)
+        return
     missing_total = collections.Counter()
     extra_total = collections.Counter()
     matched = 0
