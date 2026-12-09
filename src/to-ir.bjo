@@ -618,6 +618,8 @@
     ((TLet name #f _ value body) (let-in fx env e name value body))
     ((TLet name #t fn value body) (local-function fx env e name fn value body))
     ((TLetMutable name value body) (mutable-let fx env e name value body))
+    ((TLetRec bindings body) (letrec-in fx env e bindings body))
+    ((TEventHandler receiver c n dt _ handler add) (event-handler fx env e receiver c n dt handler add))
     ((TLambda params body) (lambda-value fx env e params body))
     ((TForeignStaticCall clr-name name args meta) (foreign-call fx env e None clr-name name args meta))
     ((TDotMethodCall receiver name args meta) (foreign-call fx env e (Some receiver) "" name args meta))
@@ -1994,6 +1996,79 @@
          (mk t r (IDelegate t m (Some (mk ct r (INewClosure ct values)))))))
     ((Err why) (hole fx e why))))
 
+;; `(add-handler! source Event handler)` or its removal: a call of the
+;; source's `add_Event` or `remove_Event`, or the type's for a static event.
+;; - An added handler is a delegate of the event's type `dt`: a closure of
+;;   the event's signature that calls `handler`. That delegate is the form's
+;;   value, as what a removal is later given.
+;; - A removal is given `handler` as it is.
+(: (-> Fx Env TypedExpr (Option TypedExpr) string string HMType TypedExpr bool IrExpr))
+(defun (event-handler fx env e receiver clr-type event dt handler add)
+  (def r (record-ref e range))
+  (def evt (irt fx dt))
+  (def name (str (if add "add_" "remove_") event))
+  (def source
+    (match receiver
+      ((Some x) (Some (lower fx env x)))
+      (None None)))
+  (def method
+    (match source
+      ((Some s) (resolve-instance-method (record-ref s type) name (list evt)))
+      (None (resolve-static-method clr-type name (list (match evt ((IrClr d _) (.-Name d)) (_ ""))) '()))))
+  (: (-> IrMember (Option IrExpr) IrExpr IrExpr))
+  (defun (call m s d)
+    (mk void-type r (ICall m (match s ((Some x) (list x d)) (None (list d))))))
+  (cond
+    ((not add) (with-member fx e method (fun (m) (fit (irt fx (record-ref e type)) (call m source (lower fx env handler))))))
+    (else
+     (def ht (record-ref handler type))
+     (match (followed (record-ref fx cells) ht)
+       ((TFun ps ret _ _)
+        (def hname (made-name fx "handler"))
+        (def k (new-local fx (symbol->string hname) (irt fx ht) #t))
+        (def names {listing (made-name fx "arg") (:for _ ps)})
+        (def body (TypedExpr (type ret) (range r)
+                             (node (TApply (TypedExpr (type ht) (range r) (node (TIdent hname '())))
+                                           {listing (TypedExpr (type p) (range r) (node (TIdent n '()))) (:for n names) (:for p ps)}
+                                           '()))))
+        (def inner (bind env hname (BLocal k)))
+        (match (closure-of fx inner r ht names (list body) '() #f (fun (ifx en _) (lower ifx en body)))
+          ((Ok (Tuple ct m values _))
+           (as-event-closure! fx evt)
+           (def d (if (list-empty? values)
+                      (cached-delegate r ct m evt)
+                      (mk evt r (IDelegate evt m (Some (mk ct r (INewClosure ct values)))))))
+           (def kd (new-local fx "handler" evt #t))
+           ;; The source is read first, as Codegen binds it first.
+           (def ks (match source
+                     ((Some x) (Some (Tuple (new-local fx "source" (record-ref x type) #t) x)))
+                     (None None)))
+           (with-member fx e method
+                        (fun (am)
+                          (in-order r (list-append
+                                       (match ks ((Some (Tuple n x)) (list (mk void-type r (ISetLocal n x)))) (None '()))
+                                       (list (mk void-type r (ISetLocal k (lower fx env handler)))
+                                             (mk void-type r (ISetLocal kd d))
+                                             (call am (match ks ((Some (Tuple n x)) (Some (mk (record-ref x type) r (ILocal n)))) (None None))
+                                                   (mk evt r (ILocal kd)))
+                                             (mk evt r (ILocal kd))))))))
+          ((Err why) (hole fx e why))))
+       (_ (hole fx e "a handler of no function type"))))))
+
+;; The newest closure made, given the signature of the delegate type `dt`:
+;; its method's result `dt`'s, and its cached delegate of `dt`.
+(: (-> Fx IrType Unit))
+(defun (as-event-closure! fx dt)
+  (def out (record-ref fx out))
+  (match (record-ref out closures)
+    ((Cons c more)
+     (def f (record-ref c method))
+     (def res (delegate-return dt))
+     (def f* (record-set f (result res) (body (fit res (record-ref f body)))))
+     (def c* (record-set c (method f*) (delegate (match (record-ref c delegate) ((Some _) (Some dt)) (None None)))))
+     (record-set! out (closures (Cons c* more))))
+    (Nil (ignore 0))))
+
 ;; The local function `m` of the closure class `ct`, held by `obj`, as a
 ;; value of `e`'s type: a delegate bound to its closure, or for a closure
 ;; with no fields, its class's cached delegate, but a new one for a generic
@@ -2036,6 +2111,42 @@
                      #(in-order r (list (mk void-type r (ISetLocal k (mk bt r (INew & (list (lower fx env value))))))
                                         (lower fx (bind env name (BBox (BLocal k) vt)) body)))))
       (let-in fx env e name value body)))
+
+;; `(letrec* ((name value) ...) body)`: each name a `StrongBox`, made
+;; first, that the values' closures share; each value stored in order, then
+;; `body`.
+;; - A local function is a delegate in its box, called through it.
+;; - Rejects (a hole) a local function with keywords or a rest argument.
+(: (-> Fx Env TypedExpr (List (Tuple Symbol bool LocalFun TypedExpr)) TypedExpr IrExpr))
+(defun (letrec-in fx env e bindings body)
+  (def r (record-ref e range))
+  (def boxes
+    {listing (Tuple n vt (new-local fx (symbol->string n) (box-type vt) #f) v)
+             (:for (Tuple n _ _ v) bindings)
+             (:let vt (irt fx (record-ref v type)))})
+  (def inner
+    (loop (:for (Tuple n vt k _) boxes)
+          (:acc en (folding env (bind en n (BBox (BLocal k) vt))))
+      => en))
+  (def plain?
+    (loop (:for (Tuple _ _ fn _) bindings)
+          (:finish (or (not (list-empty? (record-ref fn keyword-args))) (some? (record-ref fn rest-arg))) #f)
+      => #t))
+  (: (-> (List (Tuple Symbol IrType int TypedExpr)) (List IrExpr) IrExpr))
+  (defun (made bs acc)
+    (match bs
+      ((Cons (Tuple _ vt k _) more)
+       (def bt (box-type vt))
+       (with-member fx e (resolve-constructor bt '() '())
+                    (fun (m) (made more (Cons (mk void-type r (ISetLocal k (mk bt r (INew m '())))) acc)))))
+      (Nil
+       (in-order r (list-append (list-reverse acc)
+                                (list-append {listing (store r (BBox (BLocal k) vt) (lower fx inner v))
+                                                      (:for (Tuple _ vt k v) boxes)}
+                                             (list (lower fx inner body))))))))
+  (if plain?
+      (made boxes '())
+      (hole fx e "a recursive local function with keywords")))
 
 ;; Whether the local function `name`, `value` of `params` with the body
 ;; `lbody`, is a join point of `body`: synchronous, of no type variable the
