@@ -803,10 +803,17 @@
     ((Some (Err why)) (mk to r (INotLowered why)))
     (None (if (= (canonical-type (record-ref v type)) (canonical-type to)) v (mk to r (ICast to v))))))
 
-;; `(try body)` for the exceptions named `exceptions` (`Codegen.emitGuard`):
-;; `Ok` of the body's value, or `Err` of an exception of one of those types.
+;; `(try body)` for the exceptions named `exceptions`: `guard` of the
+;; body.
 (: (-> Fx Env TypedExpr TypedExpr (List string) IrExpr))
 (defun (try-catch fx env e body exceptions)
+  (guard fx e exceptions (lower fx env body)))
+
+;; `e`, of a `Result` type, as a `try` of `body` for the exceptions named
+;; `exceptions` (`Codegen.emitGuard`): `Ok` of `body`'s value, or `Err` of
+;; an exception of one of those types.
+(: (-> Fx TypedExpr (List string) IrExpr IrExpr))
+(defun (guard fx e exceptions body)
   (def t (irt fx (record-ref e type)))
   (def r (record-ref e range))
   (def exn (clr-named "System.Exception"))
@@ -828,7 +835,7 @@
      (match (Tuple (resolve-case-factory t (string->symbol "Ok") (list ok-type))
                    (resolve-case-factory t (string->symbol "Err") (list err-type)))
        ((Tuple (Ok ok) (Ok err))
-        (mk t r (ITryCatch (call t r ok (list (as-value ok-type (lower fx env body))))
+        (mk t r (ITryCatch (call t r ok (list (as-value ok-type body)))
                            caught
                            filter
                            (call t r err (list (mk exn r (ILocal caught)))))))
@@ -1273,19 +1280,18 @@
 ;; of type `t` the call is typed as (`Codegen.clrResultConversion`): a .NET
 ;; string or array of them through the runtime's converter, a span copied
 ;; into an array.
-(: (-> Fx TypedExpr IrType IrExpr IrExpr))
-(defun (clr-result fx e ret x)
-  (def t (irt fx (record-ref e type)))
-  (def r (record-ref e range))
+(: (-> Fx IrType IrType IrExpr IrExpr))
+(defun (clr-result fx t ret x)
+  (def r (record-ref x range))
   (def text (canonical-type ret))
   (cond
     ((or (void? ret) (= (canonical-type t) text)) (as-value t x))
     ((= text "System.String")
-     (with-member fx e (resolve-static-method "BjolangRuntime" "StringFromClr" (list "String") '()) #(mk t r (ICall & (list x)))))
+     (member-node r t (resolve-static-method "BjolangRuntime" "StringFromClr" (list "String") '()) #(ICall & (list x))))
     ((= text "System.String[]")
-     (with-member fx e (resolve-static-method "BjolangRuntime" "StringsFromClr" (list "String[]") '()) #(mk t r (ICall & (list x)))))
+     (member-node r t (resolve-static-method "BjolangRuntime" "StringsFromClr" (list "String[]") '()) #(ICall & (list x))))
     ((or (string-starts-with? text "System.ReadOnlySpan{") (string-starts-with? text "System.Span{"))
-     (with-member fx e (resolve-instance-method ret "ToArray" '()) #(mk t r (ICall & (list x)))))
+     (member-node r t (resolve-instance-method ret "ToArray" '()) #(ICall & (list x))))
     (else x)))
 
 ;; A foreign method call, `(.Method receiver args)` or `(Class.Method args)`:
@@ -1295,8 +1301,9 @@
 ;; - A call with no metadata, one Codegen or the checker wrote, names its
 ;;   method by its arguments' types.
 ;; - A call with out parameters is an `out-call`.
-;; - Rejects a call that suspends, and one an import guards
-;;   (`#:exceptions`).
+;; - A call an import guards (`#:exceptions`) stores its operands, then
+;;   calls in a `guard`.
+;; - Rejects a call that suspends.
 (: (-> Fx Env TypedExpr (Option TypedExpr) string string (List TypedExpr) (Option DotNetMethodMetadata) IrExpr))
 (defun (foreign-call fx env e receiver clr-name name args meta)
   (def t (irt fx (record-ref e type)))
@@ -1327,10 +1334,12 @@
             (_ (foreign-site fx declaring '()))))
          (None (foreign-site fx (if (string-empty? declaring) clr-name declaring) (record-ref m declaring-type-arguments)))))
      (def ambient (record-ref m ambient-token))
+     (def guarded? (not (list-empty? (record-ref m exceptions))))
+     ;; The type of the call's own value: a guarded call's `Ok` type.
+     (def vt (if guarded? (ok-type t) t))
      (cond
        ((record-ref m await) (hole fx e "a call that suspends"))
        ((and ambient (some? (record-ref m outs))) (hole fx e "out parameters beside the ambient token"))
-       ((not (list-empty? (record-ref m exceptions))) (hole fx e "a guarded call"))
        (else
         (match site
           (None (hole fx e (str "unresolved: no .NET type " declaring)))
@@ -1356,17 +1365,44 @@
            (def ret (irt fx (record-ref m return-type)))
            (with-member fx e found
                         (fun (member)
-                          (cond
-                            ((some? outs)
-                             (out-call fx e (match outs ((Some o) o) (None (fail "no outs")))
-                                       (match receiver ((Some x) (Some (lower fx env x))) (None None))
-                                       {listing (lower fx env a) (:for a args)} ret member))
-                            (ambient
-                              (with-member fx e (resolve-static-method "BjolangRuntime" "AmbientCancellation" '() '())
-                                           #(clr-result fx e ret
-                                                        (call ret r member
-                                                              (list-append (lowered) (list (mk (clr-named "System.Threading.CancellationToken") r (ICall & '()))))))))
-                            (else (clr-result fx e ret (call ret r member (lowered))))))))))))))
+                          (match (call-operands fx env guarded? operands)
+                            ((Tuple stores values)
+                             (def value
+                               (cond
+                                 ((some? outs)
+                                  (out-call fx e vt (match outs ((Some o) o) (None (fail "no outs")))
+                                            (if (some? receiver) (Some (list-head values)) None)
+                                            (if (some? receiver) (list-tail values) values)
+                                            ret member))
+                                 (ambient
+                                  (with-member fx e (resolve-static-method "BjolangRuntime" "AmbientCancellation" '() '())
+                                               #(clr-result fx vt ret
+                                                            (call ret r member
+                                                                  (list-append values (list (mk (clr-named "System.Threading.CancellationToken") r (ICall & '()))))))))
+                                 (else (clr-result fx vt ret (call ret r member values)))))
+                             (if guarded?
+                                 (in-order r (list-append stores (list (guard fx e (record-ref m exceptions) value))))
+                                 value))))))))))))
+
+;; `operands` lowered (`Codegen.generateGuarded`): the stores before the
+;; call, and the values the call reads.
+;; - Where `guarded?`, each is stored in a new local first, so that an
+;;   exception raised while computing one is not caught as the call's.
+(: (-> Fx Env bool (List TypedExpr) (Tuple (List IrExpr) (List IrExpr))))
+(defun (call-operands fx env guarded? operands)
+  (if guarded?
+      (let ()
+        (def slots {listing (Tuple a (new-local fx "argument" (irt fx (record-ref a type)) #t)) (:for a operands)})
+        (Tuple {listing (mk void-type (record-ref a range) (ISetLocal k (lower fx env a))) (:for (Tuple a k) slots)}
+               {listing (mk (irt fx (record-ref a type)) (record-ref a range) (ILocal k)) (:for (Tuple a k) slots)}))
+      (Tuple '() {listing (lower fx env a) (:for a operands)})))
+
+;; The `Ok` type of `t`, a `Result`.
+(: (-> IrType IrType))
+(defun (ok-type t)
+  (match t
+    ((IrClr _ (Cons _ (Cons ok Nil))) ok)
+    (_ t)))
 
 ;; `ins` with `outs` placed at the ascending indices `positions`.
 (: (-> (List int) (List %a) (List %a) (List %a)))
@@ -1379,15 +1415,15 @@
            (Nil (list-append (list-reverse acc) os)))))))
 
 ;; A call of `member`, a method with the outs `o`, on `receiver` with
-;; `args`, its value of type `ret` (`Codegen.generateOutCall`):
+;; `args`, its value of type `ret`, as a value of type `t`
+;; (`Codegen.generateOutCall`):
 ;; - Each out argument is the address of a new local.
 ;; - `OutOption`: `Some` of the outs where the method returns true, else
 ;;   `None`.
 ;; - `OutTuple`: the method's value, unless void, then the outs. One value
 ;;   stands alone, several make a tuple.
-(: (-> Fx TypedExpr ExternOuts (Option IrExpr) (List IrExpr) IrType IrMember IrExpr))
-(defun (out-call fx e o receiver args ret member)
-  (def t (irt fx (record-ref e type)))
+(: (-> Fx TypedExpr IrType ExternOuts (Option IrExpr) (List IrExpr) IrType IrMember IrExpr))
+(defun (out-call fx e t o receiver args ret member)
   (def r (record-ref e range))
   (def types {listing (irt fx x) (:for x (record-ref o types))})
   (def slots {listing (new-local fx "out" ot #t) (:for ot types)})
@@ -1416,11 +1452,14 @@
 ;; `(Class. args)`: the constructor its metadata names
 ;; (`resolve-foreign-constructor`) of the type made, or a struct's default
 ;; value where it has no constructor of no parameters.
-;; - Rejects a construction an import guards (`#:exceptions`).
+;; - A construction an import guards (`#:exceptions`) stores its arguments,
+;;   then constructs in a `guard`.
 (: (-> Fx Env TypedExpr string (List TypedExpr) (Option DotNetConstructorMetadata) IrExpr))
 (defun (new-object fx env e clr-name args meta)
-  (def t (irt fx (record-ref e type)))
   (def r (record-ref e range))
+  (def exceptions (match meta ((Some m) (record-ref m exceptions)) (None '())))
+  ;; The type made: a guarded construction's `Ok` type.
+  (def t (if (list-empty? exceptions) (irt fx (record-ref e type)) (ok-type (irt fx (record-ref e type)))))
   (def site
     (match t
       ((IrClr def _) (Some (Tuple def t)))
@@ -1431,7 +1470,11 @@
     ((Tuple (Some m) (Some (Tuple def on)))
      (def params {listing (irt fx p) (:for p (record-ref m parameter-types))})
      (cond
-       ((not (list-empty? (record-ref m exceptions))) (hole fx e "a guarded call"))
+       ((not (list-empty? exceptions))
+        (match (call-operands fx env #t args)
+          ((Tuple stores values)
+           (with-member fx e (resolve-foreign-constructor def on params)
+                        #(in-order r (list-append stores (list (guard fx e exceptions (mk on r (INew & values))))))))))
        ((and (list-empty? params) (.-IsValueType def)
              (not (loop (:for k (.GetConstructors def)) (:finish (= (array-length (.GetParameters k)) 0) #t) => #f)))
         (mk on r (IDefault on)))
