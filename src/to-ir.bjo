@@ -25,12 +25,15 @@
 
 (import (std prelude))
 (import (std mutable map))
+(import (only (std maths) quotient remainder))
 (import (under (bjoc) types registry typed-ast typed-visit ir resolve))
 (import (only (bjoc match-tree) MatchTree Decision Occ Access Literal Test compile-match runtime-type null-case-of
               access-key))
 (import (only (bjoc ast) SrcRange))
 (import (only (bjoc fail) fail format-pos))
-(import (only (bjoc literals) unit-type bool-type int-type uint-type))
+(import (only (bjoc literals) unit-type bool-type int-type uint-type literal-digits real-literal?))
+(import (rename (only (bjoc literals) literal-value) (literal-value number-value)))
+(import (only (bjoc unit-table) exact-values))
 (import (only (bjoc naming) sanitize trim-at))
 (import (only (bjoc clr-reflect) try-resolve-type))
 (import (only (bjoc effect-graph) call-suspends?))
@@ -393,6 +396,192 @@
   (list "System.SByte" "System.Byte" "System.Int16" "System.UInt16" "System.Int32" "System.UInt32"
         "System.Int64" "System.UInt64" "System.Single" "System.Double"))
 
+(: (-> bigint bigint bigint bool))
+(defun (within? lo hi v) (and (>= v lo) (<= v hi)))
+
+(: (-> int bigint))
+(defun (two-to n) (loop (:for _ (range 0 n)) (:acc acc (folding 1I (* acc 2I))) => acc))
+
+(: (-> int bigint))
+(defun (ten-to n) (loop (:for _ (range 0 n)) (:acc acc (folding 1I (* acc 10I))) => acc))
+
+;; The name of the narrowest of `Int32`, `UInt32`, `Int64`, `UInt64` in
+;; `names` that holds `v`.
+(: (-> (List string) bigint (Option string)))
+(defun (narrowest names v)
+  (loop (:for n names)
+        (:let fits (match n
+                     ("System.Int32" (within? (- 0I (two-to 31)) (- (two-to 31) 1I) v))
+                     ("System.UInt32" (within? 0I (- (two-to 32) 1I) v))
+                     ("System.Int64" (within? (- 0I (two-to 63)) (- (two-to 63) 1I) v))
+                     (_ (within? 0I (- (two-to 64) 1I) v))))
+        (:finish fits (Some n))
+    => None))
+
+;; `k` of the member `m`, or a hole where it is unresolved.
+(: (-> SrcRange IrType (Result string IrMember) (-> IrMember IrNode) IrExpr))
+(defun (member-node r t m k)
+  (match m
+    ((Ok x) (mk t r (k x)))
+    ((Err why) (mk t r (INotLowered (str "unresolved: " why))))))
+
+;; The integer constant `v` at the .NET type named `name`.
+(: (-> SrcRange string bigint IrExpr))
+(defun (integer-constant r name v)
+  (def t (clr-named name))
+  (mk t r (ILit (CNumber (bigint->string v) t))))
+
+;; The number literal `text` at the type `t`, as Codegen builds it
+;; (`Codegen.numericLiteral`, `NumericLiteral.csharp`):
+;; - an IL constant at a primitive number type;
+;; - at a type parameter, `INumberBase<T>.CreateChecked` of an `int`,
+;;   `long`, `ulong` or `double` constant;
+;; - a `decimal` as Roslyn lowers its constant (`decimal-number`);
+;; - a `rational` whose text rounds a quantity literal's exact value: its
+;;   constructor from the numerator and the denominator;
+;; - at any other .NET number: a conversion from a `long` or a `ulong`
+;;   constant where the value fits, else `Parse` with the invariant culture.
+(: (-> SrcRange IrType string IrExpr))
+(defun (number-at r t text)
+  (def ct (canonical-type t))
+  (def digits (literal-digits text))
+  (def value (if (real-literal? digits) None (number-value digits)))
+  ;; The digits in decimal: a hexadecimal or binary integer's value.
+  (def decimal-digits (match value ((Some v) (bigint->string v)) (None digits)))
+  (cond
+    ((list-contains? il-number-types ct) (mk t r (ILit (CNumber text t))))
+    ((= ct "System.Decimal") (decimal-number r t decimal-digits))
+    (else
+     (match t
+       ((IrParam _)
+        (def other
+          (match value
+            ((Some v) (match (narrowest (list "System.Int32" "System.Int64" "System.UInt64") v)
+                        ((Some n) n)
+                        (None "System.Double")))
+            (None "System.Double")))
+        (def ot (clr-named other))
+        (match (clr-definition "System.Numerics.INumberBase" 1)
+          ((Some nb)
+           (member-node r t (resolve-foreign-method nb (IrClr nb (list t)) "CreateChecked" #t (list ot) (list ot) 0)
+                        #(ICall & (list (mk ot r (ILit (CNumber decimal-digits ot)))))))
+          (None (mk t r (INotLowered "no System.Numerics.INumberBase")))))
+       ((IrClr def _)
+        (if (and (= ct "Bjolang.Runtime.BjoRational") (mutablemap-contains? exact-values text))
+            (match (mutablemap-ref exact-values text)
+              ((Tuple n d) (rational-number r t def n d)))
+            (match value
+              ((Some v)
+               (match (narrowest (list "System.Int64" "System.UInt64") v)
+                 ((Some from)
+                  (def ft (clr-named from))
+                  (member-node r t (conversion def t ft) #(ICall & (list (integer-constant r from v)))))
+                 (None (parsed-number r t def decimal-digits))))
+              (None (parsed-number r t def digits)))))
+       (_ (mk t r (INotLowered (str "a number at " ct))))))))
+
+;; The user-defined conversion to `t`, of the definition `def`, from `from`.
+(: (-> ClrType IrType IrType (Result string IrMember)))
+(defun (conversion def t from)
+  (match (resolve-foreign-method def t "op_Implicit" #t '() (list from) 0)
+    ((Ok m) (Ok m))
+    ((Err _) (resolve-foreign-method def t "op_Explicit" #t '() (list from) 0))))
+
+;; `T.Parse(digits, CultureInfo.InvariantCulture)` of `t`, of the definition
+;; `def`.
+(: (-> SrcRange IrType ClrType string IrExpr))
+(defun (parsed-number r t def digits)
+  (def st (clr-named "System.String"))
+  (def culture (clr-named "System.Globalization.CultureInfo"))
+  (match (resolve-static-member "System.Globalization.CultureInfo" "InvariantCulture")
+    ((Ok invariant)
+     (member-node r t (resolve-foreign-method def t "Parse" #t '() (list st (clr-named "System.IFormatProvider")) 0)
+                  #(ICall & (list (mk st r (ILit (CText digits))) (mk culture r (IRead invariant '()))))))
+    ((Err why) (mk t r (INotLowered (str "unresolved: " why))))))
+
+;; The rational `n`/`d` of the type `t`, of the definition `def`: its
+;; constructor from two `long`s, else from two `BigInteger`s parsed.
+(: (-> SrcRange IrType ClrType bigint bigint IrExpr))
+(defun (rational-number r t def n d)
+  (def long-type (clr-named "System.Int64"))
+  (def big-type (clr-named "System.Numerics.BigInteger"))
+  (def st (clr-named "System.String"))
+  (if (and (some? (narrowest (list "System.Int64") n)) (some? (narrowest (list "System.Int64") d)))
+      (member-node r t (resolve-foreign-constructor def t (list long-type long-type))
+                   #(INew & (list (integer-constant r "System.Int64" n) (integer-constant r "System.Int64" d))))
+      (match (clr-definition "System.Numerics.BigInteger" 0)
+        ((Some bd)
+         (match (resolve-foreign-method bd big-type "Parse" #t '() (list st) 0)
+           ((Ok parse)
+            (: (-> bigint IrExpr))
+            (defun (big v) (mk big-type r (ICall parse (list (mk st r (ILit (CText (bigint->string v))))))))
+            (member-node r t (resolve-foreign-constructor def t (list big-type big-type))
+                         #(INew & (list (big n) (big d)))))
+           ((Err why) (mk t r (INotLowered (str "unresolved: " why))))))
+        (None (mk t r (INotLowered "no System.Numerics.BigInteger"))))))
+
+;; A decimal literal's digits as `decimal.Parse` reads them: its mantissa,
+;; signed, and its scale. `None` where .NET would round it: a scale over 28
+;; or a mantissa over 96 bits.
+(: (-> string (Option (Tuple bigint int))))
+(defun (decimal-parts digits)
+  (def negative (string-starts-with? digits "-"))
+  (def bare (if negative (string-drop digits 1) digits))
+  (def split (match (string-split-once bare "e") ((Some p) (Some p)) (None (string-split-once bare "E"))))
+  (def mantissa (match split ((Some (Tuple m _)) m) (None bare)))
+  (def exponent
+    (match split
+      ((Some (Tuple _ x)) (string->int (if (string-starts-with? x "+") (string-drop x 1) x)))
+      (None (Some 0))))
+  (def parts (match (string-split-once mantissa ".") ((Some p) p) (None (Tuple mantissa ""))))
+  (match (Tuple parts exponent)
+    ((Tuple (Tuple whole fraction) (Some x))
+     (match (number-value (str (if (string-empty? whole) "0" whole) fraction))
+       ((Some m)
+        (def scale (- (string-length fraction) x))
+        (def scaled (if (< scale 0) (* m (ten-to (- 0 scale))) m))
+        (def kept (if (< scale 0) 0 scale))
+        (if (or (> kept 28) (>= scaled (two-to 96)))
+            None
+            (Some (Tuple (if negative (- 0I scaled) scaled) kept))))
+       (None None)))
+    (_ None)))
+
+;; The decimal `digits` of the type `t`, as Roslyn lowers a decimal
+;; constant: `Zero`, `One` or `MinusOne`; else the constructor from the
+;; narrowest of `int`, `uint`, `long` and `ulong` that holds a whole value;
+;; else the constructor from the three 32-bit words, the sign and the scale.
+(: (-> SrcRange IrType string IrExpr))
+(defun (decimal-number r t digits)
+  (match (Tuple t (decimal-parts digits))
+    ((Tuple (IrClr def _) (Some (Tuple m scale)))
+     (: (-> (List IrExpr) IrExpr))
+     (defun (construct args)
+       (member-node r t (resolve-foreign-constructor def t {listing (record-ref a type) (:for a args)}) #(INew & args)))
+     (: (-> string IrExpr))
+     (defun (field name)
+       (member-node r t (resolve-static-member "System.Decimal" name) #(IRead & '())))
+     (def whole (if (= scale 0) (narrowest (list "System.Int32" "System.UInt32" "System.Int64" "System.UInt64") m) None))
+     (cond
+       ((and (= whole (Some "System.Int32")) (= m 0I)) (field "Zero"))
+       ((and (= whole (Some "System.Int32")) (= m 1I)) (field "One"))
+       ((and (= whole (Some "System.Int32")) (= m -1I)) (field "MinusOne"))
+       (else
+        (match whole
+          ((Some name) (construct (list (integer-constant r name m))))
+          (None
+           (def magnitude (abs m))
+           (def word (two-to 32))
+           (: (-> bigint IrExpr))
+           (defun (signed-word w)
+             (integer-constant r "System.Int32" (if (>= w (two-to 31)) (- w word) w)))
+           (construct (list (signed-word (remainder magnitude word))
+                            (signed-word (remainder (quotient magnitude word) word))
+                            (signed-word (quotient magnitude (* word word)))
+                            (mk (clr-named "System.Boolean") r (ILit (CBool (< m 0I))))
+                            (integer-constant r "System.Byte" (cast bigint scale)))))))))
+    (_ (mk t r (INotLowered (str "a decimal " digits " that .NET rounds"))))))
+
 ;; `e` lowered.
 (: (-> Fx Env TypedExpr IrExpr))
 (defun (lower fx env e)
@@ -401,10 +590,7 @@
   (: (-> IrConst IrExpr))
   (defun (lit k) (mk t r (ILit k)))
   (match (record-ref e node)
-    ((TInt text)
-     (if (list-contains? il-number-types (canonical-type t))
-         (lit (CNumber text t))
-         (hole fx e (str "a number at " (canonical-type t)))))
+    ((TInt text) (number-at r t text))
     ((TBool b) (lit (CBool b)))
     ((TString s) (lit (CString s)))
     ((TKeyword k) (lit (CKeyword (symbol->string k))))
@@ -949,10 +1135,7 @@
   (def r (record-ref e range))
   (def pt (record-ref p type))
   (match (record-ref p default)
-    ((Some (CNumber text nt))
-     (if (list-contains? il-number-types (canonical-type nt))
-         (mk pt r (ILit (CNumber text nt)))
-         (mk pt r (INotLowered (str "a number at " (canonical-type nt))))))
+    ((Some (CNumber text nt)) (number-at r nt text))
     ((Some k) (mk pt r (ILit k)))
     (None (mk pt r (IDefault pt)))))
 
