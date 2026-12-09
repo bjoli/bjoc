@@ -1,0 +1,145 @@
+;; The stack-spill pass over the IR of `(bjoc ir)`.
+;;
+;; - IL starts a `try` on an empty evaluation stack, and a `ret` leaves only
+;;   the returned value. Code after an unconditional branch that only a
+;;   later branch reaches starts on an empty stack too, which a join's
+;;   blocks can be.
+;; - So where an operand holds a join, a `try` or a `return`, the operands
+;;   evaluated before it are stored in new locals first, then read from
+;;   them, as Roslyn's spiller does. A constant, an address or `this` stays
+;;   in place.
+;; - Afterwards a join, a `try` and a `return` stand only where nothing of
+;;   an enclosing expression waits on the stack.
+
+(export spill-module
+        spill-function)
+
+(import (std prelude))
+(import (bjoc ir))
+(import (only (bjoc resolve) clr-named))
+
+;; The new locals of the function being spilled, after its own `count`.
+(type (: Sx (Record (: locals (List IrLocal) #:mutable)
+                    (: count int #:mutable))))
+
+;; A new hidden local of type `t`, by number.
+(: (-> Sx IrType int))
+(defun (new-slot sx t)
+  (def n (record-ref sx count))
+  (record-set! sx (count (+ n 1)))
+  (record-set! sx (locals (Cons (IrLocal (name "spilled") (type t) (hidden #t)) (record-ref sx locals))))
+  n)
+
+;; Whether `e` has the same value wherever it is evaluated.
+(: (-> IrExpr bool))
+(defun (stable? e)
+  (match (record-ref e node)
+    ((ILit _) #t)
+    ((IDefault _) #t)
+    ((IAddrLocal _) #t)
+    (IThis #t)
+    (_ #f)))
+
+;; `e` with the node `n`.
+(: (-> IrExpr IrNode IrExpr))
+(defun (with-node e n)
+  (IrExpr (type (record-ref e type)) (range (record-ref e range)) (node n)))
+
+;; Whether one of `ps`, spilled operands, holds a join, a `try` or a
+;; `return`.
+(: (-> (List (Tuple IrExpr bool)) bool))
+(defun (any-statements? ps)
+  (loop (:for (Tuple _ s) ps) (:finish s #t) => #f))
+
+;; The expressions of `ps`.
+(: (-> (List (Tuple IrExpr bool)) (List IrExpr)))
+(defun (exprs ps)
+  {listing x (:for (Tuple x _) ps)})
+
+;; `e`, whose operands `ps` are evaluated in order, made by `rebuild` from
+;; their values. Where an operand after the first holds statements, the
+;; operands before the last such one are stored in new locals first.
+(: (-> Sx IrExpr (List (Tuple IrExpr bool)) (-> (List IrExpr) IrNode) (Tuple IrExpr bool)))
+(defun (operands sx e ps rebuild)
+  (def last (loop (:for (Tuple _ s) ps) (:with i 0 (+ i 1)) (:acc k (folding -1 (if s i k))) => k))
+  (if (<= last 0)
+      (Tuple (with-node e (rebuild (exprs ps))) (>= last 0))
+      (let ()
+        (def kept
+          {listing (if (or (>= i last) (stable? x))
+                       (Tuple None x)
+                       (let ((n (new-slot sx (record-ref x type))))
+                         (Tuple (Some (IrExpr (type (clr-named "System.Void")) (range (record-ref x range)) (node (ISetLocal n x))))
+                                (with-node x (ILocal n)))))
+                   (:for (Tuple x _) ps)
+                   (:with i 0 (+ i 1))})
+        (def stores {listing s (:for (Tuple store _) kept) (:when-let (Some s) store)})
+        (def values {listing v (:for (Tuple _ v) kept)})
+        (Tuple (with-node e (ISeq (list-append stores (list (with-node e (rebuild values)))))) #t))))
+
+;; `e` spilled, and whether it holds a join, a `try` or a `return`.
+(: (-> Sx IrExpr (Tuple IrExpr bool)))
+(defun (spill sx e)
+  (: (-> (List IrExpr) (List (Tuple IrExpr bool))))
+  (defun (all xs) {listing (spill sx x) (:for x xs)})
+  (: (-> IrExpr (-> IrExpr IrNode) (Tuple IrExpr bool)))
+  (defun (one v k)
+    (match (spill sx v) ((Tuple v* s) (Tuple (with-node e (k v*)) s))))
+  (match (record-ref e node)
+    ((ISetLocal n v) (one v #(ISetLocal n &)))
+    ((ISetArg n v) (one v #(ISetArg n &)))
+    ((ISeq xs)
+     (def ps (all xs))
+     (Tuple (with-node e (ISeq (exprs ps))) (any-statements? ps)))
+    ((ICall m xs) (operands sx e (all xs) #(ICall m &)))
+    ((INew m xs) (operands sx e (all xs) #(INew m &)))
+    ((INewArray t xs) (operands sx e (all xs) #(INewArray t &)))
+    ((IRead m xs) (operands sx e (all xs) #(IRead m &)))
+    ((IWrite m xs) (operands sx e (all xs) #(IWrite m &)))
+    ((INewClosure t xs) (operands sx e (all xs) #(INewClosure t &)))
+    ((IIf c a b)
+     (def ps (all (list c a b)))
+     (match (exprs ps)
+       ((Cons c* (Cons a* (Cons b* Nil))) (Tuple (with-node e (IIf c* a* b*)) (any-statements? ps)))
+       (_ (Tuple e #t))))
+    ((IJoin entry blocks)
+     (def entry* (match (spill sx entry) ((Tuple x _) x)))
+     (def blocks* {listing (Tuple l (match (spill sx b) ((Tuple x _) x))) (:for (Tuple l b) blocks)})
+     (Tuple (with-node e (IJoin entry* blocks*)) #t))
+    ((IIsInst t v) (one v #(IIsInst t &)))
+    ((INonNull v) (one v #(INonNull &)))
+    ((ICast t v) (one v #(ICast t &)))
+    ((IBox t v) (one v #(IBox t &)))
+    ((IThrow v) (one v #(IThrow &)))
+    ((IReturn v) (match (spill sx v) ((Tuple v* _) (Tuple (with-node e (IReturn v*)) #t))))
+    ((ITryFinally a b)
+     (def a* (match (spill sx a) ((Tuple x _) x)))
+     (def b* (match (spill sx b) ((Tuple x _) x)))
+     (Tuple (with-node e (ITryFinally a* b*)) #t))
+    ((ITryCatch a n f b)
+     (def a* (match (spill sx a) ((Tuple x _) x)))
+     (def f* (match f ((Some x) (match (spill sx x) ((Tuple x* _) (Some x*)))) (None None)))
+     (def b* (match (spill sx b) ((Tuple x _) x)))
+     (Tuple (with-node e (ITryCatch a* n f* b*)) #t))
+    ((IDelegate t m (Some x)) (one x #(IDelegate t m (Some &))))
+    (_ (Tuple e #f))))
+
+;; `f` spilled, its new locals after its own.
+(: (-> IrFunction IrFunction))
+(defun (spill-function f)
+  (def sx (Sx (locals '()) (count (list-length (record-ref f locals)))))
+  (match (spill sx (record-ref f body))
+    ((Tuple body _)
+     (record-set f
+                 (locals (list-append (record-ref f locals) (list-reverse (record-ref sx locals))))
+                 (body body)))))
+
+;; `m` with each method spilled: its static constructor's, its functions'
+;; and its closures'.
+(: (-> IrModule IrModule))
+(defun (spill-module m)
+  (record-set m
+              (init (match (record-ref m init) ((Some i) (Some (spill-function i))) (None None)))
+              (functions {listing (spill-function f) (:for f (record-ref m functions))})
+              (closures {listing (record-set c (method (spill-function (record-ref c method))))
+                                 (:for c (record-ref m closures))})))
