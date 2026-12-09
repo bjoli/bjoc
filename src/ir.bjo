@@ -1,0 +1,275 @@
+;; (bjoc ir) — the lowered IR that the IL emitter reads: what the C# code
+;; generator leaves Roslyn to decide, decided.
+;;
+;; - `IrType`: a type as .NET has it.
+;; - `IrMember`: the member a call, a read or an operator binds.
+;; - `canonical-type` and `canonical-member`: their text in the bindings log,
+;;   which `CSharpEmit.canonicalType` and `canonicalMember` in the F# compiler
+;;   write for what Roslyn bound. The two logs are compared to check this
+;;   compiler's choices against Roslyn's.
+
+(export IrType
+        IrMember
+        ir-of-clr
+        canonical-type
+        canonical-member
+        doc-id-of-method
+        doc-id-of-member)
+
+(import (std prelude))
+(import (only (std interop) clr-default))
+(import (only (bjoc clr-reflect) ClrType list-take-n list-drop-n))
+
+(import/class
+  (MethodBase (: System.Reflection.MethodBase))
+  (MethodInfo (: System.Reflection.MethodInfo))
+  (MemberInfo (: System.Reflection.MemberInfo))
+  (ParamInfo (: System.Reflection.ParameterInfo)))
+
+;; ---------------------------------------------------------------------------
+;; Types
+;; ---------------------------------------------------------------------------
+
+;; - `IrClr`: a .NET type, its generic definition for a generic one, and its
+;;   type arguments, those of its enclosing types first.
+;; - `IrOwn`: a type this compilation defines: its namespace, its name with
+;;   no arity mark, and its type arguments.
+;; - `IrNested`: a type this compilation defines inside another, and its own
+;;   type arguments.
+;; - `IrParam`: a type parameter, by its C# name.
+(type-rec
+  (: IrType
+     (Union (: IrClr ClrType (List IrType))
+            (: IrOwn string string (List IrType))
+            (: IrNested IrType string (List IrType))
+            (: IrArray IrType)
+            (: IrByRef IrType)
+            (: IrParam string))))
+
+;; A .NET type as an `IrType`.
+(: (-> ClrType IrType))
+(defun (ir-of-clr t)
+  (cond
+    ((.-IsGenericParameter t) (IrParam (.-Name t)))
+    ((.-IsByRef t) (IrByRef (ir-of-clr (.GetElementType t))))
+    ((.-IsArray t) (IrArray (ir-of-clr (.GetElementType t))))
+    ((.-IsConstructedGenericType t)
+     (IrClr (.GetGenericTypeDefinition t) {listing (ir-of-clr a) (:for a (.GetGenericArguments t))}))
+    (else (IrClr t Nil))))
+
+;; `name` without its arity mark.
+(: (-> string string))
+(defun (bare-name name)
+  (match (string-search name "`")
+    ((Some at) (substring name (string-cursor-start name) at))
+    (None name)))
+
+;; `name` and `args` as the log writes a type: `List{System.Int32}`.
+(: (-> string (List IrType) string))
+(defun (with-args name args)
+  (if (list-empty? args)
+      (bare-name name)
+      (str (bare-name name) "{" (string-join (list->vec {listing (canonical-type a) (:for a args)}) ",") "}")))
+
+;; The enclosing types of `t`, outermost first, then `t`.
+(: (-> ClrType (List ClrType)))
+(defun (declaring-chain t)
+  (let go ((t t) (acc (list t)))
+    (if (.-IsNested t)
+        (go (.-DeclaringType t) (Cons (.-DeclaringType t) acc))
+        acc)))
+
+;; A type as the bindings log writes it (`CSharpEmit.canonicalType`): its
+;; namespace, its enclosing types and its name, each with its own type
+;; arguments in braces, joined with `.`; a type parameter by its name.
+(: (-> IrType string))
+(defun (canonical-type t)
+  (match t
+    ((IrClr c args)
+     ;; Each level of the chain takes the arguments it adds to its outer one.
+     (def chain (declaring-chain c))
+     (def parts
+       (let go ((ds chain) (taken 0) (out Nil))
+         (match ds
+           (Nil (list-reverse out))
+           ((Cons d rest)
+            (def total (.-Length (.GetGenericArguments d)))
+            (def own (list-take-n (list-drop-n args taken) (- total taken)))
+            (go rest total (Cons (with-args (.-Name d) own) out))))))
+     (def ns (.-Namespace (list-head chain)))
+     (def joined (string-join (list->vec parts) "."))
+     (if (string-empty? ns) joined (str ns "." joined)))
+    ((IrOwn ns name args) (if (string-empty? ns) (with-args name args) (str ns "." (with-args name args))))
+    ((IrNested outer name args) (str (canonical-type outer) "." (with-args name args)))
+    ((IrArray e) (str (canonical-type e) "[]"))
+    ((IrByRef e) (canonical-type e))
+    ((IrParam n) n)))
+
+;; Whether `t` or a type it is nested in has type arguments, as Roslyn's
+;; `IsGenericType` has it.
+(: (-> IrType bool))
+(defun (generic-type? t)
+  (match t
+    ((IrClr _ args) (not (list-empty? args)))
+    ((IrOwn _ _ args) (not (list-empty? args)))
+    ((IrNested outer _ args) (or (not (list-empty? args)) (generic-type? outer)))
+    (_ #f)))
+
+;; ---------------------------------------------------------------------------
+;; Documentation-comment IDs (`DotNetInterop.DocId`)
+;; ---------------------------------------------------------------------------
+
+;; A definition's name: namespace, enclosing types and arity marks.
+(: (-> ClrType string))
+(defun (definition-name t)
+  (cond
+    ((.-IsNested t) (str (definition-name (.-DeclaringType t)) "." (.-Name t)))
+    ((string-empty? (.-Namespace t)) (.-Name t))
+    (else (str (.-Namespace t) "." (.-Name t)))))
+
+;; A type as it appears in a member's signature: a type parameter by its
+;; position, a generic type with its arguments in braces.
+(: (-> ClrType string))
+(defun (signature-type t)
+  (cond
+    ((.-IsGenericParameter t)
+     (str (if (eq? (.-DeclaringMethod t) (clr-default)) "`" "``") (int->string (.-GenericParameterPosition t))))
+    ((.-IsByRef t) (str (signature-type (.GetElementType t)) "@"))
+    ((.-IsPointer t) (str (signature-type (.GetElementType t)) "*"))
+    ((.-IsSZArray t) (str (signature-type (.GetElementType t)) "[]"))
+    ((.-IsArray t)
+     (def dims (list->vec {listing "0:" (:for _ (range 0 (.GetArrayRank t)))}))
+     (str (signature-type (.GetElementType t)) "[" (string-join dims ",") "]"))
+    ((.-IsGenericType t)
+     ;; A generic definition in a signature stands for itself at its own
+     ;; parameters. Each enclosing type takes the arguments it adds.
+     (def args (list-of-array (.GetGenericArguments t)))
+     (def definition (if (.-IsGenericTypeDefinition t) t (.GetGenericTypeDefinition t)))
+     (def chain (declaring-chain definition))
+     (def parts
+       (let go ((ds chain) (taken 0) (out Nil))
+         (match ds
+           (Nil (list-reverse out))
+           ((Cons d rest)
+            (def total (.-Length (.GetGenericArguments d)))
+            (def own (list-take-n (list-drop-n args taken) (- total taken)))
+            (def text
+              (if (list-empty? own)
+                  (bare-name (.-Name d))
+                  (str (bare-name (.-Name d)) "{" (string-join (list->vec {listing (signature-type a) (:for a own)}) ",") "}")))
+            (go rest total (Cons text out))))))
+     (def ns (.-Namespace (list-head chain)))
+     (def joined (string-join (list->vec parts) "."))
+     (if (string-empty? ns) joined (str ns "." joined)))
+    (else (definition-name t))))
+
+(: (-> (Array %a) (List %a)))
+(defun (list-of-array xs)
+  (vec->list (array->vec xs)))
+
+;; `m` as declared: on its type's generic definition, before any
+;; instantiation of its own.
+(: (-> MethodBase MethodBase))
+(defun (method-definition m)
+  (def declaring (.-DeclaringType m))
+  (def m*
+    (if (.-IsConstructedGenericType declaring)
+        (cast MethodBase (.GetMemberWithSameMetadataDefinitionAs (.GetGenericTypeDefinition declaring) m))
+        m))
+  (if (and (.-IsGenericMethod m*) (not (.-IsGenericMethodDefinition m*)))
+      (cast MethodBase (.GetGenericMethodDefinition (cast MethodInfo m*)))
+      m*))
+
+;; `M:Type.Name``arity(params)~Return` (`DocId.ofMethod`).
+(: (-> MethodBase string))
+(defun (doc-id-of-method m)
+  (def d (method-definition m))
+  (def name
+    (case (.-Name d)
+      (".ctor" "#ctor")
+      (".cctor" "#cctor")
+      (else (string-replace (.-Name d) "." "#"))))
+  (def arity
+    (if (.-IsGenericMethodDefinition d)
+        (str "``" (int->string (.-Length (.GetGenericArguments d))))
+        ""))
+  (def ps (list-of-array (.GetParameters d)))
+  (def parameters
+    (if (list-empty? ps)
+        ""
+        (str "(" (string-join (list->vec {listing (signature-type (.-ParameterType p)) (:for p ps)}) ",") ")")))
+  (def conversion
+    (if (or (= (.-Name d) "op_Implicit") (= (.-Name d) "op_Explicit"))
+        (str "~" (signature-type (.-ReturnType (cast MethodInfo d))))
+        ""))
+  (str "M:" (definition-name (.-DeclaringType d)) "." name arity parameters conversion))
+
+;; `PREFIX:Type.Name` for a field (`F`), property (`P`) or event (`E`), on
+;; its type's generic definition.
+(: (-> string MemberInfo string))
+(defun (doc-id-of-member prefix m)
+  (def declaring (.-DeclaringType m))
+  (def d (if (.-IsConstructedGenericType declaring) (.GetGenericTypeDefinition declaring) declaring))
+  (str prefix ":" (definition-name d) "." (.-Name m)))
+
+;; ---------------------------------------------------------------------------
+;; Members
+;; ---------------------------------------------------------------------------
+
+;; - `IrMethod`: a .NET method or constructor, the type it is called on, and
+;;   the method's type arguments.
+;; - `IrOwnMethod`: a method this compilation defines: the type it is
+;;   declared on, its name, its documentation-comment ID, and its type
+;;   arguments.
+;; - `IrField` and `IrProperty`: a .NET field or property, and the type it is
+;;   read on. `IrOwnField` and `IrOwnProperty`: one this compilation defines,
+;;   by its ID.
+;; - `IrOperator`: a predefined operator, by its metadata name, and the type
+;;   C# declares it on: the type its operands are promoted to.
+;; - `IrInvoke`: the `Invoke` of a delegate type.
+;; - `IrLocalFunction`: a C# local function, and its type arguments.
+;; - `IrImplicit`: the conversion of a value to the type its context gives
+;;   it, by a user-defined method or by none (`None`).
+;; - `IrNoMember`: a pattern that reads no member, as a tuple's does.
+(type-rec
+  (: IrMember
+     (Union (: IrMethod MethodBase IrType (List IrType))
+            (: IrOwnMethod IrType string string (List IrType))
+            (: IrField MemberInfo IrType)
+            (: IrProperty MemberInfo IrType)
+            (: IrOwnField IrType string)
+            (: IrOwnProperty IrType string)
+            (: IrOperator string IrType)
+            (: IrInvoke IrType)
+            (: IrLocalFunction string (List IrType))
+            (: IrImplicit (Option IrMember))
+            IrNoMember)))
+
+;; ` on TYPE` for a member of a generic type, else nothing.
+(: (-> IrType string))
+(defun (on-text t)
+  (if (generic-type? t) (str " on " (canonical-type t)) ""))
+
+;; ` <T1,...>` for type arguments, else nothing.
+(: (-> (List IrType) string))
+(defun (type-args-text args)
+  (if (list-empty? args)
+      ""
+      (str " <" (string-join (list->vec {listing (canonical-type a) (:for a args)}) ",") ">")))
+
+;; A member as the bindings log writes it (`CSharpEmit.canonicalMember`).
+(: (-> IrMember string))
+(defun (canonical-member m)
+  (match m
+    ((IrMethod mb on args) (str (doc-id-of-method mb) (on-text on) (type-args-text args)))
+    ((IrOwnMethod on _ id args) (str id (on-text on) (type-args-text args)))
+    ((IrField f on) (str (doc-id-of-member "F" f) (on-text on)))
+    ((IrProperty p on) (str (doc-id-of-member "P" p) (on-text on)))
+    ((IrOwnField on id) (str id (on-text on)))
+    ((IrOwnProperty on id) (str id (on-text on)))
+    ((IrOperator name on) (str "op " name " " (canonical-type on)))
+    ((IrInvoke t) (str "invoke " (canonical-type t)))
+    ((IrLocalFunction name args) (str "localfun " name (type-args-text args)))
+    ((IrImplicit None) "implicit none")
+    ((IrImplicit (Some inner)) (str "implicit " (canonical-member inner)))
+    (IrNoMember "none")))

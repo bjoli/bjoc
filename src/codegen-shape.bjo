@@ -1,0 +1,129 @@
+;; (bjoc codegen-shape) — the rewrites the F# code generator makes as it
+;; writes a statement, made on the typed tree, so that what reads the tree
+;; after them sees the statements Codegen writes.
+;;
+;; - `merge-shared-jumps`: an `if` whose two arms end in the same jump
+;;   becomes the arms without the jump, then the jump once
+;;   (`Codegen.generateBlock`).
+
+(export merge-shared-jumps)
+
+(import (std prelude))
+(import (under (bjoc) types typed-ast typed-visit typed-map literals type-show))
+(import (only (bjoc ast) SrcRange))
+
+(: underscore Symbol)
+(def underscore (string->symbol "_"))
+
+;; Whether `fn` is the empty `LocalFun` of a binding that is not a function.
+(: (-> LocalFun bool))
+(defun (no-params? fn)
+  (and (list-empty? (record-ref fn params))
+       (list-empty? (record-ref fn keyword-args))
+       (none? (record-ref fn rest-arg))))
+
+;; An arm as the bindings that lead to its last expression, and that
+;; expression (`Codegen.splitTail`):
+;; - the arm with its last expression replaced by a given one;
+;; - the last expression;
+;; - the names the bindings bind.
+;; The bindings are `let` of a value, `let-mutable` and a tuple's `let`.
+(: (-> TypedExpr (Tuple (-> TypedExpr TypedExpr) TypedExpr (List Symbol))))
+(defun (split-tail e)
+  (: (-> (-> TypedExpr TExprNode) (List Symbol) TypedExpr
+         (Tuple (-> TypedExpr TypedExpr) TypedExpr (List Symbol))))
+  (defun (along rebuild names body)
+    (def (Tuple inner last bound) (split-tail body))
+    (Tuple (fun (x) (typed (typed-type x) (typed-range e) (rebuild (inner x))))
+           last
+           (list-append names bound)))
+  (match (typed-node e)
+    ((TLet n #f fn v body) #:when (no-params? fn)
+     (along (fun (b) (TLet n #f fn v b)) (list n) body))
+    ((TLetMutable n v body) (along (fun (b) (TLetMutable n v b)) (list n) body))
+    ((TLetTuple names v body) (along (fun (b) (TLetTuple names v b)) names body))
+    (_ (Tuple (fun (x) x) e '()))))
+
+;; Whether `a` and `b` are the same expression of the same type, written the
+;; same way: names, literals, calls, casts and field reads of them
+;; (`Codegen.sameExpr`). Their ranges may differ.
+(: (-> Cells TypedExpr TypedExpr bool))
+(defun (same-expr? c a b)
+  (defun (same-type? x y) (= (show-type c x) (show-type c y)))
+  (defun (all-same? xs ys)
+    (and (= (list-length xs) (list-length ys))
+         (loop (:for x xs) (:for y ys) (:finish (not (same-expr? c x y)) #f) => #t)))
+  (and (same-type? (typed-type a) (typed-type b))
+       (match (Tuple (typed-node a) (typed-node b))
+         ((Tuple (TIdent x tx) (TIdent y ty))
+          (and (= x y)
+               (= (list-length tx) (list-length ty))
+               (loop (:for p tx) (:for q ty) (:finish (not (same-type? p q)) #f) => #t)))
+         ((Tuple (TInt x) (TInt y)) (= x y))
+         ((Tuple (TBool x) (TBool y)) (= x y))
+         ((Tuple (TString x) (TString y)) (= x y))
+         ((Tuple (TApply f xs Nil) (TApply g ys Nil)) (and (same-expr? c f g) (all-same? xs ys)))
+         ((Tuple (TGetField x fx) (TGetField y fy)) (and (= fx fy) (same-expr? c x y)))
+         ((Tuple (TCast x tx) (TCast y ty)) (and (same-type? tx ty) (same-expr? c x y)))
+         (_ #f))))
+
+;; Whether `name` occurs in `e`.
+(: (-> Symbol TypedExpr bool))
+(defun (occurs-in? name e)
+  (typed-fold (fun (found x)
+                (or found
+                    (match (typed-node x)
+                      ((TIdent n _) (= n name))
+                      (_ #f))))
+              #f
+              e))
+
+;; The empty void, which Codegen writes as nothing.
+(: (-> SrcRange TypedExpr))
+(defun (empty-void r)
+  (typed void-type r (TWhen (typed bool-type r (TBool #f)) (typed unit-type r (TTupleMake '())) #f)))
+
+;; Whether the jumps `a` and `b` are the same, and read none of `bound`.
+(: (-> Cells TypedExpr TypedExpr (List Symbol) bool))
+(defun (same-jump? c a b bound)
+  (match (Tuple (typed-node a) (typed-node b))
+    ((Tuple (TRecur dt it args-t) (TRecur df i-f args-f))
+     (and (= dt df)
+          (= it i-f)
+          (= (list-length args-t) (list-length args-f))
+          (loop (:for x args-t) (:for y args-f) (:finish (not (same-expr? c x y)) #f) => #t)
+          (not (loop (:for n bound)
+                     (:finish (loop (:for x args-t) (:finish (occurs-in? n x) #t) => #f) #t)
+                 => #f))))
+    (_ #f)))
+
+;; `e` with its shared jump written once, if it is an `if` whose arms end in
+;; the same jump, which reads no name either arm binds. Else `e`.
+(: (-> Cells TypedExpr TypedExpr))
+(defun (merge-jump c e)
+  (match (typed-node e)
+    ((TIf cond t f)
+     (def (Tuple rebuild-t last-t bound-t) (split-tail t))
+     (def (Tuple rebuild-f last-f bound-f) (split-tail f))
+     (match (Tuple (typed-node last-t) (typed-node last-f))
+       ((Tuple (TRecur _ _ _) (TRecur _ _ _))
+        #:when (same-jump? c last-t last-f (list-append bound-t bound-f))
+        (def arm-t (rebuild-t (empty-void (typed-range t))))
+        (def arm-f (rebuild-f (empty-void (typed-range f))))
+        (def arms
+          (match (Tuple (typed-node t) (typed-node f))
+            ((Tuple _ (TRecur _ _ _)) (TWhen cond arm-t #f))
+            ((Tuple (TRecur _ _ _) _) (TWhen cond arm-f #t))
+            (_ (TIf cond arm-t arm-f))))
+        (typed (typed-type e) (typed-range e)
+               (TLet underscore #f (no-params '()) (typed void-type (typed-range e) arms) last-t)))
+       (_ e)))
+    (_ e)))
+
+;; `merge-jump` over every expression in `d`, parents before children, as
+;; Codegen meets them.
+(: (-> Cells TDecl TDecl))
+(defun (merge-shared-jumps c d)
+  (: (-> TypedExpr TypedExpr))
+  (defun (go e) (map-children go (merge-jump c e)))
+  (map-decl go d))
