@@ -23,6 +23,7 @@
 (import (std mutable map))
 (import (only (bjoc type-show) show-type emitted-type-name))
 (import (only (bjoc naming) sanitize trim-at))
+(import (only (bjoc clr-reflect) try-resolve-type))
 (import (only (bjoc codegen-shape) merge-shared-jumps switch-expressions))
 
 ;; The C# token of each binary operator Codegen writes for a call of the
@@ -304,6 +305,110 @@
        (else '())))
     (_ '())))
 
+;; The class of a record or a union's case, with what its constructor and
+;; `Deconstruct` take: the C# names of the type parameters of the record or
+;; the union, and the types of the fields, in terms of those.
+(type (: DataClass (Record (: on IrType)
+                           (: type-params (List string))
+                           (: fields (List IrType)))))
+
+;; The class of the case `name` of the union `t`, a class at run time. A
+;; union the registry does not hold, one of the runtime's, takes the fields'
+;; types from `given`.
+(: (-> Cells Registry HMType Symbol (List HMType) DataClass))
+(defun (case-class c reg t name given)
+  (def on (case-type (ir-type c reg t) name))
+  (match t
+    ((TCon key _ _)
+     (match (map-try-ref (record-ref reg unions) key)
+       ((Some (Tuple tps cases))
+        (def fields (loop (:for (Tuple k fs) cases) (:finish (= k name) fs) => '()))
+        (DataClass (on on) (type-params {listing (type-param-name v) (:for v tps)}) (fields {listing (ir-type c reg f) (:for f fields)})))
+       (None (DataClass (on on) (type-params '()) (fields {listing (ir-type c reg g) (:for g given)})))))
+    (_ (DataClass (on on) (type-params '()) (fields {listing (ir-type c reg g) (:for g given)})))))
+
+;; The classes whose `Deconstruct` Codegen's pattern `p` calls
+;; (`Codegen.generatePatternIn`): a case of a union that is a class at run
+;; time, with fields, its case's class; a list's `Cons` and each item of a
+;; list pattern, `SchemeList`'s. Those of its parts follow.
+(: (-> Cells Registry TypedPattern (List DataClass)))
+(defun (pattern-deconstructs c reg p)
+  (def t (erase-newtypes reg (followed c (record-ref p type))))
+  ;; A newtype's constructor is its value.
+  (def newtype? (match (followed c (record-ref p type)) ((TCon key _ _) (map-has-key? (record-ref reg newtypes) key)) (_ #f)))
+  (def list-class #(DataClass (on (ir-type c reg t)) (type-params '()) (fields (list (ir-type c reg &) (ir-type c reg t)))))
+  (: (-> HMType HMType))
+  (defun (element t) (match t ((TCon _ (Cons x Nil) _) x) (_ t)))
+  (def own
+    (match (Tuple (record-ref p node) t)
+      (_ #:when newtype? '())
+      ((Tuple (TPConstruct _ Nil) _) '())
+      ((Tuple (TPConstruct _ _) (TCon key _ _))
+       #:when (list-contains? (list "Option" "Result") (symbol->string key))
+       '())
+      ((Tuple (TPConstruct _ _) (TCon key _ _)) #:when (= (symbol->string key) "List")
+       (list (list-class (element t))))
+      ((Tuple (TPConstruct name args) _) #:when (not (struct-case? reg name t))
+       (list (case-class c reg t name {listing (record-ref a type) (:for a args)})))
+      ((Tuple (TPList items _) _) {listing (list-class (element t)) (:for _ items)})
+      (_ '())))
+  (list-append own {listing x (:for q (sub-patterns p)) (:subloop) (:for x (pattern-deconstructs c reg q))}))
+
+;; The class whose `Deconstruct` the `default:` section of an implied last
+;; case `p` calls, through `Unsafe.As`, to bind its fields: a case of a
+;; union that is a class at run time, with a field that is a name.
+(: (-> Cells Registry TypedPattern (Option DataClass)))
+(defun (implied-deconstruct c reg p)
+  (def t (erase-newtypes reg (followed c (record-ref p type))))
+  (: (-> (List TypedPattern) bool))
+  (defun (binds? args) (loop (:for a args) (:finish (match (record-ref a node) ((TPIdent _) #t) (_ #f)) #t) => #f))
+  (match (Tuple (record-ref p node) t)
+    ((Tuple (TPConstruct name args) (TCon key _ _))
+     (if (and (not (list-contains? (list "Option" "Result" "List") (symbol->string key)))
+              (not (struct-case? reg name t))
+              (binds? args))
+         (Some (case-class c reg t name {listing (record-ref a type) (:for a args)}))
+         None))
+    (_ None)))
+
+;; The members of its loop scope that the jumps in `e` go to
+;; (`LoopLowering.recurTargetsIn`). `level` is how many loops in `e` is.
+;; Lambda bodies, sequences, hoisted bodies and spawned calls run elsewhere:
+;; no jump in one belongs here.
+(: (-> int TypedExpr (List int)))
+(defun (jump-targets level e)
+  (match (record-ref e node)
+    ((TRecur depth index args)
+     (def inner {listing t (:for a args) (:subloop) (:for t (jump-targets level a))})
+     (if (= depth level) (Cons index inner) inner))
+    ((TLambda _ _) '())
+    ((TSeq _) '())
+    ((THoist _) '())
+    ((TBjo _ _) '())
+    ((TLoop members entry)
+     (list-append {listing t (:for m members) (:subloop) (:for t (jump-targets (+ level 1) (record-ref m body)))}
+                  (match entry ((Some b) (jump-targets level b)) (None '()))))
+    (_ {listing t (:for x (typed-children e)) (:subloop) (:for t (jump-targets level x))})))
+
+;; Whether Codegen writes the loop of `members` as one state machine, whose
+;; `switch` throws an `Exception` on a state it does not know: a group of
+;; members that jump to each other (`Codegen.generateMergedLoop`).
+(: (-> (List TLoopMember) bool))
+(defun (merged-loop? members)
+  (and (>= (list-length members) 2)
+       (loop (:for m members)
+             (:with i 0 (+ i 1))
+             (:finish (loop (:for t (jump-targets 0 (record-ref m body))) (:finish (not (= t i)) #t) => #f) #t)
+         => #f)))
+
+;; The .NET class named `name`, or else the definition of `made`, a
+;; generic type's.
+(: (-> IrType string IrType))
+(defun (clr-named-or made name)
+  (match (try-resolve-type name)
+    ((Some t) (IrClr t '()))
+    (None (match made ((IrClr def _) (IrClr def '())) (_ made)))))
+
 ;; The functions of the view patterns in `p` (`(:view f q)`), which Codegen
 ;; calls on the value.
 (: (-> TypedPattern (List TypedExpr)))
@@ -490,6 +595,14 @@
       (_ {listing (type-arg t) (:for t targs)})))
   (: (-> SrcRange string string))
   (defun (placed r line) (if where? (str line " @ " (format-pos r)) line))
+  ;; The line of the `Deconstruct` of `d`, at `r`.
+  (: (-> SrcRange DataClass string))
+  (defun (deconstruct-line r d)
+    (placed r (line-of (resolve-deconstruct (record-ref d on) (record-ref d type-params) (record-ref d fields)))))
+  ;; The line of the constructor of `d`, at `r`.
+  (: (-> SrcRange DataClass string))
+  (defun (constructor-line r d)
+    (placed r (line-of (resolve-constructor (record-ref d on) (record-ref d type-params) (record-ref d fields)))))
   ;; The method a call of the builtin `member` binds, by `callee` with `args`
   ;; and the keyword arguments `kws`, of type `result`. With keyword
   ;; arguments, a rest argument is passed by name too (`calleeHasRest`).
@@ -617,6 +730,12 @@
     (match (record-ref e node)
       ((TApply callee args Nil)
        (match (Tuple (named callee) args)
+         ;; A case of a union, the runtime's too, is its class's constructor.
+         ((Tuple (Some m) _)
+          #:when (and (or (union-case? m (record-ref e type)) (list-contains? builtin-union-cases (symbol->string m)))
+                      (not (struct-case? reg m (runtime (record-ref e type)))))
+          (def d (case-class c reg (runtime (record-ref e type)) m {listing (record-ref a type) (:for a args)}))
+          (Some (Tuple (list (constructor-line (record-ref e range) d)) args)))
          ((Tuple (Some m) _) #:when (inlined? m args) (Some (Tuple '() args)))
          ((Tuple (Some m) (Cons a (Cons b Nil)))
           #:when (and (= (symbol->string m) "clr-equals") (or (nullary-case? a) (nullary-case? b)))
@@ -696,7 +815,11 @@
                                                                         (runtime bool-type))))
                                      acc)))
         => acc))
-    (read-lines (record-ref p range) (pattern-reads c reg p) compared))
+    (def deconstructed
+      (loop (:for d (pattern-deconstructs c reg p))
+            (:acc acc (folding compared (Cons (deconstruct-line (record-ref p range) d) acc)))
+        => acc))
+    (read-lines (record-ref p range) (pattern-reads c reg p) deconstructed))
   ;; `out` with a line for each of `reads`, at `r`.
   (: (-> SrcRange (List (Tuple bool string IrType)) (List string) (List string)))
   (defun (read-lines r reads out)
@@ -733,9 +856,58 @@
              (:acc acc (folding out
                                 (match implied
                                   ((Some last) #:when (eq? last cl)
-                                   (read-lines (record-ref (record-ref cl pattern) range) reads acc))
+                                   (def r (record-ref (record-ref cl pattern) range))
+                                   (def cast
+                                     (match (if (loop (:for s switches) (:finish (eq? s e) #t) => #f)
+                                                None
+                                                (implied-deconstruct c reg (record-ref cl pattern)))
+                                       ((Some d)
+                                        (list (deconstruct-line r d)
+                                              (placed r (line-of (resolve-unsafe-as (record-ref d on))))))
+                                       (None '())))
+                                   (read-lines r reads (list-append cast acc)))
                                   (_ (pattern-sites self shadow acc (record-ref cl pattern))))))
          => acc))
+      ;; A `char` is a `BjoChar` made from its code point.
+      ((TChar _)
+       (def d (DataClass (on (clr-named "Bjolang.Runtime.BjoChar")) (type-params '()) (fields (list (clr-named "System.UInt32")))))
+       (Cons (constructor-line (record-ref e range) d) out))
+      ;; A record is its class's constructor, of its fields in order.
+      ((TRecordMake _)
+       (def t (runtime (record-ref e type)))
+       (match t
+         ((TCon key _ _)
+          (match (map-try-ref (record-ref reg records) key)
+            ((Some (Tuple tps fields))
+             (def d (DataClass (on (ir-type c reg t))
+                               (type-params {listing (type-param-name v) (:for v tps)})
+                               (fields {listing (ir-type c reg f) (:for (Tuple _ f) fields)})))
+             (Cons (constructor-line (record-ref e range) d) out))
+            (None out)))
+         (_ out)))
+      ;; A merged loop's `switch` throws on a state it does not know.
+      ((TLoop members _) #:when (merged-loop? members)
+       (def d (DataClass (on (clr-named "System.Exception")) (type-params '()) (fields (list (clr-named "System.String")))))
+       (Cons (constructor-line (record-ref e range) d) out))
+      ;; `throw` raises an `Exception` with the message.
+      ((TThrow _)
+       (def d (DataClass (on (clr-named "System.Exception")) (type-params '()) (fields (list (clr-named "System.String")))))
+       (Cons (constructor-line (record-ref e range) d) out))
+      ;; A .NET class's constructor, chosen by the types of its parameters
+      ;; the check found. A generic class is the type of the value.
+      ((TNewObject clr-name _ (Some meta))
+       (def made (type-arg (record-ref e type)))
+       (def named (clr-named-or made clr-name))
+       (def on
+         (match made
+           ((IrClr def _) (if (= (canonical-type (IrClr def '())) (canonical-type named)) made named))
+           (_ named)))
+       (def d (DataClass (on on) (type-params '()) (fields {listing (type-arg t) (:for t (record-ref meta parameter-types))})))
+       ;; A struct's `new` with no arguments is its default value, which
+       ;; calls no constructor.
+       (def default? (and (list-empty? (record-ref meta parameter-types))
+                          (match on ((IrClr def _) (.-IsValueType def)) (_ #f))))
+       (if default? out (Cons (constructor-line (record-ref e range) d) out)))
       ;; A foreign read or write of a property or field.
       ((TDotPropertyGet receiver name _)
        (Cons (placed (record-ref e range) (line-of (resolve-clr-member (type-arg (record-ref receiver type)) name))) out))
@@ -774,6 +946,12 @@
           (def line (line-of (resolve-case-factory (type-arg (record-ref e type)) name
                                                    {listing (type-arg (record-ref a type)) (:for a args)})))
           (Cons (placed (record-ref e range) line) out))
+         ;; A case of a union that is a class at run time: its class's
+         ;; constructor.
+         ((TIdent name _) #:when (and (union-case? name (record-ref e type))
+                                      (not (struct-case? reg name (runtime (record-ref e type)))))
+          (def d (case-class c reg (runtime (record-ref e type)) name {listing (record-ref a type) (:for a args)}))
+          (Cons (constructor-line (record-ref e range) d) out))
          ((TIdent name targs)
           (match (if (list-empty? kws) (operator-site c (symbol->string name) args (record-ref e type)) None)
             ((Some (Tuple op operands))
