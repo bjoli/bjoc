@@ -4,7 +4,9 @@
 usage: compare-bindings.py FS_DIR BJOC_OUT [--kind KIND,...] [--show N]
 
 KIND is ops (operators), modfun (module functions), builtins (methods of
-BjolangRuntime) or all.
+BjolangRuntime), traits (the other methods of module assemblies: of impl
+classes, trait interfaces and .NET traits' helpers, and the factories of
+struct unions' cases) or all.
 
 FS_DIR holds one ASSEMBLY.txt per compilation (BJOLANG_BINDINGS_OUT).
 BJOC_OUT is `main.exe bindings FILE...` output. Each file's lines are
@@ -38,6 +40,9 @@ def wanted_one(line, kind):
         return line.startswith("op ") or bool(OP_METHOD.match(line))
     if kind == "modfun":
         return bool(MODULE_FUNCTION.match(line))
+    if kind == "traits":
+        return (line.startswith("M:BjoMod.") and not MODULE_FUNCTION.match(line)
+                and ".#ctor(" not in line and ".Deconstruct(" not in line)
     if kind == "builtins":
         return line.startswith("M:BjolangRuntime.") and not OP_METHOD.match(line)
     raise SystemExit(f"unknown kind {kind}")

@@ -6,22 +6,37 @@
 ;; - `resolve-module-call`: the method a call of a module function binds.
 ;; - `builtin-of`, `resolve-builtin`: the method of `BjolangRuntime` a call
 ;;   of a builtin binds (`DotNetInterop.resolveBuiltin`).
+;; - `resolve-impl-member`, `resolve-interface-member`: the method a trait
+;;   call binds, of an impl's class or of a trait's interface.
+;; - `resolve-clr-helper`: the method of a .NET trait's helper class a call
+;;   binds.
+;; - `struct-case?`, `resolve-case-factory`: whether a case is one of a
+;;   union that is a struct at run time, and the factory its construction
+;;   binds.
 
 (export ir-type
         type-param-name
         resolve-operator
         CallContext
         OwnFunction
+        OwnClass
+        OwnMember
         call-context
         resolve-module-call
         builtin-of
         resolve-builtin
+        impl-reference?
+        resolve-impl-member
+        resolve-interface-member
+        resolve-clr-helper
+        struct-case?
+        resolve-case-factory
         keyword-free-twin?
         operator-metadata-name)
 
 (import (std prelude))
 (import (under (bjoc) fail types clr-reflect ir))
-(import (only (bjoc registry) Registry procedure-ctor))
+(import (only (bjoc registry) Registry procedure-ctor TraitKind))
 (import (only (bjoc unify) erase-newtypes))
 (import (only (bjoc naming) sanitize))
 (import (only (bjoc type-show) dyn-type? dyn-trait-of module-key? namespace-of-key emitted-type-name))
@@ -29,6 +44,8 @@
 (import (only (bjoc prelude) builtin-names))
 (import (only (bjoc grammar-check) assembly-of noted-module-keys ClrObject))
 (import (only (bjoc typed-ast) TDecl TypedExpr TExprNode typed-node))
+(import (only (bjoc trait-decl) impl-key))
+(import (only (bjoc trait-inline) impl-class-name))
 (import (only (std interop) clr-default))
 (import (std hashset))
 (import (std mutable map))
@@ -129,14 +146,19 @@
      (match (mutablemap-try-ref bare-namespaces full)
        ((Some r) r)
        (None
-        (def keys
-          (list-append (noted-module-keys)
-                       {listing (.-Name (.GetName a))
-                                (:for a (.GetAssemblies current-domain))
-                                (:when (string-starts-with? (.-Name (.GetName a)) "BjoMod."))}))
+        ;; Each key with a namespace to look in: a module's own, and for an
+        ;; assembly that holds a package's modules, the package's as well.
+        (def places
+          (list-append {listing (Tuple key (namespace-of-key key)) (:for key (noted-module-keys))}
+                       (loop (:for a (.GetAssemblies current-domain))
+                             (:let name (.-Name (.GetName a)))
+                             (:when (string-starts-with? name "BjoMod."))
+                             (:subloop)
+                             (:for ns (list name (namespace-of-key name)))
+                             (:acc out (listing (Tuple name ns)))
+                         => out)))
         (def r
-          (loop (:for key keys)
-                (:let ns (namespace-of-key key))
+          (loop (:for (Tuple key ns) places)
                 (:finish (match (assembly-of key (str ns "." full))
                            ((Some asm) (not (eq? (cast ClrObject (.GetType asm (str ns "." full))) (clr-default))))
                            (None #f))
@@ -529,6 +551,23 @@
                              (: type-params (List string))
                              (: params (List IrType)))))
 
+;; A method of a class this compilation defines:
+;; - `id`: its documentation-comment ID;
+;; - `type-params`: its own type parameters, not its class's;
+;; - `params`: its parameters' types.
+(type (: OwnMember (Record (: id string)
+                           (: type-params (List string))
+                           (: params (List IrType)))))
+
+;; A trait interface or impl class this compilation defines
+;; (`Codegen.generateDecl`):
+;; - `namespace`: the namespace it is emitted in;
+;; - `type-params`: its type parameters;
+;; - `methods`: its methods, with their names.
+(type (: OwnClass (Record (: namespace string)
+                          (: type-params (List string))
+                          (: methods (List (Tuple string OwnMember))))))
+
 ;; What the calls of a program are resolved against
 ;; (`Codegen.generateProgram`'s context).
 ;; - `bindings`: where each name the program reads is defined, as its
@@ -537,10 +576,13 @@
 ;;   methods.
 ;; - `own`: the functions this compilation defines, by module key and name.
 ;; - `modules`: the keys of the modules this compilation defines.
+;; - `classes`: the trait interfaces and impl classes this compilation
+;;   defines, by C# name (`own-classes`).
 (type (: CallContext (Record (: bindings (Map Symbol (Tuple string Symbol)))
                              (: methods (HashSet Symbol))
                              (: own (MutableMap string OwnFunction))
-                             (: modules (List string)))))
+                             (: modules (List string))
+                             (: classes (MutableMap string OwnClass)))))
 
 (: (-> string Symbol string))
 (defun (own-key module name)
@@ -652,7 +694,8 @@
   (CallContext (bindings bindings)
                (methods methods)
                (own own)
-               (modules {listing (symbol->string m) (:for (Tuple _ d) all) (:when-let (TModule m _ _) d)})))
+               (modules {listing (symbol->string m) (:for (Tuple _ d) all) (:when-let (TModule m _ _) d)})
+               (classes (own-classes c reg all))))
 
 ;; The class of each module `module-class-type` found, by key.
 (: (MutableMap string (Result string ClrType)))
@@ -881,3 +924,350 @@
           ((Cons m Nil) (Ok (bound-method m '() positional (Some result))))
           (fits (Err (str (int->string (list-length several)) " overloads of " name " take these arguments, "
                           (int->string (list-length fits)) " exactly")))))))))
+
+
+;; ---------------------------------------------------------------------------
+;; Trait dispatch
+;; ---------------------------------------------------------------------------
+
+;; Whether `text` names a member of an impl's class, `Class::member` or
+;; `Class.Instance::member`, not of a module's (`Naming.isModuleQualified`)
+;; or the runtime's.
+(: (-> string bool))
+(defun (impl-reference? text)
+  (match (string-search-backward text "::")
+    ((Some at)
+     (def qualifier (substring text (string-cursor-start text) at))
+     (not (or (string-ends-with? qualifier "_Module") (= qualifier "BjolangRuntime"))))
+    (None #f)))
+
+;; The type of a module assembly loaded here named `full`, as
+;; `Assembly.GetType` names it.
+(: (-> string (Option ClrType)))
+(defun (loaded-type full)
+  (loop (:for a (.GetAssemblies current-domain))
+        (:let t (.GetType a full))
+        (:finish (not (eq? (cast ClrObject t) (clr-default))) (Some t))
+    => None))
+
+;; The generic definition of the class or interface a module assembly
+;; declares, by its bare C# name, its nested parts and its arity, found as C#
+;; finds it (`bare-namespace`).
+(: (-> string (List string) int (Option ClrType)))
+(defun (bare-type name nested arity)
+  (def generic (if (= arity 0) "" (str "`" (int->string arity))))
+  (match (bare-namespace name arity)
+    ((Some ns)
+     (loaded-type (string-join (list->vec (Cons (str ns "." name generic) nested)) "+")))
+    (None None)))
+
+;; The method `name` of the definition `def`, called on `on`, that takes
+;; arguments of the types `args`, at the type arguments `given` and those C#
+;; infers from the arguments for the rest.
+(: (-> ClrType IrType string (List IrType) (List IrType) (Result string IrMember)))
+(defun (method-on def on name given args)
+  (: (-> MethodInfo bool))
+  (defun (fits? m) (and (= (.-Name m) name) (= (array-length (.GetParameters m)) (list-length args))))
+  (match {listing m (:for m (.GetMethods def)) (:when (fits? m))}
+    (Nil (Err (str (.-FullName def) " has no method " name " of " (int->string (list-length args)) " parameters")))
+    ((Cons m _)
+     (def names {listing (.-Name a) (:for a (.GetGenericArguments m))})
+     (def params {listing (ir-of-clr (.-ParameterType p)) (:for p (.GetParameters m))})
+     (Ok (IrMethod (cast MethodBase m) on (infer-type-args names given params args))))))
+
+;; The C# names of the type parameters `t` reads, in order of first
+;; appearance, repeats kept.
+(: (-> IrType (List string)))
+(defun (ir-params t)
+  (: (-> (List IrType) (List string)))
+  (defun (all ts) (loop (:for a ts) (:subloop) (:for n (ir-params a)) (:acc out (listing n)) => out))
+  (match t
+    ((IrParam n) (list n))
+    ((IrClr _ args) (all args))
+    ((IrOwn _ _ args) (all args))
+    ((IrNested outer _ args) (list-append (ir-params outer) (all args)))
+    ((IrArray e) (ir-params e))
+    ((IrByRef e) (ir-params e))))
+
+;; `xs` with each name past its first occurrence dropped.
+(: (-> (List string) (List string)))
+(defun (distinct-names xs)
+  (loop (:for x xs)
+        (:acc seen (folding '() (if (list-contains? seen x) seen (Cons x seen))))
+    => (list-reverse seen)))
+
+;; The trait interfaces and impl classes the declarations `all`, each with
+;; the key of its module, define, by C# name (`Codegen.generateDecl`).
+;; - `all` holds the imported modules' declarations too; a call resolves
+;;   against the loaded assemblies first.
+;; - An interface's type parameters are its implementor and its associated
+;;   types; a method's own are the other variables of its signature.
+;; - An impl class's type parameters are the variables of its target's
+;;   arguments, past the trait's holes. One that holds dictionaries has a
+;;   `Make` of them.
+(: (-> Cells Registry (List (Tuple string TDecl)) (MutableMap string OwnClass)))
+(defun (own-classes c reg all)
+  (def classes (: (mutablemap) (MutableMap string OwnClass)))
+  (: (-> string string (List string) (List (Tuple string (List string) (List IrType))) void))
+  (defun (add! module name class-params methods)
+    (def ns (namespace-of-key (module-class module)))
+    (def arity (if (list-empty? class-params) "" (str "`" (int->string (list-length class-params)))))
+    (def class (str (if (string-empty? ns) "" (str ns ".")) name arity))
+    (mutablemap-set! classes name
+                     (OwnClass (namespace ns)
+                               (type-params class-params)
+                               (methods {listing (Tuple m (OwnMember (id (own-method-doc-id class class-params m own ps))
+                                                                     (type-params own)
+                                                                     (params ps)))
+                                                 (:for (Tuple m own ps) methods)}))))
+  (defun (method-name n) (trim-at (sanitize (symbol->string n))))
+  (loop (:for (Tuple module d) all)
+        (:do (match d
+               ((TTrait name var _ _ assoc sigs _)
+                (def class-params {listing (type-param-name v) (:for v (Cons var assoc))})
+                (add! module (trim-at (sanitize (symbol->string name))) class-params
+                      {listing (Tuple (method-name m) own ps)
+                               (:for (Tuple m t) (map->list sigs))
+                               (:when-let (TFun args ret _ _) t)
+                               (:let ps {listing (ir-type c reg a) (:for a args)})
+                               (:let own {listing n
+                                                  (:for n (distinct-names
+                                                           (loop (:for p (Cons (ir-type c reg ret) ps))
+                                                                 (:subloop)
+                                                                 (:for n (ir-params p))
+                                                                 (:acc out (listing n))
+                                                             => out)))
+                                                  (:when (not (list-contains? class-params n)))})}))
+               ((TImpl trait kind hole target _ fields methods _)
+                (def key (match (impl-key c target) ((Some k) k) (None "Unknown")))
+                (def class (trim-at (sanitize (impl-class-name (symbol->string trait) key))))
+                (def target-args
+                  (match target
+                    ((TCon _ xs _) xs)
+                    ((TTuple xs _) xs)
+                    ((TVar _) (list target))
+                    (_ '())))
+                (def prefix (list-take-n target-args (max 0 (- (list-length target-args) hole))))
+                (def class-params
+                  (distinct-names {listing n (:for a prefix) (:subloop) (:for n (ir-params (ir-type c reg a)))}))
+                (def make
+                  (match (Tuple kind fields)
+                    ((Tuple InterfaceTrait (Cons _ _))
+                     (list (Tuple "Make" '() {listing (ir-type c reg t) (:for (Tuple _ t) fields)})))
+                    (_ '())))
+                (add! module class class-params
+                      (list-append
+                       make
+                       {listing (Tuple (method-name n) own ps)
+                                (:for m methods)
+                                (:when-let (TDefun n targs args _ rest _ _ _ _) m)
+                                (:let own {listing (type-param-name v)
+                                                   (:for v targs)
+                                                   (:when (not (list-contains? class-params (type-param-name v))))})
+                                (:let ps (list-append {listing (ir-type c reg t) (:for (Tuple _ t) args)}
+                                                      (match rest
+                                                        ((Some (Tuple _ t)) (list (IrArray (ir-type c reg t))))
+                                                        (None '()))))})))
+               (_ unit))))
+  classes)
+
+;; The method `member` of the class `class` this compilation defines, at the
+;; class's type arguments `class-args`, that a call with arguments of the
+;; types `args` binds, at the type arguments inferred from them. `None`
+;; where the compilation defines no such class.
+(: (-> CallContext string (List IrType) string (List IrType) (Option (Result string IrMember))))
+(defun (own-class-member cx class class-args member args)
+  (match (mutablemap-try-ref (record-ref cx classes) class)
+    (None None)
+    ((Some k)
+     (def ps (record-ref k type-params))
+     (Some
+      (match {listing m
+                      (:for (Tuple n m) (record-ref k methods))
+                      (:when (and (= n member) (= (list-length (record-ref m params)) (list-length args))))}
+        (Nil (Err (str class " has no method " member " of " (int->string (list-length args)) " parameters")))
+        ((Cons m _)
+         (def all (infer-type-args (list-append ps (record-ref m type-params)) class-args (record-ref m params) args))
+         (Ok (IrOwnMethod (IrOwn (record-ref k namespace) class (list-take-n all (list-length ps)))
+                          member
+                          (record-ref m id)
+                          (list-drop-n all (list-length ps))))))))))
+
+;; The method a call of `text`, `Class::member` or `Class.Instance::member`
+;; at the class's type arguments `class-args`, binds, with arguments of the
+;; types `args` (`Codegen.implClassOf`).
+(: (-> CallContext string (List IrType) (List IrType) (Result string IrMember)))
+(defun (resolve-impl-member cx text class-args args)
+  (match (string-search-backward text "::")
+    (None (Err (str text " names no impl member")))
+    ((Some at)
+     (def portions
+       (let ((all (->list (string-split (substring text (string-cursor-start text) at) "."))))
+         (match (list-reverse all)
+           ((Cons "Instance" rest) #:when (not (list-empty? rest)) (list-reverse rest))
+           (_ all))))
+     (def class (trim-at (sanitize (list-head portions))))
+     (def nested {listing (trim-at (sanitize p)) (:for p (list-tail portions))})
+     (def member (trim-at (sanitize (substring text (string-cursor-forward text at 2) (string-cursor-end text)))))
+     (match (bare-type class nested (list-length class-args))
+       ((Some def) (method-on def (if (list-empty? class-args) (IrClr def '()) (IrClr def class-args)) member '() args))
+       (None
+        (match (own-class-member cx class class-args member args)
+          ((Some r) r)
+          (None (Err (str "no impl class " class)))))))))
+
+;; The method `name` of the trait interface `iface`, a dictionary's type,
+;; that a call with arguments of the types `args` binds.
+(: (-> CallContext IrType string (List IrType) (Result string IrMember)))
+(defun (resolve-interface-member cx iface name args)
+  (def member (trim-at (sanitize name)))
+  (match iface
+    ((IrClr def _) (method-on def iface member '() args))
+    ((IrOwn ns bare targs)
+     (def generic (if (list-empty? targs) "" (str "`" (int->string (list-length targs)))))
+     (match (loaded-type (str ns "." bare generic))
+       ((Some def) (method-on def iface member '() args))
+       (None
+        (match (own-class-member cx bare targs member args)
+          ((Some r) r)
+          (None (Err (str "no trait interface " ns "." bare)))))))
+    (_ (Err (str "a dictionary of type " (canonical-type iface))))))
+
+;; The method `name` of the helper class of the .NET trait `trait`, at the
+;; implementor `implementor`, that a call with arguments of the types `args`
+;; binds (`Codegen.clrHelperClassName`).
+(: (-> string string IrType (List IrType) (Result string IrMember)))
+(defun (resolve-clr-helper trait name implementor args)
+  (def class (str (trim-at (sanitize trait)) "_Clr"))
+  (match (bare-type class '() 0)
+    (None (Err (str "no helper class " class)))
+    ((Some def) (method-on def (IrClr def '()) (trim-at (sanitize name)) (list implementor) args))))
+
+;; ---------------------------------------------------------------------------
+;; Struct unions
+;; ---------------------------------------------------------------------------
+
+;; The size of a value field of a struct union, for a type of one fixed size
+;; (`TypedAST.structValueSize`).
+(: (-> HMType (Option int)))
+(defun (struct-value-size t)
+  (match t
+    ((TCon n Nil _)
+     (def text (symbol->string n))
+     (cond
+       ((list-contains? (list "System.Boolean" "System.Byte" "System.SByte") text) (Some 1))
+       ((list-contains? (list "System.Int16" "System.UInt16") text) (Some 2))
+       ((list-contains? (list "System.Int32" "System.UInt32" "System.Single" "Char") text) (Some 4))
+       ((list-contains? (list "System.Int64" "System.UInt64" "System.Double") text) (Some 8))
+       (else None)))
+    (_ None)))
+
+;; Whether `key` is a union of the runtime's, which is never a struct.
+(: (-> Symbol bool))
+(defun (builtin-union? key)
+  (list-contains? (list "Option" "Result" "Syntax" "CancelReason" "List") (symbol->string key)))
+
+;; The unions a field of one of the cases of `key` names directly.
+(: (-> Registry Symbol (List Symbol)))
+(defun (union-fields-of reg key)
+  (match (map-try-ref (record-ref reg unions) key)
+    ((Some (Tuple _ cases))
+     {listing k
+              (:for (Tuple _ args) cases)
+              (:subloop)
+              (:for a args)
+              (:when-let (TCon k _ _) a)
+              (:when (map-has-key? (record-ref reg unions) k))})
+    (None '())))
+
+;; Whether `key` reaches itself through fields of union type.
+(: (-> Registry Symbol bool))
+(defun (in-value-cycle? reg key)
+  (: (-> (List Symbol) Symbol bool))
+  (defun (reaches? seen k)
+    (loop (:for f (union-fields-of reg k))
+          (:finish (or (= f key) (and (not (list-contains? seen f)) (reaches? (Cons f seen) f))) #t)
+      => #f))
+  (reaches? (list key) key))
+
+;; Whether the union `key` is a struct at run time (`TypedAST.structUnionLayout`):
+;; - it has no type parameters and does not contain itself;
+;; - each case has at most one reference, and the cases' references are all
+;;   strings or all objects;
+;; - its other fields are of a fixed size, the cases sharing slots of a size;
+;; - the whole is at most 16 bytes, with its tag.
+(: (-> Registry Symbol bool))
+(defun (struct-union? reg key)
+  ;; A field as a slot request: the size of a value, or -1 for a string's
+  ;; reference and -2 for an object's. `None` for one that fits no slot.
+  (: (-> HMType (Option int)))
+  (defun (request t)
+    (match (struct-value-size t)
+      ((Some n) (Some n))
+      (None
+       (match t
+         ((TCon n _ _)
+          (def text (symbol->string n))
+          (cond
+            ((= text "String") (Some -1))
+            ((list-contains? (list "Symbol" "Keyword" "Vec" "Array" "System.String" "System.Object" "List") text) (Some -2))
+            ((and (map-has-key? (record-ref reg unions) n) (not (builtin-union? n)))
+             (if (struct-union? reg n) None (Some -2)))
+            (else None)))
+         ((TFun _ _ _ _) (Some -2))
+         (_ None)))))
+  (match (map-try-ref (record-ref reg unions) key)
+    ((Some (Tuple targs cases))
+     (if (or (builtin-union? key) (not (list-empty? targs)) (in-value-cycle? reg key))
+         #f
+         (let ()
+           (def requests {listing {listing (request a) (:for a args)} (:for (Tuple _ args) cases)})
+           (if (loop (:for r requests) (:subloop) (:for f r) (:finish (none? f) #t) => #f)
+               #f
+               (let ()
+                 (def fields {listing {listing n (:for f r) (:when-let (Some n) f)} (:for r requests)})
+                 (def refs {listing {listing n (:for n fs) (:when (< n 0))} (:for fs fields)})
+                 (def all-refs (loop (:for rs refs) (:subloop) (:for n rs)
+                                     (:acc seen (folding '() (if (list-contains? seen n) seen (Cons n seen))))
+                                 => seen))
+                 (if (or (> (list-length all-refs) 1)
+                         (loop (:for rs refs) (:finish (> (list-length rs) 1) #t) => #f))
+                     #f
+                     (let ()
+                       (def slots
+                         {listing (Tuple size most)
+                                  (:for size (list 8 4 2 1))
+                                  (:let most (loop (:for fs fields)
+                                                   (:acc m (folding 0 (max m (list-length {listing n (:for n fs) (:when (= n size))}))))
+                                               => m))
+                                  (:when (> most 0))})
+                       (def has-ref (not (list-empty? all-refs)))
+                       (def unpadded (+ (if has-ref 8 0)
+                                        (loop (:for (Tuple size n) slots) (:acc total (summing (* size n))) => total)
+                                        1))
+                       (def align (cond (has-ref 8) (else (match slots ((Cons (Tuple size _) _) size) (Nil 1)))))
+                       (<= (* (/ (+ unpadded (- align 1)) align) align) 16))))))))
+    (None #f)))
+
+;; Whether `name` is a case of the union `t`, run-time type, that is a
+;; struct (`Codegen.structCaseTag`).
+(: (-> Registry Symbol HMType bool))
+(defun (struct-case? reg name t)
+  (match t
+    ((TCon key _ _)
+     (and (struct-union? reg key)
+          (match (map-try-ref (record-ref reg unions) key)
+            ((Some (Tuple _ cases)) (loop (:for (Tuple k _) cases) (:finish (= k name) #t) => #f))
+            (None #f))))
+    (_ #f)))
+
+;; The factory of the case `name` of the struct union `on` that a call with
+;; arguments of the types `args` binds: a static method of the union.
+(: (-> IrType Symbol (List IrType) (Result string IrMember)))
+(defun (resolve-case-factory on name args)
+  (def member (trim-at (sanitize (emitted-type-name (symbol->string name)))))
+  (match on
+    ((IrClr def _) (method-on def on member '() args))
+    ((IrOwn ns bare _)
+     (Ok (IrOwnMethod on member (own-method-doc-id (if (string-empty? ns) bare (str ns "." bare)) '() member '() args) '())))
+    (_ (Err (str "a union of type " (canonical-type on))))))

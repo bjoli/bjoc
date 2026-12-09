@@ -230,6 +230,50 @@
                '()
                e)))
 
+;; Whether `t` names no type variable and no type that is not known yet
+;; (`Codegen.isGroundType`).
+(: (-> Cells HMType bool))
+(defun (ground? c t)
+  (match t
+    ((TVar _) #f)
+    ((TMeta i) (if (meta-solved? c i) (ground? c (meta-value c i)) #f))
+    ((TCon _ ts _) (loop (:for x ts) (:acc ok (anding (ground? c x))) => ok))
+    ((TTuple ts _) (loop (:for x ts) (:acc ok (anding (ground? c x))) => ok))
+    ((TFun ps r _ _) (and (ground? c r) (loop (:for x ps) (:acc ok (anding (ground? c x))) => ok)))
+    ((TAssoc _ _ implementor _) (ground? c implementor))
+    ((TNum carrier _ _) (ground? c carrier))))
+
+;; Whether `e` is a dictionary that is the same wherever it is built, which
+;; Codegen builds once, in a field (`Codegen.isClosedEvidence`):
+;; - a singleton at ground type arguments;
+;; - a factory call at ground type arguments, of such dictionaries.
+(: (-> Cells TypedExpr bool))
+(defun (closed-evidence? c e)
+  (match (record-ref e node)
+    ((TIdent name targs)
+     (and (string-ends-with? (symbol->string name) "::Instance")
+          (loop (:for t targs) (:acc ok (anding (ground? c t))) => ok)))
+    ((TApply f args Nil)
+     (match (record-ref f node)
+       ((TIdent name targs)
+        (and (string-ends-with? (symbol->string name) "::Make")
+             (not (list-empty? targs))
+             (loop (:for t targs) (:acc ok (anding (ground? c t))) => ok)
+             (loop (:for a args) (:acc ok (anding (closed-evidence? c a))) => ok)))
+       (_ #f)))
+    (_ #f)))
+
+;; A closed dictionary as text, the same for two that Codegen writes the
+;; same.
+(: (-> Cells TypedExpr string))
+(defun (evidence-text c e)
+  (match (record-ref e node)
+    ((TIdent name targs)
+     (str (symbol->string name) "<" (string-join (list->vec {listing (show-type c t) (:for t targs)}) ",") ">"))
+    ((TApply f args _)
+     (str (evidence-text c f) "(" (string-join (list->vec {listing (evidence-text c a) (:for a args)}) ",") ")"))
+    (_ "?")))
+
 ;; `line` without the position `placed` adds to it.
 (: (-> string string))
 (defun (unplaced line)
@@ -247,6 +291,7 @@
 ;; - A hoisted form's sites are written once for each body that generates
 ;;   different code (`Codegen.hoistForm`), here told apart by its type, its
 ;;   leaves and its sites.
+;; - A closed dictionary's sites are written once for each dictionary.
 (: (-> Cells Registry (List TDecl) string (List string)))
 (defun (binding-lines c reg decls key)
   (def cx (call-context c reg decls))
@@ -477,6 +522,17 @@
       ((TApply callee args kws)
        (match (record-ref callee node)
          ((TIdent name _) #:when (list-contains? shadow name) out)
+         ;; A landing pad or a factory: a method of an impl's class.
+         ((TIdent name targs) #:when (impl-reference? (symbol->string name))
+          (def line (line-of (resolve-impl-member cx (symbol->string name)
+                                                  {listing (type-arg t) (:for t targs)}
+                                                  {listing (type-arg (record-ref a type)) (:for a args)})))
+          (Cons (placed (record-ref e range) line) out))
+         ;; A case of a struct union: its union's static factory.
+         ((TIdent name _) #:when (and (not (list-empty? args)) (struct-case? reg name (runtime (record-ref e type))))
+          (def line (line-of (resolve-case-factory (type-arg (record-ref e type)) name
+                                                   {listing (type-arg (record-ref a type)) (:for a args)})))
+          (Cons (placed (record-ref e range) line) out))
          ((TIdent name targs)
           (match (if (list-empty? kws) (operator-site c (symbol->string name) args (record-ref e type)) None)
             ((Some (Tuple op operands))
@@ -491,6 +547,32 @@
                   ((Some r) (Cons (placed (record-ref e range) (line-of r)) out))
                   (None out)))))))
          (_ out)))
+      ;; A trait method through a dictionary: the impl class's, where the
+      ;; dictionary is its singleton or what its factory makes, else the
+      ;; trait interface's (`Codegen.dictionaryCallMark`).
+      ((TInterfaceCall _ method _ dict args)
+       (def arg-types {listing (type-arg (record-ref a type)) (:for a args)})
+       (def impl
+         (match (record-ref dict node)
+           ((TIdent n targs) #:when (impl-reference? (symbol->string n)) (Some (Tuple n targs)))
+           ((TApply f _ _)
+            (match (record-ref f node)
+              ((TIdent n targs) #:when (impl-reference? (symbol->string n)) (Some (Tuple n targs)))
+              (_ None)))
+           (_ None)))
+       (def r
+         (match impl
+           ((Some (Tuple n targs))
+            (def text (symbol->string n))
+            (def class (substring text (string-cursor-start text) (match (string-search-backward text "::") ((Some at) at) (None (string-cursor-end text)))))
+            (resolve-impl-member cx (str class "::" (symbol->string method)) {listing (type-arg t) (:for t targs)} arg-types))
+           (None (resolve-interface-member cx (type-arg (record-ref dict type)) (symbol->string method) arg-types))))
+       (Cons (placed (record-ref e range) (line-of r)) out))
+      ;; A .NET trait's method, through the trait's helper class at the
+      ;; implementor.
+      ((TClrMemberCall trait method implementor args)
+       (def arg-types {listing (type-arg (record-ref a type)) (:for a args)})
+       (Cons (placed (record-ref e range) (line-of (resolve-clr-helper trait method (type-arg implementor) arg-types))) out))
       ;; A module function as a value: a lambda that calls it, with an
       ;; argument per parameter (`Codegen.generateExpr`). One named as
       ;; `Class::name` is a method group, which binds no call.
@@ -532,6 +614,15 @@
            (begin
              (mutablemap-set! hoisted key #t)
              (list-append lines out))))
+      ;; A closed dictionary's factory call is written once, into the field
+      ;; every use reads (`Codegen.hoistDictionary`).
+      ((TApply _ _ Nil) #:when (closed-evidence? c e)
+       (def key (str "dictionary " (evidence-text c e)))
+       (if (mutablemap-contains? hoisted key)
+           out
+           (begin
+             (mutablemap-set! hoisted key #t)
+             (walk-node self shadow out e))))
       (_ (walk-node self shadow out e))))
   (: (-> (Option (Tuple Symbol (List Symbol))) (List Symbol) (List string) TypedExpr (List string)))
   (defun (walk-node self shadow out e)
