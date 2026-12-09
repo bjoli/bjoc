@@ -7,7 +7,9 @@
 ;;   found no member.
 ;; - Covers the operators `Codegen.generateApply` writes: the infix and
 ;;   comparison operators, `clr-eq`, `negate`, `recip`, `bitwise-not` and
-;;   the simplifier's `bool-not`.
+;;   the simplifier's `bool-not`; the comparison patterns it writes as
+;;   guards; and the module functions a call, a value or a view pattern
+;;   binds.
 
 (export binding-lines)
 
@@ -16,7 +18,10 @@
 (import (only (bjoc unify) erase-newtypes))
 (import (only (bjoc fail) format-pos))
 (import (only (bjoc ast) SrcRange))
-(import (only (bjoc literals) bool-type))
+(import (only (bjoc literals) bool-type unit-type))
+(import (std hashset))
+(import (std mutable map))
+(import (only (bjoc type-show) show-type))
 (import (only (bjoc codegen-shape) merge-shared-jumps))
 
 ;; The C# token of each binary operator Codegen writes for a call of the
@@ -126,73 +131,209 @@
       (_ '())))
   (list-append own {listing x (:for q (sub-patterns p)) (:subloop) (:for x (pattern-comparisons c q))}))
 
-;; The numeric types whose literal is a C# constant default
-;; (`Codegen.csharpConstantDefault`).
-(: (-> string bool))
-(defun (constant-numeric? name)
-  (list-contains? (list "System.Int32" "System.Byte" "System.Int16" "System.UInt16" "System.UInt32"
-                        "System.Int64" "System.UInt64" "System.Double" "System.Decimal")
-                  name))
+;; The functions of the view patterns in `p` (`(:view f q)`), which Codegen
+;; calls on the value.
+(: (-> TypedPattern (List TypedExpr)))
+(defun (view-functions p)
+  (def own (match (record-ref p node) ((TPApp f _) (list f)) (_ '())))
+  (list-append own {listing f (:for q (sub-patterns p)) (:subloop) (:for f (view-functions q))}))
 
-;; Whether a function with keyword parameters `kws` is also written as a
-;; keyword-free overload, which binds every default
-;; (`Codegen.needsKeywordFreeEntry`): some default is not an integer or
-;; boolean literal of its type.
-(: (-> Cells Registry (List (Tuple Symbol HMType TypedExpr)) bool))
-(defun (keyword-free-twin? c reg kws)
-  (: (-> HMType TypedExpr bool))
-  (defun (constant? t default)
-    (match (Tuple (typed-node default) (erase-newtypes reg (followed c t)))
-      ((Tuple (TInt _) (TCon n Nil _)) (constant-numeric? (symbol->string n)))
-      ((Tuple (TBool _) (TCon n Nil _)) (= (symbol->string n) "System.Boolean"))
-      (_ #f)))
-  (loop (:for (Tuple _ t default) kws) (:finish (not (constant? t default)) #t) => #f))
+;; The view functions of the patterns of `e`, if it is a match, that are
+;; names. A view of a call, `(:view (f a) p)`, is a call with one more
+;; argument, which binds as the call does.
+(: (-> TypedExpr (List TypedExpr)))
+(defun (match-views e)
+  (def all
+    (match (record-ref e node)
+      ((TMatch _ clauses) {listing f (:for cl clauses) (:subloop) (:for f (view-functions (record-ref cl pattern)))})
+      ((TDefMatch p _ _ arms)
+       (list-append (view-functions p) {listing f (:for a arms) (:subloop) (:for f (view-functions (record-ref a pattern)))}))
+      (_ '())))
+  {listing f (:for f all) (:when (match (record-ref f node) ((TIdent _ _) #t) (_ #f)))})
 
-;; A line per binding site in `d`, in no particular order, after the
-;; rewrites Codegen makes as it writes statements (`(bjoc codegen-shape)`).
-;; - `c` solves the metavariables of the types in `d`, and `reg` names its
-;;   newtypes, which are erased to the types they wrap.
+;; The leaves of `e`, in order: the names and literals it is written with.
+(: (-> TypedExpr (List string)))
+(defun (leaves e)
+  (list-reverse
+   (typed-fold (fun (acc x)
+                 (match (record-ref x node)
+                   ((TString v) (Cons (str "s" v) acc))
+                   ((TInt v) (Cons (str "i" v) acc))
+                   ((TChar v) (Cons (str "c" (int->string v)) acc))
+                   ((TBool v) (Cons (if v "#t" "#f") acc))
+                   ((TIdent n _) (Cons (str "n" (symbol->string n)) acc))
+                   ((TKeyword n) (Cons (str "k" (symbol->string n)) acc))
+                   ((TSymbol n) (Cons (str "y" (symbol->string n)) acc))
+                   (_ acc)))
+               '()
+               e)))
+
+;; `line` without the position `placed` adds to it.
+(: (-> string string))
+(defun (unplaced line)
+  (match (string-search line " @ ")
+    ((Some at) (substring line (string-cursor-start line) at))
+    (None line)))
+
+;; A line per binding site of the module `key` of the program `decls`, in
+;; no particular order, after the rewrites Codegen makes as it writes
+;; statements (`(bjoc codegen-shape)`).
+;; - `c` solves the metavariables of the types in `decls`, and `reg` names
+;;   its newtypes, which are erased to the types they wrap.
 ;; - A function Codegen writes twice, with and without its keyword
 ;;   parameters, has its sites twice.
-(: (-> Cells Registry TDecl (List string)))
-(defun (binding-lines c reg d)
+;; - A hoisted form's sites are written once for each body that generates
+;;   different code (`Codegen.hoistForm`), here told apart by its type, its
+;;   leaves and its sites.
+(: (-> Cells Registry (List TDecl) string (List string)))
+(defun (binding-lines c reg decls key)
+  (def cx (call-context c reg decls))
+  (def hoisted (: (mutablemap) (MutableMap string bool)))
   (defun (runtime t) (erase-newtypes reg (followed c t)))
+  (: (-> HMType IrType))
+  (defun (type-arg t)
+    (def it (ir-type c reg t))
+    (match it
+      ((IrClr k Nil) #:when (= (.-FullName k) "System.Void") (ir-type c reg unit-type))
+      (_ it)))
+  ;; The type arguments a call of `name` passes: its own, or for a call of
+  ;; the function `self` with none, that function's type parameters
+  ;; (`ctx.SelfCall`).
+  (: (-> (Option (Tuple Symbol (List Symbol))) Symbol (List HMType) (List IrType)))
+  (defun (call-type-args self name targs)
+    (match (Tuple targs self)
+      ((Tuple Nil (Some (Tuple n params))) #:when (= n name) {listing (IrParam (type-param-name v)) (:for v params)})
+      (_ {listing (type-arg t) (:for t targs)})))
   (: (-> SrcRange string string))
   (defun (placed r line) (if where? (str line " @ " (format-pos r)) line))
-  (: (-> (List string) TypedPattern (List string)))
-  (defun (pattern-sites out p)
+  ;; The line of a call of the module function `e` names, with an argument
+  ;; per parameter of its type. `None` where it names none.
+  (: (-> (Option (Tuple Symbol (List Symbol))) TypedExpr (Option string)))
+  (defun (called-value self e)
+    (match (Tuple (record-ref e node) (followed c (record-ref e type)))
+      ((Tuple (TIdent name targs) (TFun params _ _ _))
+       (match (resolve-module-call cx name {listing (type-arg t) (:for t params)} #f (call-type-args self name targs))
+         ((Some r) (Some (placed (record-ref e range) (line-of r))))
+         (None None)))
+      (_ None)))
+  ;; The sites of the pattern `p`: its comparisons where they are guards,
+  ;; and its view functions, which Codegen calls.
+  (: (-> (Option (Tuple Symbol (List Symbol))) (List Symbol) (List string) TypedPattern (List string)))
+  (defun (pattern-sites self shadow out0 p)
+    (def out
+      (loop (:for f (view-functions p))
+            (:acc acc (folding out0 (match (record-ref f node)
+                                      ((TIdent name _) #:when (list-contains? shadow name) acc)
+                                      ((TIdent _ _) (match (called-value self f) ((Some l) (Cons l acc)) (None acc)))
+                                      (_ acc))))
+        => acc))
     (loop (:for (Tuple op operands) (pattern-comparisons c p))
           (:acc acc (folding out
                              (Cons (placed (record-ref p range)
-                                           (line-of (resolve-operator c (operator-metadata-name op)
+                                           (line-of (resolve-operator c reg (operator-metadata-name op)
                                                                       {listing (runtime t) (:for t operands)}
                                                                       (runtime bool-type))))
                                    acc)))
       => acc))
-  (: (-> (List string) TypedExpr (List string)))
-  (defun (site out e)
+  ;; `self`: the function the site is in, and its type parameters, which a
+  ;; call of itself with no type arguments passes on (`ctx.SelfCall`).
+  ;; `shadow`: the parameters in scope that keep their names, keyword ones,
+  ;; which a module function of the same name is not.
+  (: (-> (Option (Tuple Symbol (List Symbol))) (List Symbol) (List string) TypedExpr (List string)))
+  (defun (site self shadow out e)
     (match (record-ref e node)
       ((TMatch _ clauses)
-       (loop (:for cl clauses) (:acc acc (folding out (pattern-sites acc (record-ref cl pattern)))) => acc))
+       (loop (:for cl clauses) (:acc acc (folding out (pattern-sites self shadow acc (record-ref cl pattern)))) => acc))
       ((TDefMatch p _ _ arms)
-       (loop (:for a arms) (:acc acc (folding (pattern-sites out p) (pattern-sites acc (record-ref a pattern)))) => acc))
-      ((TApply callee args Nil)
+       (loop (:for a arms)
+             (:acc acc (folding (pattern-sites self shadow out p) (pattern-sites self shadow acc (record-ref a pattern))))
+         => acc))
+      ((TApply callee args kws)
        (match (record-ref callee node)
-         ((TIdent name _)
-          (match (operator-site c (symbol->string name) args (record-ref e type))
+         ((TIdent name _) #:when (list-contains? shadow name) out)
+         ((TIdent name targs)
+          (match (if (list-empty? kws) (operator-site c (symbol->string name) args (record-ref e type)) None)
             ((Some (Tuple op operands))
-             (def line (line-of (resolve-operator c op {listing (runtime t) (:for t operands)} (runtime (record-ref e type)))))
+             (def line (line-of (resolve-operator c reg op {listing (runtime t) (:for t operands)} (runtime (record-ref e type)))))
              (Cons (placed (record-ref e range) line) out))
-            (None out)))
+            (None
+             (match (resolve-module-call cx name {listing (type-arg (record-ref a type)) (:for a args)} (not (list-empty? kws))
+                                         (call-type-args self name targs))
+               ((Some r) (Cons (placed (record-ref e range) (line-of r)) out))
+               (None out)))))
          (_ out)))
+      ;; A module function as a value: a lambda that calls it, with an
+      ;; argument per parameter (`Codegen.generateExpr`). One named as
+      ;; `Class::name` is a method group, which binds no call.
+      ((TIdent name _) #:when (and (hashset-contains? (record-ref cx methods) name)
+                                   (not (list-contains? shadow name)))
+       (match (called-value self e) ((Some l) (Cons l out)) (None out)))
       (_ out)))
+  ;; The defaults of the keyword parameters `kws`, each with what it sees:
+  ;; `shadow`, `params` and the keyword parameters before it. Then `body`,
+  ;; which sees them all.
+  (: (-> (List Symbol) (List Symbol) (List (Tuple Symbol HMType TypedExpr)) TypedExpr
+         (List (Tuple TypedExpr (List Symbol)))))
+  (defun (scoped shadow params kws body)
+    (def before (list-append params shadow))
+    (loop (:for (Tuple n _ d) kws)
+          (:acc parts (listing (Tuple d seen)))
+          (:acc seen (folding before (Cons n seen)))
+      => (list-append parts (list (Tuple body (loop (:for (Tuple n _ _) kws) (:acc all (folding before (Cons n all))) => all))))))
+  ;; `site` over `e` and every expression in it, parents before children. A
+  ;; call's callee name is no value, nor is a view pattern's function, whose
+  ;; call its pattern's sites hold.
+  (: (-> (Option (Tuple Symbol (List Symbol))) (List Symbol) (List string) TypedExpr (List string)))
+  (defun (walk self shadow out e)
+    (match (record-ref e node)
+      ((THoist body)
+       (def lines (walk self shadow '() body))
+       (def key (string-join (list->vec (Cons (show-type c (record-ref e type))
+                                              (list-append (leaves body) {listing (unplaced l) (:for l lines)})))
+                             "\n"))
+       (if (mutablemap-contains? hoisted key)
+           out
+           (begin
+             (mutablemap-set! hoisted key #t)
+             (list-append lines out))))
+      (_ (walk-node self shadow out e))))
+  (: (-> (Option (Tuple Symbol (List Symbol))) (List Symbol) (List string) TypedExpr (List string)))
+  (defun (walk-node self shadow out e)
+    (def here (site self shadow out e))
+    (def children
+      (match (Tuple (record-ref e node) (typed-children e))
+        ((Tuple (TApply callee _ _) (Cons first rest))
+         #:when (match (record-ref callee node) ((TIdent _ _) #t) (_ #f))
+         {listing (Tuple x shadow) (:for x rest)})
+        ;; A local function's `params` names its keyword parameters too.
+        ((Tuple (TLet _ _ fn value body) _)
+         (def kws (record-ref fn keyword-args))
+         (def positional {listing p (:for p (record-ref fn params))
+                                    (:when (loop (:for (Tuple k _ _) kws) (:finish (= k p) #f) => #t))})
+         (list-append (scoped shadow positional kws value)
+                      (list (Tuple body shadow))))
+        ((Tuple _ all)
+         (def views (match-views e))
+         {listing (Tuple x shadow) (:for x all) (:when (loop (:for v views) (:finish (eq? v x) #f) => #t))})))
+    (loop (:for (Tuple x seen) children) (:acc acc (folding here (walk self seen acc x))) => acc))
   (: (-> (List string) TDecl (List string)))
   (defun (decl out d)
     (match d
       ((TModule _ decls _) (loop (:for x decls) (:acc acc (folding out (decl acc x))) => acc))
-      ((TDefun _ _ _ kws _ _ _ _ _)
+      ((TDefun n type-params params kws _ _ _ _ _)
        (def shaped (merge-shared-jumps c d))
-       (def once (typed-fold-decl site out shaped))
-       (if (keyword-free-twin? c reg kws) (typed-fold-decl site once shaped) once))
-      (_ (typed-fold-decl site out (merge-shared-jumps c d)))))
-  (list-reverse (decl '() d)))
+       (def self (Some (Tuple n type-params)))
+       (def parts
+         (match shaped
+           ((TDefun _ _ _ kws* _ _ _ body _) (scoped '() {listing p (:for (Tuple p _) params)} kws* body))
+           (_ '())))
+       (defun (all acc) (loop (:for (Tuple x seen) parts) (:acc a (folding acc (walk self seen a x))) => a))
+       (def once (all out))
+       (if (keyword-free-twin? c reg kws) (all once) once))
+      (_ (loop (:for x (decl-exprs (merge-shared-jumps c d))) (:acc a (folding out (walk None '() a x))) => a))))
+  (list-reverse
+   (loop (:for d decls)
+         (:when-let (TModule m _ _) d)
+         (:when (= (symbol->string m) key))
+         (:acc acc (folding '() (decl acc d)))
+     => acc)))

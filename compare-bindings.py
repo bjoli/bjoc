@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Compare bjoc's `bindings` output with the F# compiler's bindings log.
 
-usage: compare-bindings.py FS_DIR BJOC_OUT [--kind ops|all] [--show N]
+usage: compare-bindings.py FS_DIR BJOC_OUT [--kind KIND,...] [--show N]
+
+KIND is ops (operators), modfun (module functions) or all.
 
 FS_DIR holds one ASSEMBLY.txt per compilation (BJOLANG_BINDINGS_OUT).
 BJOC_OUT is `main.exe bindings FILE...` output. Each file's lines are
@@ -16,12 +18,32 @@ import sys
 OP_METHOD = re.compile(r"^M:[^ (]*\.op_(?!Implicit|Explicit)[A-Za-z]+\(")
 
 
-def wanted(line, kind):
+MODULE_FUNCTION = re.compile(r"^M:BjoMod\.[^ (]*_Module\.")
+
+
+MADE_NAME = re.compile(r"__\d+")
+
+
+def normal(line):
+    """`line` with the numbers of made names (`T_t__1168`) left out: the
+    two compilers count them differently."""
+    return MADE_NAME.sub("__N", line)
+
+
+def wanted_one(line, kind):
     if kind == "all":
         return True
     if kind == "ops":
-        return line.startswith("op ") or line.startswith("UNRESOLVED") or bool(OP_METHOD.match(line))
+        return line.startswith("op ") or bool(OP_METHOD.match(line))
+    if kind == "modfun":
+        return bool(MODULE_FUNCTION.match(line))
     raise SystemExit(f"unknown kind {kind}")
+
+
+def wanted(line, kind):
+    if line.startswith("UNRESOLVED"):
+        return True
+    return any(wanted_one(line, k) for k in kind.split(","))
 
 
 def read_bjoc(path):
@@ -77,8 +99,8 @@ def main():
             unmatched.append((f["path"], "no F# log"))
             continue
         matched += 1
-        fs = collections.Counter(l for l in open(fs_path, encoding="utf-8").read().splitlines() if wanted(l, kind))
-        bj = collections.Counter(l for l in f["lines"] if wanted(l, kind))
+        fs = collections.Counter(normal(l) for l in open(fs_path, encoding="utf-8").read().splitlines() if wanted(l, kind))
+        bj = collections.Counter(normal(l) for l in f["lines"] if wanted(l, kind))
         missing = fs - bj
         extra = bj - fs
         if not missing and not extra:

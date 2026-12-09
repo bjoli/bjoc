@@ -1,17 +1,38 @@
 ;; (bjoc resolve) — the members C# binds, chosen as Roslyn chooses them.
 ;;
-;; - `ir-type-of`: a checked type as the .NET type it is emitted as.
+;; - `ir-type`: a checked type as the .NET type it is emitted as.
 ;; - `resolve-operator`: the operator a C# operator expression binds
 ;;   (`DotNetInterop.resolveOperator`).
 
-(export ir-type-of
+(export ir-type
+        type-param-name
         resolve-operator
+        CallContext
+        OwnFunction
+        call-context
+        resolve-module-call
+        keyword-free-twin?
         operator-metadata-name)
 
 (import (std prelude))
 (import (under (bjoc) fail types clr-reflect ir))
+(import (only (bjoc registry) Registry procedure-ctor))
+(import (only (bjoc unify) erase-newtypes))
+(import (only (bjoc naming) sanitize))
+(import (only (bjoc type-show) dyn-type? dyn-trait-of module-key? namespace-of-key))
+(import (only (bjoc naming) trim-at module-name-of-key flat-prefix))
+(import (only (bjoc prelude) builtin-names))
+(import (only (bjoc grammar-check) assembly-of noted-module-keys ClrObject))
+(import (only (bjoc typed-ast) TDecl TypedExpr TExprNode typed-node))
+(import (only (std interop) clr-default))
+(import (std hashset))
+(import (std mutable map))
+(import/extern
+  (current-domain (: System.AppDomain.CurrentDomain (-> AppDomain) #:get #:no-raise)))
 
 (import/class
+  (AppDomain (: System.AppDomain))
+  (Assembly (: System.Reflection.Assembly))
   (MethodInfo (: System.Reflection.MethodInfo))
   (MethodBase (: System.Reflection.MethodBase))
   (ParamInfo (: System.Reflection.ParameterInfo)))
@@ -28,17 +49,203 @@
                 (substring text (string-cursor-forward text (string-cursor-start text) 1) (string-cursor-end text))
                 text)))
 
-;; `t`, with its metavariables solved, as the .NET type it is emitted as: a
-;; type parameter by its C# name. `None` for a type of this compilation's,
-;; which `IrOwn` will stand for.
-(: (-> Cells HMType (Option IrType)))
-(defun (ir-type-of c t)
+;; The C# name of a type Bjolang names otherwise (`Codegen.mapPrimitiveType`),
+;; the name itself for any other.
+(: (-> string string))
+(defun (csharp-type-name name)
+  (case name
+    ("String" "BjoString.Utf8String")
+    ("Unit" "Bjoml.Unit")
+    ("Vec" "Bjolang.Runtime.Rrb.RrbList")
+    ("ListBuilder" "SchemeList.SchemeListBuilder")
+    ("VecCursor" "BjolangRuntime.VecCursor")
+    ("SeqEnumerator" "BjolangRuntime.SeqEnumerator")
+    ("StringCursor" "BjoString.StringCursor")
+    ("StringBounds" "BjoString.StringBounds")
+    ("StringBuilder" "BjoString.Utf8StringBuilder")
+    ("VecBuilder" "Bjolang.Runtime.Rrb.RrbBuilder")
+    ("List" "SchemeList.SchemeList")
+    ("Seq" "System.Collections.Generic.IEnumerable")
+    ("Option" "BjolangRuntime.Option")
+    ("Result" "BjolangRuntime.Result")
+    ("Param" "BjolangRuntime.Param")
+    ("DynEnv" "BjolangRuntime.DynEnv")
+    ("Promise" "Bjoml.Promise")
+    ("Event" "Bjoml.IEvent")
+    ("Chan" "Bjoml.Channel")
+    ("Inbox" "Bjoml.Inbox")
+    ("Call" "Bjoml.Call")
+    ("Task" "System.Threading.Tasks.Task")
+    ("CancelReason" "BjolangRuntime.CancelReason")
+    ("Scope" "BjolangRuntime.Scope")
+    ("Owned" "BjolangRuntime.Owned")
+    ("AsyncSeq" "System.Collections.Generic.IAsyncEnumerable")
+    ("Keyword" "BjolangRuntime.Keyword")
+    ("Bjolang.Keyword" "BjolangRuntime.Keyword")
+    ("Symbol" "BjolangRuntime.Symbol")
+    ("Bjolang.Symbol" "BjolangRuntime.Symbol")
+    ("Syntax" "Bjolang.Runtime.Syntax")
+    ("Char" "Bjolang.Runtime.BjoChar")
+    ("Bjolang.Char" "Bjolang.Runtime.BjoChar")
+    (else name)))
+
+;; The .NET type named `name` as C# spells it, with `arity` type
+;; parameters. A type nested in another is found as `Outer+Inner`.
+(: (-> string int (Option ClrType)))
+(defun (clr-definition name arity)
+  (try-resolve-type (if (= arity 0) name (str name "`" (int->string arity)))))
+
+(: (-> string IrType))
+(defun (clr-named name)
+  (match (try-resolve-type name)
+    ((Some t) (IrClr t Nil))
+    (None (fail (str "no .NET type " name)))))
+
+;; The keys of the modules this compilation defines, which `call-context`
+;; sets.
+(def/mutable own-modules (: '() (List string)))
+
+;; The namespace C# finds the bare type name `name` with `arity` type
+;; parameters in, through the `using` of each module (`Codegen` writes a
+;; trait's dictionary interface and dyn interface by its key, which has no
+;; namespace):
+;; - a module of this compilation, whose flat prefix `name` starts with;
+;; - a module assembly loaded here, or noted, that declares it.
+;; - Remembers each answer.
+(: (MutableMap string (Option string)))
+(def bare-namespaces (mutablemap))
+
+(: (-> string int (Option string)))
+(defun (bare-namespace name arity)
+  (def full (if (= arity 0) name (str name "`" (int->string arity))))
+  (match (loop (:for m own-modules) (:finish (string-starts-with? name (flat-prefix m)) (Some (namespace-of-key m))) => None)
+    ((Some ns) (Some ns))
+    (None
+     (match (mutablemap-try-ref bare-namespaces full)
+       ((Some r) r)
+       (None
+        (def keys
+          (list-append (noted-module-keys)
+                       {listing (.-Name (.GetName a))
+                                (:for a (.GetAssemblies current-domain))
+                                (:when (string-starts-with? (.-Name (.GetName a)) "BjoMod."))}))
+        (def r
+          (loop (:for key keys)
+                (:let ns (namespace-of-key key))
+                (:finish (match (assembly-of key (str ns "." full))
+                           ((Some asm) (not (eq? (cast ClrObject (.GetType asm (str ns "." full))) (clr-default))))
+                           (None #f))
+                         (Some ns))
+            => None))
+        (mutablemap-set! bare-namespaces full r)
+        r)))))
+
+;; A type this compilation or an imported module defines, by its C# name: a
+;; key with its namespace, or a bare one found as C# finds it
+;; (`bare-namespace`).
+(: (-> string (List IrType) IrType))
+(defun (own-type name args)
+  (match (string-search-backward name ".")
+    ((Some at)
+     (IrOwn (substring name (string-cursor-start name) at)
+            (substring name (string-cursor-forward name at 1) (string-cursor-end name))
+            args))
+    (None
+     (match (bare-namespace name (list-length args))
+       ((Some ns) (IrOwn ns name args))
+       (None (IrOwn "" name args))))))
+
+;; The `ValueTuple` of `items` (`CSharpTuple.typeName`): the non-generic one
+;; for none, the items past seven nested in an eighth.
+(: (-> (List IrType) IrType))
+(defun (tuple-type items)
+  (def n (list-length items))
+  (cond
+    ((= n 0) (clr-named "System.ValueTuple"))
+    ((<= n 7)
+     (match (clr-definition "System.ValueTuple" n)
+       ((Some d) (IrClr d items))
+       (None (fail "no ValueTuple"))))
+    (else
+     (match (clr-definition "System.ValueTuple" 8)
+       ((Some d) (IrClr d (list-append (list-take-n items 7) (list (tuple-type (list-drop-n items 7))))))
+       (None (fail "no ValueTuple"))))))
+
+(: (-> IrType bool))
+(defun (void-type? t)
+  (match t
+    ((IrClr c Nil) (= (.-FullName c) "System.Void"))
+    (_ #f)))
+
+;; `t` as the .NET type C# emits it as (`Codegen.typeToString`).
+;; - `c` solves its metavariables, and `reg` names the newtypes, which are
+;;   erased to the types they wrap.
+;; - A type parameter is `IrParam` with its C# name; a type no .NET assembly
+;;   loaded here defines is `IrOwn`, by its C# name.
+;; - The interop void is `System.Void`; as a type argument or a tuple item
+;;   it is the unit.
+;; - An associated type that is not reduced is `IrParam "?"`.
+(: (-> Cells Registry HMType IrType))
+(defun (ir-type c reg t)
+  (defun (go t) (ir-type c reg t))
+  (: (-> HMType IrType))
+  (defun (element t)
+    (def it (go t))
+    (if (void-type? it) (clr-named "Bjoml.Unit") it))
   (match (resolve-head c t)
-    ((TVar name) (Some (IrParam (type-param-name name))))
-    (t*
-     (match (try-clr-type-of c t*)
-       ((Some clr) (Some (ir-of-clr clr)))
-       (None None)))))
+    ((TCon name args _)
+     (def text (symbol->string name))
+     (cond
+       ((map-has-key? (record-ref reg newtypes) name) (go (erase-newtypes reg (followed c t))))
+       ((and (= name procedure-ctor) (= (list-length args) 1)) (go (list-head args)))
+       ((and (= text "Array") (= (list-length args) 1)) (IrArray (go (list-head args))))
+       ((= text "CancelToken")
+        (match (clr-definition "Bjoml.Promise" 1)
+          ((Some d) (IrClr d (list (clr-named "BjolangRuntime.CancelReason"))))
+          (None (fail "no Bjoml.Promise"))))
+       ((dyn-type? text)
+        (own-type (sanitize (str (dyn-trait-of text) "_Dyn")) {listing (element a) (:for a args)}))
+       (else
+        (def items {listing (element a) (:for a args)})
+        (def csharp (csharp-type-name text))
+        (match (clr-definition csharp (list-length args))
+          ((Some d) (IrClr d items))
+          (None (own-type (sanitize text) items))))))
+    ((TNum carrier _ _) (go carrier))
+    ((TVar name) (IrParam (type-param-name name)))
+    ((TFun args ret eff _)
+     (def arg-types {listing (go a) (:for a args)})
+     (def ret-type (go ret))
+     (def async? (match (ground-effect c eff) (EAsync #t) (_ #f)))
+     (def n (list-length args))
+     (cond
+       ((and (not async?) (void-type? ret-type))
+        (if (= n 0)
+            (clr-named "System.Action")
+            (match (clr-definition "System.Action" n)
+              ((Some d) (IrClr d arg-types))
+              (None (fail "no Action")))))
+       (else
+        (def payload (if (void-type? ret-type) (clr-named "Bjoml.Unit") ret-type))
+        (def result
+          (if async?
+              (match (clr-definition "System.Threading.Tasks.ValueTask" 1)
+                ((Some d) (IrClr d (list payload)))
+                (None (fail "no ValueTask")))
+              ret-type))
+        (match (clr-definition "System.Func" (+ n 1))
+          ((Some d) (IrClr d (list-append arg-types (list result))))
+          (None (fail "no Func"))))))
+    ((TTuple items _) (tuple-type {listing (element i) (:for i items)}))
+    ;; Projected out of a type variable, the type parameter that stands for
+    ;; it (`TypedAST.assocTypeVar`).
+    ((TAssoc _ a impl _) #:when (match (resolve-head c impl) ((TVar _) #t) (_ #f))
+     (match (resolve-head c impl)
+       ((TVar v) (IrParam (type-param-name (string->symbol (str (symbol->string v) "_" (symbol->string a))))))
+       (_ (IrParam "?"))))
+    ;; Unsolved, `object` (`Codegen.typeToString`).
+    ((TMeta _) (clr-named "System.Object"))
+    (_ (IrParam "?"))))
 
 ;; ---------------------------------------------------------------------------
 ;; Operators
@@ -213,8 +420,8 @@
 ;; - Equality of two classes that declare no `==` is reference equality, on
 ;;   `object`.
 ;; - Returns the reason for any other operands as `Err`.
-(: (-> Cells string (List HMType) HMType (Result string IrMember)))
-(defun (resolve-operator c name operands result)
+(: (-> Cells Registry string (List HMType) HMType (Result string IrMember)))
+(defun (resolve-operator c reg name operands result)
   (def type-param?
     (loop (:for o operands)
           (:finish (match (resolve-head c o) ((TVar _) #t) (_ #f)) #t)
@@ -228,15 +435,9 @@
         ;; has no operand for: it is `TSelf`.
         (def args0 (list-append (list-take-n operands (- arity 1)) (list result)))
         (def args (if (< (list-length args0) arity) (Cons (list-head operands) args0) args0))
-        (def irs (loop (:for a args) (:acc out (listing (ir-type-of c a))) => out))
-        (if (loop (:for r irs) (:finish (not (some? r)) #f) => #t)
-            (let ()
-              (def definition (clr-type-named iface))
-              (def m (.GetMethod definition name))
-              (Ok (IrMethod (cast MethodBase m)
-                            (IrClr definition (loop (:for r irs) (:when-let (Some x) r) (:acc out (listing x)) => out))
-                            Nil)))
-            (Err "an operand has no .NET type")))
+        (def definition (clr-type-named iface))
+        (def m (.GetMethod definition name))
+        (Ok (IrMethod (cast MethodBase m) (IrClr definition {listing (ir-type c reg a) (:for a args)}) Nil)))
        (None (Err (str "no generic-math interface declares " name)))))
     (else
      (def clrs (loop (:for o operands) (:acc out (listing (try-clr-type-of c o))) => out))
@@ -256,3 +457,352 @@
                      (Err (str "no " name " on " (string-join (list->vec {listing (.-FullName t) (:for t types)}) ", ")))))
                 (several
                  (Err (str (int->string (list-length several)) " methods " name)))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Module functions
+;; ---------------------------------------------------------------------------
+
+;; The builtins as C# spells them.
+(: (HashSet string))
+(def spelled-builtins
+  {hash-setting (sanitize (symbol->string n)) (:for n (hashset->list builtin-names))})
+
+;; The method name a module binding is emitted under, as reflection spells
+;; it (`Prelude.moduleClrMemberName`): one named or spelled as a builtin, or
+;; as `Main`, is `shadowed__` and its name.
+(: (-> string string))
+(defun (module-member-name name)
+  (def spelled (sanitize name))
+  (def chosen
+    (if (or (hashset-contains? builtin-names (string->symbol name))
+            (hashset-contains? spelled-builtins spelled)
+            (= spelled "Main"))
+        (sanitize (str "shadowed__" name))
+        spelled))
+  (trim-at chosen))
+
+;; The class a module's bindings are emitted into, with its namespace and no
+;; `@` (`Naming.qualifiedModuleClass`).
+(: (-> string string))
+(defun (module-class key)
+  (def cls (str (trim-at (sanitize (module-name-of-key key))) "_Module"))
+  (if (module-key? key) (str (namespace-of-key key) "." cls) cls))
+
+;; The numeric types whose literal is a C# constant default
+;; (`Codegen.csharpConstantDefault`).
+(: (-> string bool))
+(defun (constant-numeric? name)
+  (list-contains? (list "System.Int32" "System.Byte" "System.Int16" "System.UInt16" "System.UInt32"
+                        "System.Int64" "System.UInt64" "System.Double" "System.Decimal")
+                  name))
+
+;; Whether the default of a keyword parameter at `t` is a C# constant: an
+;; integer or boolean literal of its type.
+(: (-> Cells Registry HMType TypedExpr bool))
+(defun (constant-default? c reg t default)
+  (match (Tuple (typed-node default) (erase-newtypes reg (followed c t)))
+    ((Tuple (TInt _) (TCon n Nil _)) (constant-numeric? (symbol->string n)))
+    ((Tuple (TBool _) (TCon n Nil _)) (= (symbol->string n) "System.Boolean"))
+    (_ #f)))
+
+;; Whether a function with keyword parameters `kws` is also written as a
+;; keyword-free overload, which binds every default
+;; (`Codegen.needsKeywordFreeEntry`).
+(: (-> Cells Registry (List (Tuple Symbol HMType TypedExpr)) bool))
+(defun (keyword-free-twin? c reg kws)
+  (loop (:for (Tuple _ t default) kws) (:finish (not (constant-default? c reg t default)) #t) => #f))
+
+;; A module function this compilation defines.
+;; - `id`: the ID of its general entry, and `free-id` that of its
+;;   keyword-free one, if it has one.
+;; - `general`: how many parameters the general entry takes, and `free` how
+;;   many the keyword-free one does.
+(type (: OwnFunction (Record (: id string)
+                             (: free-id (Option string))
+                             (: general int)
+                             (: free int)
+                             (: type-params (List string))
+                             (: params (List IrType)))))
+
+;; What the calls of a program are resolved against
+;; (`Codegen.generateProgram`'s context).
+;; - `bindings`: where each name the program reads is defined, as its
+;;   module's key and its name there. A builtin's key is empty.
+;; - `methods`: the names of module functions, which a call binds as
+;;   methods.
+;; - `own`: the functions this compilation defines, by module key and name.
+;; - `modules`: the keys of the modules this compilation defines.
+(type (: CallContext (Record (: bindings (Map Symbol (Tuple string Symbol)))
+                             (: methods (HashSet Symbol))
+                             (: own (MutableMap string OwnFunction))
+                             (: modules (List string)))))
+
+(: (-> string Symbol string))
+(defun (own-key module name)
+  (str module " " (symbol->string name)))
+
+;; The declarations `decls` holds, those of its modules and impls among them
+;; (`TypedAST.collectDecls`), with the key of the module each is in.
+(: (-> (List TDecl) (List (Tuple string TDecl))))
+(defun (all-decls decls)
+  (: (-> string (List TDecl) (List (Tuple string TDecl))))
+  (defun (go module ds)
+    {listing x
+             (:for d ds)
+             (:subloop)
+             (:for x (Cons (Tuple module d)
+                           (match d
+                             ((TModule n inner _) (go (symbol->string n) inner))
+                             ((TImpl _ _ _ _ _ _ methods _) (go module methods))
+                             (_ '()))))})
+  (go "" decls))
+
+;; The ID of an entry of a module function this compilation defines.
+(: (-> Cells Registry string Symbol (List Symbol) (List HMType) (List (Tuple Symbol HMType TypedExpr))
+       (Option HMType) bool string))
+(defun (own-function-id c reg module name type-args params kws rest general?)
+  (def keyword-types
+    (if general?
+        {listing (if (constant-default? c reg t default)
+                     (ir-type c reg t)
+                     (match (clr-definition "BjolangRuntime.Option" 1)
+                       ((Some d) (IrClr d (list (ir-type c reg t))))
+                       (None (fail "no BjolangRuntime.Option"))))
+                 (:for (Tuple _ t default) kws)}
+        '()))
+  (def rest-types (match rest ((Some t) (list (IrArray (ir-type c reg t)))) (None '())))
+  (own-method-doc-id (module-class module)
+                     '()
+                     (module-member-name (symbol->string name))
+                     {listing (type-param-name v) (:for v type-args)}
+                     (list-append {listing (ir-type c reg t) (:for t params)} (list-append keyword-types rest-types))))
+
+;; The call context of the program `decls`.
+(: (-> Cells Registry (List TDecl) CallContext))
+(defun (call-context c reg decls)
+  (def all (all-decls decls))
+  (set! own-modules {listing (symbol->string m) (:for (Tuple _ d) all) (:when-let (TModule m _ _) d)})
+  (def definitions
+    (loop (:for (Tuple _ d) all)
+          (:when-let (TModule m inner _) d)
+          (:let key (symbol->string m))
+          (:subloop)
+          (:for x inner)
+          (:subloop)
+          (:for pair (match x
+                       ((TDef n _ _ _) (list (Tuple n (Tuple key n))))
+                       ((TDefMutable n _ _ _) (list (Tuple n (Tuple key n))))
+                       ((TDefTuple ns _ _ _) {listing (Tuple n (Tuple key n)) (:for n ns)})
+                       ((TDefPattern _ _ binders _) {listing (Tuple n (Tuple key n)) (:for (Tuple n _) binders)})
+                       ((TDefun n _ _ _ _ _ _ _ _) (list (Tuple n (Tuple key n))))
+                       ((TExtern visible origin _ _)
+                        (list (Tuple visible (Tuple (record-ref origin origin-module) (record-ref origin original-name)))))
+                       (_ '())))
+          (:acc acc (folding (map-empty) (map-set acc (fst pair) (snd pair))))
+      => acc))
+  (def bindings
+    (loop (:for (Tuple _ d) all)
+          (:when-let (TAlias visible (Some resolution) _) d)
+          (:acc acc (folding definitions
+                             (map-set acc visible
+                                      (if (not (string-empty? (record-ref resolution origin-module)))
+                                          (Tuple (record-ref resolution origin-module) (record-ref resolution original-name))
+                                          (match (map-try-ref definitions (record-ref resolution original-name))
+                                            ((Some found) found)
+                                            (None (Tuple "" (record-ref resolution original-name))))))))
+      => acc))
+  (def methods
+    {hash-setting n
+                  (:for (Tuple _ d) all)
+                  (:when-let (TModule _ inner _) d)
+                  (:subloop)
+                  (:for x inner)
+                  (:subloop)
+                  (:for n (match x
+                            ((TDefun n _ _ _ _ _ _ _ _) (list n))
+                            ((TExtern visible origin _ _) #:when (record-ref origin method) (list visible))
+                            (_ '())))})
+  (def own (mutablemap))
+  (loop (:for (Tuple _ d) all)
+        (:when-let (TModule m inner _) d)
+        (:let key (symbol->string m))
+        (:subloop)
+        (:for x inner)
+        (:do (match x
+               ((TDefun n type-args args kws rest _ _ _ _)
+                (def params {listing t (:for (Tuple _ t) args)})
+                (def rest-type (match rest ((Some (Tuple _ t)) (Some t)) (None None)))
+                (def positional (+ (list-length params) (if (some? rest) 1 0)))
+                (def twin? (keyword-free-twin? c reg kws))
+                (mutablemap-set! own (own-key key n)
+                                 (OwnFunction (id (own-function-id c reg key n type-args params kws rest-type #t))
+                                              (free-id (if twin?
+                                                           (Some (own-function-id c reg key n type-args params kws rest-type #f))
+                                                           None))
+                                              (general (+ positional (list-length kws)))
+                                              (free positional)
+                                              (type-params {listing (type-param-name v) (:for v type-args)})
+                                              (params {listing (ir-type c reg t) (:for t params)}))))
+               (_ unit))))
+  (CallContext (bindings bindings)
+               (methods methods)
+               (own own)
+               (modules {listing (symbol->string m) (:for (Tuple _ d) all) (:when-let (TModule m _ _) d)})))
+
+;; The class of each module `module-class-type` found, by key.
+(: (MutableMap string (Result string ClrType)))
+(def module-class-types (mutablemap))
+
+;; The class a module's bindings are emitted into, from its assembly.
+;; - Remembers each answer.
+(: (-> string (Result string ClrType)))
+(defun (module-class-type key)
+  (match (mutablemap-try-ref module-class-types key)
+    ((Some r) r)
+    (None
+     (def cls (module-class key))
+     (def r
+       (match (assembly-of key cls)
+         (None (Err (str "module " key " is not loaded")))
+         ((Some asm)
+          (def t (.GetType asm cls))
+          (if (eq? (cast ClrObject t) (clr-default))
+              (Err (str "module " key " has no class " cls))
+              (Ok t)))))
+     (mutablemap-set! module-class-types key r)
+     r)))
+
+;; The method of an imported module function (`resolveModuleFunction`).
+;; - A function with a keyword default that is not a constant has two
+;;   entries of one name. A call that passes no keyword arguments binds the
+;;   keyword-free one, which takes the `positional` arguments. Any other call
+;;   binds the entry with the most parameters.
+(: (-> string string int bool (Result string MethodInfo)))
+(defun (imported-function key name positional keywords?)
+  (def cls (module-class key))
+  (match (module-class-type key)
+    ((Err reason) (Err reason))
+    ((Ok t)
+         (let ()
+           (: (-> MethodInfo int))
+           (defun (arity m) (array-length (.GetParameters m)))
+           (def candidates {listing m (:for m (.GetMethods t)) (:when (and (.-IsStatic m) (= (.-Name m) name)))})
+           (def free
+             (loop (:for m candidates) (:finish (= (arity m) positional) (Some m)) => None))
+           (def widest
+             (loop (:for m candidates)
+                   (:acc best (folding None (match best
+                                              ((Some b) (if (>= (arity m) (arity b)) (Some m) best))
+                                              (None (Some m)))))
+               => best))
+           (match (Tuple widest free)
+             ((Tuple None _) (Err (str cls " has no method " name)))
+             ((Tuple _ (Some m)) #:when (not keywords?) (Ok m))
+             ((Tuple (Some m) _) (Ok m)))))))
+
+;; Whether `(module, member)` names a method: a function compiled here, or a
+;; method of its module's assembly.
+(: (-> CallContext string Symbol int bool bool))
+(defun (method-at? cx module member positional keywords?)
+  (or (mutablemap-contains? (record-ref cx own) (own-key module member))
+      (ok? (imported-function module (module-member-name (symbol->string member)) positional keywords?))))
+
+;; The module class a `Class::name` reference of an inlined body names, by
+;; the key of its module, and the name.
+(: (-> CallContext string (Option (Tuple string Symbol))))
+(defun (module-qualified cx text)
+  (match (string-search-backward text "::")
+    ((Some at)
+     (def qualifier (substring text (string-cursor-start text) at))
+     (def member (substring text (string-cursor-forward text at 2) (string-cursor-end text)))
+     (if (string-ends-with? qualifier "_Module")
+         (loop (:for key (list-append (record-ref cx modules) (noted-module-keys)))
+               (:finish (= (module-class key) (string-replace qualifier "@" "")) (Some (Tuple key (string->symbol member))))
+           => None)
+         None))
+    (None None)))
+
+;; The module function a call of `name` binds, by its module's key and its
+;; name there (`Codegen.moduleFunctionOf`). `None` for any other call.
+(: (-> CallContext Symbol int bool (Option (Tuple string Symbol))))
+(defun (module-function cx name positional keywords?)
+  (def text (symbol->string name))
+  (def copy? (string-ends-with? text "__bjo"))
+  (def copied (string->symbol (if copy? (string-drop-right text 5) text)))
+  (def bindings (record-ref cx bindings))
+  (def qualified (module-qualified cx text))
+  (match (Tuple qualified (map-try-ref bindings name) (map-try-ref bindings copied))
+    ((Tuple (Some (Tuple m member)) _ _) #:when (method-at? cx m member positional keywords?)
+     (Some (Tuple m member)))
+    ((Tuple _ (Some (Tuple m member)) _)
+     #:when (and (not (string-empty? m))
+                 (or (hashset-contains? (record-ref cx methods) name)
+                     (method-at? cx m member positional keywords?)))
+     (Some (Tuple m member)))
+    ((Tuple _ None (Some (Tuple m member))) #:when (and copy? (not (string-empty? m)))
+     (Some (Tuple m (string->symbol (str (symbol->string member) "__bjo")))))
+    (_ None)))
+
+;; The type arguments of a generic type `t`; none of any other.
+(: (-> IrType (List IrType)))
+(defun (generic-args t)
+  (match t
+    ((IrClr _ args) args)
+    ((IrOwn _ _ args) args)
+    (_ '())))
+
+;; The type arguments a call passes to a method of the type parameters
+;; `names` and the parameter types `params`, given `given` for the first of
+;; them, inferred for the rest from the types of the arguments `args`, as C#
+;; infers the associated types of a dictionary parameter.
+;; - An argument of none is `IrParam "?"`.
+(: (-> (List string) (List IrType) (List IrType) (List IrType) (List IrType)))
+(defun (infer-type-args names given params args)
+  (if (>= (list-length given) (list-length names))
+      given
+      (let ()
+        (def bound (: (mutablemap) (MutableMap string IrType)))
+        (loop (:for n names) (:for t given) (:do (mutablemap-set! bound n t)))
+        (: (-> (List IrType) (List IrType) void))
+        (defun (all! ps as)
+          (when (= (list-length ps) (list-length as))
+            (loop (:for p ps) (:for a as) (:do (unify! p a)))))
+        (: (-> IrType IrType void))
+        (defun (unify! p a)
+          (match p
+            ((IrParam n) #:when (and (list-contains? names n) (not (mutablemap-contains? bound n)))
+             (mutablemap-set! bound n a))
+            ((IrClr _ ps) (all! ps (generic-args a)))
+            ((IrOwn _ _ ps) (all! ps (generic-args a)))
+            ((IrArray q) (match a ((IrArray b) (unify! q b)) (_ unit)))
+            ((IrByRef q) (match a ((IrByRef b) (unify! q b)) (_ unit)))
+            (_ unit)))
+        (loop (:for p params) (:for a args) (:do (unify! p a)))
+        {listing (match (mutablemap-try-ref bound n) ((Some t) t) (None (IrParam "?"))) (:for n names)})))
+
+;; The member a call of the module function `name`, with arguments of the
+;; types `arg-types` and keyword arguments if `keywords?`, binds, at the type
+;; arguments `type-args` and those inferred from the arguments
+;; (`infer-type-args`). `None` where `name` is no module function.
+(: (-> CallContext Symbol (List IrType) bool (List IrType) (Option (Result string IrMember))))
+(defun (resolve-module-call cx name arg-types keywords? type-args)
+  (def positional (list-length arg-types))
+  (match (module-function cx name positional keywords?)
+    (None None)
+    ((Some (Tuple module member))
+     (Some
+      (match (mutablemap-try-ref (record-ref cx own) (own-key module member))
+        ((Some f)
+         (def id
+           (match (record-ref f free-id)
+             ((Some free) #:when (and (not keywords?) (= positional (record-ref f free))) free)
+             (_ (record-ref f id))))
+         (def all-type-args (infer-type-args (record-ref f type-params) type-args (record-ref f params) arg-types))
+         (Ok (IrOwnMethod (IrOwn "" (module-class module) '()) "" id all-type-args)))
+        (None
+         (match (imported-function module (module-member-name (symbol->string member)) positional keywords?)
+           ((Ok m)
+            (def names {listing (.-Name a) (:for a (.GetGenericArguments m))})
+            (def params {listing (ir-of-clr (.-ParameterType p)) (:for p (.GetParameters m))})
+            (Ok (IrMethod (cast MethodBase m) (ir-of-clr (.-DeclaringType m)) (infer-type-args names type-args params arg-types))))
+           ((Err reason) (Err reason)))))))))
