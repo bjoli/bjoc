@@ -22,6 +22,7 @@
 (import (std hashset))
 (import (std mutable map))
 (import (only (bjoc type-show) show-type))
+(import (only (bjoc naming) sanitize))
 (import (only (bjoc codegen-shape) merge-shared-jumps))
 
 ;; The C# token of each binary operator Codegen writes for a call of the
@@ -151,6 +152,67 @@
       (_ '())))
   {listing f (:for f all) (:when (match (record-ref f node) ((TIdent _ _) #t) (_ #f)))})
 
+;; The number of operands of each builtin Codegen writes inline, as C#
+;; that calls no method of the runtime (`Codegen.inlineBuiltins`).
+(: (-> string (Option int)))
+(defun (inline-builtin-operands name)
+  (case name
+    (("Nil" "list-empty") (Some 0))
+    (("list-head" "list-tail" "list-empty?" "list-length" "list-reverse" "listbuilder-length" "array-length"
+      "make-array" "vec-length" "vec-empty?" "vecbuilder-length")
+     (Some 1))
+    (("Cons" "cons" "list-ref" "array-ref" "vec-ref") (Some 2))
+    (else None)))
+
+;; The cases of the runtime's unions, which Codegen constructs
+;; (`Codegen.builtinUnionCases`).
+(: (List string))
+(def builtin-union-cases
+  (list "SSym" "SDatum" "SInt" "SStr" "SChar" "SKey" "SList" "SPunct" "Requested" "Deadline" "Scope-Ended" "Failed"))
+
+;; Whether `name` occurs in `e`.
+(: (-> Symbol TypedExpr bool))
+(defun (occurs-in? name e)
+  (typed-fold (fun (found x)
+                (or found (match (record-ref x node) ((TIdent n _) (= n name)) (_ #f))))
+              #f
+              e))
+
+;; Whether `name` is a loop's exit, `loopexit`, that `body` does not call.
+(: (-> Symbol TypedExpr bool))
+(defun (unused-loop-exit? name body)
+  (def text (symbol->string name))
+  (and (or (= text "loopexit") (string-starts-with? text "loopexit__"))
+       (not (occurs-in? name body))))
+
+;; The expressions `body` returns as a function's body: itself, or what it
+;; returns after its bindings, or each arm's of a conditional.
+(: (-> TypedExpr (List TypedExpr)))
+(defun (returned body)
+  (match (record-ref body node)
+    ((TLet _ _ _ _ rest) (returned rest))
+    ((TLetRec _ rest) (returned rest))
+    ((TLetMutable _ _ rest) (returned rest))
+    ((TLetTuple _ _ rest) (returned rest))
+    ((TIf _ t f) (list-append (returned t) (returned f)))
+    ((TMatch _ clauses) {listing r (:for cl clauses) (:subloop) (:for r (returned (record-ref cl body)))})
+    (_ (list body))))
+
+;; The items of `e`, if it makes an array of them.
+(: (-> TypedExpr (Option (List TypedExpr))))
+(defun (array-items e)
+  (match (record-ref e node)
+    ((TArrayMake items) (Some items))
+    (_ None)))
+
+;; The callee and the arguments of `e`, if it is a call with no keyword
+;; arguments.
+(: (-> TypedExpr (Option (Tuple TypedExpr (List TypedExpr)))))
+(defun (call-parts e)
+  (match (record-ref e node)
+    ((TApply callee args Nil) (Some (Tuple callee args)))
+    (_ None)))
+
 ;; The leaves of `e`, in order: the names and literals it is written with.
 (: (-> TypedExpr (List string)))
 (defun (leaves e)
@@ -189,6 +251,8 @@
 (defun (binding-lines c reg decls key)
   (def cx (call-context c reg decls))
   (def hoisted (: (mutablemap) (MutableMap string bool)))
+  ;; The expressions the function being read returns (`returned`).
+  (def/mutable returns (: '() (List TypedExpr)))
   (defun (runtime t) (erase-newtypes reg (followed c t)))
   (: (-> HMType IrType))
   (defun (type-arg t)
@@ -206,6 +270,168 @@
       (_ {listing (type-arg t) (:for t targs)})))
   (: (-> SrcRange string string))
   (defun (placed r line) (if where? (str line " @ " (format-pos r)) line))
+  ;; The method a call of the builtin `member` binds, by `callee` with `args`
+  ;; and the keyword arguments `kws`, of type `result`. With keyword
+  ;; arguments, a rest argument is passed by name too (`calleeHasRest`).
+  (: (-> Symbol TypedExpr (List TypedExpr) (List (Tuple Symbol TypedExpr)) HMType (Result string IrMember)))
+  (defun (builtin-call member callee args kws result)
+    (def array? #(match (followed c &) ((TCon n _ _) (= (symbol->string n) "Array")) (_ #f)))
+    (def rest?
+      (and (not (list-empty? kws))
+           (not (list-empty? args))
+           (match (followed c (record-ref callee type))
+             ((TFun params _ _ _) (and (not (list-empty? params)) (array? (list-head (list-reverse params)))))
+             (_ #f))
+           (array? (record-ref (list-head (list-reverse args)) type))))
+    (def kw-names {listing (sanitize (str "__kw_" (symbol->string k))) (:for (Tuple k _) kws)})
+    (def positional (if rest? (list-reverse (list-tail (list-reverse args))) args))
+    (resolve-builtin member
+                     {listing (type-arg (record-ref a type)) (:for a positional)}
+                     (if rest? (list-append kw-names (list "__rest")) kw-names)
+                     (type-arg result)))
+  ;; Whether `name` is a case of the union `t` is.
+  (: (-> Symbol HMType bool))
+  (defun (union-case? name t)
+    (match (runtime t)
+      ((TCon n _ _)
+       (match (map-try-ref (record-ref reg unions) n)
+         ((Some (Tuple _ cases)) (loop (:for (Tuple k _) cases) (:finish (= k name) #t) => #f))
+         (None #f)))
+      (_ #f)))
+  ;; Whether the builtin `m` constructs a `t`: a case of a union, `Cons`,
+  ;; `Ok` or `Err`.
+  (: (-> Symbol HMType bool))
+  (defun (constructor? m t)
+    (def text (symbol->string m))
+    (or (union-case? m t)
+        (list-contains? builtin-union-cases text)
+        (list-contains? (list "Cons" "Ok" "Err") text)))
+  ;; Whether `x` names a case with no fields, which `clr-equals` tests for as
+  ;; a pattern does (`Codegen.nullaryCaseOf`).
+  (: (-> TypedExpr bool))
+  (defun (nullary-case? x)
+    (match (Tuple (record-ref x node) (followed c (record-ref x type)))
+      ((Tuple _ (TFun _ _ _ _)) #f)
+      ((Tuple (TIdent name _) t)
+       (def text (symbol->string name))
+       (and (not (= text "Nil"))
+            (or (= text "None") (union-case? name t) (list-contains? builtin-union-cases text))))
+      (_ #f)))
+  ;; The element of an `(Event a)`.
+  (: (-> HMType (Option HMType)))
+  (defun (event-element t)
+    (match (followed c t)
+      ((TCon _ (Cons x Nil) _) (Some x))
+      (_ None)))
+  ;; The builtin a call of `e`, a name, binds, if no keyword parameter in
+  ;; `shadow` rebinds it.
+  (: (-> (List Symbol) TypedExpr (Option Symbol)))
+  (defun (builtin-named shadow e)
+    (match (record-ref e node)
+      ((TIdent name _) #:when (not (list-contains? shadow name)) (builtin-of cx name))
+      (_ None)))
+  ;; A call of a builtin Codegen writes as something else than a call of its
+  ;; method (`Codegen.generateApply`): the sites it binds, and the
+  ;; expressions it writes in it. `None` for any other expression.
+  ;; - `Ok` and `Err`: a factory of `Result`.
+  ;; - `clr-equals` of a case with no fields: a test of the other side.
+  ;; - A builtin of `Codegen.inlineBuiltins`, with no keyword arguments.
+  ;; - A `choose` of two or three events, passed as they are.
+  ;; - A `sync` of a `choose` of two to four `wrap`s: a `sync` of one
+  ;;   foreign event.
+  ;; - A `sync` of a `chan-send`: a `chan-put`.
+  (: (-> (List Symbol) TypedExpr (Option (Tuple (List string) (List TypedExpr)))))
+  (defun (builtin-form shadow e)
+    (defun (named x) (builtin-named shadow x))
+    (defun (is? x n) (= (named x) (Some (string->symbol n))))
+    ;; Whether a call of the builtin `m` on `args` is a `Result` factory or
+    ;; written inline.
+    ;; - `array-set!` is a statement, `a[i] = v;`, but where its function
+    ;;   returns it. Another use of its value is not told apart.
+    ;; - A case of a union, the runtime's too, is constructed.
+    (: (-> Symbol (List TypedExpr) bool))
+    (defun (inlined? m args)
+      (def text (symbol->string m))
+      (cond
+        ((union-case? m (record-ref e type)) #t)
+        ((list-contains? builtin-union-cases text) #t)
+        ((or (= text "Ok") (= text "Err")) (= (list-length args) 1))
+        ((= text "array-set!")
+         (and (= (list-length args) 3) (loop (:for r returns) (:finish (eq? r e) #f) => #t)))
+        ;; The data of `(include-bytes ...)`, a property of the literals.
+        ((string-starts-with? text "%include-bytes-")
+         (match args ((Cons x Nil) (match (record-ref x node) ((TString _) #t) (_ #f))) (_ #f)))
+        (else
+         (match (inline-builtin-operands text)
+           ((Some n) (and (= n (list-length args)) (not (and (= text "make-array") (arrays? (record-ref e type))))))
+           (None #f)))))
+    ;; Whether `t` is an array of arrays, which `new T[n]` cannot make.
+    (: (-> HMType bool))
+    (defun (arrays? t)
+      (match (event-element t)
+        ((Some x) (match (followed c x) ((TCon n _ _) (= (symbol->string n) "Array")) (_ #f)))
+        (None #f)))
+    (: (-> TypedExpr (Option (Tuple TypedExpr TypedExpr))))
+    (defun (wrapped item)
+      (match (record-ref item node)
+        ((TApply w (Cons ev (Cons f Nil)) Nil) #:when (and (is? w "wrap") (some? (event-element (record-ref ev type))))
+         (Some (Tuple ev f)))
+        (_ None)))
+    ;; The branches of `x`, a `choose` of two to four `wrap`s
+    ;; (`Codegen.wrapChoice`).
+    (: (-> TypedExpr (Option (List (Tuple TypedExpr TypedExpr)))))
+    (defun (wrap-choice x)
+      (match (call-parts x)
+        ((Some (Tuple chooser (Cons arr Nil)))
+         #:when (and (is? chooser "choose") (some? (event-element (record-ref x type))))
+         (match (array-items arr)
+           ((Some items)
+            (def branches {listing b (:for i items) (:when-let (Some b) (wrapped i))})
+            (if (and (>= (list-length items) 2)
+                     (<= (list-length items) 4)
+                     (= (list-length branches) (list-length items)))
+                (Some branches)
+                None))
+           (None None)))
+        (_ None)))
+    (match (record-ref e node)
+      ((TApply callee args Nil)
+       (match (Tuple (named callee) args)
+         ((Tuple (Some m) _) #:when (inlined? m args) (Some (Tuple '() args)))
+         ((Tuple (Some m) (Cons a (Cons b Nil)))
+          #:when (and (= (symbol->string m) "clr-equals") (or (nullary-case? a) (nullary-case? b)))
+          (Some (Tuple '() (list (if (nullary-case? a) b a)))))
+         ((Tuple (Some m) (Cons only Nil))
+          (def text (symbol->string m))
+          (cond
+            ((= text "choose")
+             (match (array-items only)
+               ((Some items)
+                #:when (and (or (= (list-length items) 2) (= (list-length items) 3))
+                            (some? (event-element (record-ref e type))))
+                (def line (line-of (resolve-builtin m {listing (type-arg (record-ref i type)) (:for i items)} '()
+                                                    (type-arg (record-ref e type)))))
+                (Some (Tuple (list (placed (record-ref e range) line)) items)))
+               (_ None)))
+            ((and (or (= text "sync") (= text "sync/blocking")) (some? (wrap-choice only)))
+             (match (wrap-choice only)
+               ((Some branches)
+                (def line (line-of (resolve-builtin m (list (type-arg (record-ref only type))) '() (type-arg (record-ref e type)))))
+                (Some (Tuple (list (placed (record-ref e range) line))
+                             {listing x (:for (Tuple ev f) branches) (:subloop) (:for x (list ev f))})))
+               (None None)))
+            ((and (= text "sync") (= (builtin-of cx (string->symbol "chan-put")) (Some (string->symbol "chan-put"))))
+             (match (call-parts only)
+               ((Some (Tuple sender (Cons ch (Cons v Nil)))) #:when (is? sender "chan-send")
+                (def line (line-of (resolve-builtin (string->symbol "chan-put")
+                                                    (list (type-arg (record-ref ch type)) (type-arg (record-ref v type)))
+                                                    '()
+                                                    (type-arg (record-ref e type)))))
+                (Some (Tuple (list (placed (record-ref e range) line)) (list ch v))))
+               (_ None)))
+            (else None)))
+         (_ None)))
+      (_ None)))
   ;; The line of a call of the module function `e` names, with an argument
   ;; per parameter of its type. `None` where it names none.
   (: (-> (Option (Tuple Symbol (List Symbol))) TypedExpr (Option string)))
@@ -257,10 +483,13 @@
              (def line (line-of (resolve-operator c reg op {listing (runtime t) (:for t operands)} (runtime (record-ref e type)))))
              (Cons (placed (record-ref e range) line) out))
             (None
-             (match (resolve-module-call cx name {listing (type-arg (record-ref a type)) (:for a args)} (not (list-empty? kws))
-                                         (call-type-args self name targs))
-               ((Some r) (Cons (placed (record-ref e range) (line-of r)) out))
-               (None out)))))
+             (match (builtin-of cx name)
+               ((Some member) (Cons (placed (record-ref e range) (line-of (builtin-call member callee args kws (record-ref e type)))) out))
+               (None
+                (match (resolve-module-call cx name {listing (type-arg (record-ref a type)) (:for a args)} (not (list-empty? kws))
+                                            (call-type-args self name targs))
+                  ((Some r) (Cons (placed (record-ref e range) (line-of r)) out))
+                  (None out)))))))
          (_ out)))
       ;; A module function as a value: a lambda that calls it, with an
       ;; argument per parameter (`Codegen.generateExpr`). One named as
@@ -268,6 +497,13 @@
       ((TIdent name _) #:when (and (hashset-contains? (record-ref cx methods) name)
                                    (not (list-contains? shadow name)))
        (match (called-value self e) ((Some l) (Cons l out)) (None out)))
+      ;; A builtin as a value, likewise, but for a constructor.
+      ((TIdent name _) #:when (not (list-contains? shadow name))
+       (match (Tuple (builtin-of cx name) (followed c (record-ref e type)))
+         ((Tuple (Some member) (TFun params ret _ _)) #:when (not (constructor? member ret))
+          (def line (line-of (resolve-builtin member {listing (type-arg t) (:for t params)} '() (type-arg ret))))
+          (Cons (placed (record-ref e range) line) out))
+         (_ out)))
       (_ out)))
   ;; The defaults of the keyword parameters `kws`, each with what it sees:
   ;; `shadow`, `params` and the keyword parameters before it. Then `body`,
@@ -299,12 +535,22 @@
       (_ (walk-node self shadow out e))))
   (: (-> (Option (Tuple Symbol (List Symbol))) (List Symbol) (List string) TypedExpr (List string)))
   (defun (walk-node self shadow out e)
+    (match (builtin-form shadow e)
+      ((Some (Tuple lines written))
+       (loop (:for x written) (:acc acc (folding (list-append lines out) (walk self shadow acc x))) => acc))
+      (None (walk-call self shadow out e))))
+  (: (-> (Option (Tuple Symbol (List Symbol))) (List Symbol) (List string) TypedExpr (List string)))
+  (defun (walk-call self shadow out e)
     (def here (site self shadow out e))
     (def children
       (match (Tuple (record-ref e node) (typed-children e))
         ((Tuple (TApply callee _ _) (Cons first rest))
          #:when (match (record-ref callee node) ((TIdent _ _) #t) (_ #f))
          {listing (Tuple x shadow) (:for x rest)})
+        ;; A loop's exit that nothing calls is not written
+        ;; (`Codegen.generateBlock`'s join plan).
+        ((Tuple (TLet n #t _ _ body) _) #:when (unused-loop-exit? n body)
+         (list (Tuple body shadow)))
         ;; A local function's `params` names its keyword parameters too.
         ((Tuple (TLet _ _ fn value body) _)
          (def kws (record-ref fn keyword-args))
@@ -325,11 +571,26 @@
        (def self (Some (Tuple n type-params)))
        (def parts
          (match shaped
-           ((TDefun _ _ _ kws* _ _ _ body _) (scoped '() {listing p (:for (Tuple p _) params)} kws* body))
+           ((TDefun _ _ _ kws* _ _ _ body _)
+            (set! returns (returned body))
+            (scoped '() {listing p (:for (Tuple p _) params)} kws* body))
            (_ '())))
        (defun (all acc) (loop (:for (Tuple x seen) parts) (:acc a (folding acc (walk self seen a x))) => a))
        (def once (all out))
        (if (keyword-free-twin? c reg kws) (all once) once))
+      ;; An impl's methods, each once.
+      ((TImpl _ _ _ _ _ _ _ _)
+       (match (merge-shared-jumps c d)
+         ((TImpl _ _ _ _ _ _ methods _)
+          (loop (:for m methods)
+                (:acc acc (folding out
+                                   (match m
+                                     ((TDefun _ _ _ _ _ _ _ body _)
+                                      (set! returns (returned body))
+                                      (loop (:for x (decl-exprs m)) (:acc a (folding acc (walk None '() a x))) => a))
+                                     (_ (loop (:for x (decl-exprs m)) (:acc a (folding acc (walk None '() a x))) => a)))))
+            => acc))
+         (_ out)))
       (_ (loop (:for x (decl-exprs (merge-shared-jumps c d))) (:acc a (folding out (walk None '() a x))) => a))))
   (list-reverse
    (loop (:for d decls)

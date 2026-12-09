@@ -3,6 +3,9 @@
 ;; - `ir-type`: a checked type as the .NET type it is emitted as.
 ;; - `resolve-operator`: the operator a C# operator expression binds
 ;;   (`DotNetInterop.resolveOperator`).
+;; - `resolve-module-call`: the method a call of a module function binds.
+;; - `builtin-of`, `resolve-builtin`: the method of `BjolangRuntime` a call
+;;   of a builtin binds (`DotNetInterop.resolveBuiltin`).
 
 (export ir-type
         type-param-name
@@ -11,6 +14,8 @@
         OwnFunction
         call-context
         resolve-module-call
+        builtin-of
+        resolve-builtin
         keyword-free-twin?
         operator-metadata-name)
 
@@ -19,7 +24,7 @@
 (import (only (bjoc registry) Registry procedure-ctor))
 (import (only (bjoc unify) erase-newtypes))
 (import (only (bjoc naming) sanitize))
-(import (only (bjoc type-show) dyn-type? dyn-trait-of module-key? namespace-of-key))
+(import (only (bjoc type-show) dyn-type? dyn-trait-of module-key? namespace-of-key emitted-type-name))
 (import (only (bjoc naming) trim-at module-name-of-key flat-prefix))
 (import (only (bjoc prelude) builtin-names))
 (import (only (bjoc grammar-check) assembly-of noted-module-keys ClrObject))
@@ -780,6 +785,19 @@
         (loop (:for p params) (:for a args) (:do (unify! p a)))
         {listing (match (mutablemap-try-ref bound n) ((Some t) t) (None (IrParam "?"))) (:for n names)})))
 
+;; The method `m` a call binds, at the type arguments `given` and those
+;; inferred from the types of the arguments `args` and, if it is known, of
+;; the result `result` (`infer-type-args`).
+(: (-> MethodInfo (List IrType) (List IrType) (Option IrType) IrMember))
+(defun (bound-method m given args result)
+  (def names {listing (.-Name a) (:for a (.GetGenericArguments m))})
+  (def params {listing (ir-of-clr (.-ParameterType p)) (:for p (.GetParameters m))})
+  (def paired-params {listing p (:for p params) (:for _ args)})
+  (def paired-args {listing a (:for _ params) (:for a args)})
+  (def ps (match result ((Some _) (list-append paired-params (list (ir-of-clr (.-ReturnType m))))) (None paired-params)))
+  (def as (match result ((Some r) (list-append paired-args (list r))) (None paired-args)))
+  (IrMethod (cast MethodBase m) (ir-of-clr (.-DeclaringType m)) (infer-type-args names given ps as)))
+
 ;; The member a call of the module function `name`, with arguments of the
 ;; types `arg-types` and keyword arguments if `keywords?`, binds, at the type
 ;; arguments `type-args` and those inferred from the arguments
@@ -801,8 +819,65 @@
          (Ok (IrOwnMethod (IrOwn "" (module-class module) '()) "" id all-type-args)))
         (None
          (match (imported-function module (module-member-name (symbol->string member)) positional keywords?)
-           ((Ok m)
-            (def names {listing (.-Name a) (:for a (.GetGenericArguments m))})
-            (def params {listing (ir-of-clr (.-ParameterType p)) (:for p (.GetParameters m))})
-            (Ok (IrMethod (cast MethodBase m) (ir-of-clr (.-DeclaringType m)) (infer-type-args names type-args params arg-types))))
+           ((Ok m) (Ok (bound-method m type-args arg-types None)))
            ((Err reason) (Err reason)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Builtins
+;; ---------------------------------------------------------------------------
+
+;; The builtin a call of `name` binds, by its prelude name
+;; (`Codegen.callMark`): a builtin no module binds over, or what an alias
+;; of one names, or the runtime method a `BjolangRuntime::name` names.
+;; `None` for any other call.
+(: (-> CallContext Symbol (Option Symbol)))
+(defun (builtin-of cx name)
+  (def text (symbol->string name))
+  (match (map-try-ref (record-ref cx bindings) name)
+    ((Some (Tuple "" member)) #:when (hashset-contains? builtin-names member) (Some member))
+    ((Some _) None)
+    (None
+     (cond
+       ((hashset-contains? builtin-names name) (Some name))
+       ((string-starts-with? text "BjolangRuntime::")
+        (Some (string->symbol (string-drop text (string-length "BjolangRuntime::")))))
+       (else None)))))
+
+;; The method of `BjolangRuntime` a call of the builtin `member` binds
+;; (`DotNetInterop.resolveBuiltin`), at the type arguments C# infers.
+;; - `positional`: the types of the positional arguments.
+;; - `named`: the C# names of the parameters passed by name.
+;; - `result`: the call's type.
+;; - The candidates take the positional arguments, a parameter of each
+;;   name, and leave none but optional ones out. Of several, the one whose
+;;   parameters are the arguments' types.
+(: (-> Symbol (List IrType) (List string) IrType (Result string IrMember)))
+(defun (resolve-builtin member positional named result)
+  (match (clr-definition "BjolangRuntime" 0)
+    (None (Err "BjolangRuntime is not loaded"))
+    ((Some runtime)
+     (def name (trim-at (sanitize (emitted-type-name (symbol->string member)))))
+     (def n (list-length positional))
+     (: (-> MethodInfo bool))
+     (defun (accepts m)
+       (def ps (->list (.GetParameters m)))
+       (def rest {listing p (:for p ps) (:for i (range 0 (list-length ps))) (:when (>= i n))})
+       (and (>= (list-length ps) n)
+            (loop (:for k named) (:finish (not (loop (:for p rest) (:finish (= (.-Name p) k) #t) => #f)) #f) => #t)
+            (loop (:for p rest) (:finish (not (or (.-IsOptional p) (list-contains? named (.-Name p)))) #f) => #t)))
+     (: (-> MethodInfo bool))
+     (defun (exact? m)
+       (loop (:for p (.GetParameters m))
+             (:for t positional)
+             (:finish (not (= (canonical-type (ir-of-clr (.-ParameterType p))) (canonical-type t))) #f)
+         => #t))
+     (def candidates
+       {listing m (:for m (.GetMethods runtime)) (:when (and (.-IsStatic m) (= (.-Name m) name) (accepts m)))})
+     (match candidates
+       (Nil (Err (str "no method of BjolangRuntime named " name " takes these arguments")))
+       ((Cons m Nil) (Ok (bound-method m '() positional (Some result))))
+       (several
+        (match {listing m (:for m several) (:when (exact? m))}
+          ((Cons m Nil) (Ok (bound-method m '() positional (Some result))))
+          (fits (Err (str (int->string (list-length several)) " overloads of " name " take these arguments, "
+                          (int->string (list-length fits)) " exactly")))))))))
