@@ -60,7 +60,13 @@
 ;; - `BMember`: a loop member, or a local function that is a join block, by
 ;;   its block's label and its slots;
 ;; - `BEscape`: a `with-return` block, by its label and the local its value
-;;   is stored in (`-1` for none).
+;;   is stored in (`-1` for none);
+;; - `BSelf`: the closure whose method this is, as a loop member made a
+;;   method calls itself.
+;; - `BEntry`: a member of a loop group merged into one method: the group's
+;;   closure class, its method and the binding that holds the closure, as
+;;   for `BFunction`; the member's state number; and the types of the
+;;   other members' slots before and after its own.
 (type (: Bound
          (Union (: BArg int)
                 (: BLocal int)
@@ -68,7 +74,9 @@
                 (: BBox Bound IrType)
                 (: BFunction IrType IrMember (Option Bound) HMType (List Symbol))
                 (: BMember int (List Bound))
-                (: BEscape int int))))
+                (: BEscape int int)
+                BSelf
+                (: BEntry IrType IrMember (Option Bound) int (List IrType) (List IrType)))))
 
 ;; The names in scope, and the loops a `TRecur` can jump to, innermost
 ;; first, each its members' labels and slots.
@@ -370,6 +378,7 @@
     ((BArg i) (mk t r (IArg i)))
     ((BLocal i) (mk t r (ILocal i)))
     ((BField m ft) (mk ft r (IRead m (list (mk (member-owner m) r IThis)))))
+    (BSelf (mk t r IThis))
     ((BBox inner vt)
      (def bt (box-type vt))
      (match (resolve-data-member #t "Value" bt)
@@ -938,6 +947,7 @@
   (match (map-try-ref (record-ref env names) name)
     ((Some (BMember _ _)) (hole fx e "a loop as a value"))
     ((Some (BEscape _ _)) (hole fx e "a block as a value"))
+    ((Some (BEntry _ _ _ _ _ _)) (hole fx e "a loop group member as a value"))
     ((Some (BFunction ct m obj declared own))
      (function-value fx e ct (instantiate-local fx m declared own (record-ref e type)) obj (not (list-empty? own))))
     ((Some b) (read-bound r b t))
@@ -1004,6 +1014,14 @@
        ((Some (BFunction ct m obj declared own))
         (if (list-empty? kws)
             (call t r (instantiate-local fx m declared own (record-ref callee type)) (Cons (closure-object r ct obj) (lowered)))
+            (hole fx e "keyword arguments")))
+       ;; The group's method, at the member's state, with its arguments
+       ;; and the other members' slots at their defaults.
+       ((Some (BEntry ct m obj state before after))
+        (defun (defaults ts) {listing (mk pt r (IDefault pt)) (:for pt ts)})
+        (if (list-empty? kws)
+            (call t r m (Cons (closure-object r ct obj)
+                              (Cons (int-const r state) (list-append (defaults before) (list-append (lowered) (defaults after))))))
             (hole fx e "keyword arguments")))
        ((Some (BEscape _ _)) (hole fx e "a call of a block"))
        ((Some _) (invoke fx env e callee args))
@@ -1225,9 +1243,25 @@
 ;; first member's slots are the function's parameters.
 (: (-> Fx Env TypedExpr (List TLoopMember) (Option TypedExpr) IrExpr))
 (defun (lower-loop fx env e members body)
+  (def names {listing (record-ref m loop-name) (:for m members)})
+  ;; A call of a member that is not a jump (`TRecur`), or an entry where
+  ;; the loop's value is not the body's, needs the member as a method; a
+  ;; group whose members only jump to each other, one merged method.
+  (def members-jump (loop (:for m members) (:finish (not (tail-calls-only? names (record-ref m body))) #f) => #t))
+  (def called
+    (or (not members-jump)
+        (match body ((Some b) (not (tail-calls-only? names b))) (None #f))))
+  (match (Tuple members body)
+    ((Tuple (Cons m Nil) _) #:when called (loop-method fx env e m body))
+    ((Tuple _ (Some b)) #:when (and called members-jump) (loop-group-method fx env e members b))
+    (_ #:when called (hole fx e "a loop group called where its value is not the member's"))
+    (_ (lower-join-loop fx env e members body names))))
+
+;; A loop group as a join, its members its blocks.
+(: (-> Fx Env TypedExpr (List TLoopMember) (Option TypedExpr) (List Symbol) IrExpr))
+(defun (lower-join-loop fx env e members body names)
   (def t (irt fx (record-ref e type)))
   (def r (record-ref e range))
-  (def names {listing (record-ref m loop-name) (:for m members)})
   (def labels {listing (new-label fx) (:for _ members)})
   (: (-> TLoopMember (List Bound)))
   (defun (slots-of m)
@@ -1248,14 +1282,8 @@
           (:acc en (folding outer (bind (bind en n b) x b)))
       => en))
   (def blocks {listing (Tuple l (lower fx (inside m s) (record-ref m body))) (:for m members) (:for l labels) (:for s slots)})
-  ;; A call of a member that is not a jump (`TRecur`) needs a method.
-  (def called (loop (:for m members) (:finish (not (tail-calls-only? names (record-ref m body))) #t) => #f))
   (match body
-    (_ #:when called (hole fx e "a loop member called where its value is not the member's"))
-    ((Some b)
-     (if (tail-calls-only? names b)
-         (mk t r (IJoin (lower fx outer b) blocks))
-         (hole fx e "a loop entered where its value is not the loop's")))
+    ((Some b) (mk t r (IJoin (lower fx outer b) blocks)))
     ;; The first member's slots that are not the parameters themselves
     ;; take, on entry, the values their names have: a parameter's, or a
     ;; keyword parameter's local.
@@ -1269,6 +1297,127 @@
                 (:with i 0 (+ i 1))
                 (:when-let (BLocal n) b)})
      (mk t r (IJoin (in-order r (list-append entry (list (mk t r (IGoto (list-head labels)))))) blocks)))))
+
+;; A loop of the one member `m` as a local function: a closure whose method
+;; is the member, which `body` calls, or which is called with the values of
+;; the slots' names where the loop is the function's body.
+;; - The method's parameters are the member's locals, which its body reads.
+;; - Rejects a member whose body reads a slot that is not a local.
+(: (-> Fx Env TypedExpr TLoopMember (Option TypedExpr) IrExpr))
+(defun (loop-method fx env e m body)
+  (def t (irt fx (record-ref e type)))
+  (def r (record-ref e range))
+  (def name (record-ref m loop-name))
+  (def ft (tfun {listing st (:for (Tuple _ st) (record-ref m slots))} (record-ref m ret-type) (record-ref m effect)))
+  (cond
+    ((reads-slots? m) (hole fx e "a loop member that reads its slots"))
+    (else
+     ;; The member's name calls the closure itself, and a `TRecur` stores
+     ;; the arguments and jumps back.
+     (defun (lower-member ifx en self)
+       (def result (delegate-return (irt fx ft)))
+       (def label (new-label ifx))
+       (def args {listing (BArg i) (:for i (range 0 (list-length (record-ref m locals))))})
+       (def self-env (bind en name self))
+       (def loop-env (record-set self-env (loops (list (list (Tuple label args))))))
+       (mk result r (IJoin (mk result r (IGoto label)) (list (Tuple label (lower ifx loop-env (record-ref m body)))))))
+     (match (closure-of fx env r ft (record-ref m locals) (list (record-ref m body)) (list name) #t lower-member)
+       ((Ok (Tuple ct meth values own))
+        (def held (if (list-empty? values) None (Some (new-local fx (symbol->string name) ct #t))))
+        (def obj (match held ((Some k) (Some (BLocal k))) (None None)))
+        (def setup (match held ((Some k) (list (mk void-type r (ISetLocal k (mk ct r (INewClosure ct values)))))) (None '())))
+        (def fenv (bind env name (BFunction ct meth obj ft own)))
+        (def entered
+          (match body
+            ((Some b) (lower fx fenv b))
+            (None
+             (def firsts
+               {listing (match (map-try-ref (record-ref env names) n)
+                          ((Some bound) (read-bound r bound (irt fx st)))
+                          (None (mk (irt fx st) r (IArg i))))
+                        (:for (Tuple n st) (record-ref m slots))
+                        (:with i 0 (+ i 1))})
+             (call t r (instantiate-local fx meth ft own ft) (Cons (closure-object r ct obj) firsts)))))
+        (in-order r (list-append setup (list entered))))
+       ((Err why) (hole fx e why))))))
+
+;; Whether the body of the loop member `m` reads a slot that is not one of
+;; its locals, which a method of the member cannot pass.
+(: (-> TLoopMember bool))
+(defun (reads-slots? m)
+  (def slot-names {listing n (:for (Tuple n _) (record-ref m slots))})
+  (or (not (= (list-length slot-names) (list-length (record-ref m locals))))
+      (mentions? {listing n (:for n slot-names) (:when (not (list-contains? (record-ref m locals) n)))} (record-ref m body))))
+
+;; A loop group whose members only jump to each other, entered by calls in
+;; `body`, as one local function: a closure whose method takes a state
+;; number and every member's slots, and starts at the member the state
+;; names.
+;; - `body` calls a member with its state and arguments, the other
+;;   members' slots at their defaults (`BEntry`).
+;; - Rejects a member whose body reads a slot that is not a local.
+(: (-> Fx Env TypedExpr (List TLoopMember) TypedExpr IrExpr))
+(defun (loop-group-method fx env e members body)
+  (def r (record-ref e range))
+  (def slot-types {listing {listing st (:for (Tuple _ st) (record-ref m slots))} (:for m members)})
+  (defun (flat xss) (loop (:for xs (list-reverse xss)) (:acc out (folding '() (list-append xs out))) => out))
+  (def params
+    (Cons (string->symbol "state")
+          (loop (:for m (list-reverse members)) (:acc out (folding '() (list-append (record-ref m locals) out))) => out)))
+  (def first (list-head members))
+  (def ft (tfun (Cons int-type (flat slot-types)) (record-ref first ret-type) (record-ref first effect)))
+  (def names {listing (record-ref m loop-name) (:for m members)})
+  ;; Each member's slots are the method's parameters after the state and
+  ;; the slots of the members before it.
+  (def args
+    (loop (:for ts slot-types)
+          (:acc out (folding (Tuple '() 1)
+                             (match out
+                               ((Tuple xs at) (Tuple (Cons {listing (BArg (+ at i)) (:for _ ts) (:with i 0 (+ i 1))} xs)
+                                                     (+ at (list-length ts)))))))
+      => (match out ((Tuple xs _) (list-reverse xs)))))
+  (defun (lower-group ifx en _)
+    (def result (delegate-return (irt fx ft)))
+    (def it (irt fx int-type))
+    (def labels {listing (new-label ifx) (:for _ members)})
+    (def group {listing (Tuple l s) (:for l labels) (:for s args)})
+    (def outer
+      (loop (:for n names) (:for l labels) (:for s args)
+            (:acc en* (folding (record-set en (loops (list group))) (bind en* n (BMember l s))))
+        => en*))
+    (defun (inside m s)
+      (loop (:for (Tuple n _) (record-ref m slots)) (:for x (record-ref m locals)) (:for b s)
+            (:acc en* (folding outer (bind (bind en* n b) x b)))
+        => en*))
+    (defun (is? i)
+      (match (resolve-operator (record-ref fx cells) (record-ref fx reg) "op_Equality" (list int-type int-type) bool-type)
+        ((Ok m) (mk (irt fx bool-type) r (ICall m (list (mk it r (IArg 0)) (int-const r i)))))
+        ((Err why) (mk (irt fx bool-type) r (INotLowered why)))))
+    (: (-> (List int) int IrExpr))
+    (defun (dispatch ls i)
+      (match ls
+        ((Cons l Nil) (mk result r (IGoto l)))
+        ((Cons l rest) (mk result r (IIf (is? i) (mk result r (IGoto l)) (dispatch rest (+ i 1)))))
+        (Nil (mk result r (IDefault result)))))
+    (mk result r (IJoin (dispatch labels 0)
+                        {listing (Tuple l (lower ifx (inside m s) (record-ref m body))) (:for m members) (:for l labels) (:for s args)})))
+  (if (loop (:for m members) (:finish (reads-slots? m) #t) => #f)
+      (hole fx e "a loop member that reads its slots")
+      (match (closure-of fx env r ft params {listing (record-ref m body) (:for m members)} names #f lower-group)
+        ((Ok (Tuple ct meth values own))
+         (def held (if (list-empty? values) None (Some (new-local fx "group" ct #t))))
+         (def obj (match held ((Some k) (Some (BLocal k))) (None None)))
+         (def setup (match held ((Some k) (list (mk void-type r (ISetLocal k (mk ct r (INewClosure ct values)))))) (None '())))
+         (defun (types-of xss) {listing (irt fx t) (:for t (flat xss))})
+         (def benv
+           (loop (:for n names) (:with j 0 (+ j 1))
+                 (:acc en (folding env
+                                   (bind en n (BEntry ct meth obj j
+                                                      (types-of {listing ts (:for ts slot-types) (:with i 0 (+ i 1)) (:when (< i j))})
+                                                      (types-of {listing ts (:for ts slot-types) (:with i 0 (+ i 1)) (:when (> i j))})))))
+             => en))
+         (in-order r (list-append setup (list (lower fx benv body)))))
+        ((Err why) (hole fx e why)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Foreign calls
@@ -1619,24 +1768,31 @@
     ((BFunction fct m (Some obj) declared own)
      (Tuple (BFunction fct m (Some (BField field fct)) declared own) (Some (Tuple field-name fct (read-bound r obj fct)))))
     ((BFunction _ _ None _ _) (Tuple b None))
+    ((BEntry ect m (Some obj) state before after)
+     (Tuple (BEntry ect m (Some (BField field ect)) state before after) (Some (Tuple field-name ect (read-bound r obj ect)))))
+    ((BEntry _ _ None _ _ _) (Tuple b None))
     (_
      (match (bound-type fx b)
        ((Some t) (Tuple (BField field t) (Some (Tuple field-name t (read-bound r b t)))))
        (None (Tuple b None))))))
 
-;; The closure class of the function `(fun (params) body)` of type `ft`,
-;; made where `env` is in scope: registered with the module, with the values
-;; the closure is made with, those it captures, and the type variables its
+;; The closure class of a function of type `ft` with `params`, made where
+;; `env` is in scope: registered with the module, with the values the
+;; closure is made with, those it captures, and the type variables its
 ;; method declares.
+;; - `bodies` are the expressions the method lowers, which name what it
+;;   captures; `own-names` are names they use that are not captured.
+;; - `lower-body` returns the method's body, given the method's `Fx`, its
+;;   `Env` and the closure itself as a `BFunction` (`BSelf` for its object).
 ;; - The class has the type parameters in scope where it is made; its
 ;;   method reads them as the class's. The method of a local function
 ;;   (`generic?`) declares the other type variables of its type.
 ;; - Rejects a function that suspends, one that stores to a parameter a
 ;;   closure in it names, a lambda whose type has a type variable not in
 ;;   scope, and a function that names an enclosing loop or block.
-(: (-> Fx Env SrcRange HMType (List Symbol) TypedExpr bool
+(: (-> Fx Env SrcRange HMType (List Symbol) (List TypedExpr) (List Symbol) bool (-> Fx Env Bound IrExpr)
        (Result string (Tuple IrType IrMember (List IrExpr) (List Symbol)))))
-(defun (closure-of fx env r ft params body generic?)
+(defun (closure-of fx env r ft params bodies own-names generic? lower-body)
   (def c (record-ref fx cells))
   (def scope (record-ref fx tvars))
   (def own
@@ -1644,12 +1800,23 @@
      (loop (:for v (type-vars c ft))
            (:acc out (folding '() (if (or (list-contains? scope v) (list-contains? out v)) out (Cons v out))))
        => out)))
-  (def used {listing x (:for x (captures env body)) (:let (Tuple n _) x) (:when (not (list-contains? params n)))})
+  (def used
+    (list-reverse
+     (loop (:for body bodies)
+           (:acc out (folding '()
+                              (loop (:for x (captures env body))
+                                    (:let (Tuple n _) x)
+                                    (:acc o (folding out (if (or (list-contains? params n) (list-contains? own-names n)
+                                                                 (loop (:for (Tuple m _) o) (:finish (= m n) #t) => #f))
+                                                             o
+                                                             (Cons x o))))
+                                => o)))
+       => out)))
   (match (followed c ft)
     ((TFun ptypes _ _ _)
      (cond
        ((call-suspends? c ft) (Err "a lambda that suspends"))
-       ((shares-parameter? params body) (Err "a parameter a closure shares"))
+       ((loop (:for body bodies) (:finish (shares-parameter? params body) #t) => #f) (Err "a parameter a closure shares"))
        ((and (not generic?) (not (list-empty? own))) (Err "a generic lambda"))
        ((loop (:for (Tuple _ b) used) (:finish (match b ((BMember _ _) #t) ((BEscape _ _) #t) (_ #f)) #t) => #f)
         (Err "a lambda that names an enclosing loop or block"))
@@ -1680,7 +1847,7 @@
                      (locals '()) (count 0) (labels 0) (made 0)))
         (def dt (irt fx ft))
         (def result (delegate-return dt))
-        (def lowered (fit result (lower ifx inner-env body)))
+        (def lowered (fit result (lower-body ifx inner-env (BFunction ct method (if (list-empty? stored) None (Some BSelf)) ft own))))
         (def function
           (IrFunction (name "Invoke")
                       (type-params method-params)
@@ -1745,7 +1912,7 @@
 (defun (lambda-value fx env e params body)
   (def t (irt fx (record-ref e type)))
   (def r (record-ref e range))
-  (match (closure-of fx env r (record-ref e type) params body #f)
+  (match (closure-of fx env r (record-ref e type) params (list body) '() #f (fun (ifx en _) (lower ifx en body)))
     ((Ok (Tuple ct m values _))
      (if (list-empty? values)
          (cached-delegate r ct m t)
@@ -1836,7 +2003,7 @@
        ((shares-parameter? params lbody) (hole fx e "a parameter a closure shares"))
        ((join-point? fx name params value lbody body) (join-local fx env e name params value lbody body))
        (else
-        (match (closure-of fx env r (record-ref value type) params lbody #t)
+        (match (closure-of fx env r (record-ref value type) params (list lbody) '() #t (fun (ifx en _) (lower ifx en lbody)))
           ((Ok (Tuple ct m values own))
            (def declared (record-ref value type))
            (if (list-empty? values)
