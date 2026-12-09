@@ -1,0 +1,1116 @@
+;; (bjoc to-ir) — a module's typed functions lowered to the IR the IL
+;; emitter reads (`(bjoc ir)`), every choice Roslyn made for the C# backend
+;; made here.
+;;
+;; - `module-ir`: the functions of a module, lowered, and those not lowered.
+;; - `ir-holes`: what a lowered body does not write yet (`INotLowered`).
+;; - A call binds the member `(bjoc resolve)` resolves: an operator, a
+;;   builtin's runtime method, a module function, a union case's constructor
+;;   or factory. A builtin is always its runtime method: the JIT inlines what
+;;   Codegen wrote inline.
+;; - A match is its decision tree (`(bjoc match-tree)`): the tests in an
+;;   `IJoin`'s entry, a block per clause, each written once. A part of the
+;;   value is stored in a local the first time a path reads it.
+;; - A loop group is a join, a block per member: entering a member or
+;;   jumping back to one stores its slots, then goes to its block. A member
+;;   is entered only from where the loop's value is the member's.
+;; - A `with-return` is a join whose block holds the value a return stored.
+
+(export module-ir
+        lower-function
+        ir-holes)
+
+(import (std prelude))
+(import (std mutable map))
+(import (under (bjoc) types registry typed-ast typed-visit ir resolve))
+(import (only (bjoc match-tree) MatchTree Decision Occ Access Literal Test compile-match runtime-type null-case-of
+              access-key))
+(import (only (bjoc ast) SrcRange))
+(import (only (bjoc fail) format-pos))
+(import (only (bjoc literals) unit-type bool-type int-type uint-type))
+(import (only (bjoc naming) sanitize trim-at))
+(import (only (bjoc clr-reflect) try-resolve-type))
+
+(import/class
+  (MethodBase (: System.Reflection.MethodBase))
+  (MethodInfo (: System.Reflection.MethodInfo)))
+
+;; ---------------------------------------------------------------------------
+;; State
+;; ---------------------------------------------------------------------------
+
+;; What a name in scope is:
+;; - `BArg`, `BLocal`: a parameter, a local, by number;
+;; - `BMember`: a loop member, by its block's label and its slots;
+;; - `BEscape`: a `with-return` block, by its label and the local its value
+;;   is stored in (`-1` for none).
+(type (: Bound
+         (Union (: BArg int)
+                (: BLocal int)
+                (: BMember int (List Bound))
+                (: BEscape int int))))
+
+;; The names in scope, and the loops a `TRecur` can jump to, innermost
+;; first, each its members' labels and slots.
+(type (: Env (Record (: names (Map Symbol Bound))
+                     (: loops (List (List (Tuple int (List Bound))))))))
+
+;; One function's lowering: its locals, newest first, and the next label.
+(type (: Fx (Record (: cells Cells)
+                    (: reg Registry)
+                    (: cx CallContext)
+                    (: self (Option (Tuple Symbol (List Symbol))))
+                    (: locals (List IrLocal) #:mutable)
+                    (: count int #:mutable)
+                    (: labels int #:mutable)
+                    (: made int #:mutable))))
+
+;; A new local of type `t`, by number.
+(: (-> Fx string IrType bool int))
+(defun (new-local fx name t hidden)
+  (def n (record-ref fx count))
+  (record-set! fx (count (+ n 1)))
+  (record-set! fx (locals (Cons (IrLocal (name name) (type t) (hidden hidden)) (record-ref fx locals))))
+  n)
+
+;; A new label.
+(: (-> Fx int))
+(defun (new-label fx)
+  (def n (record-ref fx labels))
+  (record-set! fx (labels (+ n 1)))
+  n)
+
+;; A name no program spells.
+(: (-> Fx string Symbol))
+(defun (made-name fx base)
+  (def n (record-ref fx made))
+  (record-set! fx (made (+ n 1)))
+  (string->symbol (str "%" base "-" (int->string n))))
+
+(: (-> Fx HMType IrType))
+(defun (irt fx t) (ir-type (record-ref fx cells) (record-ref fx reg) t))
+
+(: (-> Fx HMType HMType))
+(defun (runtime fx t) (runtime-type (record-ref fx cells) (record-ref fx reg) t))
+
+(: (-> IrType SrcRange IrNode IrExpr))
+(defun (mk t r node) (IrExpr (type t) (range r) (node node)))
+
+(: IrType)
+(def void-type (clr-named "System.Void"))
+
+(: (-> IrType bool))
+(defun (void? t) (= (canonical-type t) "System.Void"))
+
+;; `x`, with the default value of `t` after it where it has no value and
+;; `t` is not void: the unit a statement's value is.
+(: (-> IrType IrExpr IrExpr))
+(defun (as-value t x)
+  (if (and (void? (record-ref x type)) (not (void? t)))
+      (mk t (record-ref x range) (ISeq (list x (mk t (record-ref x range) (IDefault t)))))
+      x))
+
+;; `xs` in order, of the type of the last.
+(: (-> SrcRange (List IrExpr) IrExpr))
+(defun (in-order r xs)
+  (match (list-reverse xs)
+    ((Cons last Nil) last)
+    ((Cons last _) (mk (record-ref last type) r (ISeq xs)))
+    (Nil (mk void-type r (ISeq '())))))
+
+;; What `e` does not write yet, and why.
+(: (-> Fx TypedExpr string IrExpr))
+(defun (hole fx e why)
+  (mk (irt fx (record-ref e type)) (record-ref e range) (INotLowered why)))
+
+;; `r`'s member made into an expression by `k`, or a hole saying why there
+;; is none.
+(: (-> Fx TypedExpr (Result string IrMember) (-> IrMember IrExpr) IrExpr))
+(defun (with-member fx e r k)
+  (match r
+    ((Ok m) (k m))
+    ((Err reason) (hole fx e (str "unresolved: " reason)))))
+
+;; Whether `m`, a method, returns nothing.
+(: (-> IrMember bool))
+(defun (returns-void? m)
+  (match m
+    ((IrMethod mb _ _)
+     (and (not (.-IsConstructor mb))
+          (= (.-FullName (.-ReturnType (cast MethodInfo mb))) "System.Void")))
+    (_ #f)))
+
+;; A call of `m` with `args`, of the type `t` the call has.
+(: (-> IrType SrcRange IrMember (List IrExpr) IrExpr))
+(defun (call t r m args)
+  (if (returns-void? m)
+      (as-value t (mk void-type r (ICall m args)))
+      (mk t r (ICall m args))))
+
+;; ---------------------------------------------------------------------------
+;; Names and unions
+;; ---------------------------------------------------------------------------
+
+;; The cases of the union `t` declares, with their fields' types, and its
+;; type parameters, if the registry holds it.
+(: (-> Fx HMType (Option (Tuple (List Symbol) (List (Tuple Symbol (List HMType)))))))
+(defun (union-of fx t)
+  (match (runtime fx t)
+    ((TCon key _ _)
+     (match (map-try-ref (record-ref (record-ref fx reg) unions) key)
+       ((Some (Tuple tps cases)) (Some (Tuple tps cases)))
+       (None None)))
+    (_ None)))
+
+;; Whether `name` is a case of the union `t`.
+(: (-> Fx Symbol HMType bool))
+(defun (union-case? fx name t)
+  (match (union-of fx t)
+    ((Some (Tuple _ cases)) (loop (:for (Tuple k _) cases) (:finish (= k name) #t) => #f))
+    (None #f)))
+
+;; The position of the case `name` among the cases of the union `t`.
+(: (-> Fx Symbol HMType int))
+(defun (case-index fx name t)
+  (match (union-of fx t)
+    ((Some (Tuple _ cases)) (loop (:for (Tuple k _) cases) (:with i 0 (+ i 1)) (:finish (= k name) i) => -1))
+    (None -1)))
+
+(: (-> Fx HMType (Option string)))
+(defun (union-key fx t)
+  (match (runtime fx t) ((TCon key _ _) (Some (symbol->string key))) (_ None)))
+
+;; The constructor of the case `name` of the union `t`, a class at run
+;; time, with fields of the types `given` where the registry does not hold
+;; the union.
+(: (-> Fx HMType Symbol (List HMType) (Result string IrMember)))
+(defun (case-constructor fx t name given)
+  (def on (case-type (irt fx t) name))
+  (match (union-of fx t)
+    ((Some (Tuple tps cases))
+     (def fields (loop (:for (Tuple k fs) cases) (:finish (= k name) fs) => '()))
+     (resolve-constructor on {listing (type-param-name v) (:for v tps)} {listing (irt fx f) (:for f fields)}))
+    (None (resolve-constructor on '() {listing (irt fx g) (:for g given)}))))
+
+;; The value of the case `name` of the union `t`, which has no fields.
+(: (-> Fx TypedExpr Symbol HMType IrExpr))
+(defun (nullary-case fx e name t)
+  (def rt (runtime fx t))
+  (def it (irt fx t))
+  (def r (record-ref e range))
+  (match rt
+    ((TCon key _ _)
+     (cond
+       ((struct-case? (record-ref fx reg) name rt)
+        (with-member fx e (resolve-case-property it name) #(mk it r (IRead & '()))))
+       ((= (null-case-of (record-ref fx reg) key) (Some name)) (mk it r (ILit CNull)))
+       (else
+        (with-member fx e (resolve-data-member #t "Instance" (case-type it name)) #(mk it r (IRead & '()))))))
+    (_ (hole fx e "a case of no union"))))
+
+;; ---------------------------------------------------------------------------
+;; Tuples
+;; ---------------------------------------------------------------------------
+
+;; A tuple of type `tt` of `items`, nested through `Rest` past the seventh.
+(: (-> Fx TypedExpr IrType (List IrExpr) IrExpr))
+(defun (make-tuple fx e tt items)
+  (def r (record-ref e range))
+  (match tt
+    ((IrClr _ args)
+     (if (<= (list-length items) 7)
+         (with-member fx e (resolve-constructor tt '() args) #(mk tt r (INew & items)))
+         (let ((rest-type (list-ref args 7))
+               (first {listing x (:for x items) (:with i 0 (+ i 1)) (:while (< i 7))})
+               (more {listing x (:for x items) (:with i 0 (+ i 1)) (:when (>= i 7))}))
+           (with-member fx e (resolve-constructor tt '() args)
+                        #(mk tt r (INew & (list-append first (list (make-tuple fx e rest-type more)))))))))
+    (_ (hole fx e (str "a tuple of type " (canonical-type tt))))))
+
+;; Item `i` of `v`, a tuple of type `tt`.
+(: (-> Fx TypedExpr IrType int IrExpr IrExpr))
+(defun (tuple-item fx e tt i v)
+  (def r (record-ref e range))
+  (match tt
+    ((IrClr _ args)
+     (if (< i 7)
+         (with-member fx e (resolve-data-member #t (str "Item" (int->string (+ i 1))) tt)
+                      #(mk (list-ref args i) r (IRead & (list v))))
+         (let ((rest-type (list-ref args 7)))
+           (with-member fx e (resolve-data-member #t "Rest" tt)
+                        #(tuple-item fx e rest-type (- i 7) (mk rest-type r (IRead & (list v))))))))
+    (_ (hole fx e (str "an item of type " (canonical-type tt))))))
+
+;; ---------------------------------------------------------------------------
+;; Collections
+;; ---------------------------------------------------------------------------
+
+;; The .NET generic type `name` at `args`.
+(: (-> string (List IrType) (Option IrType)))
+(defun (generic-clr name args)
+  (match (try-resolve-type name)
+    ((Some d) (Some (IrClr d args)))
+    (None None)))
+
+;; An array of type `t` of `items`: `Array.Empty` for none, which allocates
+;; nothing.
+(: (-> Fx TypedExpr IrType (List IrExpr) IrExpr))
+(defun (make-array fx e t items)
+  (def r (record-ref e range))
+  (match t
+    ((IrArray elt)
+     (if (list-empty? items)
+         (with-member fx e (resolve-static-method "System.Array" "Empty" '() (list elt)) #(mk t r (ICall & '())))
+         (mk t r (INewArray elt items))))
+    (_ (hole fx e "an array of no array type"))))
+
+;; A list of type `t` of `items`: a `Cons` per item around the empty list.
+(: (-> Fx TypedExpr IrType (List IrExpr) IrExpr))
+(defun (make-list fx e t items)
+  (def r (record-ref e range))
+  (match t
+    ((IrClr _ (Cons elt Nil))
+     (match (Tuple (generic-clr "SchemeList.Cons`1" (list elt)) (resolve-data-member #f "Empty" t))
+       ((Tuple (Some cons) (Ok empty))
+        (with-member fx e (resolve-constructor cons '() (list elt t))
+                     (fun (ctor)
+                       (loop (:for x (list-reverse items))
+                             (:acc rest (folding (mk t r (IRead empty '())) (mk t r (INew ctor (list x rest)))))
+                         => rest))))
+       (_ (hole fx e "no SchemeList.Cons"))))
+    (_ (hole fx e "a list of no list type"))))
+
+;; ---------------------------------------------------------------------------
+;; Expressions
+;; ---------------------------------------------------------------------------
+
+;; The constructor of `n`, for a hole.
+(: (-> TExprNode string))
+(defun (node-kind n)
+  (match n
+    ((TLetRec _ _) "TLetRec") ((TLambda _ _) "TLambda") ((TListMake _) "TListMake") ((TVecMake _) "TVecMake")
+    ((TRecordUpdate _ _) "TRecordUpdate") ((TRecordSet _ _) "TRecordSet") ((TTryCatch _ _) "TTryCatch")
+    ((THoist _) "THoist") ((TSeq _) "TSeq") ((TBjo _ _) "TBjo") ((TTaskEvent _ _ _ _ _ _) "TTaskEvent")
+    ((TYield _) "TYield") ((TYieldFrom _) "TYieldFrom") ((TInterfaceCall _ _ _ _ _) "TInterfaceCall")
+    ((TTraitCall _ _ _) "TTraitCall") ((TDynPack _ _ _) "TDynPack") ((TThrow _) "TThrow")
+    ((TIsInst _ _) "TIsInst") ((TIsInstCase _ _ _) "TIsInstCase") ((TCast _ _) "TCast")
+    ((TCaseCast _ _ _) "TCaseCast") ((TTypeEq _ _) "TTypeEq") ((TArrayMake _) "TArrayMake")
+    ((TDotMethodCall _ _ _ _) "TDotMethodCall") ((TDotPropertyGet _ _ _) "TDotPropertyGet")
+    ((TDotPropertySet _ _ _) "TDotPropertySet") ((TNewObject _ _ _) "TNewObject")
+    ((TForeignStaticCall _ _ _ _) "TForeignStaticCall") ((TClrMemberCall _ _ _ _) "TClrMemberCall")
+    ((TForeignStaticGet _ _ _) "TForeignStaticGet") ((TForeignStaticSet _ _ _) "TForeignStaticSet")
+    ((TEventHandler _ _ _ _ _ _ _) "TEventHandler")
+    (_ "other")))
+
+;; `env` with `name` bound to `b`.
+(: (-> Env Symbol Bound Env))
+(defun (bind env name b)
+  (record-set env (names (map-set (record-ref env names) name b))))
+
+;; `v` stored in `b`, a parameter or a local.
+(: (-> SrcRange Bound IrExpr IrExpr))
+(defun (store r b v)
+  (match b
+    ((BArg i) (mk void-type r (ISetArg i v)))
+    ((BLocal i) (mk void-type r (ISetLocal i v)))
+    (_ (mk void-type r (INotLowered "a store to a name that is no value")))))
+
+;; `e` lowered.
+(: (-> Fx Env TypedExpr IrExpr))
+(defun (lower fx env e)
+  (def t (irt fx (record-ref e type)))
+  (def r (record-ref e range))
+  (: (-> IrConst IrExpr))
+  (defun (lit k) (mk t r (ILit k)))
+  (match (record-ref e node)
+    ((TInt text) (lit (CNumber text t)))
+    ((TBool b) (lit (CBool b)))
+    ((TString s) (lit (CString s)))
+    ((TKeyword k) (lit (CKeyword (symbol->string k))))
+    ((TSymbol s) (lit (CSymbol (symbol->string s))))
+    ((TChar code)
+     (def u (irt fx uint-type))
+     (with-member fx e (resolve-constructor t '() (list u))
+                  #(mk t r (INew & (list (mk u r (ILit (CNumber (int->string code) u))))))))
+    ((TIdent name targs) (ident fx env e name targs))
+    ((TLet name #f _ value body) (let-in fx env e name value body))
+    ((TLet _ #t _ _ _) (hole fx e "a local function"))
+    ((TLetMutable name value body) (let-in fx env e name value body))
+    ((TSet name value)
+     (match (map-try-ref (record-ref env names) name)
+       ((Some b) (as-value t (store r b (lower fx env value))))
+       (None (hole fx e (str "set! of " (symbol->string name))))))
+    ((TLetTuple names value body)
+     (def tt (irt fx (record-ref value type)))
+     (def at (new-local fx "tuple" tt #t))
+     (def stores
+       {listing (if (= (symbol->string n) "_")
+                    (mk void-type r (ISeq '()))
+                    (store r (BLocal (lookup-local fx env n)) (tuple-item fx e tt i (mk tt r (ILocal at)))))
+                (:for n names)
+                (:with i 0 (+ i 1))})
+     (def inner (loop (:for n names) (:acc en (folding env (bind en n (BLocal (lookup-local fx en n))))) => en))
+     (in-order r (Cons (mk void-type r (ISetLocal at (lower fx env value)))
+                  (list-append stores (list (lower fx inner body))))))
+    ((TIf c yes no) (mk t r (IIf (lower fx env c) (lower fx env yes) (lower fx env no))))
+    ((TWhen c body unless?)
+     (def run (discard (lower fx env body)))
+     (def skip (mk void-type r (ISeq '())))
+     (as-value t (mk void-type r (IIf (lower fx env c) (if unless? skip run) (if unless? run skip)))))
+    ((TApply callee args kws) (apply fx env e callee args kws))
+    ((TTupleMake Nil) (mk t r (IDefault t)))
+    ((TArrayMake items) (make-array fx e t {listing (lower fx env x) (:for x items)}))
+    ((TListMake items) (make-list fx e t {listing (lower fx env x) (:for x items)}))
+    ((TVecMake items)
+     (match t
+       ((IrClr _ (Cons elt Nil))
+        (def array (make-array fx e (IrArray elt) {listing (lower fx env x) (:for x items)}))
+        (match (generic-clr "Bjolang.Runtime.Rrb.RrbBuilder`1" (list elt))
+          ((Some builder)
+           (with-member fx e (resolve-instance-method builder "FromArray" (list (IrArray elt) (irt fx bool-type)))
+                        #(mk t r (ICall & (list array (mk (irt fx bool-type) r (ILit (CBool #t))))))))
+          (None (hole fx e "no RrbBuilder"))))
+       (_ (hole fx e "a vector of no vector type"))))
+    ((TTupleMake items) (make-tuple fx e t {listing (lower fx env x) (:for x items)}))
+    ((TRecordMake fields)
+     (match (runtime fx (record-ref e type))
+       ((TCon key _ _)
+        (match (map-try-ref (record-ref (record-ref fx reg) records) key)
+          ((Some (Tuple tps decl))
+           (with-member fx e (resolve-constructor t {listing (type-param-name v) (:for v tps)}
+                                                  {listing (irt fx ft) (:for (Tuple _ ft) decl)})
+                        #(mk t r (INew & {listing (lower fx env x) (:for (Tuple _ x) fields)}))))
+          (None (hole fx e "a record the registry does not hold"))))
+       (_ (hole fx e "a record of no record type"))))
+    ((TGetField target field)
+     (def rt (runtime fx (record-ref target type)))
+     (match rt
+       ((TCon key _ _)
+        (def mutables (match (map-try-ref (record-ref (record-ref fx reg) mutable-record-fields) key) ((Some fs) fs) (None '())))
+        (with-member fx e (resolve-data-member (list-contains? mutables field) (trim-at (sanitize (symbol->string field))) (irt fx rt))
+                     #(mk t r (IRead & (list (lower fx env target))))))
+       (_ (hole fx e "a field of no record"))))
+    ((TMatch scrutinee clauses)
+     (lower-match fx env e scrutinee
+                  {listing (Tuple (record-ref cl pattern) (record-ref cl guard) (record-ref cl body)) (:for cl clauses)}))
+    ((TDefMatch p value sequel arms)
+     (lower-match fx env e value
+                  (Cons (Tuple p None sequel) {listing (Tuple (record-ref a pattern) None (record-ref a body)) (:for a arms)})))
+    ((TLoop members body) (lower-loop fx env e members body))
+    ((TRecur depth index args)
+     (match {listing g (:for g (record-ref env loops)) (:with i 0 (+ i 1)) (:when (= i depth))}
+       ((Cons group _)
+        (match {listing m (:for m group) (:with i 0 (+ i 1)) (:when (= i index))}
+          ((Cons (Tuple label slots) _) (jump fx env e label slots args))
+          (Nil (hole fx e "a jump to no member"))))
+       (Nil (hole fx e "a jump to no loop"))))
+    ((TWithReturn name body)
+     (def label (new-label fx))
+     (def slot (if (void? t) -1 (new-local fx "returned" t #t)))
+     (mk t r (IJoin (lower fx (bind env name (BEscape label slot)) body)
+                    (list (Tuple label (if (< slot 0) (mk void-type r (ISeq '())) (mk t r (ILocal slot))))))))
+    ((TReturn name value)
+     (match (map-try-ref (record-ref env names) name)
+       ((Some (BEscape label slot))
+        (def go (mk t r (IGoto label)))
+        (match value
+          ((Some v) #:when (>= slot 0) (in-order r (list (mk void-type r (ISetLocal slot (lower fx env v))) go)))
+          ((Some v) (in-order r (list (discard (lower fx env v)) go)))
+          (None go)))
+       (_ (hole fx e "a return from no block"))))
+    ((TTryFinally body cleanup)
+     (mk t r (ITryFinally (lower fx env body) (discard (lower fx env cleanup)))))
+    (other (hole fx e (node-kind other)))))
+
+;; `x`, whose value, if any, is dropped.
+(: (-> IrExpr IrExpr))
+(defun (discard x)
+  (if (void? (record-ref x type)) x (mk void-type (record-ref x range) (ISeq (list x (mk void-type (record-ref x range) (ISeq '())))))))
+
+;; The local `name` is stored in, made the first time.
+(: (-> Fx Env Symbol int))
+(defun (lookup-local fx env name)
+  (match (map-try-ref (record-ref env names) name)
+    ((Some (BLocal i)) i)
+    (_ -1)))
+
+;; `(let ((name value)) body)`: `value` stored in a new local, or dropped
+;; for `_`.
+(: (-> Fx Env TypedExpr Symbol TypedExpr TypedExpr IrExpr))
+(defun (let-in fx env e name value body)
+  (def r (record-ref e range))
+  (def v (lower fx env value))
+  (if (= (symbol->string name) "_")
+      (in-order r (list (discard v) (lower fx env body)))
+      (let ((n (new-local fx (symbol->string name) (irt fx (record-ref value type)) #f)))
+        (in-order r (list (mk void-type r (ISetLocal n v)) (lower fx (bind env name (BLocal n)) body))))))
+
+;; A name's value: a parameter or a local, a case of a union with no fields,
+;; a builtin's value.
+(: (-> Fx Env TypedExpr Symbol (List HMType) IrExpr))
+(defun (ident fx env e name targs)
+  (def t (irt fx (record-ref e type)))
+  (def r (record-ref e range))
+  (def function? (match (followed (record-ref fx cells) (record-ref e type)) ((TFun _ _ _ _) #t) (_ #f)))
+  (match (map-try-ref (record-ref env names) name)
+    ((Some (BArg i)) (mk t r (IArg i)))
+    ((Some (BLocal i)) (mk t r (ILocal i)))
+    ((Some _) (hole fx e "a loop or a block as a value"))
+    (None
+     (def text (symbol->string name))
+     (cond
+       ((and (impl-reference? text) (string-ends-with? text "::Instance"))
+        (with-member fx e (resolve-impl-instance (record-ref fx cx) text {listing (irt fx a) (:for a targs)})
+                     #(mk t r (IRead & '()))))
+       (function? (hole fx e "a function as a value"))
+       ((= (builtin-of (record-ref fx cx) name) (Some (string->symbol "unit"))) (mk t r (IDefault t)))
+       ((union-case? fx name (record-ref e type)) (nullary-case fx e name (record-ref e type)))
+       (else
+        (match (builtin-of (record-ref fx cx) name)
+          ((Some member) (with-member fx e (resolve-builtin member '() '() t) #(call t r & '())))
+          (None (hole fx e (str "the module value " (symbol->string name))))))))))
+
+;; The type arguments a call of `name` passes: its own, or for a call of
+;; the function being lowered with none, that function's type parameters.
+(: (-> Fx Symbol (List HMType) (List IrType)))
+(defun (call-type-args fx name targs)
+  (match (Tuple targs (record-ref fx self))
+    ((Tuple Nil (Some (Tuple n params))) #:when (= n name) {listing (IrParam (type-param-name v)) (:for v params)})
+    (_ {listing (irt fx a) (:for a targs)})))
+
+;; A call of `callee` with `args`.
+(: (-> Fx Env TypedExpr TypedExpr (List TypedExpr) (List (Tuple Symbol TypedExpr)) IrExpr))
+(defun (apply fx env e callee args kws)
+  (def t (irt fx (record-ref e type)))
+  (def r (record-ref e range))
+  (: (-> (List IrExpr)))
+  (defun (lowered) {listing (lower fx env a) (:for a args)})
+  (: (-> (List IrType)))
+  (defun (arg-types) {listing (irt fx (record-ref a type)) (:for a args)})
+  (match (record-ref callee node)
+    ;; A lambda applied where it stands: its parameters bound to the
+    ;; arguments, then its body.
+    ((TLambda params body)
+     (if (and (list-empty? kws) (= (list-length params) (list-length args)))
+         (let ()
+           (def stores {listing (Tuple p (new-local fx (symbol->string p) (irt fx (record-ref a type)) #f) a)
+                                (:for p params) (:for a args)})
+           (def inner (loop (:for (Tuple p n _) stores) (:acc en (folding env (bind en p (BLocal n)))) => en))
+           (in-order r (list-append {listing (mk void-type r (ISetLocal n (lower fx env a))) (:for (Tuple _ n a) stores)}
+                                    (list (lower fx inner body)))))
+         (invoke fx env e callee args)))
+    ((TIdent name targs)
+     (match (map-try-ref (record-ref env names) name)
+       ((Some (BMember label slots)) (jump fx env e label slots args))
+       ((Some (BArg _)) (invoke fx env e callee args))
+       ((Some (BLocal _)) (invoke fx env e callee args))
+       ((Some _) (hole fx e "a call of a block"))
+       (None
+        (def rt (runtime fx (record-ref e type)))
+        (def reg (record-ref fx reg))
+        (cond
+          ((not (list-empty? kws)) (hole fx e "keyword arguments"))
+          ((impl-reference? (symbol->string name))
+           (with-member fx e (resolve-impl-member (record-ref fx cx) (symbol->string name)
+                                                  {listing (irt fx x) (:for x targs)} (arg-types))
+                        #(call t r & (lowered))))
+          ;; A newtype's constructor: the value it wraps, which is its own at
+          ;; run time.
+          ((and (some? (map-try-ref (record-ref reg newtypes) name)) (= (list-length args) 1))
+           (let ((v (lower fx env (list-head args)))) (record-set v (type t))))
+          ((and (= (list-length args) 1) (list-contains? (list "Ok" "Err") (symbol->string name)))
+           (with-member fx e (resolve-case-factory t name (arg-types)) #(call t r & (lowered))))
+          ((and (not (list-empty? args)) (struct-case? reg name rt))
+           (with-member fx e (resolve-case-factory t name (arg-types)) #(call t r & (lowered))))
+          ((or (union-case? fx name (record-ref e type)) (list-contains? builtin-union-cases (symbol->string name)))
+           (with-member fx e (case-constructor fx (record-ref e type) name {listing (record-ref a type) (:for a args)})
+                        #(mk t r (INew & (lowered)))))
+          (else
+           (match (operator-site (record-ref fx cells) (symbol->string name) args (record-ref e type))
+             ((Some (Tuple op operands))
+              (with-member fx e (resolve-operator (record-ref fx cells) reg op {listing (runtime fx o) (:for o operands)} rt)
+                           #(call t r & (lowered))))
+             (None
+              (match (builtin-of (record-ref fx cx) name)
+                ((Some member) (with-member fx e (resolve-builtin member (arg-types) '() t) #(call t r & (lowered))))
+                (None
+                 (match (resolve-module-call (record-ref fx cx) name (arg-types) #f (call-type-args fx name targs))
+                   ((Some found) (with-member fx e found #(call t r & (lowered))))
+                   (None (hole fx e (str "a call of " (symbol->string name))))))))))))))
+    (_ (invoke fx env e callee args))))
+
+;; A call of the function value `callee`: its delegate's `Invoke`.
+(: (-> Fx Env TypedExpr TypedExpr (List TypedExpr) IrExpr))
+(defun (invoke fx env e callee args)
+  (def t (irt fx (record-ref e type)))
+  (call t (record-ref e range) (IrInvoke (irt fx (record-ref callee type)))
+        (Cons (lower fx env callee) {listing (lower fx env a) (:for a args)})))
+
+;; A jump to the block `label` with `args` stored in its slots: each
+;; argument into a temporary first, so that one may read a slot another
+;; stores.
+(: (-> Fx Env TypedExpr int (List Bound) (List TypedExpr) IrExpr))
+(defun (jump fx env e label slots args)
+  (def r (record-ref e range))
+  (def t (irt fx (record-ref e type)))
+  (def temps {listing (Tuple (new-local fx "slot" (irt fx (record-ref a type)) #t) a (irt fx (record-ref a type)))
+                      (:for a args)})
+  (in-order r (list-append
+          {listing (mk void-type r (ISetLocal n (lower fx env a))) (:for (Tuple n a _) temps)}
+          (list-append
+           {listing (store r s (mk at r (ILocal n))) (:for s slots) (:for (Tuple n _ at) temps)}
+           (list (mk t r (IGoto label)))))))
+
+;; ---------------------------------------------------------------------------
+;; Loops
+;; ---------------------------------------------------------------------------
+
+;; Whether `e` names one of `names`.
+(: (-> (List Symbol) TypedExpr bool))
+(defun (mentions? names e)
+  (or (match (record-ref e node) ((TIdent n _) (list-contains? names n)) (_ #f))
+      (exists-child #(mentions? names &) e)))
+
+;; Whether every use of `names` in `e` is a call where `e`'s value is the
+;; call's.
+(: (-> (List Symbol) TypedExpr bool))
+(defun (tail-calls-only? names e)
+  (: (-> TypedExpr bool))
+  (defun (clear? x) (not (mentions? names x)))
+  (: (-> TypedExpr bool))
+  (defun (tail? x) (tail-calls-only? names x))
+  (match (record-ref e node)
+    ((TApply callee args kws)
+     (if (match (record-ref callee node) ((TIdent n _) (list-contains? names n)) (_ #f))
+         (and (loop (:for a args) (:finish (not (clear? a)) #f) => #t)
+              (loop (:for (Tuple _ a) kws) (:finish (not (clear? a)) #f) => #t))
+         (clear? e)))
+    ((TLet _ #f _ v body) (and (clear? v) (tail? body)))
+    ((TLetMutable _ v body) (and (clear? v) (tail? body)))
+    ((TLetTuple _ v body) (and (clear? v) (tail? body)))
+    ((TIf c yes no) (and (clear? c) (tail? yes) (tail? no)))
+    ((TMatch s clauses)
+     (and (clear? s)
+          (loop (:for cl clauses)
+                (:finish (not (and (match (record-ref cl guard) ((Some g) (clear? g)) (None #t))
+                                   (loop (:for x (pattern-exprs (record-ref cl pattern))) (:finish (not (clear? x)) #f) => #t)
+                                   (tail? (record-ref cl body))))
+                         #f)
+            => #t)))
+    ((TDefMatch p v sequel arms)
+     (and (clear? v)
+          (loop (:for x (pattern-exprs p)) (:finish (not (clear? x)) #f) => #t)
+          (tail? sequel)
+          (loop (:for a arms) (:finish (not (tail? (record-ref a body))) #f) => #t)))
+    ((TLoop members (Some body))
+     (and (tail? body) (loop (:for m members) (:finish (not (tail? (record-ref m body))) #f) => #t)))
+    ((TLoop members None) (loop (:for m members) (:finish (not (tail? (record-ref m body))) #f) => #t))
+    (_ (clear? e))))
+
+;; A loop group: a join with a block per member. `body`, where it is given,
+;; enters the members; with none, the group is the function's body and its
+;; first member's slots are the function's parameters.
+(: (-> Fx Env TypedExpr (List TLoopMember) (Option TypedExpr) IrExpr))
+(defun (lower-loop fx env e members body)
+  (def t (irt fx (record-ref e type)))
+  (def r (record-ref e range))
+  (def names {listing (record-ref m loop-name) (:for m members)})
+  (def labels {listing (new-label fx) (:for _ members)})
+  (: (-> TLoopMember (List Bound)))
+  (defun (slots-of m)
+    {listing (match (Tuple body (map-try-ref (record-ref env names) n))
+               ((Tuple None (Some (BArg i))) (BArg i))
+               (_ (BLocal (new-local fx (symbol->string n) (irt fx st) #f))))
+             (:for (Tuple n st) (record-ref m slots))})
+  (def slots {listing (slots-of m) (:for m members)})
+  (def group {listing (Tuple l s) (:for l labels) (:for s slots)})
+  (def outer
+    (loop (:for m members) (:for l labels) (:for s slots)
+          (:acc en (folding (record-set env (loops (Cons group (record-ref env loops)))) (bind en (record-ref m loop-name) (BMember l s))))
+      => en))
+  ;; A member's body reads its locals, which are its slots here.
+  (: (-> TLoopMember (List Bound) Env))
+  (defun (inside m s)
+    (loop (:for (Tuple n _) (record-ref m slots)) (:for x (record-ref m locals)) (:for b s)
+          (:acc en (folding outer (bind (bind en n b) x b)))
+      => en))
+  (def blocks {listing (Tuple l (lower fx (inside m s) (record-ref m body))) (:for m members) (:for l labels) (:for s slots)})
+  (match body
+    ((Some b)
+     (if (tail-calls-only? names b)
+         (mk t r (IJoin (lower fx outer b) blocks))
+         (hole fx e "a loop entered where its value is not the loop's")))
+    ;; The first member's slots that are not the parameters themselves
+    ;; take the arguments on entry.
+    (None
+     (def entry
+       {listing (mk void-type r (ISetLocal n (mk (irt fx st) r (IArg i))))
+                (:for (Tuple _ st) (record-ref (list-head members) slots))
+                (:for b (list-head slots))
+                (:with i 0 (+ i 1))
+                (:when-let (BLocal n) b)})
+     (mk t r (IJoin (in-order r (list-append entry (list (mk t r (IGoto (list-head labels)))))) blocks)))))
+
+;; ---------------------------------------------------------------------------
+;; Matches
+;; ---------------------------------------------------------------------------
+
+;; The key of `o`'s local: as `(bjoc match-tree)` keys an occurrence, by its
+;; parent and how it is read.
+(: (-> Occ string))
+(defun (occ-key o)
+  (match (record-ref o parent)
+    ((Some p) (str (int->string (record-ref p id)) "/" (access-key (record-ref o access))))
+    (None "root")))
+
+;; The state of one match's lowering: the local each part of the value is
+;; stored in, and each clause's block label and its names' locals.
+(type (: Mx (Record (: fx Fx)
+                    (: env Env)
+                    (: range SrcRange)
+                    (: result IrType)
+                    (: root IrExpr)
+                    (: occ-locals (MutableMap string int))
+                    (: labels (List int))
+                    (: names (MutableMap string int))
+                    (: reached (MutableMap int bool))
+                    (: clauses (List (Tuple TypedPattern (Option TypedExpr) TypedExpr))))))
+
+;; The type of `o`'s local: a case's class for `ACase`, the .NET type named
+;; for `ACast`.
+(: (-> Fx Occ IrType))
+(defun (occ-type fx o)
+  (match (Tuple (record-ref o access) (record-ref o parent))
+    ((Tuple (ACase k) (Some p)) (case-type (irt fx (runtime fx (record-ref p type))) k))
+    ((Tuple (ACast name) _) (clr-named name))
+    (_ (irt fx (record-ref o type)))))
+
+;; The local `key` is stored in, made the first time.
+(: (-> Mx string IrType int))
+(defun (occ-local mx key t)
+  (match (mutablemap-try-ref (record-ref mx occ-locals) key)
+    ((Some n) n)
+    (None
+     (def n (new-local (record-ref mx fx) "part" t #t))
+     (mutablemap-set! (record-ref mx occ-locals) key n)
+     n)))
+
+;; The value of `o` on a path that has stored the parts `known`: the stores
+;; it needs first, the value, and the parts then stored.
+(: (-> Mx Occ (List string) (Tuple (List IrExpr) IrExpr (List string))))
+(defun (occ-value mx o known)
+  (def fx (record-ref mx fx))
+  (def r (record-ref mx range))
+  (def key (occ-key o))
+  (def t (occ-type fx o))
+  (match (record-ref o parent)
+    (None (Tuple '() (record-ref mx root) known))
+    ((Some p)
+     (if (list-contains? known key)
+         (Tuple '() (mk t r (ILocal (occ-local mx key t))) known)
+         (let ((up (occ-value mx p known)))
+           (match up
+             ((Tuple stores pv known2)
+              (def n (occ-local mx key t))
+              (Tuple (list-append stores (list (mk void-type r (ISetLocal n (read-part mx o p pv)))))
+                     (mk t r (ILocal n))
+                     (Cons key known2)))))))))
+
+;; `o` read from `pv`, the value of its parent `p`.
+(: (-> Mx Occ Occ IrExpr IrExpr))
+(defun (read-part mx o p pv)
+  (def fx (record-ref mx fx))
+  (def r (record-ref mx range))
+  (def pt (runtime fx (record-ref p type)))
+  (def on (irt fx pt))
+  (def t (occ-type fx o))
+  (: (-> (Result string IrMember) (List IrExpr) IrExpr))
+  (defun (read m args)
+    (match m
+      ((Ok member) (mk t r (IRead member args)))
+      ((Err why) (mk t r (INotLowered (str "unresolved: " why))))))
+  (def key (match (union-key fx pt) ((Some k) k) (None "")))
+  (match (record-ref o access)
+    ;; A case's class reached with no test: the last case of a union the
+    ;; tests before it cover.
+    ((ACase k)
+     (match (resolve-unsafe-as (case-type on k))
+       ((Ok m) (mk t r (ICall m (list pv))))
+       ((Err why) (mk t r (INotLowered why)))))
+    ((AField k i)
+     (cond
+       ((= key "Option") (read (resolve-data-member #t "Value" on) (list pv)))
+       ((= key "Result") (read (resolve-data-member #t (if (= (symbol->string k) "Ok") "OkValue" "ErrValue") on) (list pv)))
+       ((struct-case? (record-ref fx reg) k pt)
+        (read (resolve-data-member #f (str (trim-at (sanitize (emitted-case-name k))) "_Item" (int->string (+ i 1))) on) (list pv)))
+       (else
+        ;; A class case's field: `p` is the case's `ACase` part, whose
+        ;; value is the case's class.
+        (read (resolve-data-member #f (str "Item" (int->string (+ i 1))) (case-type on k)) (list pv)))))
+    (AHead (read (resolve-data-member #f "Car" on) (list pv)))
+    (ATail (read (resolve-data-member #f "Cdr" on) (list pv)))
+    ((AItem i) (tuple-item fx (typed-stub mx (record-ref o type)) on i pv))
+    ((ARecord f)
+     (def mutables
+       (match pt
+         ((TCon rk _ _) (match (map-try-ref (record-ref (record-ref fx reg) mutable-record-fields) rk) ((Some fs) fs) (None '())))
+         (_ '())))
+     (read (resolve-data-member (list-contains? mutables f) (trim-at (sanitize (symbol->string f))) on) (list pv)))
+    ((AIndex i)
+     (if (= key "Array")
+         (mk t r (INotLowered "an array pattern"))
+         (read (resolve-data-member #f "Item" on) (list pv (int-const r i)))))
+    ((ASlice i)
+     (if (= key "Array")
+         (mk t r (INotLowered "an array pattern"))
+         (match (Tuple (resolve-instance-method on "Slice" (list (clr-named "System.Int32") (clr-named "System.Int32")))
+                       (resolve-data-member #f "Count" on)
+                       (resolve-operator (record-ref fx cells) (record-ref fx reg) "op_Subtraction" (list int-type int-type) int-type))
+           ((Tuple (Ok slice) (Ok count) (Ok minus))
+            (def it (irt fx int-type))
+            (mk t r (ICall slice (list pv (int-const r i)
+                                       (mk it r (ICall minus (list (mk it r (IRead count (list pv))) (int-const r i))))))))
+           (_ (mk t r (INotLowered "a vector's slice"))))))
+    (ACode (read (resolve-data-member #f "Value" on) (list pv)))
+    ;; A type test's value is stored by the test.
+    ((ACast _) (mk t r (INotLowered "a cast read with no test")))
+    (AScrutinee (mk t r (INotLowered "the value read as its own part")))
+    ((AView _ step)
+     (def fresh (made-name fx "view"))
+     (def b (match (record-ref pv node) ((IArg n) (BArg n)) ((ILocal n) (BLocal n)) (_ (BLocal -1))))
+     (def call-node
+       (TypedExpr (type (record-ref o type))
+                  (range (record-ref step range))
+                  (node (TApply step (list (TypedExpr (type (record-ref p type)) (range r) (node (TIdent fresh '())))) '()))))
+     (lower fx (bind (record-ref mx env) fresh b) call-node))))
+
+;; A typed stand-in at the match's range, for a lowering that wants one.
+(: (-> Mx HMType TypedExpr))
+(defun (typed-stub mx t)
+  (TypedExpr (type t) (range (record-ref mx range)) (node (TBool #f))))
+
+(: (-> SrcRange int IrExpr))
+(defun (int-const r i)
+  (def it (clr-named "System.Int32"))
+  (mk it r (ILit (CNumber (int->string i) it))))
+
+;; The C# name of the case `k`'s class.
+(: (-> Symbol string))
+(defun (emitted-case-name k)
+  (symbol->string k))
+
+;; The literal `l` as a constant of the type of `o`.
+(: (-> Mx Occ Literal IrExpr))
+(defun (literal-value mx o l)
+  (def fx (record-ref mx fx))
+  (def t (irt fx (record-ref o type)))
+  (def r (record-ref mx range))
+  (mk t r (ILit (match l
+                  ((LInt v) (CNumber (bigint->string v) t))
+                  ((LNumber _ text) (CNumber text t))
+                  ((LString s) (CString s))
+                  ((LKeyword k) (CKeyword (symbol->string k)))
+                  ((LSymbol k) (CSymbol (symbol->string k)))))))
+
+;; Whether `a` and `b`, of the type of `o`, are equal: their `==`.
+(: (-> Mx Occ IrExpr IrExpr IrExpr))
+(defun (equal mx o a b)
+  (def fx (record-ref mx fx))
+  (def ht (runtime fx (record-ref o type)))
+  (def bt (irt fx bool-type))
+  (match (resolve-operator (record-ref fx cells) (record-ref fx reg) "op_Equality" (list ht ht) bool-type)
+    ((Ok m) (mk bt (record-ref mx range) (ICall m (list a b))))
+    ((Err why) (mk bt (record-ref mx range) (INotLowered (str "unresolved: " why))))))
+
+;; The local of clause `i`'s name `n`, of type `t`.
+(: (-> Mx int Symbol IrType int))
+(defun (name-local mx i n t)
+  (def key (str (int->string i) " " (symbol->string n)))
+  (match (mutablemap-try-ref (record-ref mx names) key)
+    ((Some k) k)
+    (None
+     (def k (new-local (record-ref mx fx) (symbol->string n) t #f))
+     (mutablemap-set! (record-ref mx names) key k)
+     k)))
+
+;; The stores of clause `i`'s names from their parts, and the parts then
+;; stored.
+(: (-> Mx int (List (Tuple Symbol Occ)) (List string) (Tuple (List IrExpr) (List string))))
+(defun (bind-names mx i binds known)
+  (def r (record-ref mx range))
+  (loop (:for (Tuple n o) binds)
+        (:acc out (folding (Tuple '() known)
+                           (match out
+                             ((Tuple stores k)
+                              (match (occ-value mx o k)
+                                ((Tuple more v k2)
+                                 (def local (name-local mx i n (record-ref v type)))
+                                 (Tuple (list-append stores (list-append more (list (mk void-type r (ISetLocal local v)))))
+                                        k2)))))))
+    => out))
+
+;; Clause `i`'s environment: its names bound to their locals.
+(: (-> Mx int Env))
+(defun (clause-env mx i)
+  (def prefix (str (int->string i) " "))
+  (loop (:for (Tuple key n) (mutablemap->list (record-ref mx names)))
+        (:when (string-starts-with? key prefix))
+        (:acc en (folding (record-ref mx env)
+                          (bind en (string->symbol (substring key (string-cursor-forward key (string-cursor-start key) (string-count prefix)) (string-cursor-end key)))
+                                (BLocal n))))
+    => en))
+
+;; The code of `d` on a path that has stored the parts `known`.
+(: (-> Mx Decision (List string) IrExpr))
+(defun (decide mx d known)
+  (def fx (record-ref mx fx))
+  (def r (record-ref mx range))
+  (def t (record-ref mx result))
+  (: (-> int IrExpr))
+  (defun (goto i)
+    (mutablemap-set! (record-ref mx reached) i #t)
+    (mk t r (IGoto (list-ref (record-ref mx labels) i))))
+  (: (-> (List IrExpr) IrExpr IrExpr))
+  (defun (after stores x) (in-order r (list-append stores (list x))))
+  (match d
+    ((DLeaf i binds)
+     (match (bind-names mx i binds known) ((Tuple stores _) (after stores (goto i)))))
+    ((DGuard i binds g else)
+     (match (bind-names mx i binds known)
+       ((Tuple stores k2)
+        (def guard (lower fx (clause-env mx i) g))
+        (after stores (mk t r (IIf guard (goto i) (decide mx else k2)))))))
+    ((DView o next)
+     (match (occ-value mx o known) ((Tuple stores _ k2) (after stores (decide mx next k2)))))
+    ((DSwitch o cases other)
+     (match (occ-value mx o known)
+       ((Tuple stores v k2) (after stores (switch mx o v cases other k2)))))
+    ((DLiteral o cases other)
+     (match (occ-value mx o known)
+       ((Tuple stores v k2)
+        (after stores
+               (loop (:for (Tuple l x) (list-reverse cases))
+                     (:acc rest (folding (decide mx other k2)
+                                         (mk t r (IIf (equal mx o v (literal-value mx o l)) (decide mx x k2) rest))))
+                 => rest)))))
+    ((DTest o test yes no)
+     (match (occ-value mx o known)
+       ((Tuple stores v k2) (after stores (test-branch mx o v test yes no k2)))))
+    (DFail
+     (def text (clr-named "System.String"))
+     (match (resolve-static-method "BjolangRuntime" "MatchFailure" (list "String") '())
+       ((Ok m)
+        (mk t r (IThrow (mk (clr-named "System.Exception") r
+                            (ICall m (list (mk text r (ILit (CText (format-pos r))))))))))
+       ((Err why) (mk t r (INotLowered why)))))))
+
+;; A branch per case of `o`'s union.
+(: (-> Mx Occ IrExpr (List (Tuple Symbol Decision)) (Option Decision) (List string) IrExpr))
+(defun (switch mx o v cases other known)
+  (def fx (record-ref mx fx))
+  (def r (record-ref mx range))
+  (def t (record-ref mx result))
+  (def ht (runtime fx (record-ref o type)))
+  (def on (irt fx ht))
+  (def key (match (union-key fx ht) ((Some k) k) (None "")))
+  (: (-> string IrExpr))
+  (defun (branch k)
+    (match (loop (:for (Tuple c x) cases) (:finish (= (symbol->string c) k) (Some x)) => other)
+      ((Some x) (decide mx x known))
+      (None (mk t r (INotLowered (str "no branch for " k))))))
+  (: (-> string IrExpr))
+  (defun (flag name)
+    (match (resolve-data-member (not (= key "List")) name on)
+      ((Ok m) (mk (irt fx bool-type) r (IRead m (list v))))
+      ((Err why) (mk (irt fx bool-type) r (INotLowered why)))))
+  (cond
+    ((= key "Option") (mk t r (IIf (flag "IsSome") (branch "Some") (branch "None"))))
+    ((= key "Result") (mk t r (IIf (flag "IsOk") (branch "Ok") (branch "Err"))))
+    ((= key "List") (mk t r (IIf (flag "IsEmpty") (branch "Nil") (branch "Cons"))))
+    ((= key "System.Boolean") (mk t r (IIf v (branch "true") (branch "false"))))
+    ((struct-union? (record-ref fx reg) (string->symbol key))
+     (def tag
+       (match (resolve-data-member #t "Tag" on)
+         ((Ok m) (mk (clr-named "System.Byte") r (IRead m (list v))))
+         ((Err why) (mk (clr-named "System.Byte") r (INotLowered why)))))
+     (: (-> Symbol IrExpr))
+     (defun (is? k)
+       (match (resolve-operator (record-ref fx cells) (record-ref fx reg) "op_Equality" (list int-type int-type) bool-type)
+         ((Ok m) (mk (irt fx bool-type) r (ICall m (list tag (int-const r (case-index fx k ht))))))
+         ((Err why) (mk (irt fx bool-type) r (INotLowered why)))))
+     (case-chain mx cases other known #f
+                 (fun (k x rest) (mk t r (IIf (is? k) (decide mx x known) rest)))))
+    (else
+     ;; A class union: a type test per case, its value stored as the case's
+     ;; part; the case that is `null` tested by the reference.
+     (def null-case (match ht ((TCon k _ _) (null-case-of (record-ref fx reg) k)) (_ None)))
+     (case-chain mx cases other known #t
+                 (fun (k x rest)
+                   (if (= null-case (Some k))
+                       (mk t r (IIf v rest (decide mx x known)))
+                       (let ((part-key (str (int->string (record-ref o id)) "/" (access-key (ACase k))))
+                             (ct (case-type on k)))
+                         (let ((n (occ-local mx part-key ct)))
+                           (in-order r (list (mk void-type r (ISetLocal n (mk ct r (IIsInst ct v))))
+                                        (mk t r (IIf (mk ct r (ILocal n)) (decide mx x (Cons part-key known)) rest))))))))))))
+
+;; The branches of `cases` as a chain of tests made by `test`, ending in
+;; `other`, or with no test for the last case where `other` is none.
+(: (-> Mx (List (Tuple Symbol Decision)) (Option Decision) (List string) bool
+       (-> Symbol Decision IrExpr IrExpr) IrExpr))
+(defun (case-chain mx cases other known _ test)
+  (def r (record-ref mx range))
+  (def t (record-ref mx result))
+  (match (Tuple other (list-reverse cases))
+    ((Tuple (Some x) all) (loop (:for (Tuple k d) all) (:acc rest (folding (decide mx x known) (test k d rest))) => rest))
+    ((Tuple None (Cons (Tuple _ last) earlier))
+     (loop (:for (Tuple k d) earlier) (:acc rest (folding (decide mx last known) (test k d rest))) => rest))
+    ((Tuple None Nil) (mk t r (INotLowered "a switch with no cases")))))
+
+;; The branches of the two-way `test` of `o`.
+(: (-> Mx Occ IrExpr Test Decision Decision (List string) IrExpr))
+(defun (test-branch mx o v test yes no known)
+  (def fx (record-ref mx fx))
+  (def r (record-ref mx range))
+  (def t (record-ref mx result))
+  (def bt (irt fx bool-type))
+  (def ht (runtime fx (record-ref o type)))
+  (: (-> string HMType IrExpr IrExpr IrExpr))
+  (defun (compare op at a b)
+    (match (resolve-operator (record-ref fx cells) (record-ref fx reg) (operator-metadata-name op) (list at at) bool-type)
+      ((Ok m) (mk bt r (ICall m (list a b))))
+      ((Err why) (mk bt r (INotLowered why)))))
+  (match test
+    ((TRange bounds)
+     (def tests {listing (compare op ht v (literal-value mx o l)) (:for (Tuple op l) bounds)})
+     (def all
+       (match tests
+         ((Cons first more)
+          (match (resolve-operator (record-ref fx cells) (record-ref fx reg) "op_BitwiseAnd" (list bool-type bool-type) bool-type)
+            ((Ok m) (loop (:for x more) (:acc acc (folding first (mk bt r (ICall m (list acc x))))) => acc))
+            ((Err why) (mk bt r (INotLowered why)))))
+         (Nil (mk bt r (ILit (CBool #t))))))
+     (mk t r (IIf all (decide mx yes known) (decide mx no known))))
+    ((TLength exact? n)
+     (match (Tuple (union-key fx ht) (resolve-data-member #f "Count" (irt fx ht)))
+       ((Tuple (Some "Array") _) (mk t r (INotLowered "an array pattern")))
+       ((Tuple _ (Ok count))
+        (def it (irt fx int-type))
+        (mk t r (IIf (compare (if exact? "=" ">=") int-type (mk it r (IRead count (list v))) (int-const r n))
+                     (decide mx yes known)
+                     (decide mx no known))))
+       ((Tuple _ (Err why)) (mk t r (INotLowered why)))))
+    ((TType name)
+     (def ct (clr-named name))
+     (def part-key (str (int->string (record-ref o id)) "/" (access-key (ACast name))))
+     (def n (occ-local mx part-key ct))
+     (in-order r (list (mk void-type r (ISetLocal n (mk ct r (IIsInst ct v))))
+                  (mk t r (IIf (mk ct r (ILocal n)) (decide mx yes (Cons part-key known)) (decide mx no known))))))))
+
+;; A match of `scrutinee` against `clauses`, each a pattern, a guard and a
+;; body: its tree's tests, then a block per clause a path reaches.
+(: (-> Fx Env TypedExpr TypedExpr (List (Tuple TypedPattern (Option TypedExpr) TypedExpr)) IrExpr))
+(defun (lower-match fx env e scrutinee clauses)
+  (def t (irt fx (record-ref e type)))
+  (def r (record-ref e range))
+  (def st (irt fx (record-ref scrutinee type)))
+  (def tree (compile-match (record-ref fx cells) (record-ref fx reg) (record-ref scrutinee type)
+                           {listing (Tuple p g) (:for (Tuple p g _) clauses)}))
+  (def value (lower fx env scrutinee))
+  ;; The value itself, where it is a parameter or a local, else a local it
+  ;; is stored in.
+  (def held (match (record-ref value node) ((IArg _) None) ((ILocal _) None) (_ (Some (new-local fx "matched" st #t)))))
+  (def root (match held ((Some n) (mk st r (ILocal n))) (None value)))
+  (def mx (Mx (fx fx) (env env) (range r) (result t) (root root)
+              (occ-locals (mutablemap)) (labels {listing (new-label fx) (:for _ clauses)})
+              (names (mutablemap)) (reached (mutablemap)) (clauses clauses)))
+  (def entry (decide mx (record-ref tree decision) '()))
+  (def blocks
+    {listing (Tuple l (lower fx (clause-env mx i) body))
+             (:for (Tuple _ _ body) clauses)
+             (:for l (record-ref mx labels))
+             (:with i 0 (+ i 1))
+             (:when (mutablemap-contains? (record-ref mx reached) i))})
+  (def join (mk t r (IJoin entry blocks)))
+  (match held
+    ((Some n) (in-order r (list (mk void-type r (ISetLocal n value)) join)))
+    (None join)))
+
+;; ---------------------------------------------------------------------------
+;; Functions and modules
+;; ---------------------------------------------------------------------------
+
+;; The function `d`, a `TDefun` of the module `key`, lowered.
+(: (-> Cells Registry CallContext TDecl (Option IrFunction)))
+(defun (lower-function c reg cx d)
+  (match d
+    ((TDefun n tps params kws rest ret _ body _)
+     (def fx (Fx (cells c) (reg reg) (cx cx) (self (Some (Tuple n tps))) (locals '()) (count 0) (labels 0) (made 0)))
+     (def env
+       (loop (:for (Tuple p _) params) (:with i 0 (+ i 1))
+             (:acc en (folding (Env (names (map-empty)) (loops '())) (bind en p (BArg i))))
+         => en))
+     (def result (ir-type c reg ret))
+     (def lowered
+       (cond
+         ((not (list-empty? kws)) (IrExpr (type result) (range (record-ref body range)) (node (INotLowered "keyword parameters"))))
+         ((some? rest) (IrExpr (type result) (range (record-ref body range)) (node (INotLowered "a rest parameter"))))
+         (else (lower fx env body))))
+     (Some (IrFunction (name (module-member-name (symbol->string n)))
+                       (type-params {listing (type-param-name v) (:for v tps)})
+                       (params {listing (Tuple (symbol->string p) (ir-type c reg pt)) (:for (Tuple p pt) params)})
+                       (result result)
+                       (locals (list-reverse (record-ref fx locals)))
+                       (body lowered))))
+    (_ None)))
+
+;; The module `key` of the program `decls`: its functions lowered, and a
+;; line per declaration not lowered.
+(: (-> Cells Registry (List TDecl) string (Tuple IrModule (List string))))
+(defun (module-ir c reg decls key)
+  (def cx (call-context c reg decls))
+  (def inner
+    (loop (:for d decls)
+          (:when-let (TModule m ds _) d)
+          (:when (= (symbol->string m) key))
+          (:subloop)
+          (:for x ds)
+          (:acc out (listing x))
+      => out))
+  (def functions {listing f (:for d inner) (:when-let (Some f) (lower-function c reg cx d))})
+  (def skipped
+    {listing (str "DECLARATION " kind)
+             (:for d inner)
+             (:let kind (match d
+                          ((TDefun _ _ _ _ _ _ _ _ _) "")
+                          ((TDef _ _ _ _) "TDef") ((TDefTuple _ _ _ _) "TDefTuple") ((TDefPattern _ _ _ _) "TDefPattern")
+                          ((TDefMutable _ _ _ _) "TDefMutable") ((TImpl _ _ _ _ _ _ _ _) "TImpl")
+                          ((TType _ _) "TType") ((TTypeRec _ _) "TTypeRec") ((TTrait _ _ _ _ _ _ _) "TTrait")
+                          (_ "")))
+             (:when (not (string-empty? kind)))})
+  (Tuple (IrModule (key key) (class (IrOwn "" (module-class key) '())) (functions functions)) skipped))
+
+;; The holes of `e`: the reason of each `INotLowered` in it.
+(: (-> IrExpr (List string)))
+(defun (ir-holes e)
+  (: (-> (List IrExpr) (List string)))
+  (defun (all xs) (loop (:for x xs) (:subloop) (:for h (ir-holes x)) (:acc out (listing h)) => out))
+  (match (record-ref e node)
+    ((INotLowered why) (list why))
+    ((ISetLocal _ v) (ir-holes v))
+    ((ISetArg _ v) (ir-holes v))
+    ((ISeq xs) (all xs))
+    ((ICall _ xs) (all xs))
+    ((INew _ xs) (all xs))
+    ((INewArray _ xs) (all xs))
+    ((IRead _ xs) (all xs))
+    ((IWrite _ xs) (all xs))
+    ((IIf c a b) (all (list c a b)))
+    ((IJoin entry blocks) (all (Cons entry {listing b (:for (Tuple _ b) blocks)})))
+    ((IIsInst _ v) (ir-holes v))
+    ((ICast _ v) (ir-holes v))
+    ((IBox _ v) (ir-holes v))
+    ((IThrow v) (ir-holes v))
+    ((IReturn v) (ir-holes v))
+    ((ITryFinally a b) (all (list a b)))
+    (_ '())))
