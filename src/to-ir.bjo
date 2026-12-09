@@ -385,6 +385,14 @@
        ((Err why) (mk void-type r (INotLowered why)))))
     (_ (mk void-type r (INotLowered "a store to a name that is no variable")))))
 
+;; The types a number literal is an IL constant of. A number at any other
+;; type is built: through `CreateChecked` at a type parameter, else a
+;; conversion, `Parse` or a constructor (`Codegen.numericLiteral`).
+(: (List string))
+(def il-number-types
+  (list "System.SByte" "System.Byte" "System.Int16" "System.UInt16" "System.Int32" "System.UInt32"
+        "System.Int64" "System.UInt64" "System.Single" "System.Double"))
+
 ;; `e` lowered.
 (: (-> Fx Env TypedExpr IrExpr))
 (defun (lower fx env e)
@@ -393,7 +401,10 @@
   (: (-> IrConst IrExpr))
   (defun (lit k) (mk t r (ILit k)))
   (match (record-ref e node)
-    ((TInt text) (lit (CNumber text t)))
+    ((TInt text)
+     (if (list-contains? il-number-types (canonical-type t))
+         (lit (CNumber text t))
+         (hole fx e (str "a number at " (canonical-type t)))))
     ((TBool b) (lit (CBool b)))
     ((TString s) (lit (CString s)))
     ((TKeyword k) (lit (CKeyword (symbol->string k))))
@@ -407,6 +418,25 @@
     ((TLet name #t fn value body) (local-function fx env e name fn value body))
     ((TLetMutable name value body) (mutable-let fx env e name value body))
     ((TLambda params body) (lambda-value fx env e params body))
+    ((TForeignStaticCall clr-name name args meta) (foreign-call fx env e None clr-name name args meta))
+    ((TDotMethodCall receiver name args meta) (foreign-call fx env e (Some receiver) "" name args meta))
+    ((TNewObject clr-name args meta) (new-object fx env e clr-name args meta))
+    ((TDotPropertyGet receiver name _)
+     (with-member fx e (resolve-clr-member (irt fx (record-ref receiver type)) name)
+                  #(mk (irt fx (record-ref e type)) (record-ref e range) (IRead & (list (lower fx env receiver))))))
+    ((TDotPropertySet receiver name value)
+     (with-member fx e (resolve-clr-member (irt fx (record-ref receiver type)) name)
+                  #(as-value (irt fx (record-ref e type))
+                             (mk void-type (record-ref e range) (IWrite & (list (lower fx env receiver) (lower fx env value)))))))
+    ((TForeignStaticGet clr-name name _)
+     (with-member fx e (resolve-static-member clr-name name)
+                  #(mk (irt fx (record-ref e type)) (record-ref e range) (IRead & '()))))
+    ((TForeignStaticSet clr-name name value)
+     (with-member fx e (resolve-static-member clr-name name)
+                  #(as-value (irt fx (record-ref e type)) (mk void-type (record-ref e range) (IWrite & (list (lower fx env value)))))))
+    ((TClrMemberCall trait method implementor args)
+     (with-member fx e (resolve-clr-helper trait method (irt fx implementor) {listing (irt fx (record-ref a type)) (:for a args)})
+                  #(call (irt fx (record-ref e type)) (record-ref e range) & {listing (lower fx env a) (:for a args)})))
     ((TSet name value)
      (match (map-try-ref (record-ref env names) name)
        ((Some b) (as-value t (store r b (lower fx env value))))
@@ -942,6 +972,125 @@
                 (:with i 0 (+ i 1))
                 (:when-let (BLocal n) b)})
      (mk t r (IJoin (in-order r (list-append entry (list (mk t r (IGoto (list-head labels)))))) blocks)))))
+
+;; ---------------------------------------------------------------------------
+;; Foreign calls
+;; ---------------------------------------------------------------------------
+
+;; The .NET type named `clr-name`, its arity added where it is generic, and
+;; the type a static member of it is read on, at the type arguments `args`.
+(: (-> Fx string (List HMType) (Option (Tuple ClrType IrType))))
+(defun (foreign-site fx clr-name args)
+  (match (if (or (list-empty? args) (string-contains? clr-name "`"))
+             (try-resolve-type clr-name)
+             (try-resolve-type (str clr-name "`" (int->string (list-length args)))))
+    ((Some def) (Some (Tuple def (IrClr def {listing (irt fx a) (:for a args)}))))
+    (None None)))
+
+;; `x`, the value of a .NET method that returns `ret`, as the Bjolang value
+;; of type `t` the call is typed as (`Codegen.clrResultConversion`): a .NET
+;; string or array of them through the runtime's converter, a span copied
+;; into an array.
+(: (-> Fx TypedExpr IrType IrExpr IrExpr))
+(defun (clr-result fx e ret x)
+  (def t (irt fx (record-ref e type)))
+  (def r (record-ref e range))
+  (def text (canonical-type ret))
+  (cond
+    ((or (void? ret) (= (canonical-type t) text)) (as-value t x))
+    ((= text "System.String")
+     (with-member fx e (resolve-static-method "BjolangRuntime" "StringFromClr" (list "String") '()) #(mk t r (ICall & (list x)))))
+    ((= text "System.String[]")
+     (with-member fx e (resolve-static-method "BjolangRuntime" "StringsFromClr" (list "String[]") '()) #(mk t r (ICall & (list x)))))
+    ((or (string-starts-with? text "System.ReadOnlySpan{") (string-starts-with? text "System.Span{"))
+     (with-member fx e (resolve-instance-method ret "ToArray" '()) #(mk t r (ICall & (list x)))))
+    (else x)))
+
+;; A foreign method call, `(.Method receiver args)` or `(Class.Method args)`:
+;; the method its metadata names (`resolve-foreign-method`), the ambient
+;; cancellation token after the arguments where the method takes it, and its
+;; value converted to the Bjolang one (`clr-result`).
+;; - A call with no metadata, one Codegen or the checker wrote, names its
+;;   method by its arguments' types.
+;; - Rejects a call that suspends, one with out parameters, and one an
+;;   import guards (`#:exceptions`).
+(: (-> Fx Env TypedExpr (Option TypedExpr) string string (List TypedExpr) (Option DotNetMethodMetadata) IrExpr))
+(defun (foreign-call fx env e receiver clr-name name args meta)
+  (def t (irt fx (record-ref e type)))
+  (def r (record-ref e range))
+  (def operands
+    (list-append (match receiver ((Some x) (list x)) (None '())) args))
+  (: (-> (List IrExpr)))
+  (defun (lowered) {listing (lower fx env a) (:for a operands)})
+  (match meta
+    (None
+     (match receiver
+       ((Some x)
+        (with-member fx e (resolve-instance-method (irt fx (record-ref x type)) name {listing (irt fx (record-ref a type)) (:for a args)})
+                     #(call t r & (lowered))))
+       (None
+        (match (foreign-site fx clr-name '())
+          ((Some (Tuple def on))
+           (with-member fx e (resolve-foreign-method def on name #t '() {listing (irt fx (record-ref a type)) (:for a args)} 0)
+                        #(call t r & (lowered))))
+          (None (hole fx e (str "unresolved: no .NET type " clr-name)))))))
+    ((Some m)
+     (def declaring (record-ref m declaring-type))
+     (def site
+       (match receiver
+         ((Some x)
+          (match (irt fx (record-ref x type))
+            ((IrClr def args) (Some (Tuple def (IrClr def args))))
+            (_ (foreign-site fx declaring '()))))
+         (None (foreign-site fx (if (string-empty? declaring) clr-name declaring) (record-ref m declaring-type-arguments)))))
+     (def ambient (record-ref m ambient-token))
+     (cond
+       ((record-ref m await) (hole fx e "a call that suspends"))
+       ((some? (record-ref m outs)) (hole fx e "out parameters"))
+       ((not (list-empty? (record-ref m exceptions))) (hole fx e "a guarded call"))
+       (else
+        (match site
+          (None (hole fx e (str "unresolved: no .NET type " declaring)))
+          ((Some (Tuple def on))
+           (def found (resolve-foreign-method def on name (none? receiver)
+                                              {listing (irt fx a) (:for a (record-ref m type-arguments))}
+                                              {listing (irt fx p) (:for p (record-ref m parameter-types))}
+                                              (if ambient 1 0)))
+           (def ret (irt fx (record-ref m return-type)))
+           (with-member fx e found
+                        (fun (member)
+                          (if ambient
+                              (with-member fx e (resolve-static-method "BjolangRuntime" "AmbientCancellation" '() '())
+                                           #(clr-result fx e ret
+                                                        (call ret r member
+                                                              (list-append (lowered) (list (mk (clr-named "System.Threading.CancellationToken") r (ICall & '())))))))
+                              (clr-result fx e ret (call ret r member (lowered)))))))))))))
+
+;; `(Class. args)`: the constructor its metadata names
+;; (`resolve-foreign-constructor`) of the type made, or a struct's default
+;; value where it has no constructor of no parameters.
+;; - Rejects a construction an import guards (`#:exceptions`).
+(: (-> Fx Env TypedExpr string (List TypedExpr) (Option DotNetConstructorMetadata) IrExpr))
+(defun (new-object fx env e clr-name args meta)
+  (def t (irt fx (record-ref e type)))
+  (def r (record-ref e range))
+  (def site
+    (match t
+      ((IrClr def _) (Some (Tuple def t)))
+      (_ (foreign-site fx clr-name '()))))
+  (match (Tuple meta site)
+    ((Tuple None _) (hole fx e "a construction with no metadata"))
+    ((Tuple _ None) (hole fx e (str "unresolved: no .NET type " clr-name)))
+    ((Tuple (Some m) (Some (Tuple def on)))
+     (def params {listing (irt fx p) (:for p (record-ref m parameter-types))})
+     (cond
+       ((not (list-empty? (record-ref m exceptions))) (hole fx e "a guarded call"))
+       ((and (list-empty? params) (.-IsValueType def)
+             (not (loop (:for k (.GetConstructors def)) (:finish (= (array-length (.GetParameters k)) 0) #t) => #f)))
+        (mk on r (IDefault on)))
+       (else
+        (with-member fx e (resolve-foreign-constructor def on params)
+                     #(mk on r (INew & {listing (lower fx env a) (:for a args)}))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Closures

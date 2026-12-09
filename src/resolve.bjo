@@ -57,6 +57,8 @@
         module-member-name
         resolve-static-method
         resolve-instance-method
+        resolve-foreign-method
+        resolve-foreign-constructor
         clr-named
         keyword-free-twin?
         operator-metadata-name)
@@ -1704,6 +1706,119 @@
   (match on
     ((IrClr def _) (method-on def on name '() args))
     (_ (Err (str "a method " name " of " (canonical-type on))))))
+
+;; The method of the definition of its declaring type that `m` is, where
+;; that type is a constructed generic one.
+(: (-> MethodInfo MethodInfo))
+(defun (definition-method m)
+  (def dt (.-DeclaringType m))
+  (if (and (.-IsGenericType dt) (not (.-IsGenericTypeDefinition dt)))
+      (loop (:for x (.GetMethods (.GetGenericTypeDefinition dt)))
+            (:finish (= (.-MetadataToken x) (.-MetadataToken m)) x)
+        => m)
+      m))
+
+;; The .NET method a foreign call's metadata names (`DotNetMethodMetadata`)
+;; and the type it is called on, as the checker chose it.
+;; - `def` is the type the call names and `on` that type at the call's type
+;;   arguments. A method a base type or an interface declares is called on
+;;   that type, at the arguments `on` gives it.
+;; - Takes the methods of the name, static or not, with `extra` more
+;;   parameters than `params` (the ambient token), and as many type
+;;   parameters as `targs` holds, where it holds any. Of several, the first
+;;   whose leading parameters are `params` once its type parameters are the
+;;   type arguments; else the first that are once a span is read as the
+;;   array the checker sees it as, a `ReadOnlySpan` before a `Span`.
+;; - The type arguments are `targs`, or those inferred from `params`.
+(: (-> ClrType IrType string bool (List IrType) (List IrType) int (Result string IrMember)))
+(defun (resolve-foreign-method def on name static? targs params extra)
+  (def n (+ (list-length params) extra))
+  (def class-names {listing (.-Name a) (:for a (.GetGenericArguments def))})
+  (: (-> MethodInfo bool))
+  (defun (fits? m)
+    (and (= (.-Name m) name)
+         (= (.-IsStatic m) static?)
+         (= (array-length (.GetParameters m)) n)
+         (or (list-empty? targs) (= (array-length (.GetGenericArguments m)) (list-length targs)))))
+  (def own {listing m (:for m (.GetMethods def)) (:when (fits? m))})
+  (def candidates
+    (if (and (list-empty? own) (.-IsInterface def))
+        {listing m (:for i (.GetInterfaces def)) (:subloop) (:for m (.GetMethods i)) (:when (fits? m))}
+        own))
+  ;; How well a candidate's parameters fit: `0` exactly, `1` and `2` with
+  ;; spans read as arrays, `3` not.
+  (: (-> MethodInfo (Tuple IrMember int)))
+  (defun (bind m)
+    (def dt (.-DeclaringType m))
+    (def site
+      (cond
+        ((eq? dt def) on)
+        ((.-IsGenericType dt) (ir-subst class-names (generic-args on) (ir-of-clr dt)))
+        (else (IrClr dt '()))))
+    (def dm (definition-method m))
+    (def site-names {listing (.-Name a) (:for a (.GetGenericArguments (.-DeclaringType dm)))})
+    (def names {listing (.-Name a) (:for a (.GetGenericArguments dm))})
+    (def ps {listing (ir-subst site-names (generic-args site) (ir-of-clr (.-ParameterType p)))
+                     (:for p (.GetParameters dm))
+                     (:for _ params)})
+    (def inferred (infer-type-args names targs ps params))
+    (def type-args
+      (if (list-contains? {listing (canonical-type x) (:for x inferred)} "?")
+          (infer-type-args names targs {listing (span-viewed p) (:for p ps)} params)
+          inferred))
+    (def actual {listing (ir-subst names type-args p) (:for p ps)})
+    (def wanted {listing (canonical-type p) (:for p params)})
+    (def rank
+      (cond
+        ((= {listing (canonical-type p) (:for p actual)} wanted) 0)
+        ((= {listing (canonical-type (span-viewed p)) (:for p actual)} wanted)
+         (if (loop (:for p actual) (:finish (string-starts-with? (canonical-type p) "System.Span{") #t) => #f) 2 1))
+        (else 3)))
+    (Tuple (IrMethod (cast MethodBase dm) site type-args) rank))
+  (match candidates
+    (Nil (Err (str (.-FullName def) " has no " (if static? "static" "instance") " method " name " of "
+                   (int->string n) " parameters")))
+    ((Cons only Nil) (Ok (fst (bind only))))
+    (several
+     (def bound {listing (bind m) (:for m several)})
+     (match (loop (:for rank (range 0 3))
+                  (:subloop)
+                  (:for (Tuple found k) bound)
+                  (:finish (= k rank) (Some found))
+              => None)
+       ((Some found) (Ok found))
+       (None
+        (Err (str (int->string (list-length several)) " methods " name " of " (.-FullName def)
+                  " fit, none exactly (" (string-join (list->vec {listing (canonical-type p) (:for p params)}) ", ") ")")))))))
+
+;; `t` as the checker sees a .NET parameter's type: a span as an array of
+;; its elements.
+(: (-> IrType IrType))
+(defun (span-viewed t)
+  (match t
+    ((IrClr d (Cons e Nil))
+     (if (or (= (.-FullName d) "System.ReadOnlySpan`1") (= (.-FullName d) "System.Span`1")) (IrArray e) t))
+    (_ t)))
+
+;; The constructor of the .NET type `def`, made as `on`, that a foreign
+;; construction's metadata names: of the parameters `params`, or of several
+;; with as many, the one whose parameters are those exactly.
+(: (-> ClrType IrType (List IrType) (Result string IrMember)))
+(defun (resolve-foreign-constructor def on params)
+  (def names {listing (.-Name a) (:for a (.GetGenericArguments def))})
+  (def candidates
+    {listing k (:for k (.GetConstructors def)) (:when (= (array-length (.GetParameters k)) (list-length params)))})
+  (: (-> MethodBase bool))
+  (defun (exact? k)
+    (= {listing (canonical-type (ir-subst names (generic-args on) (ir-of-clr (.-ParameterType p)))) (:for p (.GetParameters k))}
+       {listing (canonical-type p) (:for p params)}))
+  (match candidates
+    (Nil (Err (str (.-FullName def) " has no constructor of " (int->string (list-length params)) " parameters")))
+    ((Cons only Nil) (Ok (IrMethod (cast MethodBase only) on '())))
+    (several
+     (match {listing k (:for k several) (:when (exact? (cast MethodBase k)))}
+       ((Cons k _) (Ok (IrMethod (cast MethodBase k) on '())))
+       (Nil (Err (str (int->string (list-length several)) " constructors of " (.-FullName def) " fit, none exactly")))))))
 
 ;; The `Unsafe.As<T>(object)` that reads a value as the case class `t`, as
 ;; a match tree's case that needs no test does.
