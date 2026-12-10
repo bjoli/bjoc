@@ -191,6 +191,11 @@
                           (: f-type IrType)
                           (: f-class-params (List string)))))
 
+;; What a field of `__Literals` holds: a constant, or a value that is the
+;; same at every evaluation (`IShared`), which its static constructor
+;; computes.
+(type (: LiteralValue (Union (: LConst IrConst) (: LShared IrExpr))))
+
 ;; A closure's class: its TypeDef row, its constructor's row and signature,
 ;; and the closure.
 (type (: ClosurePlan (Record (: cp-row int)
@@ -223,7 +228,7 @@
                     (: own-methods (MutableMap string OwnMethod))
                     (: own-fields (MutableMap string OwnField))
                     (: literal-fields (MutableMap string int))
-                    (: literal-order (List (Tuple int IrConst IrType)) #:mutable)
+                    (: literal-order (List (Tuple int LiteralValue IrType)) #:mutable)
                     (: literal-base int #:mutable)
                     (: field-defs (List Definition) #:mutable)
                     (: method-defs (List Definition) #:mutable)
@@ -1136,8 +1141,28 @@
   (op-token bx ILOpCode.Newobj (method-token em (cast MethodBase ctor) (IrClr d '()) '()))
   (push! bx -5))
 
-;; The field of `__Literals` that holds a constant of type `t`.
-(: (-> Em string IrConst IrType int))
+;; The field of `__Literals` that holds the shared value `x`. What the
+;; static constructor reads to compute it, other shared values and
+;; constants, gets its field first, so that it is set first.
+(: (-> Em IrExpr int))
+(defun (shared-field em x)
+  (def key (str "x" (ir-text "" x)))
+  (match (mutablemap-try-ref (record-ref em literal-fields) key)
+    ((Some f) f)
+    (None
+     (: (-> IrExpr Unit))
+     (defun (needs! y)
+       (match (record-ref y node)
+         ((IShared z) (ignore (shared-field em z)))
+         ((ILit (CString v)) (ignore (literal-field em (str "s" v) (LConst (CString v)) (record-ref y type))))
+         ((ILit (CKeyword v)) (ignore (literal-field em (str "k" v) (LConst (CKeyword v)) (record-ref y type))))
+         ((ILit (CSymbol v)) (ignore (literal-field em (str "y" v) (LConst (CSymbol v)) (record-ref y type))))
+         (_ (loop (:for z (ir-children y)) (:do (needs! z))))))
+     (needs! x)
+     (literal-field em key (LShared x) (record-ref x type)))))
+
+;; The field of `__Literals` that holds `c`, of type `t`.
+(: (-> Em string LiteralValue IrType int))
 (defun (literal-field em key c t)
   (match (mutablemap-try-ref (record-ref em literal-fields) key)
     ((Some f) f)
@@ -1163,9 +1188,9 @@
   (match c
     ((CNumber text nt) (emit-number em bx text nt))
     ((CBool v) (.LoadConstantI4 il (if v 1 0)))
-    ((CString s) (op-token bx ILOpCode.Ldsfld (literal-field em (str "s" s) c t)))
-    ((CKeyword k) (op-token bx ILOpCode.Ldsfld (literal-field em (str "k" k) c t)))
-    ((CSymbol y) (op-token bx ILOpCode.Ldsfld (literal-field em (str "y" y) c t)))
+    ((CString s) (op-token bx ILOpCode.Ldsfld (literal-field em (str "s" s) (LConst c) t)))
+    ((CKeyword k) (op-token bx ILOpCode.Ldsfld (literal-field em (str "k" k) (LConst c) t)))
+    ((CSymbol y) (op-token bx ILOpCode.Ldsfld (literal-field em (str "y" y) (LConst c) t)))
     ((CText s) (load-text em bx s))
     ((CTypeHandle ht) (op-token bx ILOpCode.Ldtoken (type-token em ht)))
     (CNull (if (reference-type? t) (op bx ILOpCode.Ldnull) (emit-default em bx t))))
@@ -1723,8 +1748,22 @@
   (def labels {listing (Tuple n (new-label bx)) (:for (Tuple n _) blocks)})
   (loop (:for (Tuple n l) labels) (:do (mutablemap-set! (record-ref bx b-labels) n l)))
   (def end (new-label bx))
-  (emit-as em bx entry t)
-  (when (record-ref bx b-live) (jump! bx end))
+  ;; An entry that ends going to the first block falls into it, as Roslyn
+  ;; writes a loop: then a loop that is a method's whole body starts at its
+  ;; first instruction.
+  (def first (match blocks ((Cons (Tuple n _) _) (Some n)) (Nil None)))
+  (: (-> IrExpr bool))
+  (defun (goes-first? x)
+    (match (Tuple (record-ref x node) first)
+      ((Tuple (IGoto n) (Some m)) (= n m))
+      (_ #f)))
+  (match (record-ref entry node)
+    ((IGoto _) #:when (goes-first? entry) (ignore 0))
+    ((ISeq xs) #:when (match (list-reverse xs) ((Cons last _) (goes-first? last)) (Nil #f))
+     (loop (:for x (list-reverse (list-tail (list-reverse xs))))
+           (:do (emit-as em bx x (clr-named-type "System.Void")))))
+    (_ (emit-as em bx entry t)
+       (when (record-ref bx b-live) (jump! bx end))))
   (loop (:for (Tuple _ b) blocks) (:for (Tuple _ l) labels)
         (:do (mark! bx l)
              (emit-as em bx b t)
@@ -1746,18 +1785,32 @@
     (emit-as em bx b t)
     (mark! bx end)))
 
+;; A new closure of class `t`, as Roslyn makes one: `newobj` of its
+;; constructor, which takes nothing, then a `stfld` of each value. A
+;; constructor that took the values would be one more frame and its
+;; arguments at each closure made, which a deep recursion through lambdas
+;; (329) pays for at tier 0.
 (: (-> Em Bx IrExpr IrType (List IrExpr) Unit))
 (defun (emit-new-closure em bx e t values)
   (match t
     ((IrNested _ bare args)
      (def p (closure-plan em bare))
      (def c (record-ref p cp-closure))
-     (def ps {listing (ir-subst (record-ref c type-params) args ft) (:for (Tuple _ ft) (record-ref c fields))})
+     (def path (str (record-ref em cls) "." (with-arity (record-ref c name) (record-ref c type-params))))
      (def ctor (if (list-empty? args)
                    (token-of table-method (record-ref p cp-ctor-row))
                    (member-ref em (type-spec em t) ".ctor" (record-ref p cp-ctor-sig))))
-     (emit-args em bx values ps)
-     (op-token bx ILOpCode.Newobj ctor))
+     (when (not (= (list-length values) (list-length (record-ref c fields))))
+       (fail! (str "a closure with " (int->string (list-length values)) " values for "
+                   (int->string (list-length (record-ref c fields))) " fields")))
+     (op-token bx ILOpCode.Newobj ctor)
+     (push! bx 1)
+     (loop (:for x values) (:for (Tuple fname ft) (record-ref c fields))
+           (:do (op bx ILOpCode.Dup)
+                (push! bx 1)
+                (emit-as em bx x (ir-subst (record-ref c type-params) args ft))
+                (op-token bx ILOpCode.Stfld (own-field-token em (own-field em (str "F:" path "." fname)) t))
+                (push! bx -2))))
     (_ (fail! (str "a closure of " (canonical-type t))))))
 
 (: (-> Em Bx IrExpr IrType IrMember (Option IrExpr) Unit))
@@ -1858,6 +1911,9 @@
      (op bx ILOpCode.Ldarg_0)
      (when (value-like? (record-ref e type)) (op-token bx ILOpCode.Ldobj (type-token em (record-ref e type)))))
     ((INewClosure ct values) (emit-new-closure em bx e ct values))
+    ((IShared x)
+     (op-token bx ILOpCode.Ldsfld (shared-field em x))
+     (push! bx 1))
     ((IDelegate dt m target) (emit-delegate em bx e dt m target))
     ((INotLowered why) (fail! (str "not lowered: " why)))))
 
@@ -2027,19 +2083,15 @@
   (def self (self-type em c))
   (def cfs (record-ref c fields))
   (record-set! em (class-params cps) (method-params '()))
-  ;; The constructor stores each field from its parameter.
+  ;; The constructor only calls `System.Object`'s; the creation site stores
+  ;; the fields (`emit-new-closure`).
   (def ctor (new-body '() 1 '() (clr-named-type "System.Void")))
-  (def il (record-ref ctor b-il))
   (op ctor ILOpCode.Ldarg_0)
   (def object-ctor (loop (:for m (array-list (.GetConstructors (clr-type "System.Object")))) (:finish #t (cast MethodBase m))
                      => (fail "no constructor of System.Object")))
   (op-token ctor ILOpCode.Call (method-token em object-ctor (clr-named-type "System.Object") '()))
-  (loop (:for (Tuple fname _) cfs) (:with i 1 (+ i 1))
-        (:do (op ctor ILOpCode.Ldarg_0)
-             (.LoadArgument il i)
-             (op-token ctor ILOpCode.Stfld (own-field-token em (own-field em (str "F:" path "." fname)) self))))
   (op ctor ILOpCode.Ret)
-  (set-depth! ctor 2)
+  (set-depth! ctor 1)
   (finish-body! em ctor (record-ref p cp-ctor-row))
   ;; Invoke.
   (def invoke (record-ref c method))
@@ -2407,7 +2459,7 @@
            ((Some dt) (plan-field! em (+ after-fields (if empty 1 0)) (str "F:" path ".Cache") "Cache" dt #t cps 22))
            (None (ignore 0)))
          (record-set! em (class-params cps) (method-params '()))
-         (def ctor-sig (own-sig em #f 0 {listing ft (:for (Tuple _ ft) (record-ref c fields))} (clr-named-type "System.Void")))
+         (def ctor-sig (own-sig em #f 0 '() (clr-named-type "System.Void")))
          (record-set! p (cp-ctor-sig ctor-sig))
          (define-method! em ctor-row 6278 ".ctor" ctor-sig)
          (def invoke (record-ref c method))
@@ -2478,19 +2530,23 @@
     (define-method! em literal-row 6289 ".cctor" (own-sig em #t 0 '() (clr-named-type "System.Void")))
     (def bx (new-body '() 0 '() (clr-named-type "System.Void")))
     (def runtime (clr-type "BjolangRuntime"))
-    (loop (:for (Tuple f c t) literals)
-          (:do (match c
-                 ((CString s)
+    (loop (:for (Tuple f v t) literals)
+          (:do (match v
+                 ((LShared x) (emit-as em bx x t))
+                 ((LConst (CString s))
                   (load-text em bx s)
                   (op-token bx ILOpCode.Call (method-token em (string-method runtime "StringFromClr") (IrClr runtime '()) '())))
-                 ((CKeyword k)
+                 ((LConst (CKeyword k))
                   (load-text em bx k)
                   (op-token bx ILOpCode.Call (method-token em (string-method (match t ((IrClr d _) d) (_ runtime)) "Intern") t '())))
-                 ((CSymbol y)
+                 ((LConst (CSymbol y))
                   (load-text em bx y)
                   (op-token bx ILOpCode.Call (method-token em (string-method (match t ((IrClr d _) d) (_ runtime)) "Intern") t '())))
                  (_ (fail! "a literal of another kind")))
-               (op-token bx ILOpCode.Stsfld f)))
+               (op-token bx ILOpCode.Stsfld f)
+               (set-depth! bx 0)))
+    (when (not (= (list-length (record-ref em literal-order)) (list-length literals)))
+      (fail! "a literal first needed by the literals' static constructor"))
     (op bx ILOpCode.Ret)
     (set-depth! bx 1)
     (finish-body! em bx literal-row))
