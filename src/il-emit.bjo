@@ -25,7 +25,7 @@
 (import (only (bjoc fail) fail fail!))
 (import (only (bjoc ast) SrcRange))
 (import (only (bjoc clr-reflect) ClrType try-resolve-type))
-(import (only (bjoc resolve) ir-subst clr-named resolve-constructor))
+(import (only (bjoc resolve) ir-subst clr-named resolve-constructor OwnFunction CallParam own-function-by-id))
 (import (bjoc ir-constraints))
 (import (only (bjoc grammar-check) module-dll sibling-dll))
 (import (only (bjoc references) load-reference))
@@ -162,6 +162,7 @@
 (def table-type-ref 1)
 (def table-type-def 2)
 (def table-field 4)
+(def table-param 8)
 (def table-method 6)
 (def table-member-ref 10)
 (def table-property 23)
@@ -251,6 +252,15 @@
 
 (type (: Definition (Record (: d-row int) (: d-attributes int) (: d-name string) (: d-sig Sig))))
 
+;; How a parameter is declared beyond its name and type, as the C#
+;; compiler declares a module function's (`Codegen.generateParameterList`):
+;; - `PlainParam`: a mandatory parameter;
+;; - `ConstParam`: a keyword parameter with a constant default, `T x = c`;
+;; - `NullParam`: a keyword parameter of type `Option`, `Option<T> x =
+;;   default`, which a call that leaves it out passes as `None`;
+;; - `RestParam`: the rest array, `params T[] x`.
+(type (: ParamKind (Union PlainParam (: ConstParam IrConst) NullParam RestParam)))
+
 (type (: Em (Record (: md MetadataBuilder)
                     (: bodies MethodBodyStreamEncoder)
                     (: cls string)
@@ -282,8 +292,10 @@
                     ;; The signature of each method `method-sig` encoded.
                     (: method-sigs (MutableMap (Tuple int string) (List (Tuple ClrObject Sig))))
                     ;; The parameter names of each method row, for its `Param`
-                    ;; rows, and what the PDB says of each body, by row.
+                    ;; rows, the kinds of those that are not plain, and what
+                    ;; the PDB says of each body, by row.
                     (: param-names (MutableMap int (List string)))
+                    (: param-kinds (MutableMap int (List ParamKind)))
                     (: debug (MutableMap int MethodDebug)))))
 
 ;; A new row of `table`.
@@ -2279,11 +2291,66 @@
   ;; (0x2000), in the high 16 bits.
   (define-method! em row (if (record-ref f async) (bitwise-ior attributes (* 8192 65536)) attributes) (record-ref f name) s)
   (mutablemap-set! (record-ref em param-names) row {listing n (:for (Tuple n _) (record-ref f params))})
+  (match (own-function-by-id id)
+    ((Some own) (mutablemap-set! (record-ref em param-kinds) row (param-kinds own id)))
+    (None unit))
   (loop (:for p tps) (:with i 0 (+ i 1))
         (:do (record-set! em (generic-params (Cons (Tuple (+ (* row 2) 1) i p) (record-ref em generic-params))))))
   (mutablemap-set! (record-ref em own-methods) id
                    (OwnMethod (m-token (token-of table-method row)) (m-name (record-ref f name)) (m-sig s) (m-static static)
                               (m-params ps) (m-class-params cps) (m-method-params tps))))
+
+;; The kinds of the parameters of the entry `id` of `f`, in order.
+;; - The keyword-free entry has the mandatory parameters and the rest
+;;   array, if any.
+;; - A decimal default is left plain: C# writes it as a
+;;   `DecimalConstantAttribute`, which is not written here.
+(: (-> OwnFunction string (List ParamKind)))
+(defun (param-kinds f id)
+  (def mandatory {listing PlainParam (:for _ (record-ref f params))})
+  (: (-> CallParam ParamKind))
+  (defun (kind p)
+    (match (Tuple (record-ref p type) (record-ref p default))
+      ((Tuple (IrArray _) None) RestParam)
+      ((Tuple t (Some c)) #:when (not (= (primitive-name t) "System.Decimal")) (ConstParam c))
+      ((Tuple _ (Some _)) PlainParam)
+      (_ NullParam)))
+  (def optional (record-ref f optional))
+  (if (= (record-ref f free-id) (Some id))
+      (list-append mandatory
+                   (if (> (record-ref f free) (list-length (record-ref f params)))
+                       (list RestParam)
+                       '()))
+      (list-append mandatory (list-map kind optional))))
+
+;; The value of the constant `c` as a `Constant` row holds it: a boxed
+;; primitive of the parameter's type.
+;; - Raises for a constant of another kind.
+(: (-> IrConst ClrObject))
+(defun (constant-object c)
+  (match c
+    ((CBool b) (cast ClrObject b))
+    ((CNumber text t)
+     (def pn (primitive-name t))
+     (def digits (literal-digits text))
+     (: (-> bigint))
+     (defun (integer)
+       (match (number-value digits)
+         ((Some v) v)
+         (None (fail (str "the number " text)))))
+     (case pn
+       ("System.Int32" (cast ClrObject (cast int (integer))))
+       ("System.Byte" (cast ClrObject (cast byte (integer))))
+       ("System.Int16" (cast ClrObject (cast short (integer))))
+       ("System.UInt16" (cast ClrObject (cast ushort (integer))))
+       ("System.UInt32" (cast ClrObject (cast uint (integer))))
+       ("System.Int64" (cast ClrObject (cast long (integer))))
+       ("System.UInt64" (cast ClrObject (cast ulong (integer))))
+       ("System.Double" (cast ClrObject (match (string->double (if (real-literal? digits) digits (bigint->string (integer))))
+                                          ((Some d) d)
+                                          (None (fail (str "the number " text))))))
+       (else (fail (str "a default of " pn)))))
+    (_ (fail "a default that is not a number or a boolean"))))
 
 ;; `name` with the arity mark of `params`.
 (: (-> string (List %a) string))
@@ -2864,6 +2931,7 @@
               (linked (mutablemap))
               (method-sigs (mutablemap))
               (param-names (mutablemap))
+              (param-kinds (mutablemap))
               (debug (mutablemap))))
   (def mb (record-ref em md))
   (def cs (record-ref m closures))
@@ -3093,10 +3161,28 @@
                                            (mutablemap-ref-or (record-ref em offsets) (record-ref d d-row) -1)
                                            (param-handle next-param)))
              (set! next-param (+ next-param (list-length names)))))
+  ;; A keyword parameter is `Optional | HasDefault` (0x1010) with a
+  ;; `Constant` row, null for an `Option`; the rest array has a
+  ;; `ParamArrayAttribute`.
+  (def param-array-ctor
+    (match (resolve-constructor (clr-named "System.ParamArrayAttribute") '() '())
+      ((Ok ctor) (entity-handle (declaration-token em ctor)))
+      ((Err e) (fail e))))
+  (def/mutable param-row 0)
   (loop (:for d (list-reverse (record-ref em method-defs)))
+        (:let kinds (mutablemap-ref-or (record-ref em param-kinds) (record-ref d d-row) '()))
         (:do (loop (:for n (mutablemap-ref-or (record-ref em param-names) (record-ref d d-row) '()))
                    (:with i 1 (+ i 1))
-                   (:do (ignore (.AddParameter mb (cast ParameterAttributes 0) (name-handle em n) i))))))
+                   (:let k (if (<= i (list-length kinds)) (list-ref kinds (- i 1)) PlainParam))
+                   (:do (ignore (.AddParameter mb (cast ParameterAttributes (match k ((ConstParam _) 4112) (NullParam 4112) (_ 0)))
+                                               (name-handle em n) i))
+                        (set! param-row (+ param-row 1))
+                        (def h (entity-handle (token-of table-param param-row)))
+                        (match k
+                          ((ConstParam c) (ignore (.AddConstant mb h (constant-object c))))
+                          (NullParam (ignore (.AddConstant mb h (: (clr-default) ClrObject))))
+                          (RestParam (ignore (.AddCustomAttribute mb h param-array-ctor (attribute-value em '()))))
+                          (PlainParam unit))))))
   ;; Type parameters, by owner, and their constraints.
   (loop (:for (Tuple owner i p) (list-sort (record-ref em generic-params)))
         (:let parent (if (= (bitwise-and owner 1) 1)
