@@ -25,14 +25,18 @@
 (export ir-type
         method-result
         DynTrio
+        DynSuper
         dyn-trio
         without-receiver
         set-lowering-module!
         own-type
         TraitMethod
         trait-methods
+        ClrHelperMethod
+        clr-helper-methods
         own-class-name
         impl-class-shape
+        impl-projections
         type-param-name
         resolve-operator
         CallContext
@@ -85,15 +89,15 @@
 
 (import (std prelude))
 (import (under (bjoc) fail types clr-reflect ir))
-(import (only (bjoc registry) Registry procedure-ctor TraitKind))
-(import (only (bjoc unify) erase-newtypes))
+(import (only (bjoc registry) Registry procedure-ctor TraitKind ClrMemberBinding ClrConstraintInfo))
+(import (only (bjoc unify) erase-newtypes prune make-checker))
 (import (only (bjoc naming) sanitize))
 (import (only (bjoc type-show) dyn-type? dyn-trait-of module-key? namespace-of-key emitted-type-name))
 (import (only (bjoc naming) trim-at module-name-of-key flat-prefix))
 (import (only (bjoc prelude) builtin-names))
 (import (only (bjoc grammar-check) assembly-of noted-module-keys key-assembly ClrObject))
 (import (only (bjoc typed-ast) TDecl TypedExpr TExprNode typed-node))
-(import (only (bjoc trait-decl) impl-key))
+(import (only (bjoc trait-decl) impl-key dyn-superclasses))
 (import (only (bjoc trait-inline) impl-class-name))
 (import (only (std interop) clr-default))
 (import (std hashset))
@@ -354,9 +358,14 @@
      (match (resolve-head c impl)
        ((TVar v) (IrParam (type-param-name (string->symbol (str (symbol->string v) "_" (symbol->string a))))))
        (_ (IrParam "?"))))
+    ;; Projected out of another type, the type the impl gives it
+    ;; (`Codegen`'s `reduceProjection`).
+    ((TAssoc _ _ _ _)
+     (match (prune (make-checker c) reg t)
+       ((TAssoc _ _ _ _) (IrParam "?"))
+       (reduced (go reduced))))
     ;; Unsolved, `object` (`Codegen.typeToString`).
-    ((TMeta _) (clr-named "System.Object"))
-    (_ (IrParam "?"))))
+    ((TMeta _) (clr-named "System.Object"))))
 
 ;; ---------------------------------------------------------------------------
 ;; Operators
@@ -1420,52 +1429,139 @@
        (None (fail "no ValueTask"))))
     (_ ret)))
 
-;; The methods of the interface of the trait of implementor `var`,
+;; The methods of the interface of the trait `name` of implementor `var`,
 ;; associated types `assoc` and signatures `sigs` (decl-spec §6.1): a
 ;; method's own type parameters are the other variables of its signature,
 ;; in order of first appearance, its result's first.
-(: (-> Cells Registry Symbol (List Symbol) (Map Symbol HMType) (List TraitMethod)))
-(defun (trait-methods c reg var assoc sigs)
+;; - A member with its own `(where ...)` takes a dictionary per constraint
+;;   ahead of its arguments (`Codegen`'s `dictParamTypes`): the trait at the
+;;   constrained type and its associated types, pinned or projected. Its own
+;;   type parameters, the dictionaries' new ones after the others, are
+;;   renamed `<name>__w`.
+(: (-> Cells Registry Symbol Symbol (List Symbol) (Map Symbol HMType) (List TraitMethod)))
+(defun (trait-methods c reg name var assoc sigs)
   (def class-params {listing (type-param-name v) (:for v (Cons var assoc))})
-  {listing (TraitMethod (name (trim-at (sanitize (symbol->string m)))) (type-params own) (params ps) (result rt))
+  (def wheres
+    (match (map-try-ref (record-ref reg traits) name)
+      ((Some info) (record-ref info member-wheres))
+      (None (map-empty))))
+  (: (-> TraitConstraint HMType))
+  (defun (dict-type w)
+    (def order (match (map-try-ref (record-ref reg traits) (record-ref w trait))
+                 ((Some i) (record-ref i associated-types))
+                 (None '())))
+    (tcon (record-ref w trait)
+          (Cons (record-ref w target)
+                {listing (match (loop (:for (Tuple pn t) (record-ref w pins)) (:finish (= pn a) (Some t)) => None)
+                           ((Some t) t)
+                           (None (tassoc (record-ref w trait) a (record-ref w target))))
+                         (:for a order)})))
+  (: (-> (List IrType) (List string) (List string)))
+  (defun (new-params ts seen)
+    (list-reverse
+     (loop (:for p ts)
+           (:subloop)
+           (:for n (ir-params p))
+           (:acc out (folding (list-reverse seen) (if (or (list-contains? class-params n) (list-contains? out n)) out (Cons n out))))
+       => out)))
+  {listing (if (list-empty? dicts)
+               (TraitMethod (name (trim-at (sanitize (symbol->string m)))) (type-params own) (params ps) (result rt))
+               (let ()
+                 (def all (new-params dicts own))
+                 (def renamed {listing (IrParam (str n "__w")) (:for n all)})
+                 (TraitMethod (name (trim-at (sanitize (symbol->string m))))
+                              (type-params {listing (str n "__w") (:for n all)})
+                              (params {listing (ir-subst all renamed p) (:for p (list-append dicts ps))})
+                              (result (ir-subst all renamed rt)))))
            (:for (Tuple m t) (by-spelling (map->list sigs)))
            (:when-let (TFun args ret eff _) t)
            (:let ps {listing (ir-type c reg a) (:for a args)})
            (:let rt (method-result c (ir-type c reg ret) eff))
-           (:let own {listing n
-                              (:for n (distinct-names
-                                       (loop (:for p (Cons rt ps))
-                                             (:subloop)
-                                             (:for n (ir-params p))
-                                             (:acc out (listing n))
-                                         => out)))
-                              (:when (not (list-contains? class-params n)))})})
+           (:let own (new-params (Cons rt ps) '()))
+           (:let dicts {listing (ir-type c reg (dict-type w))
+                                (:for w (match (map-try-ref wheres m) ((Some ws) ws) (None '())))})})
+
+;; A method of the helper class of a trait standing for a .NET interface:
+;; the `#:clr-member` binding it calls and its shape.
+(type (: ClrHelperMethod (Record (: binding ClrMemberBinding) (: method TraitMethod))))
+
+;; The methods of the helper class `<Trait>_Clr` of a trait of implementor
+;; `var` and signatures `sigs` that stands for the .NET interface `clr`
+;; (decl-spec §6.2): one per signature bound by `#:clr-member`, by
+;; spelling. A method's type parameters are the implementor's, then the
+;; other variables of its signature, its parameters' first.
+(: (-> Cells Registry Symbol (Map Symbol HMType) ClrConstraintInfo (List ClrHelperMethod)))
+(defun (clr-helper-methods c reg var sigs clr)
+  (def vp (type-param-name var))
+  {listing (ClrHelperMethod (binding binding)
+                            (method (TraitMethod (name (trim-at (sanitize (symbol->string m)))) (type-params (Cons vp own)) (params ps) (result rt))))
+           (:for (Tuple m t) (by-spelling (map->list sigs)))
+           (:when-let (Some binding) (map-try-ref (record-ref clr members) m))
+           (:when-let (TFun args ret _ _) t)
+           (:let ps {listing (ir-type c reg a) (:for a args)})
+           (:let rt (ir-type c reg ret))
+           (:let own (list-reverse
+                      (loop (:for p (list-append ps (list rt)))
+                            (:subloop)
+                            (:for n (ir-params p))
+                            (:acc out (folding '() (if (or (= n vp) (list-contains? out n)) out (Cons n out))))
+                        => out)))})
+
+;; A superclass a box forwards: its name as the box spells its methods and
+;; its impl class (`greet_named__Greet`), its interface at the implementor,
+;; and its methods at the implementor with the index of their receiver.
+(type (: DynSuper (Record (: name string) (: iface IrType) (: methods (List (Tuple TraitMethod int))))))
 
 ;; The classes that box a value of a trait as `(dyn T ...)` (decl-spec
 ;; §6.5): the interface `T_Dyn` of the associated types, `T_Dyn` of them,
-;; the interface `T` at the implementor and them, and each method of `T`
-;; with the index of its receiver.
-(type (: DynTrio (Record (: dyn IrType) (: iface IrType) (: methods (List (Tuple TraitMethod int))))))
+;; the interface `T` at the implementor and them, each method of `T` with
+;; the index of its receiver, and the superclasses the box forwards.
+(type (: DynTrio (Record (: dyn IrType) (: iface IrType) (: methods (List (Tuple TraitMethod int))) (: supers (List DynSuper)))))
+
+;; Each method of `ms` with the index of its first parameter of type `vp`,
+;; its receiver.
+(: (-> IrType (List TraitMethod) (List (Tuple TraitMethod int))))
+(defun (with-receivers vp ms)
+  {listing (Tuple m (loop (:for p (record-ref m params)) (:with i 0 (+ i 1))
+                          (:finish (= (canonical-type p) (canonical-type vp)) i)
+                      => 0))
+           (:for m ms)})
 
 ;; The dyn trio of the trait `name` of the namespace `ns`, if it is
-;; dyn-safe and has no superclasses (a box that forwards them is not
-;; written yet).
+;; dyn-safe. A superclass the box forwards is each one the trait has,
+;; transitively (`dyn-superclasses`); none where one has associated types,
+;; which the box does not forward yet.
 (: (-> Cells Registry string Symbol Symbol (List Symbol) (Map Symbol HMType) (Option DynTrio)))
 (defun (dyn-trio c reg ns name var assoc sigs)
   (match (map-try-ref (record-ref reg traits) name)
     ((Some info)
      #:when (and (match (record-ref info dyn-safe) ((Ok _) #t) (_ #f))
-                 (list-empty? (record-ref info superclasses))
                  (match (record-ref info kind) (InterfaceTrait #t) (_ #f)))
      (def tname (trim-at (sanitize (symbol->string name))))
      (def vp (IrParam (type-param-name var)))
      (def avs {listing (IrParam (type-param-name v)) (:for v assoc)})
-     (Some (DynTrio (dyn (IrOwn ns (str tname "_Dyn") avs))
-                    (iface (IrOwn ns tname (Cons vp avs)))
-                    (methods {listing (Tuple m (loop (:for p (record-ref m params)) (:with i 0 (+ i 1))
-                                                     (:finish (= (canonical-type p) (canonical-type vp)) i)
-                                                 => 0))
-                                      (:for m (trait-methods c reg var assoc sigs))}))))
+     (def supers
+       {listing (match (map-try-ref (record-ref reg traits) s)
+                  ((Some si)
+                   #:when (and (list-empty? (record-ref si associated-types))
+                               (match (record-ref si kind) (InterfaceTrait #t) (_ #f)))
+                   (def sv (type-param-name (record-ref si implementor-var)))
+                   (: (-> IrType IrType))
+                   (defun (at t) (ir-subst (list sv) (list vp) t))
+                   (Some (DynSuper (name (trim-at (sanitize (symbol->string s))))
+                                   (iface (ir-type c reg (tcon s (list (TVar var)))))
+                                   (methods (with-receivers vp {listing (record-set m (params {listing (at p) (:for p (record-ref m params))})
+                                                                                      (result (at (record-ref m result))))
+                                                                        (:for m (trait-methods c reg s (record-ref si implementor-var) '()
+                                                                                               (record-ref si signatures)))})))))
+                  (_ None))
+                (:for s (dyn-superclasses reg info))})
+     (if (loop (:for x supers) (:finish (none? x) #t) => #f)
+         None
+         (Some (DynTrio (dyn (IrOwn ns (str tname "_Dyn") avs))
+                        (iface (IrOwn ns tname (Cons vp avs)))
+                        (methods (with-receivers vp (trait-methods c reg name var assoc sigs)))
+                        (supers {listing x (:for o supers) (:when-let (Some x) o)})))))
     (_ None)))
 
 ;; `ps` without the one at `i`.
@@ -1504,15 +1600,35 @@
                 (def tname (trim-at (sanitize (symbol->string name))))
                 (def cps {listing (type-param-name v) (:for v (Cons var assoc))})
                 (add! module tname cps
-                      {listing (Tuple (record-ref m name) (record-ref m type-params) (record-ref m params)) (:for m (trait-methods c reg var assoc sigs))})
+                      {listing (Tuple (record-ref m name) (record-ref m type-params) (record-ref m params)) (:for m (trait-methods c reg name var assoc sigs))})
+                (match (match (map-try-ref (record-ref reg traits) name) ((Some i) (record-ref i clr-constraint)) (None None))
+                  ((Some clr)
+                   (add! module (str tname "_Clr") '()
+                         {listing (Tuple (record-ref m name) (record-ref m type-params) (record-ref m params))
+                                  (:for h (clr-helper-methods c reg var sigs clr))
+                                  (:let m (record-ref h method))}))
+                  (None unit))
                 (match (dyn-trio c reg (namespace-of-key (module-class module)) name var assoc sigs)
                   ((Some trio)
                    (def aps {listing (type-param-name v) (:for v assoc)})
-                   (def unboxed {listing (Tuple (record-ref m name) (record-ref m type-params) (without-receiver i (record-ref m params)))
-                                         (:for (Tuple m i) (record-ref trio methods))})
+                   (def unboxed
+                     (list-append
+                      {listing (Tuple (record-ref m name) (record-ref m type-params) (without-receiver i (record-ref m params)))
+                               (:for (Tuple m i) (record-ref trio methods))}
+                      {listing (Tuple (str (record-ref sp name) "_" (record-ref m name)) (record-ref m type-params) (without-receiver i (record-ref m params)))
+                               (:for sp (record-ref trio supers))
+                               (:subloop)
+                               (:for (Tuple m i) (record-ref sp methods))}))
                    (add! module (str tname "_Dyn") aps unboxed)
                    (add! module (str tname "_DynBox") cps
-                         (Cons (Tuple "Make" '() (list (record-ref trio iface) (IrParam (type-param-name var)))) unboxed))
+                         (Cons (Tuple "Make" '() (list-append (Cons (record-ref trio iface) {listing (record-ref sp iface) (:for sp (record-ref trio supers))})
+                                                              (list (IrParam (type-param-name var)))))
+                               unboxed))
+                   (loop (:for sp (record-ref trio supers))
+                         (:do (add! module (str (record-ref sp name) "_Dyn_" tname "_Impl") aps
+                                    {listing (Tuple (record-ref m name) (record-ref m type-params)
+                                                    {listing (ir-subst (list (type-param-name var)) (list (record-ref trio dyn)) p) (:for p (record-ref m params))})
+                                             (:for (Tuple m _) (record-ref sp methods))})))
                    (add! module (str tname "_DynImpl") aps
                          {listing (Tuple (record-ref m name) (record-ref m type-params)
                                          {listing (ir-subst (list (type-param-name var)) (list (record-ref trio dyn)) p) (:for p (record-ref m params))})
@@ -1542,8 +1658,12 @@
   classes)
 
 ;; The name of the class of an impl of `trait` for `target`, and its type
-;; parameters: those of the target's arguments, less the last `hole` (an
-;; inline trait's), distinct, in order (`Codegen.implClassName`).
+;; parameters (`Codegen.implClassName`), distinct, in order:
+;; - those of the target's arguments, less the last `hole` (an inline
+;;   trait's);
+;; - then one per associated type a dictionary of the impl's `(where ...)`
+;;   leaves unpinned, `T_a_elem` for `(Iterable %a)` (`implAssocTypeArgs`),
+;;   in the order the lowering passes them.
 (: (-> Cells Registry Symbol int HMType (Tuple string (List string))))
 (defun (impl-class-shape c reg trait hole target)
   (def key (match (impl-key c target) ((Some k) k) (None "Unknown")))
@@ -1555,7 +1675,27 @@
       ((TVar _) (list target))
       (_ '())))
   (def prefix (list-take-n target-args (max 0 (- (list-length target-args) hole))))
-  (Tuple class (distinct-names {listing n (:for a prefix) (:subloop) (:for n (ir-params (ir-type c reg a)))})))
+  (Tuple class (distinct-names (list-append {listing n (:for a prefix) (:subloop) (:for n (ir-params (ir-type c reg a)))}
+                                            {listing (type-param-name v) (:for v (impl-projections c reg trait target))}))))
+
+;; The type variables that stand for the associated types the dictionaries
+;; of the impl of `trait` for `target` leave unpinned (`implAssocTypeArgs`):
+;; `a_elem` for `(where (Iterable %a))`, a type parameter of the impl's
+;; class.
+(: (-> Cells Registry Symbol HMType (List Symbol)))
+(defun (impl-projections c reg trait target)
+  (def key (match (impl-key c target) ((Some k) k) (None "Unknown")))
+  (match (map-try-ref (record-ref reg impl-targets) (Tuple trait key))
+      ((Some it)
+       {listing (string->symbol (str (symbol->string v) "_" (symbol->string a)))
+                (:for w (record-ref it constraints))
+                (:when-let (TVar v) (record-ref w target))
+                (:when-let (Some info) (map-try-ref (record-ref reg traits) (record-ref w trait)))
+                (:when (none? (record-ref info clr-constraint)))
+                (:subloop)
+                (:for a (record-ref info associated-types))
+                (:when (not (loop (:for (Tuple p _) (record-ref w pins)) (:finish (= p a) #t) => #f)))})
+      (None '())))
 
 ;; The method `member` of the class `class` this compilation defines, at the
 ;; class's type arguments `class-args`, that a call with arguments of the
@@ -1643,13 +1783,18 @@
 
 ;; The method `name` of the helper class of the .NET trait `trait`, at the
 ;; implementor `implementor`, that a call with arguments of the types `args`
-;; binds (`Codegen.clrHelperClassName`).
-(: (-> string string IrType (List IrType) (Result string IrMember)))
-(defun (resolve-clr-helper trait name implementor args)
+;; binds (`Codegen.clrHelperClassName`): a loaded class's, or one of the
+;; module's own classes.
+(: (-> CallContext string string IrType (List IrType) (Result string IrMember)))
+(defun (resolve-clr-helper cx trait name implementor args)
   (def class (str (trim-at (sanitize trait)) "_Clr"))
+  (def member (trim-at (sanitize name)))
   (match (bare-type class '() 0)
-    (None (Err (str "no helper class " class)))
-    ((Some def) (method-on def (IrClr def '()) (trim-at (sanitize name)) (list implementor) args))))
+    ((Some def) (method-on def (IrClr def '()) member (list implementor) args))
+    (None
+     (match (own-class-member cx class (list implementor) member args)
+       ((Some r) r)
+       (None (Err (str "no helper class " class)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Struct unions
