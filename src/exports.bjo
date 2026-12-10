@@ -1,0 +1,1324 @@
+;; (bjoc exports) — what a library module publishes about itself, as
+;; `Exports.metadata` fills it in: the metadata section of its interface
+;; file, each code field as source text.
+;;
+;; - Only a library publishes declarations; `program-metadata` in the driver
+;;   writes what a program publishes.
+;; - The deps and frameworks are the driver's to fill in.
+;; - Raises on an export that names a type this module withholds.
+
+(export Declared
+        library-metadata)
+
+(import (std prelude))
+(import (std hashset))
+(import (bjoc ast))
+(import (bjoc types))
+(import (bjoc registry))
+(import (bjoc env))
+(import (bjoc typed-ast))
+(import (only (bjoc fail) fail))
+(import (only (bjoc metadata) MacroEntry))
+(import (only (bjoc metadata-write) PubDef PubTemplate PubBody PubType Published empty-published))
+(import (only (bjoc publish-text) hm-type-text tpl-type-text ftype-text expr-text expr-text-from serializable?))
+(import (only (bjoc naming) type-key bare-type-name qualified-binding))
+(import (only (bjoc type-show) arrow-head dyn-type? emitted-type-name))
+(import (only (bjoc trait-decl) trait-method-key suspending-copy? impl-key impl-ctor-key))
+(import (only (bjoc obligations) bare-trait-name trait-method-of))
+(import (only (bjoc unify) Checker impl-for))
+(import (only (bjoc ast-util) mandatory-names free-names rename-free map-children map-def-failure))
+(import (only (bjoc check-env) chosen-case))
+(import (only (bjoc annotations) resolve-type-annotation))
+(import (only (bjoc check-env) original-type-name))
+(import (only (bjoc typed-visit) typed-fold-decl))
+(import (only (bjoc effect-lint) blocking-definitions waiting-definitions))
+(import (only (bjoc raise-graph) published-sets))
+(import (only (bjoc clr-constraints) published-run-time-params))
+
+;; The macros the module declares, by kind, as `runFrontend` reads them off
+;; the parsed module, and the imported macros it exports again, each with
+;; its kind (`ModuleMetadata.reExportedMacros`): "macro", "pattern macro",
+;; "hash macro", "clause macro" or "collector macro".
+(type (: Declared (Record (: macros (List string))
+                          (: patterns (List string))
+                          (: hashes (List string))
+                          (: clauses (List string))
+                          (: accs (List string))
+                          (: re-exported (List (Tuple string MacroEntry))))))
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+(: (-> string (List string) string))
+(defun (join sep xs)
+  (string-join (list->vec xs) sep))
+
+(: (-> Symbol string))
+(defun (text n)
+  (symbol->string n))
+
+;; The entries of `m` in the order of their keys' text (`Name.entriesByText`).
+(: (-> (Map Symbol %v) (List (Tuple Symbol %v))))
+(defun (by-text m)
+  (vec->list (vec-sort-by (fun (a b) (compare (text (fst a)) (text (fst b)))) (list->vec (map->list m)))))
+
+(: (-> (List Symbol) (List Symbol)))
+(defun (sort-names names)
+  (vec->list (vec-sort-by (fun (a b) (compare (text a) (text b))) (list->vec names))))
+
+(: (-> (-> %a %a int) (List %a) (List %a)))
+(defun (sort-list cmp xs)
+  (vec->list (vec-sort-by cmp (list->vec xs))))
+
+;; `xs` with each later item whose key an earlier one has left out.
+(: (-> (-> %a %k) (List %a) (List %a)))
+(defun (distinct-by key xs)
+  (loop (:for x xs)
+        (:acc out (folding (Tuple '() (hashset-empty))
+                           (match out
+                             ((Tuple kept seen)
+                              (if (hashset-contains? seen (key x))
+                                  out
+                                  (Tuple (Cons x kept) (hashset-add seen (key x))))))))
+    => (list-reverse (fst out))))
+
+(: (-> (List %a) (List %a)))
+(defun (distinct xs)
+  (distinct-by (fun (x) x) xs))
+
+;; The tokens of `text` between whitespace, parentheses and quotes. A key is
+;; one token, so a token equal to it is a reference to it.
+(: (-> string (HashSet string)))
+(defun (tokens-of text)
+  (def spaced
+    (loop (:for d (list "\t" "\n" "\r" "(" ")" "\""))
+          (:acc s (folding text (string-replace s d " ")))
+      => s))
+  (loop (:for t (string-split spaced " "))
+        (:when (not (= t "")))
+        (:acc out (folding (hashset-empty) (hashset-add out t)))
+    => out))
+
+;; Every declaration in `decls`, a module's and an implementation's included
+;; (`TypedAST.collectDecls`).
+(: (-> (List TDecl) (List TDecl)))
+(defun (all-decls decls)
+  (loop (:for d decls)
+        (:subloop)
+        (:for x (Cons d (match d
+                          ((TModule _ inner _) (all-decls inner))
+                          ((TImpl _ _ _ _ _ _ methods _) (all-decls methods))
+                          (_ '()))))
+        (:acc out (listing x))
+    => out))
+
+(: (-> Scheme (Tuple (List TraitConstraint) HMType)))
+(defun (scheme-parts s)
+  (match s
+    ((Mono t) (Tuple '() t))
+    ((Poly _ cs t) (Tuple cs t))))
+
+;; `(Trait target #:assoc T ...)` (`Exports.constraintText`).
+(: (-> Cells TraitConstraint string))
+(defun (constraint-text c k)
+  (str "(" (text (record-ref k trait)) " " (hm-type-text c (record-ref k target))
+       (join "" {listing (str " #:" (text pn) " " (hm-type-text c t)) (:for (Tuple pn t) (record-ref k pins))})
+       ")"))
+
+;; The type of a checked binding as a `(: name ...)` writes it, keyword and
+;; rest parameters included (`Exports.signatureText`).
+(: (-> Cells Env Symbol HMType string))
+(defun (signature-text c env name t)
+  (match (Tuple (map-try-ref (record-ref env fun-metas) name) t)
+    ((Tuple (Some meta) (TFun args ret eff _))
+     #:when (or (not (list-empty? (record-ref meta keyword-params))) (option-some? (record-ref meta rest-param)))
+     (def mandatory {listing (hm-type-text c a) (:for a (list-take args (record-ref meta mandatory-count)))})
+     (def keywords {listing (str "(#:" (text n) " " (hm-type-text c kt) ")")
+                            (:for (Tuple n kt) (record-ref meta keyword-params))})
+     (def rest (match (record-ref meta rest-param)
+                 ((Some rt) (list (str "#:rest " (hm-type-text c rt))))
+                 (None '())))
+     (str "(" (arrow-head c eff) " "
+          (join " " (list-append mandatory (list-append keywords (list-append rest (list (hm-type-text c ret))))))
+          ")"))
+    (_ (hm-type-text c t))))
+
+(: (-> (List %a) int (List %a)))
+(defun (list-take xs n)
+  (match xs
+    ((Cons x rest) #:when (> n 0) (Cons x (list-take rest (- n 1))))
+    (_ '())))
+
+(: (-> (Option %a) bool))
+(defun (option-some? o)
+  (match o ((Some _) #t) (None #f)))
+
+;; ` #:raises (T ...)`, ` #:no-raise` or nothing (`Exports.raisesText`).
+(: (-> RaisesDecl string))
+(defun (raises-text r)
+  (match r
+    (Undeclared "")
+    (NoRaise " #:no-raise")
+    ((Raises names) (str " #:raises (" (join " " names) ")"))))
+
+;; `(: name type constraints)` (`ModuleMetadata.signatureText`).
+(: (-> string string string string))
+(defun (signature-form name type-text constraints)
+  (if (= constraints "")
+      (str "(: " name " " type-text ")")
+      (str "(: " name " " type-text " " constraints ")")))
+
+;; The type and constraints of a `signature-form` (`signatureTypes`).
+(: (-> string string string))
+(defun (signature-types name signature)
+  (substring* signature (+ 3 (string-length name)) (- (string-length signature) 1)))
+
+(: (-> string int int string))
+(defun (substring* s from to)
+  (string-take (string-drop s from) (- to from)))
+
+(: (-> Symbol string))
+(defun (quoted name)
+  (def t (text name))
+  (if (string-starts-with? t "'") t (str "'" t)))
+
+;; ---------------------------------------------------------------------------
+;; The metadata
+;; ---------------------------------------------------------------------------
+
+;; The metadata the library `key` publishes (`Exports.metadata` of a
+;; library), but for its deps and frameworks.
+;; - `env`, `typed`: the environment and the declarations of every module
+;;   after the passes, as `generateSource` takes them.
+;; - `checked`: the declarations right after the type check, which the
+;;   raising definitions come from (`RaiseGraph.checkedDecls`).
+;; - Raises when what crosses names a type the module withholds.
+(: (-> Checker Env (List TDecl) (List TDecl) string Declared Published))
+(defun (library-metadata ch env typed checked key declared)
+  (def c (record-ref ch cells))
+  (def reg (record-ref env registry))
+  (def bindings (record-ref env bindings))
+  (: (-> Symbol bool))
+  (defun (bound? n) (map-has-key? bindings n))
+  (def everything (all-decls typed))
+
+  ;; The names `(export ...)` and `(re-export ...)` list.
+  (def exports
+    (loop (:for d everything)
+          (:subloop)
+          (:for n (match d ((TExport ns _) ns) ((TReExport ns _) ns) (_ '())))
+          (:acc out (listing n))
+      => out))
+  (def export-set (list->hashset exports))
+  (: (-> Symbol bool))
+  (defun (exported? n) (hashset-contains? export-set n))
+  (def re-exports
+    (loop (:for d everything)
+          (:subloop)
+          (:for n (match d ((TReExport ns _) ns) (_ '())))
+          (:acc out (listing n))
+      => out))
+
+  ;; Every type declaration, with its module and whether it is recursive.
+  (: (-> string (List TDecl) (List (Tuple string TypeDef bool))))
+  (defun (type-declarations m ds)
+    (loop (:for d ds)
+          (:subloop)
+          (:for x (match d
+                    ((TModule n inner _) (type-declarations (text n) inner))
+                    ((TType defs _) {listing (Tuple m td #f) (:for td defs)})
+                    ((TTypeRec defs _) {listing (Tuple m td #t) (:for td defs)})
+                    (_ '())))
+          (:acc out (listing x))
+      => out))
+  (def all-type-declarations (type-declarations key typed))
+
+  (def own-decls
+    (loop (:for d typed)
+          (:subloop)
+          (:for x (match d
+                    ((TModule n inner _) (if (= (text n) key) inner '()))
+                    (other (list other))))
+          (:acc out (listing x))
+      => out))
+  (def own-all (all-decls own-decls))
+  (: (-> Symbol Symbol))
+  (defun (bare n) (string->symbol (bare-type-name key (text n))))
+  (def own-type-defs
+    (loop (:for d own-all)
+          (:subloop)
+          (:for x (match d
+                    ((TType defs _) {listing (Tuple td #f) (:for td defs)})
+                    ((TTypeRec defs _) {listing (Tuple td #t) (:for td defs)})
+                    (_ '())))
+          (:acc out (listing x))
+      => out))
+  (def own-type-names (list->hashset {listing (bare (record-ref td name)) (:for (Tuple td _) own-type-defs)}))
+
+  ;; This module's grammars with a production named in an export, each with
+  ;; its productions by key, the grammar's own first.
+  (def grammars-to-export
+    (let ()
+      (def own
+        {listing e (:for e (by-text (record-ref reg grammars)))
+                 (:when (= (type-key key (text (record-ref (snd e) name))) (text (fst e))))})
+      (def names (distinct {listing (record-ref p grammar) (:for (Tuple _ p) own)}))
+      {listing (Tuple g (list-append {listing e (:for e ps) (:when (= (record-ref (snd e) name) g))}
+                                     {listing e (:for e ps) (:when (not (= (record-ref (snd e) name) g)))}))
+               (:for g names)
+               (:let ps {listing e (:for e own) (:when (= (record-ref (snd e) grammar) g))})
+               (:when (loop (:for (Tuple _ p) ps) (:finish (exported? (record-ref p name)) #t) => #f))}))
+  (def grammar-type-keys
+    (list->hashset {listing k (:for (Tuple g-unused ps) grammars-to-export) (:subloop) (:for (Tuple k p-unused) ps)}))
+
+  (def types-to-export
+    {listing e (:for e own-type-defs)
+             (:let td (fst e))
+             (:when (or (exported? (bare (record-ref td name)))
+                        (hashset-contains? grammar-type-keys (record-ref td name))))})
+  (def exported-type-names (list->hashset {listing (bare (record-ref td name)) (:for (Tuple td _) types-to-export)}))
+
+  ;; This module's types that stay behind, as (key, name).
+  (def withheld
+    {listing (Tuple (string->symbol (type-key key (text n))) n)
+             (:for n (sort-names (hashset->list own-type-names)))
+             (:when (not (hashset-contains? exported-type-names n)))})
+  (def withheld-names (list->hashset (list-map snd withheld)))
+  (def withheld-spellings
+    (distinct
+     {listing s
+              (:for (Tuple td _) own-type-defs)
+              (:when (hashset-contains? withheld-names (bare (record-ref td name))))
+              (:subloop)
+              (:for s (Cons (record-ref td name)
+                            (Cons (bare (record-ref td name))
+                                  (match (record-ref td kind)
+                                    ((Union cases)
+                                     {listing (match k ((SimpleCase n _) n) ((DataCase n _ _) n)) (:for k cases)})
+                                    (_ '())))))}))
+  ;; The first withheld type `text` names.
+  (: (-> string (Option Symbol)))
+  (defun (withheld-in s)
+    (def tokens (tokens-of s))
+    (loop (:for (Tuple k n) withheld)
+          (:finish (hashset-contains? tokens (text k)) (Some n))
+      => None))
+
+  ;; Whether a published body may name `n`: not a binding whose type names a
+  ;; withheld type.
+  (: (-> Symbol bool))
+  (defun (reachable-from-body n)
+    (or (exported? n)
+        (match (map-try-ref bindings n)
+          ((Some b)
+           (def (Tuple cs t) (scheme-parts (record-ref b scheme)))
+           (option-none? (withheld-in (join " " (Cons (hm-type-text c t)
+                                                      {listing (hm-type-text c (record-ref k target)) (:for k cs)})))))
+          (None #t))))
+  (: (-> InlineTemplate bool))
+  (defun (publishable-body tpl)
+    (def parts (Cons (record-ref tpl body) (record-ref tpl defaults)))
+    (and (loop (:for p parts) (:finish (not (serializable? p)) #f) => #t)
+         (loop (:for (Tuple n _) (map->list (record-ref tpl qualification)))
+               (:finish (not (reachable-from-body n)) #f)
+           => #t)
+         (loop (:for p parts)
+               (:let tokens (tokens-of (expr-text p)))
+               (:finish (loop (:for s withheld-spellings) (:finish (hashset-contains? tokens (text s)) #t) => #f) #f)
+           => #t)))
+
+  (def own-trait-names
+    (list->hashset {listing n (:for d own-all) (:when-let (TTrait n _ _ _ _ _ _) d)}))
+  (def own-impl-keys
+    (let ()
+      (def written
+        {listing (Tuple trait k)
+                 (:for d own-all)
+                 (:when-let (TImpl trait _ _ target _ _ _ _) d)
+                 (:when-let (Some ctor) (impl-ctor-key target))
+                 (:when (not (= (text ctor) "*")))
+                 (:when-let (Some k) (impl-key c target))})
+      (def via
+        {listing (Tuple trait k)
+                 (:for (Tuple site r-unused) (map->list (record-ref env impl-sites)))
+                 (:let (Tuple m trait k) site)
+                 (:when (= m key))
+                 (:when-let (Some target) (map-try-ref (record-ref reg impl-targets) (Tuple trait k)))
+                 (:when (option-some? (record-ref target via)))})
+      (list->hashset (list-append written via))))
+
+  (: (-> TraitInfo (List Symbol)))
+  (defun (trait-method-names info)
+    (list-append (sort-names (->list (map-keys (record-ref info signatures))))
+                 (sort-names (->list (map-keys (record-ref info templates))))))
+  (: (-> Symbol Symbol bool))
+  (defun (still-the-method trait m)
+    (in-set? (record-ref env trait-method-names) (method-key trait m)))
+  (def exported-traits
+    {listing (Tuple trait info)
+             (:for (Tuple trait info) (by-text (record-ref reg traits)))
+             (:when (or (exported? trait)
+                        (exported? (string->symbol (bare-trait-name (text trait))))
+                        (loop (:for m (trait-method-names info))
+                              (:finish (and (exported? m) (still-the-method trait m)) #t)
+                          => #f)))})
+  (def exported-trait-set (list->hashset (list-map fst exported-traits)))
+  (def exported-trait-methods
+    (list->hashset {listing x
+                            (:for (Tuple trait info) exported-traits)
+                            (:subloop)
+                            (:for m (trait-method-names info))
+                            (:when (still-the-method trait m))
+                            (:subloop)
+                            (:for x (list m (method-key trait m)))}))
+
+  (def inline-templates-to-export
+    {listing e
+             (:for e (sort-list (fun (a b)
+                                  (def (Tuple (Tuple t1 m1 k1) _) a)
+                                  (def (Tuple (Tuple t2 m2 k2) _) b)
+                                  (match (compare (text t1) (text t2))
+                                    (0 (match (compare (text m1) (text m2))
+                                         (0 (compare k1 k2))
+                                         (o o)))
+                                    (o o)))
+                                (map->list (record-ref reg inline-methods))))
+             (:let (Tuple tk tpl) e)
+             (:let (Tuple trait m-unused k) tk)
+             (:when (and (or (hashset-contains? exported-trait-set trait)
+                             (hashset-contains? own-impl-keys (Tuple trait k)))
+                         (publishable-body tpl)))})
+
+  ;; The exported constrained bodies, and the helpers they name that their
+  ;; module would inline, until nothing new is named.
+  (def constrained-bodies-to-export
+    (let ()
+      (def publishable
+        (loop (:for (Tuple n tpl) (by-text (record-ref reg constrained-bodies)))
+              (:when (publishable-body tpl))
+              (:acc out (folding (map-empty) (map-set out n tpl)))
+          => out))
+      (def exported
+        (loop (:for (Tuple n tpl) (map->list publishable))
+              (:when (exported? n))
+              (:acc out (folding (map-empty) (map-set out n tpl)))
+          => out))
+      (: (-> Symbol bool))
+      (defun (unconstrained-here n)
+        (match (map-try-ref bindings n)
+          ((Some b) (list-empty? (fst (scheme-parts (record-ref b scheme)))))
+          (None #f)))
+      (: (-> (Map Symbol InlineTemplate) (List InlineTemplate) (Map Symbol InlineTemplate)))
+      (defun (grow published frontier)
+        (def named (distinct {listing n (:for tpl frontier) (:subloop) (:for (Tuple n _) (by-text (record-ref tpl qualification)))}))
+        (def found
+          {listing (Tuple n tpl)
+                   (:for n named)
+                   (:when-let (Some tpl) (map-try-ref publishable n))
+                   (:when (and (or (record-ref tpl inline) (unconstrained-here n))
+                               (not (map-has-key? published n))))})
+        (if (list-empty? found)
+            published
+            (grow (loop (:for (Tuple n t) found) (:acc acc (folding published (map-set acc n t))) => acc)
+                  (list-map snd found))))
+      (by-text (grow exported (list-append (list-map snd (by-text exported))
+                                           (list-map snd inline-templates-to-export))))))
+
+  ;; The names macros' templates write, with where they are bound, when the
+  ;; library publishes macros.
+  (def macro-scope
+    (if (and (list-empty? (record-ref declared macros)) (list-empty? (record-ref declared patterns))
+             (list-empty? (record-ref declared hashes)) (list-empty? (record-ref declared clauses))
+             (list-empty? (record-ref declared accs)))
+        '()
+        (let ()
+          (def written
+            (loop (:for d typed)
+                  (:acc out (folding (hashset-empty)
+                                     (typed-fold-decl (fun (acc e)
+                                                        (match (record-ref e node)
+                                                          ((TSymbol s) (hashset-add acc s))
+                                                          (_ acc)))
+                                                      out d)))
+              => out))
+          {listing (Tuple visible (record-ref a origin-module) (record-ref a original-name))
+                   (:for (Tuple visible a) (by-text (record-ref reg import-aliases)))
+                   (:when (and (match (record-ref a kind) (AliasDef #t) (_ #f))
+                               (not (= (record-ref a origin-module) ""))
+                               (not (= (record-ref a origin-module) "BjoMod.std.prelude"))
+                               (not (= (record-ref a origin-module) "BjoMod.std.prelude.core"))
+                               (hashset-contains? written visible)))})))
+
+  (def auto-export-keys
+    (distinct-by fst
+                 {listing found
+                          (:for (Tuple n q)
+                                (list-append
+                                 {listing e (:for (Tuple k-unused tpl) inline-templates-to-export)
+                                            (:subloop) (:for e (by-text (record-ref tpl qualification)))}
+                                 (list-append
+                                  {listing e (:for (Tuple k-unused tpl) constrained-bodies-to-export)
+                                             (:subloop) (:for e (by-text (record-ref tpl qualification)))}
+                                  {listing (Tuple v (string->symbol (qualified-binding m (text o))))
+                                           (:for (Tuple v m o) macro-scope)})))
+                          (:when (and (not (exported? n)) (not (hashset-contains? exported-trait-methods n))))
+                          (:when-let (Some found) (cond ((bound? n) (Some (Tuple n n)))
+                                                        ((bound? q) (Some (Tuple n q)))
+                                                        (else None)))}))
+  (def auto-exports (list-map fst auto-export-keys))
+  (def implicit-twins
+    (list->hashset {listing twin
+                            (:for (Tuple n k) auto-export-keys)
+                            (:when (= n k))
+                            (:when-let (Some twin) (map-try-ref (record-ref reg double-defs) n))
+                            (:when (not (exported? twin)))}))
+
+  ;; What a foreign alias a body names is published as.
+  (: (-> Symbol Symbol))
+  (defun (published-alias-of alias)
+    (if (string-starts-with? (text alias) "clr_import__")
+        alias
+        (string->symbol (str "clr_import__" (emitted-type-name key) "__" (text alias)))))
+  ;; The `import/class` alias whose constructor `n` names.
+  (: (-> Symbol (Option ClrClassInfo)))
+  (defun (constructed-class name)
+    (def n (text name))
+    (if (and (> (string-length n) 1) (string-ends-with? n "."))
+        (map-try-ref (record-ref reg clr-classes) (string->symbol (string-drop-right n 1)))
+        None))
+  (: (-> (List Symbol) Expr (List (Tuple Symbol Symbol))))
+  (defun (body-extern-subst bound body)
+    {listing e
+             (:for n (sort-names (hashset->list (free-names (list->hashset bound) body))))
+             (:when-let (Some e)
+                        (if (map-has-key? (record-ref reg clr-externs) n)
+                            (Some (Tuple n (published-alias-of n)))
+                            (match (constructed-class n)
+                              ((Some info) (Some (Tuple n (string->symbol (str (text (published-alias-of (record-ref info alias))) ".")))))
+                              (None None))))})
+  (: (-> (List (Tuple Symbol Symbol)) (Map Symbol Symbol)))
+  (defun (to-map pairs)
+    (loop (:for (Tuple k v) pairs) (:acc m (folding (map-empty) (map-set m k v))) => m))
+  ;; Whether a name that cases of several unions have is `n`.
+  (: (-> Symbol bool))
+  (defun (case-of-several? n)
+    (match (map-try-ref (record-ref reg case-spellings) n)
+      ((Some (Cons _ (Cons _ _))) #t)
+      (_ #f)))
+  ;; The key a spelling of a declared constructor, or of a trait method,
+  ;; stands for here.
+  (: (-> Symbol (Option Symbol)))
+  (defun (value-key-of n)
+    (match (map-try-ref (record-ref reg import-aliases) n)
+      ((Some a)
+       (def o (record-ref a original-name))
+       (match (record-ref a kind)
+         (AliasConstructor (cond ((case-of-several? n) None)
+                                 ((string-contains? (text o) ".") (Some o))
+                                 (else None)))
+         (AliasMethod (if (= (bare-trait-name (text o)) (text o)) None (Some o)))
+         (_ None)))
+      (None None)))
+  ;; The key a spelling of a declared type stands for here. An
+  ;; `import/class` alias is keyed to the .NET type it stands for.
+  (: (-> Symbol (Option Symbol)))
+  (defun (type-key-of n)
+    (match (map-try-ref (record-ref reg type-spellings) n)
+      ((Some a) (if (string-contains? (text (record-ref a original-name)) ".") (Some (record-ref a original-name)) None))
+      (None
+       (match (Tuple (map-try-ref (record-ref reg clr-classes) n) (map-try-ref (record-ref reg aliases) n))
+         ((Tuple (Some _) (Some (Tuple params (TCon clr-name args _))))
+          #:when (and (string-contains? (text clr-name) ".") (variables-of? args params))
+          (Some clr-name))
+         (_ None)))))
+  ;; The key a spelling of a trait stands for here.
+  (: (-> Symbol (Option Symbol)))
+  (defun (trait-key-of n)
+    (match (map-try-ref (record-ref reg trait-spellings) n)
+      ((Some a)
+       (def o (text (record-ref a original-name)))
+       (if (= (bare-trait-name o) o) None (Some (record-ref a original-name))))
+      (None None)))
+  ;; A body as it is published: each case inference chose written as its key,
+  ;; the foreign aliases it names as published, and its types and
+  ;; constructors as their keys (`AlphaRename.keyTypeSpellings`).
+  (: (-> (List Symbol) Expr Expr))
+  (defun (publish-body params body)
+    (def chosen (key-chosen-cases body))
+    (def renamed (rename-free (to-map (body-extern-subst params chosen)) chosen))
+    (key-type-spellings value-key-of type-key-of trait-key-of bound? params renamed))
+
+  (def exported-trait-defaults
+    {listing e (:for (Tuple _ info) exported-traits) (:subloop) (:for e (by-text (record-ref info defaults)))})
+  (def externs-named-by-bodies
+    (distinct
+     (list-append
+      {listing e (:for (Tuple _ tpl) inline-templates-to-export)
+                 (:subloop) (:for e (body-extern-subst (record-ref tpl params) (record-ref tpl body)))}
+      (list-append
+       {listing e
+                (:for (Tuple _ tpl) constrained-bodies-to-export)
+                (:let ps (record-ref tpl params))
+                (:let ks (record-ref tpl keywords))
+                (:subloop)
+                (:for subst (Cons (body-extern-subst (list-append ps ks) (record-ref tpl body))
+                                  {listing (body-extern-subst (list-append ps (list-take ks i)) d)
+                                           (:for (Tuple i d) (indexed (record-ref tpl defaults)))}))
+                (:subloop)
+                (:for e subst)}
+       {listing e
+                (:for (Tuple _ decl) exported-trait-defaults)
+                (:when-let (DDefun _ args body _ _) decl)
+                (:subloop)
+                (:for e (body-extern-subst (mandatory-names args) body))}))))
+  (def externs-to-export
+    (distinct-by (fun (i) (record-ref i alias))
+                 (list-append
+                  {listing i (:for n exports) (:when-let (Some i) (map-try-ref (record-ref reg clr-externs) n))}
+                  {listing (record-set i (alias published))
+                           (:for (Tuple alias published) externs-named-by-bodies)
+                           (:when-let (Some i) (map-try-ref (record-ref reg clr-externs) alias))})))
+  (def classes-to-publish
+    (distinct-by (fun (i) (record-ref i alias))
+                 {listing (record-set info (alias (string->symbol (string-drop-right (text published) 1))))
+                          (:for (Tuple written published) externs-named-by-bodies)
+                          (:when-let (Some info) (constructed-class written))}))
+  (def exported-extern-aliases
+    (list->hashset {listing n (:for n exports) (:when (map-has-key? (record-ref reg clr-externs) n))}))
+  (def exported-class-aliases
+    (list->hashset {listing n (:for n exports) (:when (map-has-key? (record-ref reg clr-classes) n))}))
+  (: (-> Symbol string))
+  (defun (quoted-param p)
+    (str "'" (string-trim-start-char (text p) #\')))
+  (def class-type-decls
+    {listing (if (list-empty? args)
+                 (str "(type (: " (text (record-ref info alias)) " " (record-ref info clr-name) "))")
+                 (let ((a (join " " args)))
+                   (str "(type (: (" (text (record-ref info alias)) " " a ") (" (record-ref info clr-name) " " a ")))")))
+             (:for info (distinct-by (fun (i) (record-ref i alias))
+                                     {listing i (:for d own-all) (:when-let (TImportClass infos _) d) (:subloop) (:for i infos)}))
+             (:when (exported? (record-ref info alias)))
+             (:let args (list-map quoted-param (record-ref info type-params)))})
+  (: (-> ClrClassInfo string))
+  (defun (serialize-class-import info)
+    (def head
+      (match (record-ref info type-params)
+        (Nil (text (record-ref info alias)))
+        (ps (str "(" (join " " (Cons (text (record-ref info alias)) (list-map quoted-param ps))) ")"))))
+    (def ctor (match (record-ref info ctor-type) ((Some t) (str " " (hm-type-text c t))) (None "")))
+    (def exceptions (match (record-ref info ctor-exceptions)
+                      (Nil "")
+                      (es (str " #:exceptions (" (join " " es) ")"))))
+    (def defect (if (record-ref info defect) " #:defect" ""))
+    (str "(import/class (" head " (: " (record-ref info clr-name) ctor exceptions defect
+         (raises-text (record-ref info raises)) ")))"))
+
+  ;; ---- Declarations ------------------------------------------------------
+  (def decl-metadata
+    (if (and (list-empty? exports) (list-empty? types-to-export) (list-empty? auto-exports))
+        (Tuple '() '() '() '() '() '() '())
+        (declarations)))
+  (: (-> (Tuple (List string) (List PubType) (List PubType) (List string) (List string) (List string) (List PubDef))))
+  (defun (declarations)
+    (: (-> Symbol TraitInfo string))
+    (defun (serialize-trait trait info)
+      (def assocs {listing (str "(type " (quoted a) ")") (:for a (record-ref info associated-types))})
+      (def implementor
+        (if (= (record-ref info hole-arity) 0)
+            (quoted (record-ref info implementor-var))
+            (str "(" (quoted (record-ref info implementor-var)) " "
+                 (join " " {listing (str "'h" (int->string i)) (:for i (range 0 (record-ref info hole-arity)))}) ")")))
+      (def methods
+        (match (record-ref info kind)
+          (InlineTrait
+           {listing (str "(: " (text m) " " (tpl-type-text c (text (record-ref info implementor-var)) t) ")")
+                    (:for (Tuple m t) (by-text (record-ref info templates)))
+                    (:when (not (suspending-copy? m)))})
+          (InterfaceTrait
+           {listing (str "(: " (text m) " " (hm-type-text c t) clr-member where-text ")")
+                    (:for (Tuple m t) (by-text (record-ref info signatures)))
+                    (:when (not (suspending-copy? m)))
+                    (:let clr-member
+                          (match (record-ref info clr-constraint)
+                            ((Some clr) (match (map-try-ref (record-ref clr members) m)
+                                          ((Some b) (str " #:clr-member " (record-ref b member-name)))
+                                          (None "")))
+                            (None "")))
+                    (:let where-text
+                          (match (map-try-ref (record-ref info member-wheres) m)
+                            ((Some (and cs (Cons _ _)))
+                             (str " (where "
+                                  (join " " {listing (str "(" (text (record-ref k trait)) " " (hm-type-text c (record-ref k target)) " "
+                                                          (join " " {listing (str "#:" (text pn) " " (hm-type-text c t))
+                                                                             (:for (Tuple pn t) (record-ref k pins))})
+                                                          ")")
+                                                     (:for k cs)})
+                                  ")"))
+                            (_ "")))})))
+      (def defaults
+        {listing (str "(defun (" (text m) " " (join " " (list-map text names)) ") " (expr-text-from key (publish-body names body)) ")")
+                 (:for (Tuple m decl) (by-text (record-ref info defaults)))
+                 (:when-let (DDefun _ args body _ _) decl)
+                 (:when (serializable? body))
+                 (:let names (mandatory-names args))
+                 (:when (= (list-length names) (list-length args)))})
+      (def clr
+        (match (record-ref info clr-constraint)
+          ((Some k) (if (list-empty? (record-ref k args))
+                        (list (str "(#:clr-constraint " (record-ref k interface-name) ")"))
+                        (list (str "(#:clr-constraint (" (record-ref k interface-name) " "
+                                   (join " " (list-map #(hm-type-text c &) (record-ref k args))) "))"))))
+          (None '())))
+      (def supers
+        (match (record-ref info superclasses)
+          (Nil '())
+          (ks (list (str "(where " (join " " (list-map #(constraint-text c &) ks)) ")")))))
+      (str "(def/trait (" (text trait) " " implementor ") "
+           (join " " (list-append supers (list-append clr (list-append assocs (list-append methods defaults)))))
+           ")"))
+    (: (-> Symbol string HMType (Map Symbol HMType) string))
+    (defun (serialize-impl trait k target assocs)
+      (def assoc-text (join " " {listing (str "(type " (quoted n) " " (hm-type-text c t) ")") (:for (Tuple n t) (by-text assocs))}))
+      (match (map-try-ref (record-ref reg impl-targets) (Tuple trait k))
+        ((Some it) #:when (option-some? (record-ref it via))
+         (def (Some via) (record-ref it via) :panic)
+         (str "(impl/extern (" (text trait) " " (hm-type-text c target) ") #:via " (hm-type-text c via) ")"))
+        (found
+         (def where-text
+           (match found
+             ((Some it) #:when (not (list-empty? (record-ref it constraints)))
+              (str " (where " (join " " (list-map #(constraint-text c &) (record-ref it constraints))) ")"))
+             (_ "")))
+         (str "(impl/extern (" (text trait) " " (hm-type-text c target) ") " assoc-text where-text ")"))))
+    (: (-> ClrExternInfo string))
+    (defun (serialize-extern info)
+      (def type-text
+        (match (Tuple (record-ref info declared-type) (record-ref info outs))
+          ((Tuple (Some (TFun binding-params result _ _)) (Some outs))
+           (def (Tuple receiver ins)
+             (if (record-ref info instance)
+                 (Tuple (list (list-head binding-params)) (list-tail binding-params))
+                 (Tuple '() binding-params)))
+           (def count (+ (list-length ins) (list-length (record-ref outs positions))))
+           (: (-> int (List HMType) (List (Tuple int HMType)) (List string)))
+           (defun (place i ins out-list)
+             (if (= i count)
+                 '()
+                 (match out-list
+                   ((Cons (Tuple pos t) rest) #:when (= pos i)
+                    (Cons (str "(out " (hm-type-text c t) ")") (place (+ i 1) ins rest)))
+                   (_ (match ins
+                        ((Cons t rest) (Cons (hm-type-text c t) (place (+ i 1) rest out-list)))
+                        (Nil '()))))))
+           (def method-params (place 0 ins (->list (zip (record-ref outs positions) (record-ref outs types)))))
+           (str " (-> " (join " " (list-append (list-map #(hm-type-text c &) receiver)
+                                               (list-append method-params (list (hm-type-text c result)))))
+                ")"))
+          ((Tuple (Some t) _) (str " " (hm-type-text c t)))
+          (_ "")))
+      (def exceptions (if (list-empty? (record-ref info exceptions)) ""
+                          (str " #:exceptions (" (join " " (record-ref info exceptions)) ")")))
+      (def accessor
+        (match (record-ref info kind)
+          (ExternGet " #:get")
+          (ExternSet " #:set")
+          ((ExternEvent #t) " #:event")
+          ((ExternEvent #f) " #:event-remove")
+          (ExternMethod "")))
+      (str "(import/extern (" (text (record-ref info alias)) " (: " (record-ref info clr-type) "." (record-ref info member-name)
+           type-text exceptions
+           (if (record-ref info async) " #:async" "")
+           (if (record-ref info blocking) " #:blocking" "")
+           (if (record-ref info uses-type) " #:uses-type" "")
+           (if (record-ref info copy) " #:copy" "")
+           (if (record-ref info uncancellable) " #:uncancellable" "")
+           (if (record-ref info cancellable) " #:cancellable" "")
+           accessor
+           (raises-text (record-ref info raises))
+           ")))"))
+    ;; The module and the name of each qualified reference this module binds.
+    (def qualified-origins
+      (let ()
+        (def imported
+          {listing (Tuple (string->symbol (qualified-binding m (text (record-ref a original-name))))
+                          (Tuple m (record-ref a original-name)))
+                   (:for (Tuple _ a) (by-text (record-ref reg import-aliases)))
+                   (:when (match (record-ref a kind) (AliasDef #t) (_ #f)))
+                   (:let m (if (= (record-ref a origin-module) "") key (record-ref a origin-module)))})
+        (def defined
+          {listing (Tuple (string->symbol (qualified-binding key (text n))) (Tuple key n))
+                   (:for d own-decls)
+                   (:when-let (Some n) (match d
+                                         ((TDefun n _ _ _ _ _ _ _ _) (Some n))
+                                         ((TDef n _ _ _) (Some n))
+                                         ((TDefMutable n _ _ _) (Some n))
+                                         (_ None)))})
+        (loop (:for (Tuple k v) (list-append imported defined))
+              (:acc m (folding (map-empty) (map-set m k v)))
+          => m)))
+    (: (-> Symbol (Option (Tuple string Symbol))))
+    (defun (origin-of name)
+      (match (map-try-ref (record-ref reg import-aliases) name)
+        ((Some a)
+         (def m (if (= (record-ref a origin-module) "") key (record-ref a origin-module)))
+         (if (and (= m key) (= (record-ref a original-name) name))
+             None
+             (Some (Tuple m (record-ref a original-name)))))
+        (None (if (string-contains? (text name) "::")
+                  (map-try-ref qualified-origins name)
+                  None))))
+    (def own-defuns
+      (list->hashset {listing n (:for d own-decls) (:when-let (TDefun n _ _ _ _ _ _ _ _) d)}))
+    (: (-> Symbol bool))
+    (defun (is-method name)
+      (match (map-try-ref (record-ref reg import-aliases) name)
+        ((Some a) #:when (and (not (= (record-ref a origin-module) "")) (not (= (record-ref a origin-module) key)))
+         (record-ref a method))
+        ((Some a) (hashset-contains? own-defuns (record-ref a original-name)))
+        (None (hashset-contains? own-defuns name))))
+    (: (-> Symbol Symbol bool (Option PubDef)))
+    (defun (exported-def-as name k implicit)
+      (match (map-try-ref bindings k)
+        ((Some b)
+         (def (Tuple cs t) (scheme-parts (record-ref b scheme)))
+         (def constraints (if (list-empty? cs) "" (str "(where " (join " " (list-map #(constraint-text c &) cs)) ")")))
+         (Some (PubDef (name (text name))
+                       (signature (signature-form (text name) (signature-text c env k t) constraints))
+                       (origin (match (origin-of k)
+                                 ((Some (Tuple m n)) (Some (Tuple m (text n))))
+                                 (None None)))
+                       (method (is-method k))
+                       (mutable (record-ref b mutable))
+                       (implicit implicit)
+                       (deprecated (match (map-try-ref (record-ref env deprecated-names) k) ((Some s) s) (None ""))))))
+        (None None)))
+    (: (-> Symbol (Option PubDef)))
+    (defun (exported-def name)
+      (match (loop (:for (Tuple n k) auto-export-keys) (:finish (= n name) (Some k)) => None)
+        ((Some k) #:when (not (exported? name)) (exported-def-as name k #t))
+        (_ (if (hashset-contains? implicit-twins name)
+               (exported-def-as name name #t)
+               (exported-def-as name name #f)))))
+    (: (-> FType string))
+    (defun (serialize-ftype ft)
+      (match (try (resolve-type-annotation reg ft) #:catch (System.Exception))
+        ((Ok t) (hm-type-text c t))
+        ((Err _) (ftype-text ft))))
+    (: (-> TypeDef bool string))
+    (defun (serialize-type-def td rec?)
+      (def args (record-ref td type-args))
+      (def head-text
+        (if (list-empty? args)
+            (text (record-ref td name))
+            (str "(" (text (record-ref td name)) " " (join " " (list-map quoted args)) ")")))
+      (def head (if rec? "type-rec" "type"))
+      (def opaque
+        (str (if (record-ref td opaque) " #:opaque" "")
+             (if (list-empty? (record-ref td carries)) ""
+                 (str " #:carries (" (join " " (record-ref td carries)) ")"))))
+      (match (record-ref td kind)
+        ((Alias ft) (str "(" head " (: " head-text " " (serialize-ftype ft) "))"))
+        ((Newtype ft) (str "(" head " (: " head-text opaque " (Newtype " (serialize-ftype ft) ")))"))
+        ((Union cases)
+         (str "(" head " (: " head-text opaque " (Union\n  "
+              (join "\n  " {listing (match k
+                                      ((SimpleCase n _) (text n))
+                                      ((DataCase n fts _) (str "(: " (text n) " " (join " " (list-map serialize-ftype fts)) ")")))
+                                    (:for k cases)})
+              ")))"))
+        ((Record fields struct?)
+         (str "(" head " (: " head-text opaque " (" (if struct? "Struct" "Record") "\n  "
+              (join "\n  " {listing (str "(: " (text (record-ref f name)) " " (serialize-ftype (record-ref f type))
+                                         (if (record-ref f mutable) " #:mutable" "") ")")
+                                    (:for f fields)})
+              ")))"))))
+    (def re-exported-types
+      {listing (match (loop (:for (Tuple m td r) all-type-declarations)
+                            (:finish (= (record-ref td name) k) (Some (Tuple m td r)))
+                        => None)
+                 ((Some (Tuple m td r))
+                  (PubType (name (text n)) (key (text k)) (origin-module m) (decl (serialize-type-def td r))))
+                 (None
+                  (fail (str "Export Error: '" (text n) "' is re-exported as a type, and the declaration it names did \
+                              not cross into this module. A type is published as its declaration, so there has to be \
+                              one here to pass on."))))
+               (:for n (distinct re-exports))
+               (:when (and (not (bound? n))
+                           (not (hashset-contains? exported-trait-methods n))
+                           (not (hashset-contains? exported-extern-aliases n))))
+               (:let k (original-type-name reg n))})
+    (def grammar-checks
+      {listing d
+               (:for n (distinct {listing check
+                                          (:for (Tuple g-unused ps) grammars-to-export)
+                                          (:subloop)
+                                          (:for (Tuple k-unused p) ps)
+                                          (:when-let (GsChecked _ check _) (record-ref p shape))}))
+               (:when (not (loop (:for (Tuple a _) auto-export-keys) (:finish (= a n) #t) => #f)))
+               (:when-let (Some d) (exported-def-as n n #t))})
+    (def defs
+      (list-append
+       {listing d
+                (:for name (distinct (list-append exports auto-exports)))
+                (:when (and (not (hashset-contains? exported-trait-methods name))
+                            (not (hashset-contains? exported-extern-aliases name))
+                            (not (hashset-contains? exported-class-aliases name))))
+                (:subloop)
+                (:for n (match (map-try-ref (record-ref reg double-defs) name)
+                          ((Some twin) (list name twin))
+                          (None (list name))))
+                (:when-let (Some d) (exported-def n))}
+       grammar-checks))
+    (def extern-decls (list-map serialize-extern externs-to-export))
+    (: (-> Symbol (List (Tuple Symbol GrammarProduction)) string))
+    (defun (serialize-grammar grammar productions)
+      (: (-> GRep string))
+      (defun (rep r) (match r (GOne "") (GStar " ...") (GPlus " ...+")))
+      (: (-> GrammarItem string))
+      (defun (item i)
+        (match i
+          ((GrType t) (hm-type-text c t))
+          ((GrSpliceOnly t) (str ", " (hm-type-text c t)))
+          ((GrKeyword kw) (str "(:keyword " (text kw) ")"))
+          ((GrList (Some kw) es) (str "(:keyword-list " (text kw) (elements-text es) ")"))
+          ((GrList None es) (str "(:list" (elements-text es) ")"))
+          ((GrVec es) (str "[" (string-trim-start (elements-text es)) "]"))
+          ((GrOpt inner) (str "(:? " (item inner) ")"))
+          ((GrOr alts) (str "(:or " (join " " {listing (str "(: " (text k) " " (item x) ")") (:for (Tuple k x) alts)}) ")"))
+          ((GrEach fs) (str "(:each " (join " " {listing (str "(: " (text k) " " (item x) ")") (:for (Tuple k x) fs)}) ")"))))
+      (: (-> GrammarElement string))
+      (defun (element e)
+        (match (record-ref e label)
+          ((Some l) (str "(: " (text l) " " (item (record-ref e item)) (rep (record-ref e rep)) ")"))
+          (None (str (item (record-ref e item)) (rep (record-ref e rep))))))
+      (: (-> (List GrammarElement) string))
+      (defun (elements-text es)
+        (join "" {listing (str " " (element e)) (:for e es)}))
+      (: (-> GrammarProduction string))
+      (defun (body p)
+        (match (record-ref p shape)
+          ((GsUnion alts) (str " " (item (GrOr alts))))
+          ((GsAlias i) (str " " (item i)))
+          ((GsNested i) (str " " (item i)))
+          ((GsSequence es) (elements-text es))
+          ((GsChecked t check home) (str " (" (hm-type-text c t) " #:check " (text check) " #:module " home ")"))))
+      (def type-params (record-ref (snd (list-head productions)) type-params))
+      (def grammar-key (type-key key (text grammar)))
+      (def head (if (list-empty? type-params) grammar-key
+                    (str "(" grammar-key " " (join " " (list-map text type-params)) ")")))
+      (str "(def/grammar #:rules-only " head "\n  "
+           (join "\n  " {listing (str "(" (text k) (body p) ")") (:for (Tuple k p) productions)})
+           ")"))
+    (def type-decls
+      (list-append class-type-decls
+                   (list-append (list-map serialize-class-import classes-to-publish)
+                                (list-append {listing (serialize-type-def td r) (:for (Tuple td r) types-to-export)}
+                                             {listing (serialize-grammar g ps) (:for (Tuple g ps) grammars-to-export)}))))
+    ;; The traits in dependency order, each followed by its deprecated
+    ;; methods.
+    (def trait-decls
+      (let ()
+        (: (-> TraitInfo (List Symbol)))
+        (defun (depends-on info)
+          (list-append {listing (record-ref k trait) (:for (Tuple _ ks) (by-text (record-ref info member-wheres))) (:subloop) (:for k ks)}
+                       (list-map #(record-ref & trait) (record-ref info superclasses))))
+        (: (-> (List (Tuple Symbol TraitInfo)) (HashSet Symbol) (List (Tuple Symbol TraitInfo)) (List (Tuple Symbol TraitInfo))))
+        (defun (order pending placed acc)
+          (match pending
+            (Nil (list-reverse acc))
+            (_
+             (: (-> Symbol bool))
+             (defun (pending? d) (loop (:for (Tuple n _) pending) (:finish (= n d) #t) => #f))
+             (def ready {listing e (:for e pending)
+                                 (:when (loop (:for d (depends-on (snd e)))
+                                              (:finish (and (not (hashset-contains? placed d)) (pending? d)) #f)
+                                          => #t))})
+             (def blocked {listing e (:for e pending)
+                                   (:when (not (loop (:for d (depends-on (snd e)))
+                                                     (:finish (and (not (hashset-contains? placed d)) (pending? d)) #f)
+                                                 => #t)))})
+             (match ready
+               (Nil (list-append (list-reverse acc) blocked))
+               (_ (order blocked
+                         (loop (:for (Tuple n _) ready) (:acc s (folding placed (hashset-add s n))) => s)
+                         (list-append (list-reverse ready) acc)))))))
+        (: (-> Symbol TraitInfo string))
+        (defun (deprecations trait info)
+          (join "" {listing (str " (:deprecated " (text mk) " \""
+                                 (string-replace (string-replace instead "\\" "\\\\") "\"" "\\\"") "\")")
+                            (:for m (trait-method-names info))
+                            (:let mk (method-key trait m))
+                            (:when-let (Some instead) (map-try-ref (record-ref env deprecated-names) mk))}))
+        {listing (str (serialize-trait trait info) (deprecations trait info))
+                 (:for (Tuple trait info) (order exported-traits (hashset-empty) '()))}))
+    (def withheld-keys (list->hashset (list-map fst withheld)))
+    (: (-> HMType bool))
+    (defun (names-withheld? t)
+      (match t
+        ((TCon n args _) (or (hashset-contains? withheld-keys n) (list-any? names-withheld? args)))
+        ((TTuple args _) (list-any? names-withheld? args))
+        ((TFun args ret _ _) (or (list-any? names-withheld? args) (names-withheld? ret)))
+        (_ #f)))
+    (: (-> Symbol string int))
+    (defun (via-steps trait k)
+      (: (-> string (HashSet string) int))
+      (defun (steps k seen)
+        (match (map-try-ref (record-ref reg impl-targets) (Tuple trait k))
+          ((Some it) #:when (and (option-some? (record-ref it via)) (not (hashset-contains? seen k)))
+           (def (Some via) (record-ref it via) :panic)
+           (match (impl-for ch reg trait via)
+             ((Some (Tuple target _)) (+ 1 (steps (record-ref target key) (hashset-add seen k))))
+             (None 1)))
+          (_ 0)))
+      (steps k (hashset-empty)))
+    (def impl-entries
+      (let ()
+        (def sorted
+          (sort-list (fun (a b)
+                       (def (Tuple (Tuple t1 k1) _) a)
+                       (def (Tuple (Tuple t2 k2) _) b)
+                       (match (compare (text t1) (text t2)) (0 (compare k1 k2)) (o o)))
+                     (map->list (record-ref reg implementations))))
+        (def kept
+          {listing e
+                   (:for e sorted)
+                   (:let (Tuple tk impl) e)
+                   (:let (Tuple trait k) tk)
+                   (:let (Tuple target _) impl)
+                   (:when (match (map-try-ref (record-ref reg impl-targets) (Tuple trait k))
+                            ((Some it) (not (dyn-type? (text (record-ref it ctor)))))
+                            (None #t)))
+                   (:when (or (hashset-contains? exported-trait-set trait)
+                              (and (hashset-contains? own-impl-keys (Tuple trait k))
+                                   (not (hashset-contains? own-trait-names trait)))))
+                   (:when (not (names-withheld? target)))})
+        {listing (Tuple (Tuple trait target) (serialize-impl trait k target assocs))
+                 (:for (Tuple tk impl)
+                       (sort-list (fun (a b)
+                                    (def (Tuple (Tuple t1 k1) _) a)
+                                    (def (Tuple (Tuple t2 k2) _) b)
+                                    (compare (via-steps t1 k1) (via-steps t2 k2)))
+                                  kept))
+                 (:let (Tuple trait k) tk)
+                 (:let (Tuple target assocs) impl)}))
+    (def impl-decls (list-map snd impl-entries))
+    ;; Nothing published may name a type this module withholds.
+    (unless (list-empty? withheld)
+      (: (-> string string void))
+      (defun (check what s)
+        (match (withheld-in s)
+          ((Some name)
+           (def n (text name))
+           (fail (str "Export Error: " what " names the type '" n "', which this module declares and does not \
+                       export. A type crosses a module boundary only when it is named in an (export ...), so an \
+                       importer has no way to resolve this. Write (export " n "), or (export " n ") with the \
+                       declaration marked #:opaque to keep its representation to this module's code.")))
+          (None unit)))
+      (loop (:for d defs)
+            (:do (check (str "the exported binding '" (record-ref d name) "'")
+                        (signature-types (record-ref d name) (record-ref d signature)))))
+      (loop (:for (Tuple td _) types-to-export)
+            (:when (not (record-ref td opaque)))
+            (:do (check (str "the exported type '" (text (bare (record-ref td name))) "'") (serialize-type-def td #f))))
+      (loop (:for info externs-to-export)
+            (:do (check (str "the exported foreign import '" (text (record-ref info alias)) "'") (serialize-extern info))))
+      (loop (:for t trait-decls) (:do (check "an exported trait" t)))
+      (loop (:for (Tuple tt t) impl-entries)
+            (:let (Tuple trait _) tt)
+            (:do (check (str "the implementation of '" (text trait) "'") t))))
+    ;; Other modules' types that what crosses names, with their declarations,
+    ;; until nothing new is named.
+    (def carried-types
+      (let ()
+        (def re-exported-keys (list->hashset {listing (record-ref t key) (:for t re-exported-types)}))
+        (def foreign
+          (distinct-by (fun (e) (record-ref (snd3 e) name))
+                       {listing e (:for e all-type-declarations)
+                                  (:let (Tuple m td _) e)
+                                  (:when (and (not (= m key)) (not (hashset-contains? re-exported-keys (text (record-ref td name))))))}))
+        (: (-> (List string) (HashSet string)))
+        (defun (tokens texts)
+          (loop (:for t texts) (:acc s (folding (hashset-empty) (hashset-union s (tokens-of t)))) => s))
+        (: (-> (HashSet string) (HashSet string) (List PubType) (List PubType)))
+        (defun (grow named carried acc)
+          (def found {listing e (:for e foreign)
+                                (:let k (text (record-ref (snd3 e) name)))
+                                (:when (and (hashset-contains? named k) (not (hashset-contains? carried k))))})
+          (if (list-empty? found)
+              (list-reverse acc)
+              (let ()
+                (def entries {listing (PubType (name "") (key (text (record-ref td name))) (origin-module m)
+                                               (decl (serialize-type-def td r)))
+                                      (:for (Tuple m td r) found)})
+                (grow (tokens (list-map #(record-ref & decl) entries))
+                      (loop (:for e entries) (:acc s (folding carried (hashset-add s (record-ref e key)))) => s)
+                      (list-append (list-reverse entries) acc)))))
+        (grow (tokens (list-append type-decls
+                                   (list-append (list-map #(record-ref & decl) re-exported-types)
+                                                (list-append extern-decls
+                                                             (list-append trait-decls
+                                                                          (list-append impl-decls
+                                                                                       {listing (signature-types (record-ref d name) (record-ref d signature))
+                                                                                                (:for d defs)}))))))
+              (hashset-empty)
+              '())))
+    (Tuple type-decls re-exported-types carried-types extern-decls trait-decls impl-decls defs))
+
+  ;; ---- Bodies, macros and the lists --------------------------------------
+  (: (-> InlineTemplate (List (Tuple string string))))
+  (defun (qualification-text tpl)
+    {listing (Tuple (text n) (text q)) (:for (Tuple n q) (by-text (record-ref tpl qualification)))})
+  (def inline-templates
+    {listing (PubTemplate (trait-name (text trait)) (method-name (text m)) (impl-key k)
+                          (origin-module (record-ref tpl origin-module))
+                          (params (list-map text (record-ref tpl params)))
+                          (body (expr-text-from (record-ref tpl origin-module)
+                                                (publish-body (record-ref tpl params) (record-ref tpl body))))
+                          (qualification (qualification-text tpl)))
+             (:for (Tuple tmk tpl) inline-templates-to-export)
+             (:let (Tuple trait m k) tmk)})
+  (def constrained-bodies
+    {listing (PubBody (name (text n)) (origin-module home) (params (list-map text ps))
+                      (keywords {listing (Tuple (text kw) (expr-text-from home (publish-body (list-append ps (list-take ks i)) d)))
+                                         (:for (Tuple i kd) (indexed (->list (zip ks (record-ref tpl defaults)))))
+                                         (:let (Tuple kw d) kd)})
+                      (body (expr-text-from home (publish-body (list-append ps ks) (record-ref tpl body))))
+                      (qualification (qualification-text tpl))
+                      (inline (record-ref tpl inline)))
+             (:for (Tuple n tpl) constrained-bodies-to-export)
+             (:let home (record-ref tpl origin-module))
+             (:let ps (record-ref tpl params))
+             (:let ks (record-ref tpl keywords))})
+  (: (-> (List string) (List MacroEntry)))
+  (defun (publish names)
+    {listing (MacroEntry (name n) (module-name key) (transformer n)) (:for n names)})
+  (: (-> string (List MacroEntry)))
+  (defun (again kind)
+    {listing e (:for (Tuple k e) (record-ref declared re-exported)) (:when (= k kind))})
+  (def macros (list-append (publish (record-ref declared macros)) (again "macro")))
+  (def pattern-macros (list-append (publish (record-ref declared patterns)) (again "pattern macro")))
+  (def hash-macros (list-append (publish (record-ref declared hashes)) (again "hash macro")))
+  (def clause-macros (list-append (publish (record-ref declared clauses)) (again "clause macro")))
+  (def acc-macros (list-append (publish (record-ref declared accs)) (again "collector macro")))
+  (def (Tuple type-decls re-exported-types carried-types extern-decls trait-decls impl-decls defs) decl-metadata)
+  (def exported-names (list->hashset {listing (string->symbol (record-ref d name)) (:for d defs)}))
+  (def elsewhere-params
+    {listing (str (text n) "|" (join "," (list-map int->string positions)))
+             (:for (Tuple on positions)
+                   (sort-list (fun (a b)
+                                (def (Tuple (Tuple o1 n1) _) a)
+                                (def (Tuple (Tuple o2 n2) _) b)
+                                (match (compare o1 o2) (0 (compare (text n1) (text n2))) (o o)))
+                              (map->list (record-ref reg elsewhere-params))))
+             (:let (Tuple origin n) on)
+             (:when (and (= origin "") (hashset-contains? exported-names n)))})
+  (def double-defs
+    {listing (text n) (:for (Tuple n _) (by-text (record-ref reg double-defs))) (:when (hashset-contains? exported-names n))})
+  (: (-> (List Symbol) (List string)))
+  (defun (exported-texts names)
+    (list-map text (sort-names {listing n (:for n names) (:when (hashset-contains? exported-names n))})))
+  (def exported-list (hashset->list exported-names))
+  (def defect-types
+    (list-sort (distinct {listing (record-ref i clr-name)
+                                  (:for d own-all)
+                                  (:when-let (TImportClass infos _) d)
+                                  (:subloop)
+                                  (:for i infos)
+                                  (:when (record-ref i defect))})))
+  (def no-macros?
+    (and (list-empty? macros) (list-empty? pattern-macros) (list-empty? hash-macros)
+         (list-empty? clause-macros) (list-empty? acc-macros)))
+  (def empty (empty-published))
+  (record-set empty
+              (type-decls type-decls)
+              (re-exported-types re-exported-types)
+              (carried-types carried-types)
+              (extern-decls extern-decls)
+              (trait-decls trait-decls)
+              (trait-origins
+               (if (list-empty? trait-decls)
+                   '()
+                   {listing (Tuple (text trait) origin)
+                            (:for (Tuple trait _) exported-traits)
+                            (:when-let (Some origin) (map-try-ref (record-ref reg trait-origins) trait))
+                            (:when (not (= origin key)))}))
+              (impl-decls impl-decls)
+              (defs defs)
+              (inline-templates inline-templates)
+              (macros macros)
+              (pattern-macros pattern-macros)
+              (hash-macros hash-macros)
+              (clause-macros clause-macros)
+              (acc-macros acc-macros)
+              (macro-trait-methods
+               (if no-macros?
+                   '()
+                   {listing x
+                            (:for m (sort-names (set-names (record-ref env trait-method-names))))
+                            (:subloop)
+                            (:for x (match (trait-method-of reg m)
+                                      ((Some (Tuple _ b)) #:when (not (= b m)) (list (text m) (text b)))
+                                      (_ (list (text m)))))}))
+              (elsewhere-params elsewhere-params)
+              (double-defs double-defs)
+              (blocking-defs (exported-texts (blocking-definitions reg (record-ref ch cells) typed)))
+              (waiting-defs (exported-texts (waiting-definitions reg typed)))
+              (raising-defs {listing (str (text n) "|" (join "," types))
+                                     (:for (Tuple n types) (published-sets ch reg checked exported-list))})
+              (run-time-type-params
+               (published-run-time-params ch reg typed (fun (n) (hashset-contains? exported-names n))))
+              (constrained-bodies constrained-bodies)
+              (unit-decls {listing source
+                                   (:for (Tuple m source) (record-ref (record-ref reg unit-table) sources))
+                                   (:when (= m key))})
+              (defect-types defect-types)))
+
+;; The key of the method `m` of `trait` (`Naming.traitMethodKeyOf`).
+(: (-> Symbol Symbol Symbol))
+(defun (method-key trait m)
+  (string->symbol (trait-method-key (text trait) (text m))))
+
+(: (-> (Tuple %a %b %c) %b))
+(defun (snd3 t)
+  (match t ((Tuple _ b _) b)))
+
+(: (-> (List %a) (List (Tuple int %a))))
+(defun (indexed xs)
+  (loop (:for x xs) (:for i (range 0 1000000)) (:acc out (listing (Tuple i x))) => out))
+
+(: (-> (-> %a bool) (List %a) bool))
+(defun (list-any? p xs)
+  (loop (:for x xs) (:finish (p x) #t) => #f))
+
+(: (-> (Option %a) bool))
+(defun (option-none? o)
+  (match o ((Some _) #f) (None #t)))
+
+(: (-> string string))
+(defun (string-trim-start s)
+  (loop (:for ch (string->list s))
+        (:acc n (folding (Tuple 0 #t) (match n
+                                        ((Tuple k #t) #:when (char-whitespace? ch) (Tuple (+ k 1) #t))
+                                        ((Tuple k _) (Tuple k #f)))))
+    => (string-drop s (fst n))))
+
+(: (-> string char string))
+(defun (string-trim-start-char s ch)
+  (loop (:for x (string->list s))
+        (:acc n (folding (Tuple 0 #t) (match n
+                                        ((Tuple k #t) #:when (= x ch) (Tuple (+ k 1) #t))
+                                        ((Tuple k _) (Tuple k #f)))))
+    => (string-drop s (fst n))))
+
+;; ---------------------------------------------------------------------------
+;; Keying a published body
+;; ---------------------------------------------------------------------------
+
+;; `p` with each constructor it names, and its range, given to `key`.
+(: (-> (-> Symbol SrcRange Symbol) Pattern Pattern))
+(defun (key-pattern key p)
+  (: (-> (List Pattern) (List Pattern)))
+  (defun (each ps) (list-map #(key-pattern key &) ps))
+  (: (-> (Option Pattern) (Option Pattern)))
+  (defun (tail t) (match t ((Some x) (Some (key-pattern key x))) (None None)))
+  (match p
+    ((PConstruct n args r) (PConstruct (key n r) (each args) r))
+    ((PList items t r) (PList (each items) (tail t) r))
+    ((PVec items t r) (PVec (each items) (tail t) r))
+    ((PArray items t r) (PArray (each items) (tail t) r))
+    ((PTuple items r) (PTuple (each items) r))
+    ((POr alts r) (POr (each alts) r))
+    ((PAnd alts r) (PAnd (each alts) r))
+    ((PView step inner r) (PView step (key-pattern key inner) r))
+    ((PFieldOr label field other r)
+     (PFieldOr label (key-pattern key field) (match other ((Ok x) (Ok (key-pattern key x))) ((Err e) (Err e))) r))
+    (leaf leaf)))
+
+;; `e` with `f` over its children, then `node` over it.
+(: (-> (-> Expr Expr) Expr Expr))
+(defun (bottom-up node e)
+  (node (map-children #(bottom-up node &) #t e)))
+
+;; `body` with each use of a name that cases of several unions have written
+;; as the case inference chose for it (`AlphaRename.keyChosenCases`).
+(: (-> Expr Expr))
+(defun (key-chosen-cases body)
+  (: (-> Symbol SrcRange Symbol))
+  (defun (key n r) (match (chosen-case r n) ((Some k) k) (None n)))
+  (: (-> Pattern Pattern))
+  (defun (pattern p) (key-pattern key p))
+  (bottom-up (fun (e)
+               (match e
+                 ((EIdent n r) (EIdent (key n r) r))
+                 ((EMatch target clauses r)
+                  (EMatch target {listing (Tuple (pattern p) g b) (:for (Tuple p g b) clauses)} r))
+                 ((EDefMatch binder scrutinee failure sequel r)
+                  (EDefMatch (pattern binder) scrutinee (map-def-failure (fun (x) x) pattern failure) sequel r))
+                 (other other)))
+             body))
+
+;; `body` with each type and constructor it names written as its key
+;; (`AlphaRename.keyTypeSpellings`).
+;; - `value-key-of`, `type-key-of`, `trait-key-of`: a spelling's key in each
+;;   namespace, or `None` for a name that is no spelling of one.
+;; - A name `bound?` holds is a binding of the module, and is left.
+(: (-> (-> Symbol (Option Symbol)) (-> Symbol (Option Symbol)) (-> Symbol (Option Symbol)) (-> Symbol bool)
+       (List Symbol) Expr Expr))
+(defun (key-type-spellings value-key-of type-key-of trait-key-of bound? params body)
+  (: (-> (-> Symbol (Option Symbol)) Symbol Symbol))
+  (defun (or-self f n) (match (f n) ((Some k) k) (None n)))
+  (def subst
+    (loop (:for n (hashset->list (free-names (list->hashset params) body)))
+          (:when (not (bound? n)))
+          (:when-let (Some k) (value-key-of n))
+          (:acc m (folding (map-empty) (map-set m n k)))
+      => m))
+  (: (-> FType FType))
+  (defun (ftype t)
+    (match t
+      ((TName n r) (if (string-starts-with? (text n) "'") t (TName (or-self type-key-of n) r)))
+      ((TApp n (List (TName tr tr-range) item impl-type) r) #:when (= (text n) "assoc")
+       (TApp n (list (TName (or-self trait-key-of tr) tr-range) item (ftype impl-type)) r))
+      ((TApp n (Cons (TName tr tr-range) items) r) #:when (= (text n) "dyn")
+       (TApp n (Cons (TName (or-self trait-key-of tr) tr-range) (list-map ftype items)) r))
+      ((TApp n args r) (TApp (or-self type-key-of n) (list-map ftype args) r))
+      ((TArrow mandatory keywords rest ret colour r)
+       (TArrow (list-map ftype mandatory)
+               {listing (Tuple k (ftype kt)) (:for (Tuple k kt) keywords)}
+               (match rest ((Some x) (Some (ftype x))) (None None))
+               (ftype ret) colour r))))
+  (: (-> (Option FType) (Option FType)))
+  (defun (ann a) (match a ((Some t) (Some (ftype t))) (None None)))
+  (: (-> DefunArg DefunArg))
+  (defun (arg a)
+    (match a
+      ((MandatoryArg n (Some t)) (MandatoryArg n (Some (ftype t))))
+      (other other)))
+  (: (-> Pattern Pattern))
+  (defun (pattern p) (key-pattern (fun (n r) (or-self value-key-of n)) p))
+  (bottom-up (fun (e)
+               (match e
+                 ((ECast t x r) (ECast (ftype t) x r))
+                 ((ELet n fun? args a v b r) (ELet n fun? (list-map arg args) (ann a) v b r))
+                 ((ELetRec bs b r)
+                  (ELetRec {listing (Tuple n fun? (list-map arg args) (ann a) v) (:for (Tuple n fun? args a v) bs)} b r))
+                 ((ELetMutable n a v b r) (ELetMutable n (ann a) v b r))
+                 ((EMatch target clauses r)
+                  (EMatch target {listing (Tuple (pattern p) g b) (:for (Tuple p g b) clauses)} r))
+                 ((EDefMatch binder scrutinee failure sequel r)
+                  (EDefMatch (pattern binder) scrutinee (map-def-failure (fun (x) x) pattern failure) sequel r))
+                 (other other)))
+             (rename-free subst body)))
+
+;; Whether `args` are the variables `params` name, in order.
+(: (-> (List HMType) (List Symbol) bool))
+(defun (variables-of? args params)
+  (and (= (list-length args) (list-length params))
+       (loop (:for a args)
+             (:for p params)
+             (:finish (match a
+                        ((TVar v) (not (= (string-trim-start-char (text v) #\') (string-trim-start-char (text p) #\'))))
+                        (_ #t))
+                      #f)
+         => #t)))

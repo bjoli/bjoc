@@ -1,0 +1,366 @@
+;; (bjoc publish-text) — types, expressions and patterns as the source text
+;; a module's interface file publishes, as `Codegen.fs` writes them
+;; (`serializeHMType`, `serializeTplType`, `serializeFType`,
+;; `serializeExprFrom`).
+;;
+;; - The reader reads each text back to what it was written from.
+;; - A body is marked with the module that wrote it where that differs from
+;;   the module around it: `(%origin "key" form)`.
+;; - An expression no source form can write (a bare list literal, a splice,
+;;   a `try` with handlers, a local function with keyword or rest
+;;   parameters) raises; `serializable?` returns whether one does not.
+
+(export hm-type-text
+        tpl-type-text
+        ftype-text
+        expr-text
+        expr-text-from
+        serializable?)
+
+(import (std prelude))
+(import (std hashset))
+(import (only (std maths) quotient remainder))
+(import (bjoc ast))
+(import (bjoc types))
+(import (bjoc registry))
+(import (only (bjoc fail) fail))
+(import (only (bjoc ast-util) expr-range pattern-range mandatory-names free-names
+              field-or-pattern-marker pattern-error-marker))
+(import (only (bjoc type-show) arrow-head dyn-type? dyn-trait-of dyn-assoc-names-of))
+
+(import/class
+  (ClrString (: System.String)))
+
+(import/extern
+  (from-clr (: BjolangRuntime.StringFromClr (-> ClrString string) #:no-raise)))
+
+;; ---------------------------------------------------------------------------
+;; Types
+;; ---------------------------------------------------------------------------
+
+;; How a type constructor is spelled (`Codegen.shortPrimitiveName`).
+(: (-> Symbol string))
+(defun (short-primitive-name key)
+  (case (symbol->string key)
+    ("System.Int32" "int")
+    ("String" "string")
+    ("System.Boolean" "bool")
+    ("System.Void" "void")
+    (else (symbol->string key))))
+
+(: (-> (List string) string))
+(defun (parens parts)
+  (str "(" (string-join (list->vec parts) " ") ")"))
+
+;; `t` as published (`Codegen.serializeHMType`). A cell nothing solved is
+;; `object`.
+(: (-> Cells HMType string))
+(defun (hm-type-text c t)
+  (: (-> HMType string))
+  (defun (go t)
+    (match (resolve-head c t)
+      ((TCon name args _) #:when (dyn-type? (symbol->string name))
+       (def n (symbol->string name))
+       (parens (list-append (list "dyn" (dyn-trait-of n))
+                            {listing part
+                                     (:for (Tuple a t) (zip (dyn-assoc-names-of n) args))
+                                     (:subloop)
+                                     (:for part (list (str "#:" a) (go t)))})))
+      ((TCon name Nil _) (short-primitive-name name))
+      ((TCon name args _) (parens (Cons (short-primitive-name name) {listing (go a) (:for a args)})))
+      ((TVar n) (symbol->string n))
+      ((TFun args ret eff _)
+       (parens (Cons (arrow-head c eff) (list-append {listing (go a) (:for a args)} (list (go ret))))))
+      ((TTuple ts _) (parens (Cons "Tuple" {listing (go t) (:for t ts)})))
+      ((TMeta _) "object")
+      ((TAssoc tr a impl _) (parens (list "assoc" (symbol->string tr) (symbol->string a) (go impl))))
+      ((TNum carrier u _)
+       (parens (Cons "units"
+                     (Cons (go carrier)
+                           {listing (str n "^" (rational-text q))
+                                    (:for (Tuple atom q) (unit-entries (unit-prune c u)))
+                                    (:when-let (Some n) (match atom
+                                                          ((UName n) (Some n))
+                                                          ((UVar v) (Some v))
+                                                          ((UMeta _) None)))}))))))
+  (go t))
+
+;; A trait method's template type, the implementor applied written
+;; `('m a ...)` (`Codegen.serializeTplType`).
+(: (-> Cells string TplType string))
+(defun (tpl-type-text c implementor t)
+  (: (-> TplType string))
+  (defun (go t)
+    (match t
+      ((TplCon name Nil) (short-primitive-name name))
+      ((TplCon name args) (parens (Cons (short-primitive-name name) {listing (go a) (:for a args)})))
+      ((TplVar n) (symbol->string n))
+      ((TplFun args ret eff)
+       (parens (Cons (arrow-head c eff) (list-append {listing (go a) (:for a args)} (list (go ret))))))
+      ((TplTuple ts) (parens (Cons "Tuple" {listing (go t) (:for t ts)})))
+      ((TplHole args)
+       (parens (Cons (str "'" (trim-quotes implementor)) {listing (go a) (:for a args)})))))
+  (go t))
+
+(: (-> string string))
+(defun (trim-quotes s)
+  (if (string-starts-with? s "'") (trim-quotes (string-drop s 1)) s))
+
+;; A type as written (`Codegen.serializeFType`).
+(: (-> FType string))
+(defun (ftype-text t)
+  (match t
+    ((TName n _) (symbol->string n))
+    ((TApp n args _) (parens (Cons (symbol->string n) {listing (ftype-text a) (:for a args)})))
+    ((TArrow mandatory keywords rest ret colour _)
+     (parens (Cons (match colour (Suspending "-bjo->") (_ "->"))
+                   (list-append {listing (ftype-text a) (:for a mandatory)}
+                                (list-append {listing (str "(#:" (symbol->string k) " " (ftype-text kt) ")")
+                                                      (:for (Tuple k kt) keywords)}
+                                             (list-append (match rest
+                                                            ((Some r) (list (str "#:rest " (ftype-text r))))
+                                                            (None '()))
+                                                          (list (ftype-text ret))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Expressions
+;; ---------------------------------------------------------------------------
+
+;; `s` escaped for a string literal (`Codegen.escapeSexpr`).
+(: (-> string string))
+(defun (escaped s)
+  (string-replace (string-replace (string-replace (string-replace s "\\" "\\\\") "\"" "\\\"") "\n" "\\n") "\t" "\\t"))
+
+;; `#\xHEX`, the spelling of a character that reads back for every code
+;; point.
+(: (-> int string))
+(defun (char-text c)
+  (: (-> int string))
+  (defun (hex n)
+    (def d (remainder n 16))
+    (def digit (string-take (string-drop "0123456789ABCDEF" d) 1))
+    (if (< n 16) digit (str (hex (quotient n 16)) digit)))
+  (str "#\\x" (hex c)))
+
+(: (-> SrcRange string))
+(defun (range-module r)
+  (from-clr (.-Module r)))
+
+;; `text` marked as written by `own` where the surroundings are `cur`'s
+;; (`Codegen.marked`). `cur` empty writes no marks.
+(: (-> string string string string))
+(defun (marked cur own text)
+  (if (and (not (= cur "")) (not (= own "")) (not (= own cur)))
+      (str "(%origin \"" (escaped own) "\" " text ")")
+      text))
+
+(: (-> string string string))
+(defun (within cur own)
+  (if (or (= cur "") (= own "")) cur own))
+
+;; The positional parameters of `args`; raises for a keyword or rest one,
+;; which a `(fun ...)` cannot write.
+(: (-> (List DefunArg) (List string)))
+(defun (plain-params args)
+  (def names (mandatory-names args))
+  (unless (= (list-length names) (list-length args))
+    (fail "an inline template body may not contain a local function with keyword or rest parameters"))
+  {listing (symbol->string n) (:for n names)})
+
+;; A local `defun`'s parameters as written, each with its type.
+(: (-> (List DefunArg) (List string)))
+(defun (defun-params args)
+  {listing (match a
+             ((MandatoryArg n (Some t)) (str "(: " (symbol->string n) " " (ftype-text t) ")"))
+             ((MandatoryArg n None) (symbol->string n))
+             (_ (fail "an inline template body may not contain a local function with keyword or rest parameters")))
+           (:for a args)})
+
+;; `e` as source, inside a body of the module `cur` (`serializeExprAt`).
+(: (-> string Expr string))
+(defun (expr-at cur e)
+  (def own (range-module (expr-range e)))
+  (marked cur own (expr-node (within cur own) e)))
+
+(: (-> string Expr string))
+(defun (expr-node here e)
+  (: (-> Expr string))
+  (defun (go e) (expr-at here e))
+  (: (-> (List Expr) (List string)))
+  (defun (all es) {listing (go e) (:for e es)})
+  (match e
+    ((EInt v _) v)
+    ((EString v _) (str "\"" (escaped v) "\""))
+    ((EChar c _) (char-text c))
+    ((EBool b _) (if b "#t" "#f"))
+    ((EResolved n _) (symbol->string n))
+    ((EQuotedSymbol s _) (str "'" (symbol->string s)))
+    ((EKeyword k _) (str "#:" (symbol->string k)))
+    ((EIdent n _) (symbol->string n))
+    ((ETuple items _) (parens (Cons "Tuple" (all items))))
+    ((EApp (EResolved marker _) (List sync bjo) _) #:when (= (symbol->string marker) "%by-colour")
+     (parens (list "by-colour" (parens (list "#:sync" (go sync))) (parens (list "#:bjo" (go bjo))))))
+    ((EApp target args _) (parens (Cons (go target) (all args))))
+    ((ECast t v _) (parens (list "cast" (ftype-text t) (go v))))
+    ((EDynPack tr v _) (parens (list "dyn" (symbol->string tr) (go v))))
+    ((ELetMono n value body _) (parens (list "let/mono" (symbol->string n) (go value) (go body))))
+    ((ELet n #t args ann value body _)
+     #:when (not (hashset-contains? (free-names (list->hashset (mandatory-names args)) value) n))
+     (parens (list "let" "()" (local-defun here n args ann value) (go body))))
+    ((ELet n fun? args ann value body _)
+     (: (-> string string))
+     (defun (annotated v)
+       (match ann
+         ((Some t) (parens (list ":" v (ftype-text t))))
+         (None v)))
+     (def value-text
+       (if fun?
+           (parens (list "fun" (parens (plain-params args)) (annotated (go value))))
+           (annotated (go value))))
+     (parens (list "let" (parens (list (parens (list (symbol->string n) value-text)))) (go body))))
+    ((ELetRec bindings body _)
+     (def defs
+       {listing (if fun?
+                    (local-defun here n args ann value)
+                    (parens (list "def"
+                                  (match ann
+                                    ((Some t) (parens (list ":" (symbol->string n) (ftype-text t))))
+                                    (None (symbol->string n)))
+                                  (go value))))
+                (:for (Tuple n fun? args ann value) bindings)})
+     (parens (list-append (list "let" "()") (list-append defs (list (go body))))))
+    ((ELetMutable n _ value body _)
+     (parens (list "let" "()" (parens (list "def/mutable" (symbol->string n) (go value))) (go body))))
+    ((ESet n v _) (parens (list "set!" (symbol->string n) (go v))))
+    ((EIf c t f _) (parens (list "if" (go c) (go t) (go f))))
+    ((EWhen c b negated _) (parens (list (if negated "unless" "when") (go c) (go b))))
+    ((EFun args body colour _)
+     (parens (list (match colour (Suspending "bjoroutine") (_ "fun"))
+                   (parens {listing (symbol->string a) (:for a args)})
+                   (go body))))
+    ((ERecordUpdate n fields _)
+     (parens (Cons "record-set" (Cons (symbol->string n) {listing (parens (list (symbol->string k) (go v))) (:for (Tuple k v) fields)}))))
+    ((ERecordSet n fields _)
+     (parens (Cons "record-set!" (Cons (symbol->string n) {listing (parens (list (symbol->string k) (go v))) (:for (Tuple k v) fields)}))))
+    ((EGetField target f _) (parens (list "record-ref" (go target) (symbol->string f))))
+    ((EVec items _) (str "[" (string-join (list->vec (all items)) " ") "]"))
+    ((EArray items _) (str "#[" (string-join (list->vec (all items)) " ") "]"))
+    ((EMatch target clauses _)
+     (parens (Cons "match"
+                   (Cons (go target)
+                         {listing (match guard
+                                    ((Some g) (parens (list (pattern-at here pat) "#:when" (go g) (go body))))
+                                    (None (parens (list (pattern-at here pat) (go body)))))
+                                  (:for (Tuple pat guard body) clauses)}))))
+    ((ESeq body _) (parens (list "seq" (go body))))
+    ((EBjo body kind _)
+     (parens (list (match kind
+                     (SpawnScoped "bjo")
+                     (SpawnUnit "spawn")
+                     (SpawnDaemon "spawn/daemon")
+                     (SpawnDetached "spawn/detached"))
+                   (go body))))
+    ((ETaskEvent body _) (parens (list "task->event" (go body))))
+    ((EYield v _) (parens (list "yield" (go v))))
+    ((EYieldFrom s _) (parens (list "yield-from" (go s))))
+    ((EWithReturn n body _) (parens (list "with-return" (symbol->string n) (go body))))
+    ((EDefMatch binder scrutinee failure sequel _)
+     (def failure-forms
+       (match failure
+         (FailNone '())
+         (FailPropagate (list ":propagate"))
+         ((FailLeaveWith v) (list ":leave-with" (go v)))
+         ((FailDefault v) (list ":leave-with" (go v)))
+         ((FailLeave arms)
+          (Cons ":leave" {listing (parens (list (pattern-at here p) (go b))) (:for (Tuple p b) arms)}))))
+     (parens (list "begin"
+                   (parens (list-append (list "def" (pattern-at here binder) (go scrutinee)) failure-forms))
+                   (go sequel))))
+    ((ELetTuple names value body _)
+     (parens (list "begin"
+                   (parens (list "def" (parens (Cons "Tuple" {listing (symbol->string n) (:for n names)})) (go value)))
+                   (go body))))
+    ((EList _ _) (fail "an inline template body may not contain a bare list literal"))
+    ((ESplice _ _) (fail "an inline template body may not contain a spliced literal"))
+    ((ETryFinally body cleanup _) (parens (list "try" (go body) "#:finally" (go cleanup))))
+    ((ETryCatch _ _ _) (fail "an inline template body may not contain try/catch"))
+    ((EHoist body _) (parens (list "please-hoist-i-promise-i-am-not-naughty" (go body))))))
+
+;; A local `defun` as written: its parameters with their types, and its
+;; result type after `:`.
+(: (-> string Symbol (List DefunArg) (Option FType) Expr string))
+(defun (local-defun here name args ret value)
+  (parens (list-append (list "defun" (parens (Cons (symbol->string name) (defun-params args))))
+                       (list-append (match ret
+                                      ((Some t) (list ":" (ftype-text t)))
+                                      (None '()))
+                                    (list (expr-at here value))))))
+
+;; A pattern as source (`serializePatternAt`).
+(: (-> string Pattern string))
+(defun (pattern-at cur p)
+  (def own (range-module (pattern-range p)))
+  (marked cur own (pattern-node (within cur own) p)))
+
+(: (-> string Pattern string))
+(defun (pattern-node here p)
+  (: (-> Pattern string))
+  (defun (go p) (pattern-at here p))
+  (: (-> string (List Pattern) (Option Pattern) string))
+  (defun (seq-pattern head items tail)
+    (parens (Cons head (list-append {listing (go i) (:for i items)}
+                                    (match tail
+                                      ((Some t) (list (go t) "..."))
+                                      (None '()))))))
+  (match p
+    ((PWildcard _) "_")
+    ((PIdent n _) (symbol->string n))
+    ((PInt v _) v)
+    ((PString v _) (str "\"" (escaped v) "\""))
+    ((PChar c _) (char-text c))
+    ((PBool b _) (if b "#t" "#f"))
+    ((PKeyword k _) (str "#:" (symbol->string k)))
+    ((PQuotedSymbol s _) (str "'" (symbol->string s)))
+    ((PConstruct n args _) (parens (Cons (symbol->string n) {listing (go a) (:for a args)})))
+    ((PList items tail _) (seq-pattern "List" items tail))
+    ((PVec items tail _) (seq-pattern "Vec" items tail))
+    ((PArray items tail _) (seq-pattern "Array" items tail))
+    ((PTuple items _) (parens (Cons "Tuple" {listing (go i) (:for i items)})))
+    ((PTypeTest t binder _)
+     (parens (Cons ":is" (Cons t (match binder
+                                   ((Some b) (list (symbol->string b)))
+                                   (None '()))))))
+    ((POr alts _) (parens (Cons "or" {listing (go a) (:for a alts)})))
+    ((PAnd alts _) (parens (Cons "and" {listing (go a) (:for a alts)})))
+    ((PView step inner _) (str "(:view " (expr-at here step) " " (go inner) ")"))
+    ((PCompare bounds _)
+     (parens (match bounds
+               ((List (Tuple ">=" lo) (Tuple "<=" hi)) (list ":between" (go lo) (go hi)))
+               ((List (Tuple ">=" b)) (list ":at-least" (go b)))
+               ((List (Tuple "<=" b)) (list ":at-most" (go b)))
+               ((List (Tuple ">" b)) (list ":greater-than" (go b)))
+               ((List (Tuple "<" b)) (list ":less-than" (go b)))
+               (_ (fail "Internal error: a comparison the parser does not write")))))
+    ((PFieldOr label field other _)
+     (def other-text
+       (match other
+         ((Ok p) (go p))
+         ((Err message) (str "(" pattern-error-marker " \"" (escaped message) "\")"))))
+     (str "(" field-or-pattern-marker " (" (symbol->string label) " " (go field) ") " other-text ")"))))
+
+;; `e` as source, unmarked (`Codegen.serializeExpr`).
+(: (-> Expr string))
+(defun (expr-text e)
+  (expr-at "" e))
+
+;; `e` as source, published by the module `home` (`Codegen.serializeExprFrom`).
+(: (-> string Expr string))
+(defun (expr-text-from home e)
+  (expr-at home e))
+
+;; Whether `e` can be written as source (`Codegen.isSerializableTemplate`).
+(: (-> Expr bool))
+(defun (serializable? e)
+  (match (try (expr-text e) #:catch (System.Exception))
+    ((Ok _) #t)
+    ((Err _) #f)))
