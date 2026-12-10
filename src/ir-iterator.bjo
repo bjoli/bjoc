@@ -1,0 +1,247 @@
+;; (bjoc ir-iterator) — lowers the `MoveNext` of each iterator class that
+;; `(bjoc to-ir)` makes for a `(seq ...)`, as Roslyn lowers an iterator.
+;; It runs after the spill pass, so a `yield` stands where nothing waits on
+;; the stack.
+;;
+;; - Each local of `MoveNext` becomes a field of the class, so it keeps its
+;;   value from one call to the next, a spilled temporary too. The field is
+;;   `<name>5__N` for a local the source named and `<>h__N` for any other,
+;;   Roslyn's names, which a debugger reads. The exception local of a
+;;   `catch` stays a local.
+;; - `IYield x` stores `x` in `<>2__current` and the yield's number in
+;;   `<>1__state`, and returns `true`. The next call resumes at the
+;;   `ILabel` after it, which sets the state back to -1 (running).
+;; - A `return`, or the end of the body, returns `false`.
+;; - The body starts with a dispatch on the state: 0 starts the body, N
+;;   resumes after the yield N, any other state returns `false`.
+;; - Raises on a `yield` inside a `try` (not written yet) and on a local
+;;   whose address is taken.
+
+(export lower-iterators)
+
+(import (std prelude))
+(import (bjoc ir))
+(import (only (bjoc resolve) clr-named))
+(import (only (bjoc ast-util) source-name))
+(import (only (bjoc fail) fail format-pos))
+(import (only (bjoc ast) SrcRange))
+
+;; One `MoveNext`'s lowering: the class, its fields for the hoisted locals
+;; by local number, the locals added, the next local's number, and the
+;; resume labels made, newest first, each with its yield's number.
+(type (: Ix (Record (: class IrType)
+                    (: path string)
+                    (: hoisted (List (Tuple int IrMember)))
+                    (: added (List IrLocal) #:mutable)
+                    (: next-local int #:mutable)
+                    (: next-label int #:mutable)
+                    (: resumes (List (Tuple int int)) #:mutable))))
+
+(def t-int (clr-named "System.Int32"))
+(def t-bool (clr-named "System.Boolean"))
+(def t-void (clr-named "System.Void"))
+
+(: (-> IrType SrcRange IrNode IrExpr))
+(defun (mk t r node) (IrExpr (type t) (range r) (node node)))
+
+(: (-> SrcRange int IrExpr))
+(defun (int r n) (mk t-int r (ILit (CNumber (int->string n) t-int))))
+
+(: (-> SrcRange bool IrExpr))
+(defun (bool-value r b) (mk t-bool r (ILit (CBool b))))
+
+;; The class's field `name`.
+(: (-> Ix string IrMember))
+(defun (field ix name)
+  (IrOwnField (record-ref ix class) (str "F:" (record-ref ix path) "." name)))
+
+(: (-> Ix SrcRange IrExpr))
+(defun (this ix r) (mk (record-ref ix class) r IThis))
+
+;; Whether `e` can be evaluated with values below it on the stack: it holds
+;; no join, `try`, jump, `return` or `yield`.
+(: (-> IrExpr bool))
+(defun (plain? e)
+  (match (record-ref e node)
+    ((IJoin _ _) #f)
+    ((IGoto _) #f)
+    ((ILabel _) #f)
+    ((IReturn _) #f)
+    ((IYield _) #f)
+    ((ITryFinally _ _) #f)
+    ((ITryCatch _ _ _ _) #f)
+    (_ (loop (:for x (ir-children e)) (:acc (anding (plain? x)))))))
+
+;; The largest label `e` uses, or -1.
+(: (-> IrExpr int))
+(defun (max-label e)
+  (def own
+    (match (record-ref e node)
+      ((IJoin _ blocks) (loop (:for (Tuple l _) blocks) (:acc m (folding -1 (max m l))) => m))
+      ((IGoto l) l)
+      ((ILabel l) l)
+      (_ -1)))
+  (loop (:for x (ir-children e)) (:acc m (folding own (max m (max-label x)))) => m))
+
+;; The exception locals of the `catch` clauses in `e`.
+(: (-> IrExpr (List int)))
+(defun (catch-locals e)
+  (def own (match (record-ref e node) ((ITryCatch _ n _ _) (list n)) (_ '())))
+  (loop (:for x (ir-children e)) (:acc out (folding own (list-append out (catch-locals x)))) => out))
+
+;; The field the local `n` is hoisted to, if it is.
+(: (-> Ix int (Option IrMember)))
+(defun (hoisted ix n)
+  (loop (:for (Tuple k f) (record-ref ix hoisted)) (:finish (= k n) (Some f)) => None))
+
+;; A new local of type `t`, which holds a value only between two yields.
+(: (-> Ix IrType int))
+(defun (new-local! ix t)
+  (def n (record-ref ix next-local))
+  (record-set! ix (next-local (+ n 1)) (added (Cons (IrLocal (name "stored") (type t) (hidden #t)) (record-ref ix added))))
+  n)
+
+;; A store of `v` in the field `f`. A value that is not plain is computed
+;; into a new local first, so that `this` does not wait on the stack below
+;; a join or a yield.
+(: (-> Ix SrcRange IrMember IrExpr IrExpr))
+(defun (store ix r f v)
+  (if (plain? v)
+      (mk t-void r (IWrite f (list (this ix r) v)))
+      (let ()
+        (def k (new-local! ix (record-ref v type)))
+        (mk t-void r (ISeq (list (mk t-void r (ISetLocal k v))
+                                 (mk t-void r (IWrite f (list (this ix r) (mk (record-ref v type) r (ILocal k)))))))))))
+
+;; `e` with its locals read from their fields, and each yield and return
+;; lowered. `in-try` is whether a `try` encloses it.
+(: (-> Ix bool IrExpr IrExpr))
+(defun (lower ix in-try e)
+  (def r (record-ref e range))
+  (: (-> IrExpr IrExpr))
+  (defun (go x) (lower ix in-try x))
+  (: (-> (List IrExpr) (List IrExpr)))
+  (defun (all xs) {listing (go x) (:for x xs)})
+  (: (-> IrNode IrExpr))
+  (defun (node n) (IrExpr (type (record-ref e type)) (range r) (node n)))
+  (match (record-ref e node)
+    ((ILocal n)
+     (match (hoisted ix n)
+       ((Some f) (node (IRead f (list (this ix r)))))
+       (None e)))
+    ((ISetLocal n v)
+     (match (hoisted ix n)
+       ((Some f) (store ix r f (go v)))
+       (None (node (ISetLocal n (go v))))))
+    ((IAddrLocal n)
+     (match (hoisted ix n)
+       ((Some _) (fail (str "an out argument in a sequence, at " (format-pos r))))
+       (None e)))
+    ((IYield v)
+     (when in-try (fail (str "a yield inside a try, at " (format-pos r))))
+     (def k (+ (list-length (record-ref ix resumes)) 1))
+     (def l (record-ref ix next-label))
+     (record-set! ix (next-label (+ l 1)) (resumes (Cons (Tuple k l) (record-ref ix resumes))))
+     (mk t-void r (ISeq (list (store ix r (field ix "<>2__current") (go v))
+                              (store ix r (field ix "<>1__state") (int r k))
+                              (mk t-void r (IReturn (bool-value r #t)))
+                              (mk t-void r (ILabel l))
+                              (store ix r (field ix "<>1__state") (int r -1))))))
+    ((IReturn v)
+     (mk t-void r (ISeq (list (discard (go v)) (mk t-void r (IReturn (bool-value r #f)))))))
+    ((ISeq xs) (node (ISeq (all xs))))
+    ((ISetArg n v) (node (ISetArg n (go v))))
+    ((ICall m xs) (node (ICall m (all xs))))
+    ((INew m xs) (node (INew m (all xs))))
+    ((INewArray t xs) (node (INewArray t (all xs))))
+    ((IRead m xs) (node (IRead m (all xs))))
+    ((IWrite m xs) (node (IWrite m (all xs))))
+    ((IIf c a b) (node (IIf (go c) (go a) (go b))))
+    ((IJoin entry blocks) (node (IJoin (go entry) {listing (Tuple l (go b)) (:for (Tuple l b) blocks)})))
+    ((IIsInst t v) (node (IIsInst t (go v))))
+    ((INonNull v) (node (INonNull (go v))))
+    ((ICast t v) (node (ICast t (go v))))
+    ((IBox t v) (node (IBox t (go v))))
+    ((IThrow v) (node (IThrow (go v))))
+    ((ITryFinally a b) (node (ITryFinally (lower ix #t a) (lower ix #t b))))
+    ((ITryCatch a n f b)
+     (node (ITryCatch (lower ix #t a) n (match f ((Some x) (Some (lower ix #t x))) (None None)) (lower ix #t b))))
+    ((INewClosure t xs) (node (INewClosure t (all xs))))
+    ((IDelegate t m (Some x)) (node (IDelegate t m (Some (go x)))))
+    (_ e)))
+
+;; `x`, whose value, if any, is dropped.
+(: (-> IrExpr IrExpr))
+(defun (discard x)
+  (if (= (canonical-type (record-ref x type)) "System.Void")
+      x
+      (mk t-void (record-ref x range) (ISeq (list x (mk t-void (record-ref x range) (ISeq '())))))))
+
+;; The field name of the local `l`, number `n`.
+(: (-> IrLocal int string))
+(defun (field-name l n)
+  (match (source-name (record-ref l name) (record-ref l hidden))
+    ((Some s) (str "<" s ">5__" (int->string (+ n 1))))
+    (None (str "<>h__" (int->string (+ n 1))))))
+
+;; The iterator class `k` with its `MoveNext` lowered.
+(: (-> IrClass IrClass))
+(defun (lower-iterator k)
+  (def path (class-path k))
+  (def class (IrNested (IrOwn "" (match (record-ref k outer) ((Some o) o) (None "")) '())
+                       (record-ref k name)
+                       {listing (IrParam p) (:for p (record-ref k type-params))}))
+  (def move-next
+    (loop (:for d (record-ref k methods))
+          (:finish (= (record-ref (record-ref d function) name) "MoveNext") (record-ref d function))
+      => (fail (str "no MoveNext in " path))))
+  (def locals (record-ref move-next locals))
+  (def body (record-ref move-next body))
+  (def kept (catch-locals body))
+  (def lifted
+    {listing (Tuple n l (field-name l n))
+             (:for l locals) (:with n 0 (+ n 1))
+             (:when (not (list-contains? kept n)))})
+  (def ix (Ix (class class) (path path)
+              (hoisted {listing (Tuple n (IrOwnField class (str "F:" path "." name))) (:for (Tuple n _ name) lifted)})
+              (added '())
+              (next-local (list-length locals))
+              (next-label (+ (max-label body) 1))
+              (resumes '())))
+  (def r (record-ref body range))
+  (def lowered (lower ix #f body))
+  (def state (mk t-int r (IRead (field ix "<>1__state") (list (this ix r)))))
+  (: (-> int IrExpr))
+  (defun (state-is n) (mk t-bool r (ICall (IrOperator "op_Equality" t-int) (list state (int r n)))))
+  (def dispatch
+    (loop (:for (Tuple k l) (record-ref ix resumes))
+          (:acc d (folding (mk t-void r (IReturn (bool-value r #f)))
+                           (mk t-void r (IIf (state-is k) (mk t-void r (IGoto l)) d))))
+      => d))
+  (def new-body
+    (mk t-bool r (ISeq (list (mk t-void r (IIf (state-is 0) (mk t-void r (ISeq '())) dispatch))
+                             (store ix r (field ix "<>1__state") (int r -1))
+                             lowered
+                             (mk t-void r (IReturn (bool-value r #f)))))))
+  (def new-locals
+    (list-append {listing (if (list-contains? kept n) l (record-set l (hidden #t)))
+                          (:for l locals) (:with n 0 (+ n 1))}
+                 (list-reverse (record-ref ix added))))
+  (record-set k
+              (fields (list-append (record-ref k fields)
+                                   {listing (IrClassField (name name) (type (record-ref l type)) (attributes 1))
+                                            (:for (Tuple _ l name) lifted)}))
+              (methods {listing (if (= (record-ref (record-ref d function) name) "MoveNext")
+                                    (record-set d (function (record-set move-next (locals new-locals) (body new-body))))
+                                    d)
+                                (:for d (record-ref k methods))})))
+
+;; Whether `k` is an iterator class `(bjoc to-ir)` made.
+(: (-> IrClass bool))
+(defun (iterator? k)
+  (loop (:for f (record-ref k fields)) (:finish (= (record-ref f name) "<>1__state") #t) => #f))
+
+;; `m` with each iterator class's `MoveNext` lowered.
+(: (-> IrModule IrModule))
+(defun (lower-iterators m)
+  (record-set m (classes {listing (if (iterator? k) (lower-iterator k) k) (:for k (record-ref m classes))})))

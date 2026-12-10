@@ -88,11 +88,13 @@
                      (: loops (List (List (Tuple int (List Bound))))))))
 
 ;; What a module's lowering adds to it besides its functions: the closures
-;; its functions make, newest first, and how many there are; and each
-;; hoisted form's field and method, newest first.
+;; its functions make, newest first, and how many there are (iterator
+;; classes are counted with them); the iterator classes, newest first; and
+;; each hoisted form's field and method, newest first.
 (type (: Out (Record (: key string)
                      (: closures (List IrClosure) #:mutable)
                      (: count int #:mutable)
+                     (: iterators (List IrClass) #:mutable)
                      (: hoists (List (Tuple IrStatic IrFunction)) #:mutable))))
 
 ;; One function's lowering: the module's additions, the name its closures
@@ -623,6 +625,8 @@
     ((TLetRec bindings body) (letrec-in fx env e bindings body))
     ((TEventHandler receiver c n dt _ handler add) (event-handler fx env e receiver c n dt handler add))
     ((TLambda params body) (lambda-value fx env e params body))
+    ((TSeq body) (seq-value fx env e body))
+    ((TYield v) (as-value t (mk void-type (record-ref e range) (IYield (lower fx env v)))))
     ((TForeignStaticCall clr-name name args meta) (foreign-call fx env e None clr-name name args meta))
     ((TDotMethodCall receiver name args meta) (foreign-call fx env e (Some receiver) "" name args meta))
     ((TNewObject clr-name args meta) (new-object fx env e clr-name args meta))
@@ -2034,6 +2038,155 @@
          (cached-delegate r ct m t)
          (mk t r (IDelegate t m (Some (mk ct r (INewClosure ct values)))))))
     ((Err why) (hole fx e why))))
+
+;; `(seq body)` as a value: a new object of its iterator class, which is
+;; both the sequence and its enumerator, as Roslyn writes an iterator.
+;; - The class `<owner>d__N` is nested in the module class, with the type
+;;   parameters in scope. `iterator-class` describes its members.
+;; - It captures what `body` names as a closure does: the object is made,
+;;   then each captured value is stored in its field.
+;; - Its `MoveNext` is `body`, each `yield` an `IYield`; `(bjoc
+;;   ir-iterator)` lowers it after the spill pass.
+;; - Rejects a body that names an enclosing loop or block.
+(: (-> Fx Env TypedExpr TypedExpr IrExpr))
+(defun (seq-value fx env e body)
+  (def t (irt fx (record-ref e type)))
+  (def r (record-ref e range))
+  (def used (captures env body))
+  (match t
+    ((IrClr _ (Cons elem Nil))
+     (cond
+       ((loop (:for (Tuple _ b) used) (:finish (match b ((BMember _ _) #t) ((BEscape _ _) #t) (_ #f)) #t) => #f)
+        (hole fx e "a sequence that names an enclosing loop or block"))
+       (else
+        (def out (record-ref fx out))
+        (def n (record-ref out count))
+        (record-set! out (count (+ n 1)))
+        (def scope (record-ref fx tvars))
+        (def type-params {listing (type-param-name v) (:for v scope)})
+        (def cname (str "<" (record-ref fx owner) ">d__" (int->string n)))
+        (def outer (module-class (record-ref out key)))
+        (def ct (IrNested (IrOwn "" outer '()) cname {listing (IrParam p) (:for p type-params)}))
+        (def caps {listing (Tuple name (capture fx r ct name b)) (:for (Tuple name b) used)})
+        (def stored {listing f (:for (Tuple _ cap) caps) (:let (Tuple _ fo) cap) (:when-let (Some f) fo)})
+        (def inner-env
+          (loop (:for (Tuple name cap) caps)
+                (:let (Tuple ib _) cap)
+                (:acc en (folding (Env (names (map-empty)) (loops '())) (bind en name ib)))
+            => en))
+        (def ifx (Fx (cells (record-ref fx cells)) (reg (record-ref fx reg)) (cx (record-ref fx cx)) (out out)
+                     (owner (record-ref fx owner)) (self (record-ref fx self)) (tvars scope) (params '())
+                     (locals '()) (count 0) (labels 0) (made 0)))
+        (def lowered (discard (lower ifx inner-env body)))
+        (def fields {listing (Tuple fname ftype) (:for (Tuple fname ftype _) stored)})
+        (record-set! out (iterators (Cons (iterator-class ct outer cname type-params elem fields
+                                                          (list-reverse (record-ref ifx locals)) lowered r)
+                                          (record-ref out iterators))))
+        (def k (new-local fx "seq" ct #t))
+        (def made (mk ct r (ILocal k)))
+        (in-order r (Cons (mk void-type r (ISetLocal k (mk ct r (INew (iterator-ctor ct) '()))))
+                          (list-append {listing (mk void-type r (IWrite (closure-field ct fname) (list made v)))
+                                                (:for (Tuple fname _ v) stored)}
+                                       (list (mk t r (ILocal k)))))))))
+    (_ (hole fx e "a sequence of no element type"))))
+
+;; The .NET generic type definition `name`, which is loaded.
+(: (-> string ClrType))
+(defun (generic-definition name)
+  (match (try-resolve-type name)
+    ((Some t) t)
+    (None (fail (str "no .NET type " name)))))
+
+;; The constructor of the iterator class `ct`, which takes nothing.
+(: (-> IrType IrMember))
+(defun (iterator-ctor ct)
+  (def type-params (match ct ((IrNested _ _ args) {listing (match a ((IrParam p) p) (_ "")) (:for a args)}) (_ '())))
+  (IrOwnMethod ct ".ctor" (own-method-doc-id (closure-path ct) type-params "#ctor" '() '()) '()))
+
+;; The iterator class `ct`, named `cname` in the module class `outer`, of
+;; elements `elem`: Roslyn's shape for an iterator method.
+;; - Fields: `<>1__state` (-2 not enumerated yet, 0 running, -1 done, N
+;;   after the yield N), `<>2__current`, `<>l__initialThreadId`, then
+;;   `fields`, the captured values.
+;; - `GetEnumerator` returns the object itself on its first call on the
+;;   thread that made it, else a copy with the same captured values. Either
+;;   starts at state 0.
+;; - `MoveNext` is `body` with `locals`, still holding `IYield`s.
+;; - `Dispose` does nothing, `Reset` raises `NotSupportedException`.
+(: (-> IrType string string (List string) IrType (List (Tuple string IrType)) (List IrLocal) IrExpr SrcRange IrClass))
+(defun (iterator-class ct outer cname type-params elem fields locals body r)
+  (def path (closure-path ct))
+  (def t-int (clr-named "System.Int32"))
+  (def t-bool (clr-named "System.Boolean"))
+  (def t-object (clr-named "System.Object"))
+  (def enumerator (IrClr (generic-definition "System.Collections.Generic.IEnumerator`1") (list elem)))
+  (def plain-enumerator (clr-named "System.Collections.IEnumerator"))
+  (def plain-enumerable (clr-named "System.Collections.IEnumerable"))
+  (def this (mk ct r IThis))
+  (: (-> string IrMember))
+  (defun (field name) (IrOwnField ct (str "F:" path "." name)))
+  (def state (field "<>1__state"))
+  (def current (field "<>2__current"))
+  (def thread (field "<>l__initialThreadId"))
+  (: (-> int IrExpr))
+  (defun (int n) (mk t-int r (ILit (CNumber (int->string n) t-int))))
+  (: (-> IrExpr IrExpr IrExpr))
+  (defun (equal a b) (mk t-bool r (ICall (IrOperator "op_Equality" t-int) (list a b))))
+  (: (-> IrExpr IrMember IrExpr IrExpr))
+  (defun (write on f v) (mk void-type r (IWrite f (list on v))))
+  (: (-> (Result string IrMember) IrMember))
+  (defun (ok m) (match m ((Ok x) x) ((Err why) (fail why))))
+  (def thread-id (mk t-int r (IRead (ok (resolve-static-member "System.Environment" "CurrentManagedThreadId")) '())))
+  (: (-> string int (List IrLocal) IrType IrExpr (Option IrMember) IrMethodDef))
+  (defun (method name attributes method-locals result method-body overrides)
+    (IrMethodDef (function (IrFunction (name name) (type-params '()) (params '()) (result result)
+                                       (locals method-locals) (body method-body)))
+                 (attributes attributes)
+                 (overrides overrides)))
+  (def get-enumerator (IrOwnMethod ct "GetEnumerator" (own-method-doc-id path type-params "GetEnumerator" '() '()) '()))
+  (def fresh (mk ct r (ILocal 0)))
+  (def reuse
+    (mk t-bool r (IIf (equal (mk t-int r (IRead state (list this))) (int -2))
+                      (equal (mk t-int r (IRead thread (list this))) thread-id)
+                      (mk t-bool r (ILit (CBool #f))))))
+  (IrClass (namespace "") (name cname) (outer (Some outer)) (attributes 1048837) (type-params type-params)
+           (base (Some t-object))
+           (interfaces (list (IrClr (generic-definition "System.Collections.Generic.IEnumerable`1") (list elem))
+                             plain-enumerable enumerator (clr-named "System.IDisposable") plain-enumerator))
+           (fields (list-append (list (IrClassField (name "<>1__state") (type t-int) (attributes 1))
+                                      (IrClassField (name "<>2__current") (type elem) (attributes 1))
+                                      (IrClassField (name "<>l__initialThreadId") (type t-int) (attributes 1)))
+                                {listing (IrClassField (name fname) (type ftype) (attributes 6)) (:for (Tuple fname ftype) fields)}))
+           (methods
+            (list (method ".ctor" 6278 '() void-type
+                          (in-order r (list (mk void-type r (ICall (ok (resolve-constructor t-object '() '())) (list this)))
+                                            (write this state (int -2))
+                                            (write this thread thread-id)))
+                          None)
+                  (method "MoveNext" 486 locals t-bool body None)
+                  (method "get_Current" 2534 '() elem (mk elem r (IRead current (list this))) None)
+                  (method "Dispose" 486 '() void-type (mk void-type r (ISeq '())) None)
+                  (method "Reset" 486 '() void-type
+                          (mk void-type r (IThrow (mk t-object r (INew (ok (resolve-constructor (clr-named "System.NotSupportedException") '() '())) '()))))
+                          None)
+                  (method "GetEnumerator" 486 (list (IrLocal (name "fresh") (type ct) (hidden #t))) enumerator
+                          (mk enumerator r
+                              (IIf reuse
+                                   (in-order r (list (write this state (int 0)) (mk enumerator r IThis)))
+                                   (in-order r (Cons (mk void-type r (ISetLocal 0 (mk ct r (INew (iterator-ctor ct) '()))))
+                                                     (Cons (write fresh state (int 0))
+                                                           (list-append {listing (write fresh (field fname) (mk ftype r (IRead (field fname) (list this))))
+                                                                                 (:for (Tuple fname ftype) fields)}
+                                                                        (list (mk enumerator r (ILocal 0)))))))))
+                          None)
+                  (method "System.Collections.IEnumerator.get_Current" 2529 '() t-object
+                          (mk t-object r (ICast t-object (mk elem r (IRead current (list this)))))
+                          (Some (ok (resolve-instance-method plain-enumerator "get_Current" '()))))
+                  (method "System.Collections.IEnumerable.GetEnumerator" 481 '() plain-enumerator
+                          (mk plain-enumerator r (ICall get-enumerator (list this)))
+                          (Some (ok (resolve-instance-method plain-enumerable "GetEnumerator" '()))))))
+           (properties (list (IrPropertyDef (name "Current") (type elem) (getter (Some "get_Current")) (setter None))))
+           (custom '())))
 
 ;; `(add-handler! source Event handler)` or its removal: a call of the
 ;; source's `add_Event` or `remove_Event`, or the type's for a static event.
@@ -3460,7 +3613,7 @@
           (:for x ds)
           (:acc out (listing x))
       => out))
-  (def out (Out (key key) (closures '()) (count 0) (hoists '())))
+  (def out (Out (key key) (closures '()) (count 0) (iterators '()) (hoists '())))
   (def functions {listing f (:for d inner) (:subloop) (:for f (lower-function c reg cx out d))})
   (def init (module-init c reg cx out key inner))
   (def (Tuple classes unwritten) (declared-classes c reg cx out key inner))
@@ -3476,7 +3629,7 @@
                    (init init)
                    (functions (list-append functions {listing f (:for (Tuple _ f) hoisted)}))
                    (closures (list-reverse (record-ref out closures)))
-                   (classes classes))
+                   (classes (list-append classes (list-reverse (record-ref out iterators)))))
          skipped))
 
 ;; The holes of `e`: the reason of each `INotLowered` in it.
@@ -3505,6 +3658,7 @@
     ((IBox _ v) (ir-holes v))
     ((IThrow v) (ir-holes v))
     ((IReturn v) (ir-holes v))
+    ((IYield v) (ir-holes v))
     ((ITryFinally a b) (all (list a b)))
     ((IShared x) (ir-holes x))
     (_ '())))
