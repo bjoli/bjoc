@@ -1,0 +1,418 @@
+;; (bjoc driver) — bjoc behind the F# compiler's command line, so that `bjo`
+;; can run it as its compiler (`BJOLANG_COMPILER`).
+;;
+;; - Handles a build of programs: `[--roots FILE] [--quiet] FILE.bjo`, and
+;;   `--batch` with `--files-from` and `--report`.
+;;   The program is written beside its source as `FILE.exe`, with its
+;;   `.runtimeconfig.json`, `.deps.json`, `.pdb` and `.bjobuild` record, as
+;;   the F# compiler writes them (`Build.fs`).
+;; - Hands every other command line to the F# compiler unchanged, and returns
+;;   its exit code: other flags, several files, a library, and a program that
+;;   bjoc does not compile or that has errors, and a program with docs or
+;;   exports, whose interface file bjoc does not write yet. The F# compiler
+;;   then reports any errors in its own words.
+;; - Builds stale imports with the F# compiler first (`--build-graph
+;;   --deps-only`), when the record says something other than the file
+;;   itself changed (`bjo`'s `imports-first?`).
+;; - The F# compiler is `BJOC_FALLBACK`, else `bin/compiler/Bjolang.dll`
+;;   in the installation (`installation`).
+;; - Not written yet: the `interface-of` lines of the record, so `bjo` builds
+;;   a program again after any import is built; and `fact-source` lines for
+;;   a program's included files.
+
+(export driver-args?
+        driver-main)
+
+(import (std prelude))
+(import (only (std maths) quotient remainder))
+
+(import/class
+  (ProcessStartInfo (: System.Diagnostics.ProcessStartInfo (-> ProcessStartInfo)))
+  (Process (: System.Diagnostics.Process))
+  (Assembly (: System.Reflection.Assembly))
+  (DateTime (: System.DateTime)))
+
+(import/extern
+  (settings-program! (: System.Diagnostics.ProcessStartInfo.FileName (-> ProcessStartInfo string void) #:set))
+  (settings-use-shell! (: System.Diagnostics.ProcessStartInfo.UseShellExecute (-> ProcessStartInfo bool void) #:set))
+  (settings-argument (: BjoProc.AddArgument (-> ProcessStartInfo string ProcessStartInfo)))
+  (process-start (: System.Diagnostics.Process.Start (-> ProcessStartInfo Process)))
+  (process-wait (: System.Diagnostics.Process.WaitForExit (-> Process void) #:blocking))
+  (process-code (: System.Diagnostics.Process.ExitCode (-> Process int) #:get))
+  (entry-assembly (: System.Reflection.Assembly.GetEntryAssembly (-> Assembly)))
+  (set-environment-variable! (: System.Environment.SetEnvironmentVariable (-> string string void)))
+  (clr-mtime (: System.IO.File.GetLastWriteTimeUtc (-> string DateTime)))
+  (clr-ticks (: System.DateTime.Ticks (-> DateTime long) #:get))
+  (write-all-text (: System.IO.File.WriteAllText (-> string string void)))
+  (full-path (: System.IO.Path.GetFullPath (-> string string)))
+  (relative-path (: System.IO.Path.GetRelativePath (-> string string string)))
+  (path-root (: System.IO.Path.GetPathRoot (-> string string)))
+  (path-rooted? (: System.IO.Path.IsPathRooted (-> string bool)))
+  (path-combine (: System.IO.Path.Combine (-> string string string)))
+  (directory-of (: System.IO.Path.GetDirectoryName (-> string string)))
+  (stem-of (: System.IO.Path.GetFileNameWithoutExtension (-> string string)))
+  (temp-file (: System.IO.Path.GetTempFileName (-> string)))
+  (current-directory (: System.IO.Directory.GetCurrentDirectory (-> string)))
+  (directory-exists? (: System.IO.Directory.Exists (-> string bool)))
+  (change-extension (: System.IO.Path.ChangeExtension (-> string string string))))
+
+;; What `bjoc` builds a program with: the source, the output path and the
+;; roots file. Returns the "il" stage's report lines, and the assemblies the
+;; written program loads, as `(name . path)`.
+(type (: Builder (-> string string (Option string) (Tuple (List string) (List (Tuple string string))))))
+
+;; A command line as the driver reads it.
+;; - `roots`: the file `--roots` names.
+;; - `files`: the arguments that are not flags, then the lines of each
+;;   `--files-from` file.
+;; - `batch?`: `--batch` was given.
+;; - `report`: the file `--report` names; `-` is standard output.
+;; - `own?`: whether every flag is one the driver handles.
+(type (: Request (Record (: roots (Option string))
+                         (: files (List string))
+                         (: batch? bool)
+                         (: report (Option string))
+                         (: own? bool))))
+
+;; Whether `args` is the F# compiler's command line rather than a bjoc
+;; stage: after a leading `--roots FILE`, a flag or a `.bjo` file.
+(: (-> (List string) bool))
+(defun (driver-args? args)
+  (match args
+    ((Cons "--roots" (Cons _ rest)) (driver-args? rest))
+    ((Cons a _) (or (string-starts-with? a "-") (string-ends-with? a ".bjo")))
+    (Nil #f)))
+
+;; The request `args` makes (`Program.fs`, `parseArgs`).
+;; - Raises when a `--files-from` file cannot be read.
+(: (-> (List string) Request))
+(defun (parse args)
+  (: (-> (List string) Request Request))
+  (defun (go args r)
+    (match args
+      (Nil (record-set r (files (list-reverse (record-ref r files)))))
+      ((Cons "--roots" (Cons file rest)) (go rest (record-set r (roots (Some file)))))
+      ((Cons "--quiet" rest) (go rest r))
+      ((Cons "--batch" rest) (go rest (record-set r (batch? #t))))
+      ((Cons "--report" (Cons file rest)) (go rest (record-set r (report (Some file)))))
+      ((Cons "--files-from" (Cons file rest))
+       (def listed
+         {listing (string-trim line)
+                  (:for line (vec->list (string-split (raise-err (file-read-text file)) "\n")))
+                  (:when (and (not (= (string-trim line) "")) (not (string-starts-with? (string-trim line) "#"))))})
+       (go rest (record-set r (files (list-append (list-reverse listed) (record-ref r files))))))
+      ((Cons a rest) #:when (string-starts-with? a "-") (go rest (record-set r (own? #f))))
+      ((Cons a rest) (go rest (record-set r (files (Cons a (record-ref r files))))))))
+  (go args (Request (roots None) (files '()) (batch? #f) (report None) (own? #t))))
+
+;; Runs `program` with `arguments`, its standard streams the driver's, and
+;; returns its exit code.
+(: exec (-> string (List string) int) #:sync)
+(defun (exec program arguments)
+  (def settings (ProcessStartInfo.))
+  (settings-program! settings program)
+  (settings-use-shell! settings #f)
+  (loop (:for a arguments)
+        (:do (ignore (settings-argument settings a))))
+  (def child (process-start settings))
+  (process-wait child)
+  (process-code child))
+
+;; Whether `BJOC_VERBOSE` is set: the driver then says on standard error why
+;; it hands a build to the F# compiler.
+(: bool)
+(def verbose? (some? (get-environment-variable "BJOC_VERBOSE")))
+
+(: (-> string void))
+(defun (note message)
+  (when verbose?
+    (writeln (parameter-ref current-error-port) (str "bjoc: " message))))
+
+;; The installation directory: `BJOLANG_HOME`, else `BJO_ROOT`, else the
+;; nearest directory above the working directory with a `lib/std`
+;; (`Paths.libCandidates`). Set as `BJOLANG_HOME` for the rest of bjoc.
+(: (-> (Option string)))
+(defun (installation)
+  (: (-> string (Option string)))
+  (defun (above dir)
+    (cond
+      ((directory-exists? (path-combine dir "lib/std")) (Some dir))
+      ((= dir (path-root dir)) None)
+      (else (above (directory-of dir)))))
+  (def found
+    (match (get-environment-variable "BJOLANG_HOME")
+      ((Some home) (Some home))
+      (None
+       (match (get-environment-variable "BJO_ROOT")
+         ((Some root) (Some root))
+         (None (above (current-directory)))))))
+  (match found
+    ((Some home) (set-environment-variable! "BJOLANG_HOME" home))
+    (None unit))
+  found)
+
+(: (-> string string))
+(defun (fallback-compiler home)
+  (match (get-environment-variable "BJOC_FALLBACK")
+    ((Some path) path)
+    (None (path-combine home "bin/compiler/Bjolang.dll"))))
+
+;; Runs the F# compiler with the command line `args`.
+(: delegate (-> string (List string) int) #:sync)
+(defun (delegate home args)
+  (exec "dotnet" (Cons (fallback-compiler home) args)))
+
+;; Handles the F# compiler's command line `args`; returns the exit code.
+(: driver-main (-> (List string) Builder int) #:sync)
+(defun (driver-main args build)
+  (match (installation)
+    (None
+     (writeln (parameter-ref current-error-port)
+              "bjoc: set BJOLANG_HOME or BJO_ROOT to the Bjolang installation.")
+     2)
+    ((Some home)
+     (def req (parse args))
+     (def files (record-ref req files))
+     (cond
+       ((or (not (record-ref req own?)) (not (all? #(string-ends-with? & ".bjo") files)))
+        (delegate home args))
+       ((record-ref req batch?) (run-batch home req build))
+       (else
+        (match files
+          ((List source) (if (attempt home req (full-path source) build) 0 (delegate home args)))
+          (_ (delegate home args))))))))
+
+;; Builds the program at `source` with bjoc; returns whether it did. On #f,
+;; the F# compiler has to build it.
+(: attempt (-> string Request string Builder bool) #:sync)
+(defun (attempt home req source build)
+  (def out (change-extension source ".exe"))
+  (def roots (record-ref req roots))
+  (def deps
+    (if (imports-first? source out)
+        (delegate home (list-append (list "--build-graph" "--quiet" "--deps-only")
+                                    (list-append (roots-flags roots) (list source))))
+        0))
+  (cond
+    ((not (= deps 0)) #f)
+    (:def (Tuple lines links) (build source out roots))
+    (:def built? (any? #(string-starts-with? & "EMITTED ") lines))
+    (:def failed (list-filter failure-line? lines))
+    ((or (not built?) (not (list-empty? failed)))
+     (note (str "the F# compiler builds " source ": "
+                (match failed
+                  ((Cons l _) l)
+                  (Nil "nothing was emitted"))))
+     #f)
+    (else
+     (write-deps-json out)
+     (write-record source out roots links)
+     #t)))
+
+;; Builds `req`'s files as `--batch` does (`Build.runBatch`): each one bjoc
+;; can build in this process, the rest in one batch of the F# compiler.
+;; - With `--report`, writes one JSON line per file; the F# compiler's lines
+;;   are copied from its own report.
+;; - Returns 0 when every file was built, else 1.
+(: run-batch (-> string Request Builder int) #:sync)
+(defun (run-batch home req build)
+  (def files {listing (full-path f) (:for f (record-ref req files))})
+  (def built {listing f (:for f files) (:when (attempt home req f build))})
+  (def rest {listing f (:for f files) (:when (not (list-contains? built f)))})
+  (def own-lines
+    {listing (str "{\"file\":" (json-string f) ",\"status\":0,\"output\":\"\",\"artifact\":"
+                  (json-string (change-extension f ".exe")) "}")
+             (:for f built)})
+  (def (Tuple status fs-lines)
+    (cond
+      ((list-empty? rest) (Tuple 0 '()))
+      ((none? (record-ref req report))
+       (Tuple (delegate home (list-append (list "--batch") (list-append (roots-flags (record-ref req roots)) rest)))
+              '()))
+      (else
+       (def list-file (str (temp-file) ".files"))
+       (def report-file (str (temp-file) ".report"))
+       (write-all-text list-file (str (string-join (list->vec rest) "\n") "\n"))
+       (def code (delegate home (list-append (list "--batch" "--files-from" list-file "--report" report-file)
+                                             (roots-flags (record-ref req roots)))))
+       (def lines
+         (match (file-read-text report-file)
+           ((Ok text) {listing l (:for l (vec->list (string-split text "\n"))) (:when (not (= (string-trim l) "")))})
+           ((Err _) '())))
+       (Tuple code lines))))
+  (match (record-ref req report)
+    ((Some "-") (loop (:for l (list-append own-lines fs-lines)) (:do (println l))))
+    ((Some path) (write-all-text path (string-join (list->vec {listing (str l "\n") (:for l (list-append own-lines fs-lines))}) "")))
+    (None unit))
+  (writeln (parameter-ref current-error-port)
+           (str "bjoc batch: " (int->string (list-length built)) " of " (int->string (list-length files))
+                " files built by bjoc."))
+  (if (= status 0) 0 1))
+
+(: (-> int string))
+(defun (hex-digit n)
+  (list-ref (list "0" "1" "2" "3" "4" "5" "6" "7" "8" "9" "a" "b" "c" "d" "e" "f") n))
+
+;; `s` as a JSON string (`Build.fs`, `jsonString`).
+(: (-> string string))
+(defun (json-string s)
+  (def b (stringbuilder-empty))
+  (stringbuilder-add-string! b "\"")
+  (loop (:for c s)
+        (:do (cond
+               ((char=? c #\") (stringbuilder-add-string! b "\\\""))
+               ((char=? c #\\) (stringbuilder-add-string! b "\\\\"))
+               ((char=? c #\newline) (stringbuilder-add-string! b "\\n"))
+               ((char=? c #\return) (stringbuilder-add-string! b "\\r"))
+               ((char=? c #\tab) (stringbuilder-add-string! b "\\t"))
+               ((< (char->int c) 32) (stringbuilder-add-string! b (str "\\u00" (hex-digit (quotient (char->int c) 16)) (hex-digit (remainder (char->int c) 16)))))
+               (else (stringbuilder-add! b c)))))
+  (stringbuilder-add-string! b "\"")
+  (stringbuilder->string b))
+
+(: (-> (Option string) (List string)))
+(defun (roots-flags roots)
+  (match roots
+    ((Some file) (list "--roots" file))
+    (None '())))
+
+;; Whether a report line says the program was not written, or has an error
+;; or a warning. A warning goes to the F# compiler too: bjoc's text has no
+;; location yet.
+(: (-> string bool))
+(defun (failure-line? l)
+  (any? #(string-starts-with? l &)
+        (list "ERROR " "WARN " "CRASH " "SKIPPED " "FAILED " "LIBRARY " "PUBLISHES " "NO MODULE" "NO ENV" "NOT CHECKED")))
+
+;; ---------------------------------------------------------------------------
+;; Build records
+;; ---------------------------------------------------------------------------
+
+;; A file's last write, in ticks; 0 when it does not exist.
+(: (-> string long))
+(defun (mtime path)
+  (if (file-exists? path) (clr-ticks (clr-mtime path)) 0L))
+
+;; The lines of the record beside `path`, or none.
+(: (-> string (List string)))
+(defun (record-lines path)
+  (match (file-read-text (change-extension path ".bjobuild"))
+    ((Ok text) (vec->list (string-split text "\n")))
+    ((Err _) '())))
+
+;; A path read from a record in `dir` (`BuildRecord.resolveIn`).
+(: (-> string string string))
+(defun (resolve-in dir path)
+  (if (path-rooted? path) path (full-path (path-combine dir path))))
+
+;; The value of `line` when its key is `key`.
+(: (-> string string (Option string)))
+(defun (value-of key line)
+  (if (string-starts-with? line (str key " "))
+      (Some (string-drop line (+ (string-count key) 1)))
+      None))
+
+;; Whether what `source` imports should be built before it (`bjo`'s
+;; `imports-first?`): when there is no record or no output, or an input
+;; other than the source is newer than the output.
+(: (-> string string bool))
+(defun (imports-first? source out)
+  (def lines (record-lines source))
+  (def dir (directory-of source))
+  (or (list-empty? lines)
+      (not (file-exists? out))
+      (any? (fun (line)
+              (any? (fun (key)
+                      (match (value-of key line)
+                        ((Some v)
+                         (def input (resolve-in dir v))
+                         (and (not (= input source)) (> (mtime input) (mtime out))))
+                        (None #f)))
+                    (list "source" "dep" "compiler" "roots")))
+            lines)))
+
+;; `path` as a record in `dir` writes it (`BuildRecord.relativeTo`): relative
+;; when both are under the same top directory, absolute otherwise.
+(: (-> string string string))
+(defun (relative-to dir path)
+  (def full (full-path path))
+  (def d (full-path dir))
+  (: (-> string string))
+  (defun (top p)
+    (def root (path-root p))
+    (match (vec->list (string-split (string-drop p (string-count root)) "/"))
+      ((Cons t _) (str root t))
+      (Nil root)))
+  (if (and (= (top full) (top d)) (not (= (top full) (path-root full))))
+      (relative-path d full)
+      full))
+
+;; The files `dll`'s module is made of, from its record's `fact-source`
+;; lines, else its `.bjo`; none for an assembly with no source beside it
+;; (`Pipeline.sourceClosure`).
+(: (-> string (List string)))
+(defun (module-sources dll)
+  (def bjo (change-extension dll ".bjo"))
+  (def dir (directory-of dll))
+  (cond
+    ((not (file-exists? bjo)) '())
+    (:def recorded {listing (resolve-in dir v)
+                            (:for line (record-lines dll))
+                            (:when-let (Some v) (value-of "fact-source" line))})
+    ((list-empty? recorded) (list bjo))
+    (else recorded)))
+
+;; `xs` sorted, each once.
+(: (-> (List string) (List string)))
+(defun (sorted-distinct xs)
+  (loop (:for x (list-sort xs))
+        (:acc out (folding '() (match out
+                                 ((Cons y _) #:when (= x y) out)
+                                 (_ (Cons x out)))))
+    => (list-reverse out)))
+
+;; Writes the `.bjobuild` record of the program `out` built from `source`
+;; (`Build.writeBuildRecord`): the mode, the output, the compiler, the
+;; roots file, the sources, the linked assemblies, and the output's last
+;; write.
+(: (-> string string (Option string) (List (Tuple string string)) void))
+(defun (write-record source out roots links)
+  (def dir (directory-of out))
+  (def doc (change-extension source ".bjodoc"))
+  (def sources
+    (sorted-distinct
+     (list-append (Cons source (if (file-exists? doc) (list doc) '()))
+                  (loop (:for (Tuple _ dll) links)
+                        (:acc xs (folding '() (list-append (module-sources dll) xs)))
+                    => xs))))
+  (def rel #(relative-to dir &))
+  (def lines
+    (list-append
+     (list "mode release"
+           (str "output " (rel out))
+           (str "compiler " (rel (.-Location (entry-assembly)))))
+     (list-append
+      (match roots
+        ((Some file) (list (str "roots " (rel file))))
+        (None '()))
+      (list-append
+       {listing (str "source " (rel s)) (:for s sources)}
+       (list-append
+        {listing (str "dep " (rel p)) (:for p (sorted-distinct {listing p (:for (Tuple _ p) links)}))}
+        (list-append
+         {listing (str "link " n " " (rel p)) (:for (Tuple n p) (list-sort links))}
+         (list (str "written " (displayed (mtime out))))))))))
+  (write-all-text (change-extension out ".bjobuild") (str (string-join (list->vec lines) "\n") "\n")))
+
+;; Writes the `.deps.json` of the program `out`, which names only the program
+;; (`Build.fs`, `writeHostFiles`): the entry point's resolver loads the rest
+;; from where it is.
+(: (-> string void))
+(defun (write-deps-json out)
+  (def name (stem-of out))
+  (write-all-text
+   (change-extension out ".deps.json")
+   (str "{\n  \"runtimeTarget\": { \"name\": \".NETCoreApp,Version=v10.0\", \"signature\": \"\" },\n"
+        "  \"compilationOptions\": {},\n  \"targets\": {\n    \".NETCoreApp,Version=v10.0\": {\n      \""
+        name "/1.0.0\": {\n        \"runtime\": { \"" name ".dll\": {} }\n      }\n    }\n  },\n"
+        "  \"libraries\": {\n    \"" name "/1.0.0\": { \"type\": \"project\", \"serviceable\": false, \"sha512\": \"\" }\n  }\n}")))
