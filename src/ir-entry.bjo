@@ -7,11 +7,16 @@
 ;; - `Run` (no inlining) makes the arguments a `(Vec string)` and runs the
 ;;   module's `main` through `BjolangRuntime.RunMainSync`. A non-zero `int`
 ;;   `main` returns is the exit code, else `Environment.ExitCode`.
+;; - A `main` that is a bjoroutine runs as a fiber instead:
+;;   `Bjo.RunToCompletion(Fiber)`, where `Fiber` returns
+;;   `BjolangRuntime.RunMainFiber(Body)` and `Body` returns `main`'s
+;;   `ValueTask<int>`. For a `main` of another result, `Body` is a bjoroutine
+;;   that awaits `main`, then returns 0.
 ;; - `Resolve` finds an assembly by name: under `BJOLANG_LIB` for a module,
 ;;   then by the table of linked module assemblies, then in their
 ;;   directories. The table is written into the code, one test per entry.
 ;; - Not written: the published resolver (`.bjolinks`), native libraries,
-;;   `StartHosted`, and a `main` that suspends.
+;;   and `StartHosted`.
 
 (export entry-class-name
         entry-class
@@ -53,7 +58,7 @@
 
 (: (-> string int (List (Tuple string IrType)) IrType (List IrLocal) IrExpr IrMethodDef))
 (defun (method name attributes params result locals body)
-  (IrMethodDef (function (IrFunction (name name) (type-params '()) (params params) (result result) (locals locals) (body body)))
+  (IrMethodDef (function (IrFunction (async #f) (name name) (type-params '()) (params params) (result result) (locals locals) (body body)))
                (attributes attributes)
                (overrides None)))
 
@@ -125,7 +130,7 @@
                                                                 (text ".dll")))))
                            (e t-assembly (IIf (exists p) (load p) table)))))
             table)))
-  (IrFunction (name "Resolve")
+  (IrFunction (async #f) (name "Resolve")
               (type-params '())
               (params (list (Tuple "context" t-context) (Tuple "name" t-name)))
               (result t-assembly)
@@ -139,11 +144,14 @@
                                    from-lib))))))
 
 ;; The class `BjolangEntryPoint` of a program whose `main` is `main`, of
-;; result type `result`; its `Resolve` from `resolver-function` with no
-;; table.
-(: (-> IrMember IrType SrcRange IrClass))
-(defun (entry-class main result r)
-  (def returns-int (= (canonical-type result) "System.Int32"))
+;; result type `result`, a bjoroutine where `async?`; its `Resolve` from
+;; `resolver-function` with no table.
+(: (-> IrMember IrType bool SrcRange IrClass))
+(defun (entry-class main result async? r)
+  ;; What `main` returns the value of: for a bjoroutine, the payload of its
+  ;; `ValueTask`.
+  (def payload (match result ((IrClr _ (Cons p Nil)) #:when async? p) (_ result)))
+  (def returns-int (= (canonical-type payload) "System.Int32"))
   (: (-> IrType IrNode IrExpr))
   (defun (e at node) (mk at r node))
   (def void (t "System.Void"))
@@ -151,15 +159,40 @@
   (def vec (generic "Bjolang.Runtime.Rrb.RrbList`1" (list utf8)))
   (def args-field (IrOwnField self (str "F:" entry-class-name ".BjolangArgs")))
   (def resolving (generic "System.Func`3" (list t-context t-name t-assembly)))
-  (def body-type (generic "System.Func`1" (list t-int)))
+  (def task-int (generic "System.Threading.Tasks.ValueTask`1" (list t-int)))
+  (def body-result (if async? task-int t-int))
+  (def body-type (generic "System.Func`1" (list body-result)))
   (def main-call (e result (ICall main (list (e vec (IRead args-field '()))))))
+  (def zero (e t-int (ILit (CNumber "0" t-int))))
   (def body
-    (if returns-int
-        (e t-int (ICall main (list (e vec (IRead args-field '())))))
-        (e t-int (ISeq (list (e void (ISeq (list main-call (e void (ISeq '())))))
-                             (e t-int (ILit (CNumber "0" t-int))))))))
+    (cond
+      (returns-int main-call)
+      (async?
+       (def await (ok (resolve-static-method "System.Runtime.CompilerServices.AsyncHelpers" "Await" (list "ValueTask`1") (list payload))))
+       (e t-int (ISeq (list (e void (ISeq (list (e payload (ICall await (list main-call))) (e void (ISeq '())))))
+                            zero))))
+      (else
+       (e t-int (ISeq (list (e void (ISeq (list main-call (e void (ISeq '())))))
+                            zero))))))
+  ;; Runs `Body`, the code `main` returns.
+  (def run-body
+    (if async?
+        (e t-int (ICall (ok (resolve-static-method "Bjoml.Bjo" "RunToCompletion" (list "Func`1") (list t-int)))
+                        (list (e body-type (IDelegate body-type (own "Fiber" '()) None)))))
+        (e t-int (ICall (ok (resolve-static-method "BjolangRuntime" "RunMainSync" (list "Func`1") (list t-int)))
+                        (list (e body-type (IDelegate body-type (own "Body" '()) None)))))))
+  (def fiber
+    (method "Fiber" 145 '() task-int '()
+            (e task-int (ICall (ok (resolve-static-method "BjolangRuntime" "RunMainFiber" (list "Func`1") (list t-int)))
+                               (list (e body-type (IDelegate body-type (own "Body" '()) None)))))))
+  (def body-method
+    (IrMethodDef (function (IrFunction (async (and async? (not returns-int))) (name "Body") (type-params '()) (params '())
+                                       (result body-result) (locals '()) (body body)))
+                 (attributes 145)
+                 (overrides None)))
   (def code (e t-int (ILocal 0)))
-  (IrClass (namespace "")
+  (def class
+    (IrClass (namespace "")
            (name entry-class-name)
            (outer None)
            (attributes 1048961)
@@ -184,14 +217,15 @@
                                                                                       (ICall (ok (resolve-static-method "BjolangRuntime" "StringsFromClr"
                                                                                                                         (list "String[]") '()))
                                                                                              (list (e t-args (IArg 0)))))))))))
-                                         (e void (ISetLocal 0 (e t-int (ICall (ok (resolve-static-method "BjolangRuntime" "RunMainSync"
-                                                                                                          (list "Func`1") (list t-int)))
-                                                                              (list (e body-type (IDelegate body-type (own "Body" '()) None)))))))
+                                         (e void (ISetLocal 0 run-body))
                                          (e t-int (IIf (e t-bool (ICall (IrOperator "op_Equality" t-int)
                                                                        (list code (e t-int (ILit (CNumber "0" t-int))))))
                                                        (e t-int (ICall (ok (resolve-static-method "System.Environment" "get_ExitCode" '() '())) '()))
                                                        code))))))
-                  (method "Body" 145 '() t-int '() body)
+                  body-method
                   (IrMethodDef (function (resolver-function '() '() '() r)) (attributes 145) (overrides None))))
            (properties '())
            (custom '())))
+  (if async?
+      (record-set class (methods (list-append (record-ref class methods) (list fiber))))
+      class))

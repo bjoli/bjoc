@@ -944,9 +944,10 @@
            (None text)))
        (resolve-impl-member cx (str class "::" (symbol->string method)) {listing (irt fx x) (:for x targs)} arg-types))
       (None (resolve-interface-member cx (irt fx (record-ref dict type)) (symbol->string method) arg-types))))
+  (def made (with-member fx e member #(call t r & (Cons (lower fx env dict) {listing (lower fx env a) (:for a args)}))))
   (if (call-suspends? (record-ref fx cells) mtype)
-      (hole fx e "a call that suspends")
-      (with-member fx e member #(call t r & (Cons (lower fx env dict) {listing (lower fx env a) (:for a args)})))))
+      (awaited fx e made)
+      made))
 
 ;; `x`, whose value, if any, is dropped.
 (: (-> IrExpr IrExpr))
@@ -1030,6 +1031,12 @@
 ;; A call of `callee` with `args`.
 (: (-> Fx Env TypedExpr TypedExpr (List TypedExpr) (List (Tuple Symbol TypedExpr)) IrExpr))
 (defun (apply fx env e callee args kws)
+  (apply-checked fx env e callee args kws #t))
+
+;; A call of `callee` with `args`; where `check`, one of a bjoroutine is
+;; awaited (`awaited`).
+(: (-> Fx Env TypedExpr TypedExpr (List TypedExpr) (List (Tuple Symbol TypedExpr)) bool IrExpr))
+(defun (apply-checked fx env e callee args kws check)
   (def t (irt fx (record-ref e type)))
   (def r (record-ref e range))
   (: (-> (List IrExpr)))
@@ -1071,7 +1078,8 @@
         (def rt (runtime fx (record-ref e type)))
         (def reg (record-ref fx reg))
         (cond
-          ((call-suspends? (record-ref fx cells) (record-ref callee type)) (hole fx e "a call that suspends"))
+          ((and check (call-suspends? (record-ref fx cells) (record-ref callee type)))
+           (awaited fx e (apply-checked fx env e callee args kws #f)))
           ;; A vector loop's mark (`VectorMarks`): its last argument, the
           ;; call it marks, as Codegen writes a mark outside a vector loop.
           ((and (list-contains? (list "%vector-element" "%vector-step") (symbol->string name)) (not (list-empty? args)))
@@ -1212,14 +1220,133 @@
     ((Some k) (mk pt r (ILit k)))
     (None (mk pt r (IDefault pt)))))
 
-;; A call of the function value `callee`: its delegate's `Invoke`.
+;; A call of the function value `callee`: its delegate's `Invoke`, awaited
+;; for a bjoroutine's.
 (: (-> Fx Env TypedExpr TypedExpr (List TypedExpr) IrExpr))
 (defun (invoke fx env e callee args)
   (def t (irt fx (record-ref e type)))
+  (def made (call t (record-ref e range) (IrInvoke (irt fx (record-ref callee type)))
+                  (Cons (lower fx env callee) {listing (lower fx env a) (:for a args)})))
   (if (call-suspends? (record-ref fx cells) (record-ref callee type))
-      (hole fx e "a call that suspends")
-      (call t (record-ref e range) (IrInvoke (irt fx (record-ref callee type)))
-            (Cons (lower fx env callee) {listing (lower fx env a) (:for a args)}))))
+      (awaited fx e made)
+      made))
+
+;; What a bjoroutine of result `t` returns the value of: `t`, or
+;; `Bjoml.Unit` for none.
+(: (-> IrType IrType))
+(defun (async-payload t)
+  (if (void? t) (clr-named "Bjoml.Unit") t))
+
+;; `ValueTask<p>`.
+(: (-> IrType IrType))
+(defun (value-task p)
+  (IrClr (generic-definition "System.Threading.Tasks.ValueTask`1") (list p)))
+
+;; The type the call of `m` returns, its type arguments substituted. A
+;; method this compilation defines is a bjoroutine's here: `ValueTask<p>`.
+(: (-> IrMember IrType IrType))
+(defun (call-result m p)
+  (match m
+    ((IrMethod mb on targs)
+     (def raw (returned-type m))
+     (def method-names (if (.-IsGenericMethod mb) {listing (.-Name a) (:for a (.GetGenericArguments mb))} '()))
+     (def declaring (.-DeclaringType mb))
+     (def type-names (if (.-IsGenericType declaring) {listing (.-Name a) (:for a (.GetGenericArguments declaring))} '()))
+     (def type-args (match on ((IrClr _ args) args) (_ '())))
+     (if (= (list-length type-names) (list-length type-args))
+         (ir-subst (list-append type-names method-names) (list-append type-args targs) raw)
+         (ir-subst method-names targs raw)))
+    ((IrInvoke dt) (match dt ((IrClr _ args) (list-head (list-reverse args))) (_ (value-task p))))
+    (_ (value-task p))))
+
+;; `x`, the call of a bjoroutine `e` lowered as if it did not suspend,
+;; awaited (`await-value`). The call is retyped as what it returns.
+(: (-> Fx TypedExpr IrExpr IrExpr))
+(defun (awaited fx e x)
+  (def t (irt fx (record-ref e type)))
+  (def r (record-ref e range))
+  (def p (async-payload t))
+  ;; The call in `x`, typed as what it returns.
+  (: (-> IrExpr (Option IrExpr)))
+  (defun (retyped x)
+    (match (record-ref x node)
+      ((ICall m args) (Some (mk (call-result m p) r (ICall m args))))
+      ((ISeq xs)
+       (match (list-reverse xs)
+         ((Cons last before)
+          (match (retyped last)
+            ((Some c) (Some (mk (record-ref c type) r (ISeq (list-append (list-reverse before) (list c))))))
+            (None None)))
+         (Nil None)))
+      (_ None)))
+  (match (retyped x)
+    ((Some c) (await-value fx r t c))
+    (None (hole fx e "a call that suspends"))))
+
+;; `c`, an awaitable, awaited as a value of type `t`, as Roslyn writes an
+;; `await` in a runtime-async method:
+;; - a `Task` or a `ValueTask`, generic or not: `AsyncHelpers.Await`;
+;; - any other awaitable: its `GetAwaiter`, then, unless `IsCompleted`,
+;;   `AsyncHelpers.UnsafeAwaitAwaiter` (`AwaitAwaiter` for an awaiter that is
+;;   not an `ICriticalNotifyCompletion`), then `GetResult`. The awaitable
+;;   and the awaiter are held in new locals.
+(: (-> Fx SrcRange IrType IrExpr IrExpr))
+(defun (await-value fx r t c)
+  (def p (async-payload t))
+  (: (-> (Result string IrMember) IrMember))
+  (defun (ok m) (match m ((Ok y) y) ((Err why) (fail why))))
+  (def helpers "System.Runtime.CompilerServices.AsyncHelpers")
+  (def awaitable (record-ref c type))
+  (def task-name (match awaitable ((IrClr d _) (.-Name d)) (_ "")))
+  (cond
+    ((list-contains? (list "ValueTask`1" "Task`1") task-name)
+     (def rt (match awaitable ((IrClr _ (Cons a Nil)) a) (_ p)))
+     (fit t (mk rt r (ICall (ok (resolve-static-method helpers "Await" (list task-name) (list rt))) (list c)))))
+    ((list-contains? (list "ValueTask" "Task") task-name)
+     (fit t (mk void-type r (ICall (ok (resolve-static-method helpers "Await" (list task-name) '())) (list c)))))
+    (else
+     (def get-awaiter (ok (resolve-instance-method awaitable "GetAwaiter" '())))
+     (def awaiter (call-result get-awaiter p))
+     (def critical?
+       (match awaiter
+         ((IrClr d _) (.IsAssignableFrom (clr-type-of "System.Runtime.CompilerServices.ICriticalNotifyCompletion") d))
+         (_ #f)))
+     (def get-result (ok (resolve-instance-method awaiter "GetResult" '())))
+     (def rt (call-result get-result p))
+     (def held (new-local fx "awaitable" awaitable #t))
+     (def k (new-local fx "awaiter" awaiter #t))
+     (def it (mk awaiter r (ILocal k)))
+     (def t-bool (clr-named "System.Boolean"))
+     (fit t (in-order r (list (mk void-type r (ISetLocal held c))
+                              (mk void-type r (ISetLocal k (mk awaiter r (ICall get-awaiter (list (mk awaitable r (ILocal held)))))))
+                              (mk void-type r
+                                  (IIf (mk t-bool r (IRead (ok (resolve-clr-member awaiter "IsCompleted")) (list it)))
+                                       (mk void-type r (ISeq '()))
+                                       (mk void-type r (ICall (ok (resolve-static-method helpers
+                                                                                         (if critical? "UnsafeAwaitAwaiter" "AwaitAwaiter")
+                                                                                         (list "TAwaiter") (list awaiter)))
+                                                              (list it)))))
+                              (mk rt r (ICall get-result (list it)))))))))
+
+;; The call of `member`, a .NET method imported with `#:async`, with
+;; `values`, awaited as a value of type `t` (`Codegen`'s
+;; `await Bjoml.Foreign.Of(Bjoml.FiberContext.Current, call)`). The context
+;; is read before the call's operands are computed.
+(: (-> Fx SrcRange IrType IrMember (List IrExpr) IrExpr))
+(defun (foreign-awaited fx r t member values)
+  (: (-> (Result string IrMember) IrMember))
+  (defun (ok m) (match m ((Ok y) y) ((Err why) (fail why))))
+  (def task (call-result member (async-payload t)))
+  (def context (mk (clr-named "System.Object") r (IRead (ok (resolve-static-member "Bjoml.FiberContext" "Current")) '())))
+  (def of
+    (match task
+      ((IrClr d args) (ok (resolve-static-method "Bjoml.Foreign" "Of" (list "Object" (.-Name d)) args)))
+      (_ (fail (str "an #:async call of no task type: " (canonical-type task))))))
+  (await-value fx r t (mk (call-result of (async-payload t)) r (ICall of (list context (mk task r (ICall member values)))))))
+
+;; The loaded .NET type `name`.
+(: (-> string ClrType))
+(defun (clr-type-of name) (generic-definition name))
 
 ;; A jump to the block `label` with `args` stored in its slots, as a
 ;; parallel assignment:
@@ -1524,7 +1651,7 @@
   (def field (IrOwnField holder (str "F:" cls "." field-name)))
   (unless (some? same)
     (record-set! out (hoists (Cons (Tuple (IrStatic (name name) (type bt) (readonly #f))
-                                          (IrFunction (name compute-name) (type-params '()) (params '()) (result t)
+                                          (IrFunction (async #f) (name compute-name) (type-params '()) (params '()) (result t)
                                                       (locals (list-reverse (record-ref hfx locals))) (body lowered)))
                                    (record-ref out hoists)))))
   (def computed (mk t r (ICall compute '())))
@@ -1581,7 +1708,7 @@
 ;; - A call with out parameters is an `out-call`.
 ;; - A call an import guards (`#:exceptions`) stores its operands, then
 ;;   calls in a `guard`.
-;; - Rejects a call that suspends.
+;; - A call imported with `#:async` is awaited (`foreign-awaited`).
 (: (-> Fx Env TypedExpr (Option TypedExpr) string string (List TypedExpr) (Option DotNetMethodMetadata) IrExpr))
 (defun (foreign-call fx env e receiver clr-name name args meta)
   (def t (irt fx (record-ref e type)))
@@ -1616,7 +1743,6 @@
      ;; The type of the call's own value: a guarded call's `Ok` type.
      (def vt (if guarded? (ok-type t) t))
      (cond
-       ((record-ref m await) (hole fx e "a call that suspends"))
        ((and ambient (some? (record-ref m outs))) (hole fx e "out parameters beside the ambient token"))
        (else
         (match site
@@ -1641,6 +1767,10 @@
                                               params
                                               (if ambient 1 0)))
            (def ret (irt fx (record-ref m return-type)))
+           ;; The call with `values`, awaited where it is imported with `#:async`.
+           (: (-> IrMember (List IrExpr) IrExpr))
+           (defun (made member values)
+             (if (record-ref m await) (foreign-awaited fx r ret member values) (call ret r member values)))
            (with-member fx e found
                         (fun (member)
                           (match (call-operands fx env guarded? operands)
@@ -1655,9 +1785,9 @@
                                  (ambient
                                   (with-member fx e (resolve-static-method "BjolangRuntime" "AmbientCancellation" '() '())
                                                #(clr-result fx vt ret
-                                                            (call ret r member
+                                                            (made member
                                                                   (list-append values (list (mk (clr-named "System.Threading.CancellationToken") r (ICall & '()))))))))
-                                 (else (clr-result fx vt ret (call ret r member values)))))
+                                 (else (clr-result fx vt ret (made member values)))))
                              (if guarded?
                                  (in-order r (list-append stores (list (guard fx e (record-ref m exceptions) value))))
                                  value))))))))))))
@@ -1970,7 +2100,7 @@
         (def result (delegate-return dt))
         (def lowered (fit result (lower-body ifx inner-env (BFunction ct method (if (list-empty? stored) None (Some BSelf)) ft own '()))))
         (def function
-          (IrFunction (name "Invoke")
+          (IrFunction (async #f) (name "Invoke")
                       (type-params method-params)
                       (params {listing (Tuple (symbol->string p) pt) (:for p params) (:for pt irptypes)})
                       (result result)
@@ -2174,7 +2304,7 @@
   (def thread-id (mk t-int r (IRead (ok (resolve-static-member "System.Environment" "CurrentManagedThreadId")) '())))
   (: (-> string int (List IrLocal) IrType IrExpr (Option IrMember) IrMethodDef))
   (defun (method name attributes method-locals result method-body overrides)
-    (IrMethodDef (function (IrFunction (name name) (type-params '()) (params '()) (result result)
+    (IrMethodDef (function (IrFunction (async #f) (name name) (type-params '()) (params '()) (result result)
                                        (locals method-locals) (body method-body)))
                  (attributes attributes)
                  (overrides overrides)))
@@ -2949,7 +3079,9 @@
        (loop (:for (Tuple p _) params) (:with i 0 (+ i 1))
              (:acc en (folding (Env (names (map-empty)) (loops '())) (bind en p (BArg i))))
          => en))
-     (def result (ir-type c reg ret))
+     (def async? (match effect (EAsync #t) (_ #f)))
+     (def payload (async-payload (ir-type c reg ret)))
+     (def result (if async? (value-task payload) (ir-type c reg ret)))
      (def r (record-ref body range))
      (def bound-names
        (list-append {listing p (:for (Tuple p _) params)}
@@ -2957,12 +3089,13 @@
                                  (match rest ((Some (Tuple p _)) (list p)) (None '())))))
      (def lowered
        (cond
-         ((match effect (EAsync #t) (_ #f)) (mk result r (INotLowered "a bjoroutine")))
          ((shares-parameter? bound-names body) (mk result r (INotLowered "a parameter a closure shares")))
          (else
           (match (keyword-prologue fx env kws rest (list-length params) free?)
-            ((Tuple en stores) (in-order r (list-append stores (list (lower fx en body)))))))))
-     (IrFunction (name (module-member-name (symbol->string n)))
+            ((Tuple en stores)
+             (def b (in-order r (list-append stores (list (lower fx en body)))))
+             (if async? (as-value payload b) b))))))
+     (IrFunction (async async?) (name (module-member-name (symbol->string n)))
                  (type-params {listing (type-param-name v) (:for v tps)})
                  (params declared)
                  (result result)
@@ -3102,7 +3235,7 @@
 (: (-> IrMember IrType))
 (defun (returned-type m)
   (match m
-    ((IrMethod mb _ _) (if (.-IsConstructor mb) void-type (ir-of-clr (.-ReturnType (cast MethodInfo mb)))))
+    ((IrMethod mb _ _) (if (.-IsConstructor mb) void-type (ir-of-member-type (.-ReturnType (cast MethodInfo mb)))))
     (_ (clr-named "System.Object"))))
 
 ;; The static constructor of the module `key`: each value of `decls`
@@ -3129,7 +3262,7 @@
                                                          (mk void-type r (ICall leave (list (mk saved-type r (ILocal saved))))))))))
          ((Tuple (Err why) _) (mk void-type r (INotLowered why)))
          ((Tuple _ (Err why)) (mk void-type r (INotLowered why)))))
-     (Some (IrFunction (name ".cctor") (type-params '()) (params '()) (result void-type)
+     (Some (IrFunction (async #f) (name ".cctor") (type-params '()) (params '()) (result void-type)
                        (locals (list-reverse (record-ref fx locals))) (body body))))))
 
 ;; The classes the declarations `inner` of the module `key` declare, and a
@@ -3190,7 +3323,7 @@
                            (interfaces '())
                            (fields '())
                            (methods {listing (IrMethodDef
-                                              (function (IrFunction (name (record-ref m name))
+                                              (function (IrFunction (async #f) (name (record-ref m name))
                                                                     (type-params (record-ref m type-params))
                                                                     (params {listing (Tuple (str "arg" (int->string i)) pt)
                                                                                      (:for pt (record-ref m params)) (:with i 0 (+ i 1))})
@@ -3226,7 +3359,7 @@
       ((Err why) (fail why))))
   (: (-> string int (List (Tuple string IrType)) IrType IrExpr IrMethodDef))
   (defun (method name attributes params result body)
-    (IrMethodDef (function (IrFunction (name name) (type-params '()) (params params) (result result) (locals '()) (body body)))
+    (IrMethodDef (function (IrFunction (async #f) (name name) (type-params '()) (params params) (result result) (locals '()) (body body)))
                  (attributes attributes)
                  (overrides None)))
   (: (-> TraitMethod int (List (Tuple string IrType))))
@@ -3234,7 +3367,7 @@
     {listing (Tuple (str "arg" (int->string k)) p) (:for p (record-ref m params)) (:with k 0 (+ k 1)) (:when (not (= k i)))})
   (: (-> TraitMethod int IrExpr IrMethodDef))
   (defun (forwarder m i body)
-    (IrMethodDef (function (IrFunction (name (record-ref m name)) (type-params (record-ref m type-params))
+    (IrMethodDef (function (IrFunction (async #f) (name (record-ref m name)) (type-params (record-ref m type-params))
                                        (params (unboxed-params m i)) (result (record-ref m result)) (locals '()) (body body)))
                  (attributes 486)
                  (overrides None)))
@@ -3246,7 +3379,7 @@
   (def interface
     (IrClass (namespace ns) (name (str tname "_Dyn")) (outer None) (attributes 161) (type-params aps) (base None)
              (interfaces '()) (fields '())
-             (methods {listing (IrMethodDef (function (IrFunction (name (record-ref m name)) (type-params (record-ref m type-params))
+             (methods {listing (IrMethodDef (function (IrFunction (async #f) (name (record-ref m name)) (type-params (record-ref m type-params))
                                                                   (params (unboxed-params m i)) (result (record-ref m result))
                                                                   (locals '()) (body (mk (record-ref m result) r (ISeq '())))))
                                             (attributes 1478)
@@ -3295,7 +3428,7 @@
                     (Cons (method ".cctor" 6289 '() t-void
                                   (mk t-void r (IWrite (IrOwnField impl (str "F:" impl-path ".Instance")) (list (mk impl r (INew impl-ctor '()))))))
                           {listing (IrMethodDef
-                                    (function (IrFunction (name (record-ref m name)) (type-params (record-ref m type-params))
+                                    (function (IrFunction (async #f) (name (record-ref m name)) (type-params (record-ref m type-params))
                                                           (params {listing (Tuple (str "arg" (int->string k)) (on-dyn p))
                                                                            (:for p (record-ref m params)) (:with k 0 (+ k 1))})
                                                           (result (record-ref m result))
@@ -3553,7 +3686,7 @@
   (def own-ctor (IrOwnMethod self ".ctor" (own-method-doc-id path cps "#ctor" '() ctor-params) '()))
   (: (-> string int (List (Tuple string IrType)) IrType IrExpr IrMethodDef))
   (defun (method name attributes params result body)
-    (IrMethodDef (function (IrFunction (name name) (type-params '()) (params params) (result result) (locals '()) (body body)))
+    (IrMethodDef (function (IrFunction (async #f) (name name) (type-params '()) (params params) (result result) (locals '()) (body body)))
                  (attributes attributes)
                  (overrides None)))
   (def ctor
@@ -3615,15 +3748,17 @@
              (:acc en (folding with-params (bind en n (BField (IrOwnField self (str "F:" path "." f)) t))))
          => en))
      (def env (bind with-dicts (string->symbol (str "_dict_" (symbol->string trait) "_self")) BSelf))
-     (def result (ir-type c reg ret))
+     (def async? (match effect (EAsync #t) (_ #f)))
+     (def payload (async-payload (ir-type c reg ret)))
+     (def result (if async? (value-task payload) (ir-type c reg ret)))
      (def r (record-ref body range))
      (def lowered
        (cond
-         ((match effect (EAsync #t) (_ #f)) (mk result r (INotLowered "a bjoroutine")))
          ((or (not (list-empty? kws)) (some? rest)) (mk result r (INotLowered "an impl method with keywords")))
          ((shares-parameter? {listing p (:for (Tuple p _) params)} body) (mk result r (INotLowered "a parameter a closure shares")))
+         (async? (as-value payload (lower fx env body)))
          (else (lower fx env body))))
-     (IrMethodDef (function (IrFunction (name name)
+     (IrMethodDef (function (IrFunction (async async?) (name name)
                                         (type-params {listing p (:for v tps) (:let p (type-param-name v)) (:when (not (list-contains? cps p)))})
                                         (params declared)
                                         (result result)
