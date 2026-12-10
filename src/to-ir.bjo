@@ -29,7 +29,7 @@
 (import (under (bjoc) types registry typed-ast typed-visit ir resolve))
 (import (only (bjoc match-tree) MatchTree Decision Occ Access Literal Test compile-match runtime-type null-case-of
               access-key))
-(import (only (bjoc ast) SrcRange TypeDef TypeDefKind))
+(import (only (bjoc ast) SrcRange TypeDef TypeDefKind SpawnKind))
 (import (only (bjoc fail) fail format-pos))
 (import (only (bjoc literals) unit-type bool-type int-type uint-type literal-digits real-literal?))
 (import (rename (only (bjoc literals) literal-value) (literal-value number-value)))
@@ -625,6 +625,7 @@
     ((TLetRec bindings body) (letrec-in fx env e bindings body))
     ((TEventHandler receiver c n dt _ handler add) (event-handler fx env e receiver c n dt handler add))
     ((TLambda params body) (lambda-value fx env e params body))
+    ((TBjo call kind) (bjo-value fx env e call kind))
     ((TSeq body) (seq-value fx env e body))
     ((TYield v) (as-value t (mk void-type (record-ref e range) (IYield (lower fx env v)))))
     ((TYieldFrom source) (as-value t (yield-each fx env e source)))
@@ -999,6 +1000,12 @@
                      #(mk t r (IRead & '()))))
        ((= (builtin-of cx name) (Some (string->symbol "unit"))) (mk t r (IDefault t)))
        ((and (not function?) (union-case? fx name (record-ref e type))) (nullary-case fx e name (record-ref e type)))
+       ;; The cases of the runtime's `CancelReason` that carry nothing
+       ;; (`Codegen.builtinUnionCases`).
+       ((and (not function?)
+             (= (union-key fx (record-ref e type)) (Some "CancelReason"))
+             (list-contains? (list "Deadline" "Scope-Ended") text))
+        (nullary-case fx e name (record-ref e type)))
        ((and function? (module-function? fx name (record-ref e type))) (eta fx env e))
        (else
         (match (resolve-module-value cx name)
@@ -1022,11 +1029,12 @@
 
 ;; The type arguments a call of `name` passes: its own, or for a call of
 ;; the function being lowered with none, that function's type parameters.
+;; The interop void is the unit, as in any type argument.
 (: (-> Fx Symbol (List HMType) (List IrType)))
 (defun (call-type-args fx name targs)
   (match (Tuple targs (record-ref fx self))
     ((Tuple Nil (Some (Tuple n params))) #:when (= n name) {listing (IrParam (type-param-name v)) (:for v params)})
-    (_ {listing (irt fx a) (:for a targs)})))
+    (_ {listing (if (void? t) (clr-named "Bjoml.Unit") t) (:for a targs) (:let t (irt fx a))})))
 
 ;; A call of `callee` with `args`.
 (: (-> Fx Env TypedExpr TypedExpr (List TypedExpr) (List (Tuple Symbol TypedExpr)) IrExpr))
@@ -1040,9 +1048,13 @@
   (def t (irt fx (record-ref e type)))
   (def r (record-ref e range))
   (: (-> (List IrExpr)))
-  (defun (lowered) {listing (lower fx env a) (:for a args)})
+  (defun (lowered) (lowered-args fx env callee args))
   (: (-> (List IrType)))
   (defun (arg-types) {listing (irt fx (record-ref a type)) (:for a args)})
+  ;; `x`, the call of a local function, awaited where it suspends.
+  (: (-> IrExpr IrExpr))
+  (defun (suspending x)
+    (if (and check (call-suspends? (record-ref fx cells) (record-ref callee type))) (awaited fx e x) x))
   (match (record-ref callee node)
     ;; A lambda applied where it stands: its parameters bound to the
     ;; arguments, then its body.
@@ -1060,18 +1072,20 @@
        ((Some (BMember label slots)) (jump fx env e label slots args))
        ((Some (BFunction ct m obj declared own ps))
         (def im (instantiate-local fx m declared own (record-ref callee type)))
-        (cond
-          ((not (list-empty? ps)) (bound-call fx env e im ps args kws (list (closure-object r ct obj))))
-          ((list-empty? kws) (call t r im (Cons (closure-object r ct obj) (lowered))))
-          (else (hole fx e "keyword arguments"))))
+        (suspending
+         (cond
+           ((not (list-empty? ps)) (bound-call fx env e im ps args kws (list (closure-object r ct obj))))
+           ((list-empty? kws) (call t r im (Cons (closure-object r ct obj) (lowered))))
+           (else (hole fx e "keyword arguments")))))
        ;; The group's method, at the member's state, with its arguments
        ;; and the other members' slots at their defaults.
        ((Some (BEntry ct m obj state before after))
         (defun (defaults ts) {listing (mk pt r (IDefault pt)) (:for pt ts)})
-        (if (list-empty? kws)
-            (call t r m (Cons (closure-object r ct obj)
-                              (Cons (int-const r state) (list-append (defaults before) (list-append (lowered) (defaults after))))))
-            (hole fx e "keyword arguments")))
+        (suspending
+         (if (list-empty? kws)
+             (call t r m (Cons (closure-object r ct obj)
+                               (Cons (int-const r state) (list-append (defaults before) (list-append (lowered) (defaults after))))))
+             (hole fx e "keyword arguments"))))
        ((Some (BEscape _ _)) (hole fx e "a call of a block"))
        ((Some _) (invoke fx env e callee args))
        (None
@@ -1161,7 +1175,7 @@
     ((Err why) (hole fx e (str "unresolved: " why)))
     ((Ok ps)
      (if (and (list-empty? kws) (= (list-length ps) (list-length args)))
-         (call t r m {listing (lower fx env a) (:for a args)})
+         (call t r m {listing (lifted (record-ref p type) (lower fx env a)) (:for a args) (:for p ps)})
          (bound-call fx env e m ps args kws '())))))
 
 ;; `full-call` where the parameters `ps` are more than the arguments, or a
@@ -1185,7 +1199,7 @@
        (None
         (def values
           {listing (cond
-                     ((< i n) (lower fx env (list-ref positional i)))
+                     ((< i n) (lifted (record-ref p type) (lower fx env (list-ref positional i))))
                      ((and rest? (= (record-ref p name) "__rest")) (lower fx env (list-head (list-reverse args))))
                      (else
                       (match (loop (:for (Tuple kn v) names) (:finish (= kn (record-ref p name)) (Some v)) => None)
@@ -1220,13 +1234,65 @@
     ((Some k) (mk pt r (ILit k)))
     (None (mk pt r (IDefault pt)))))
 
+;; `x`, a lowered argument for a parameter of type `want`:
+;; - an ordinary function's delegate, where the parameter takes a
+;;   bjoroutine's, wrapped in `Colour.Lift` (`Codegen.liftedOperands`),
+;;   which returns one whose result is a `ValueTask`. Decided on the
+;;   delegate types: the typed argument may carry the parameter's effect
+;;   after unification while its value is still the ordinary function's
+;;   delegate.
+;; - a call that returns void, made, then the unit passed.
+(: (-> IrType IrExpr IrExpr))
+(defun (lifted want x)
+  (: (-> IrType bool))
+  (defun (task-delegate? t)
+    (match t
+      ((IrClr d args)
+       (and (string-starts-with? (.-FullName d) "System.Func`")
+            (match (list-reverse args)
+              ((Cons (IrClr last _) _) (= (.-FullName last) "System.Threading.Tasks.ValueTask`1"))
+              (_ #f))))
+      (_ #f)))
+  (: (-> IrType bool))
+  (defun (plain-delegate? t)
+    (match t
+      ((IrClr d _) (and (or (string-starts-with? (.-FullName d) "System.Func`")
+                            (string-starts-with? (.-FullName d) "System.Action"))
+                        (not (task-delegate? t))))
+      (_ #f)))
+  (def r (record-ref x range))
+  (def unit (clr-named "Bjoml.Unit"))
+  (cond
+    ((and (void? (record-ref x type)) (not (void? want)))
+     (mk unit r (ISeq (list x (mk unit r (IDefault unit))))))
+    ((and (task-delegate? want) (plain-delegate? (record-ref x type)))
+      (match (record-ref x type)
+        ((IrClr d targs)
+         (match (resolve-static-method "Bjolang.Runtime.Colour" "Lift" (list (.-Name d)) targs)
+           ((Ok m) (mk (call-result m unit) r (ICall m (list x))))
+           ((Err why) (mk want r (INotLowered (str "unresolved: " why))))))
+        (_ x)))
+    (else x)))
+
+;; The arguments `args` of a call of `callee`, lowered, each lifted where it
+;; fills a parameter that suspends (`lifted`).
+(: (-> Fx Env TypedExpr (List TypedExpr) (List IrExpr)))
+(defun (lowered-args fx env callee args)
+  (def ps (match (followed (record-ref fx cells) (record-ref callee type)) ((TFun ps _ _ _) ps) (_ '())))
+  (loop (:for a args)
+        (:with rest ps (if (list-empty? rest) rest (list-tail rest)))
+        (:acc out (listing (match rest
+                             ((Cons w _) (lifted (irt fx w) (lower fx env a)))
+                             (Nil (lower fx env a)))))
+    => out))
+
 ;; A call of the function value `callee`: its delegate's `Invoke`, awaited
 ;; for a bjoroutine's.
 (: (-> Fx Env TypedExpr TypedExpr (List TypedExpr) IrExpr))
 (defun (invoke fx env e callee args)
   (def t (irt fx (record-ref e type)))
   (def made (call t (record-ref e range) (IrInvoke (irt fx (record-ref callee type)))
-                  (Cons (lower fx env callee) {listing (lower fx env a) (:for a args)})))
+                  (Cons (lower fx env callee) (lowered-args fx env callee args))))
   (if (call-suspends? (record-ref fx cells) (record-ref callee type))
       (awaited fx e made)
       made))
@@ -1513,7 +1579,7 @@
      ;; The member's name calls the closure itself, and a `TRecur` stores
      ;; the arguments and jumps back.
      (defun (lower-member ifx en self)
-       (def result (delegate-return (irt fx ft)))
+       (def result (closure-body-type fx ft))
        (def label (new-label ifx))
        (def args {listing (BArg i) (:for i (range 0 (list-length (record-ref m locals))))})
        (def self-env (bind en name self))
@@ -1575,7 +1641,7 @@
                                                      (+ at (list-length ts)))))))
       => (match out ((Tuple xs _) (list-reverse xs)))))
   (defun (lower-group ifx en _)
-    (def result (delegate-return (irt fx ft)))
+    (def result (closure-body-type fx ft))
     (def it (irt fx int-type))
     (def labels {listing (new-label ifx) (:for _ members)})
     (def group {listing (Tuple l s) (:for l labels) (:for s args)})
@@ -1996,6 +2062,15 @@
          void-type))
     (_ void-type)))
 
+;; The type of the body of a closure's method of function type `ft`: its
+;; delegate's result, or for one that suspends, the payload of its
+;; `ValueTask`.
+(: (-> Fx HMType IrType))
+(defun (closure-body-type fx ft)
+  (match (followed (record-ref fx cells) ft)
+    ((TFun _ ret _ _) #:when (call-suspends? (record-ref fx cells) ft) (async-payload (irt fx ret)))
+    (_ (delegate-return (irt fx ft)))))
+
 ;; `x` as the value of a method that returns `t`: dropped for void.
 (: (-> IrType IrExpr IrExpr))
 (defun (fit t x)
@@ -2038,9 +2113,11 @@
 ;; - The class has the type parameters in scope where it is made; its
 ;;   method reads them as the class's. The method of a local function
 ;;   (`generic?`) declares the other type variables of its type.
-;; - Rejects a function that suspends, one that stores to a parameter a
-;;   closure in it names, a lambda whose type has a type variable not in
-;;   scope, and a function that names an enclosing loop or block.
+;; - A function that suspends is an async `Invoke` that returns
+;;   `ValueTask<P>`.
+;; - Rejects a function that stores to a parameter a closure in it names,
+;;   a lambda whose type has a type variable not in scope, and a function
+;;   that names an enclosing loop or block.
 (: (-> Fx Env SrcRange HMType (List Symbol) (List TypedExpr) (List Symbol) bool (-> Fx Env Bound IrExpr)
        (Result string (Tuple IrType IrMember (List IrExpr) (List Symbol)))))
 (defun (closure-of fx env r ft params bodies own-names generic? lower-body)
@@ -2064,9 +2141,8 @@
                                 => o)))
        => out)))
   (match (followed c ft)
-    ((TFun ptypes _ _ _)
+    ((TFun ptypes ret _ _)
      (cond
-       ((call-suspends? c ft) (Err "a lambda that suspends"))
        ((loop (:for body bodies) (:finish (shares-parameter? params body) #t) => #f) (Err "a parameter a closure shares"))
        ((and (not generic?) (not (list-empty? own))) (Err "a generic lambda"))
        ((loop (:for (Tuple _ b) used) (:finish (match b ((BMember _ _) #t) ((BEscape _ _) #t) (_ #f)) #t) => #f)
@@ -2098,9 +2174,11 @@
                      (locals '()) (count 0) (labels 0) (made 0)))
         (def dt (irt fx ft))
         (def result (delegate-return dt))
-        (def lowered (fit result (lower-body ifx inner-env (BFunction ct method (if (list-empty? stored) None (Some BSelf)) ft own '()))))
+        (def async? (call-suspends? c ft))
+        (def body (lower-body ifx inner-env (BFunction ct method (if (list-empty? stored) None (Some BSelf)) ft own '())))
+        (def lowered (if async? (as-value (async-payload (irt fx ret)) body) (fit result body)))
         (def function
-          (IrFunction (async #f) (name "Invoke")
+          (IrFunction (async async?) (name "Invoke")
                       (type-params method-params)
                       (params {listing (Tuple (symbol->string p) pt) (:for p params) (:for pt irptypes)})
                       (result result)
@@ -2169,6 +2247,59 @@
          (cached-delegate r ct m t)
          (mk t r (IDelegate t m (Some (mk ct r (INewClosure ct values)))))))
     ((Err why) (hole fx e why))))
+
+;; `(bjo call)`, `(spawn call)` and their kin (`Codegen`'s `TBjo`): `call`
+;; made in a new fiber of the current scope, as the body of an async lambda
+;; passed to the spawn entry point of `kind`.
+;; - A call's callee, unless it is a name, and its arguments are computed
+;;   here, in the parent, into new locals the lambda captures.
+;; - Any other form runs whole in the fiber.
+;; - `ScopeSpawn` (`bjo`) returns the `Promise<P>`; the other entry points
+;;   return `Unit`. `P` is `Bjoml.Unit` for a call that returns nothing.
+(: (-> Fx Env TypedExpr TypedExpr SpawnKind IrExpr))
+(defun (bjo-value fx env e call kind)
+  (def t (irt fx (record-ref e type)))
+  (def r (record-ref e range))
+  (def payload (async-payload (irt fx (record-ref call type))))
+  (def entry (match kind
+               (SpawnScoped "ScopeSpawn")
+               (SpawnUnit "ScopeSpawnUnit")
+               (SpawnDaemon "ScopeSpawnDaemon")
+               (SpawnDetached "ScopeSpawnDetached")))
+  ;; `body` as the lambda, with `stores` made first and `en` in scope.
+  (: (-> (List IrExpr) Env TypedExpr IrExpr))
+  (defun (spawned stores en body)
+    (def ft (tfun '() (record-ref call type) EAsync))
+    (def dt (irt fx ft))
+    (match (closure-of fx en r ft '() (list body) '() #f (fun (ifx inner _) (lower ifx inner body)))
+      ((Ok (Tuple ct m values _))
+       (def delegate (if (list-empty? values)
+                         (cached-delegate r ct m dt)
+                         (mk dt r (IDelegate dt m (Some (mk ct r (INewClosure ct values)))))))
+       (with-member fx e (resolve-static-method "BjolangRuntime" entry (list "Func`1") (list payload))
+                    #(fit t (in-order r (list-append stores (list (mk (call-result & payload) r (ICall & (list delegate)))))))))
+      ((Err why) (hole fx e why))))
+  (match (record-ref call node)
+    ((TApply callee args kws)
+     (def bind-callee? (match (record-ref callee node) ((TIdent _ _) #f) (_ #t)))
+     (def operands (list-append (if bind-callee? (list callee) '())
+                                (list-append args {listing x (:for (Tuple _ x) kws)})))
+     (def slots {listing (Tuple o (made-name fx "bjo") (new-local fx "bjo" (irt fx (record-ref o type)) #t)) (:for o operands)})
+     (def named {listing (TypedExpr (type (record-ref o type)) (range (record-ref o range)) (node (TIdent n '())))
+                         (:for (Tuple o n _) slots)})
+     (def after-callee (if bind-callee? (list-tail named) named))
+     (def n (list-length args))
+     (def kw-values {listing x (:for x after-callee) (:with i 0 (+ i 1)) (:when (>= i n))})
+     (def made-call
+       (TypedExpr (type (record-ref call type))
+                  (range (record-ref call range))
+                  (node (TApply (if bind-callee? (list-head named) callee)
+                                {listing x (:for x after-callee) (:with i 0 (+ i 1)) (:when (< i n))}
+                                {listing (Tuple k x) (:for (Tuple k _) kws) (:for x kw-values)}))))
+     (spawned {listing (mk void-type r (ISetLocal k (lower fx env o))) (:for (Tuple o _ k) slots)}
+              (loop (:for (Tuple _ n k) slots) (:acc en (folding env (bind en n (BLocal k)))) => en)
+              made-call))
+    (_ (spawned '() env call))))
 
 ;; `(seq body)` as a value: a new object of its iterator class, which is
 ;; both the sequence and its enumerator, as Roslyn writes an iterator.

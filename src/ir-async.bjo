@@ -1,0 +1,248 @@
+;; (bjoc ir-async) — moves each await out of the exception handlers of a
+;; bjoroutine, as Roslyn's `AsyncExceptionHandlerRewriter` does for a
+;; runtime-async method: the runtime cannot suspend a method inside a
+;; `catch`, a `finally` or a filter. It runs after the spill pass.
+;;
+;; - A `try` whose `finally` awaits:
+;;   - becomes a `try` whose `catch` stores the exception in a new local;
+;;   - the `finally`'s code runs after it, as ordinary code, then raises
+;;     the stored exception again, if any, with its stack trace
+;;     (`ExceptionDispatchInfo.Capture(e).Throw()`);
+;;   - a `return` in the body, or a jump to a label outside it, stores its
+;;     number (and the value returned) and jumps to the `finally`'s code,
+;;     which then takes that exit.
+;; - A `try` whose `catch` awaits becomes a `try` whose `catch` sets a
+;;   flag; the handler runs after the `try` when the flag is set, and reads
+;;   the exception from the same local.
+;; - The value of such a `try`, if it has one, waits in a new local.
+;;
+;; Raises on an await in a filter.
+
+(export lower-async-handlers)
+
+(import (std prelude))
+(import (bjoc ir))
+(import (only (bjoc resolve) clr-named resolve-static-method resolve-instance-method))
+(import (only (bjoc fail) fail format-pos))
+(import (only (bjoc ast) SrcRange))
+
+;; One function's lowering: the locals added to it, newest first, the next
+;; local's number and the next label's.
+(type (: Ax (Record (: added (List IrLocal) #:mutable)
+                    (: next-local int #:mutable)
+                    (: next-label int #:mutable))))
+
+;; The exits of one `try` body that a moved `finally` runs before: each
+;; one's number and the code that takes it, newest first; the local that
+;; holds the exit taken and the one that holds the value returned, made
+;; when first needed.
+(type (: Exits (Record (: taken (List (Tuple int IrExpr)) #:mutable)
+                       (: branch (Option int) #:mutable)
+                       (: returned (Option int) #:mutable))))
+
+(def t-int (clr-named "System.Int32"))
+(def t-bool (clr-named "System.Boolean"))
+(def t-void (clr-named "System.Void"))
+(def t-exception (clr-named "System.Exception"))
+(def t-dispatch (clr-named "System.Runtime.ExceptionServices.ExceptionDispatchInfo"))
+
+(: (-> IrType SrcRange IrNode IrExpr))
+(defun (mk t r node) (IrExpr (type t) (range r) (node node)))
+
+(: (-> SrcRange int IrExpr))
+(defun (int r n) (mk t-int r (ILit (CNumber (int->string n) t-int))))
+
+(: (-> SrcRange IrExpr))
+(defun (nothing r) (mk t-void r (ISeq '())))
+
+(: (-> IrType bool))
+(defun (void? t) (= (canonical-type t) "System.Void"))
+
+;; `x`, whose value, if any, is dropped.
+(: (-> IrExpr IrExpr))
+(defun (discard x)
+  (if (void? (record-ref x type))
+      x
+      (mk t-void (record-ref x range) (ISeq (list x (nothing (record-ref x range)))))))
+
+;; Whether the int local `n` holds `k`.
+(: (-> SrcRange int int IrExpr))
+(defun (holds r n k)
+  (mk t-bool r (ICall (IrOperator "op_Equality" t-int) (list (mk t-int r (ILocal n)) (int r k)))))
+
+(: (-> (Result string IrMember) IrMember))
+(defun (ok m) (match m ((Ok y) y) ((Err why) (fail why))))
+
+;; Whether `e` awaits: it calls a method of `AsyncHelpers`.
+(: (-> IrExpr bool))
+(defun (awaits? e)
+  (match (record-ref e node)
+    ((ICall m _) #:when (string-starts-with? (canonical-member m) "M:System.Runtime.CompilerServices.AsyncHelpers.") #t)
+    (_ (loop (:for x (ir-children e)) (:finish (awaits? x) #t) => #f))))
+
+;; The labels `e` defines: its joins' blocks and its `ILabel`s.
+(: (-> IrExpr (List int)))
+(defun (labels-in e)
+  (def own
+    (match (record-ref e node)
+      ((IJoin _ blocks) {listing l (:for (Tuple l _) blocks)})
+      ((ILabel l) (list l))
+      (_ '())))
+  (loop (:for x (ir-children e)) (:acc out (folding own (list-append out (labels-in x)))) => out))
+
+;; The largest label `e` uses, or -1.
+(: (-> IrExpr int))
+(defun (max-label e)
+  (def own
+    (match (record-ref e node)
+      ((IJoin _ blocks) (loop (:for (Tuple l _) blocks) (:acc m (folding -1 (max m l))) => m))
+      ((IGoto l) l)
+      ((ILabel l) l)
+      (_ -1)))
+  (loop (:for x (ir-children e)) (:acc m (folding own (max m (max-label x)))) => m))
+
+;; A new hidden local of type `t`.
+(: (-> Ax string IrType int))
+(defun (new-local! ax name t)
+  (def n (record-ref ax next-local))
+  (record-set! ax (next-local (+ n 1)) (added (Cons (IrLocal (name name) (type t) (hidden #t)) (record-ref ax added))))
+  n)
+
+(: (-> Ax int))
+(defun (new-label! ax)
+  (def l (record-ref ax next-label))
+  (record-set! ax (next-label (+ l 1)))
+  l)
+
+;; `e` with each `try` whose handler awaits moved out of the handler,
+;; innermost first.
+(: (-> Ax IrExpr IrExpr))
+(defun (lower ax e)
+  (def x (with-children e {listing (lower ax c) (:for c (ir-children e))}))
+  (match (record-ref x node)
+    ((ITryFinally a b) #:when (awaits? b) (finally-moved ax x a b))
+    ((ITryCatch a n f b)
+     (when (match f ((Some y) (awaits? y)) (None #f))
+       (fail (str "an await in an exception filter, at " (format-pos (record-ref x range)))))
+     (if (awaits? b) (catch-moved ax x a n f b) x))
+    (_ x)))
+
+;; `e`, the body of a `try` that defines the labels `inside`, with each
+;; `return` and each jump to a label outside it made a jump to `fin`, the
+;; `finally`'s code, after storing which exit it was in `ex`.
+(: (-> Ax Exits (List int) int IrExpr IrExpr))
+(defun (exiting ax ex inside fin e)
+  (def r (record-ref e range))
+  ;; The number of a new exit, which `replay` takes.
+  (: (-> IrExpr int))
+  (defun (exit! replay)
+    (def k (+ (list-length (record-ref ex taken)) 1))
+    (record-set! ex (taken (Cons (Tuple k replay) (record-ref ex taken))))
+    k)
+  (: (-> int IrExpr))
+  (defun (leave k)
+    (def branch (match (record-ref ex branch)
+                  ((Some b) b)
+                  (None
+                   (def b (new-local! ax "branch" t-int))
+                   (record-set! ex (branch (Some b)))
+                   b)))
+    (mk t-void r (ISeq (list (mk t-void r (ISetLocal branch (int r k))) (mk t-void r (IGoto fin))))))
+  (match (record-ref e node)
+    ((IReturn v)
+     (def vt (record-ref v type))
+     (if (void? vt)
+         (mk t-void r (ISeq (list v (leave (exit! (mk t-void r (IReturn (nothing r))))))))
+         (let ()
+           (def slot (match (record-ref ex returned)
+                       ((Some s) s)
+                       (None
+                        (def s (new-local! ax "returned" vt))
+                        (record-set! ex (returned (Some s)))
+                        s)))
+           (mk t-void r (ISeq (list (mk t-void r (ISetLocal slot v))
+                                    (leave (exit! (mk t-void r (IReturn (mk vt r (ILocal slot))))))))))))
+    ((IGoto l) #:when (not (list-contains? inside l)) (leave (exit! e)))
+    (_ (with-children e {listing (exiting ax ex inside fin c) (:for c (ir-children e))}))))
+
+;; The `try` `e`, with body `a` and a `finally` `b` that awaits: a `try`
+;; that catches what `a` raises into a new local, then, in a join block
+;; its exits jump to, `b`, the exception raised again, and the exit taken.
+(: (-> Ax IrExpr IrExpr IrExpr IrExpr))
+(defun (finally-moved ax e a b)
+  (def r (record-ref e range))
+  (def t (record-ref e type))
+  (def fin (new-label! ax))
+  (def ex (Exits (taken '()) (branch None) (returned None)))
+  (def body (exiting ax ex (labels-in a) fin a))
+  (def value (if (void? t) -1 (new-local! ax "value" t)))
+  (def pending (new-local! ax "pending" t-exception))
+  (def raise-again
+    (mk t-void r
+        (IIf (mk t-bool r (INonNull (mk t-exception r (ILocal pending))))
+             (mk t-void r (ICall (ok (resolve-instance-method t-dispatch "Throw" '()))
+                                 (list (mk t-dispatch r (ICall (ok (resolve-static-method "System.Runtime.ExceptionServices.ExceptionDispatchInfo"
+                                                                                          "Capture" (list "Exception") '()))
+                                                               (list (mk t-exception r (ILocal pending))))))))
+             (nothing r))))
+  (def takes
+    (match (record-ref ex branch)
+      ((Some branch)
+       {listing (mk t-void r (IIf (holds r branch k) replay (nothing r)))
+                (:for (Tuple k replay) (list-reverse (record-ref ex taken)))})
+      (None '())))
+  (def start
+    (Cons (mk t-void r (ISetLocal pending (mk t-exception r (IDefault t-exception))))
+          (match (record-ref ex branch)
+            ((Some branch) (list (mk t-void r (ISetLocal branch (int r 0)))))
+            (None '()))))
+  (def protected
+    (mk t-void r (ITryCatch (if (void? t) (discard body) (mk t-void r (ISetLocal value body)))
+                            pending None (nothing r))))
+  (def join
+    (mk t-void r (IJoin (mk t-void r (ISeq (list-append start (list protected (mk t-void r (IGoto fin))))))
+                        (list (Tuple fin (mk t-void r (ISeq (list-append (list (discard b) raise-again) takes))))))))
+  (if (void? t) join (mk t r (ISeq (list join (mk t r (ILocal value)))))))
+
+;; The `try` `e`, with body `a`, exception local `n`, filter `f` and a
+;; handler `b` that awaits: a `try` whose handler sets a flag, then `b`
+;; where the flag is set.
+(: (-> Ax IrExpr IrExpr int (Option IrExpr) IrExpr IrExpr))
+(defun (catch-moved ax e a n f b)
+  (def r (record-ref e range))
+  (def t (record-ref e type))
+  (def value (if (void? t) -1 (new-local! ax "value" t)))
+  (def caught (new-local! ax "caught" t-int))
+  (: (-> IrExpr IrExpr))
+  (defun (into x) (if (void? t) (discard x) (mk t-void r (ISetLocal value x))))
+  (def steps
+    (list (mk t-void r (ISetLocal caught (int r 0)))
+          (mk t-void r (ITryCatch (into a) n f (mk t-void r (ISetLocal caught (int r 1)))))
+          (mk t-void r (IIf (holds r caught 1) (into b) (nothing r)))))
+  (if (void? t)
+      (mk t-void r (ISeq steps))
+      (mk t r (ISeq (list-append steps (list (mk t r (ILocal value))))))))
+
+;; `f` with the awaits in its handlers moved out, if it is a bjoroutine.
+(: (-> IrFunction IrFunction))
+(defun (lower-function f)
+  (def body (record-ref f body))
+  (if (record-ref f async)
+      (let ()
+        (def ax (Ax (added '()) (next-local (list-length (record-ref f locals))) (next-label (+ (max-label body) 1))))
+        (def lowered (lower ax body))
+        (if (list-empty? (record-ref ax added))
+            f
+            (record-set f (body lowered) (locals (list-append (record-ref f locals) (list-reverse (record-ref ax added)))))))
+      f))
+
+;; `m` with the awaits in the handlers of its bjoroutines moved out: its
+;; functions, its closures' methods and its classes' methods.
+(: (-> IrModule IrModule))
+(defun (lower-async-handlers m)
+  (record-set m
+              (functions {listing (lower-function f) (:for f (record-ref m functions))})
+              (closures {listing (record-set k (method (lower-function (record-ref k method)))) (:for k (record-ref m closures))})
+              (classes {listing (record-set k (methods {listing (record-set d (function (lower-function (record-ref d function))))
+                                                                (:for d (record-ref k methods))}))
+                                (:for k (record-ref m classes))})))
