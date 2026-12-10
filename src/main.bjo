@@ -131,7 +131,6 @@
 (import (only (bjoc trait-inline) publish-bodies inline-program module-of-name qualify-inline-templates))
 (import (only (bjoc seq-fusion) seq-fusion))
 (import (only (bjoc simplify) simplify-program mark-yield-flags propagate-copies))
-(import (only (bjoc clr-reflect) list-take-n list-drop-n))
 (import (only (bjoc lowering) lower-program))
 (import (only (bjoc loop-lowering) lower-loops assert-loops-promoted escape-error))
 (import (only (bjoc effect-graph) select-doubles prune-idle-copies))
@@ -789,10 +788,8 @@
 (def/mutable start-splits 0)
 (def/mutable start-wholes 0)
 
-;; How often `check-split` found a block checked, and how often it checked
-;; one.
+;; How often `check-prelude-part` found the prelude's part checked.
 (def/mutable prelude-hits 0)
-(def/mutable blocks-made 0)
 
 ;; How many start environments are kept: when full, the cache is emptied.
 (: int)
@@ -818,7 +815,7 @@
   (when phases?
     (println (str "START-CACHE hits " (int->string start-hits) " misses " (int->string start-misses)))
     (println (str "START-SPLIT split " (int->string start-splits) " whole " (int->string start-wholes)
-                  " block-hits " (int->string prelude-hits) " blocks-made " (int->string blocks-made)))
+                  " prelude-hits " (int->string prelude-hits)))
     (loop (:for (Tuple t n) (list-sort {listing (Tuple (- 0L t) n) (:for (Tuple n t) (mutablemap->list phase-ticks))}))
           (:do (println (str "PHASE " n " " (int->string (cast int (quotient (* (- 0L t) 1000L) 1000000000L))) " ms"))))))
 
@@ -962,147 +959,92 @@
    (run-time-type-params (map-onto (record-ref reg run-time-type-params) (record-ref full run-time-type-params)))
    (elsewhere-params (map-onto (record-ref reg elsewhere-params) (record-ref full elsewhere-params)))))
 
-;; The blocks of `decls`, `g`'s declarations, one for each assembly `g`
-;; imports, and what follows the last: the linked traits and impls. A block
-;; is an assembly's carried declarations (modules among them), the linked
-;; traits placed before it, then its own module, named by its key.
-;; - Each block with the assembly's path.
-(: (-> ImportGraph (List Decl) (Tuple (List (Tuple string (List Decl))) (List Decl))))
-(defun (graph-blocks g decls)
-  (def keys {listing (Tuple (string->symbol (record-ref (record-ref e dll-decls) key)) (record-ref e dll))
-                     (:for e (record-ref g edges))})
-  (let go ((ds decls) (open Nil) (blocks Nil) (left keys))
-    (match ds
-      (Nil (Tuple (list-reverse blocks) (list-reverse open)))
-      ((Cons d rest)
-       (match d
-         ((DModule n _ _)
-          (match (loop (:for (Tuple k dll) left) (:finish (= k n) (Some dll)) => None)
-            ((Some dll)
-             (go rest Nil (Cons (Tuple dll (list-reverse (Cons d open))) blocks)
-                 {listing (Tuple k p) (:for (Tuple k p) left) (:when (not (= k n)))}))
-            (None (go rest (Cons d open) blocks left))))
-         (_ (go rest (Cons d open) blocks left)))))))
+;; The declarations of `g` up to and including the prelude's own module,
+;; and the rest, when the first edge of `g` is the prelude. `decls` are
+;; `g`'s, in order: each assembly's carried declarations (modules among
+;; them), the linked traits placed before it, then its own module, named by
+;; its key.
+(: (-> ImportGraph (List Decl) (Option (Tuple (List Decl) (List Decl)))))
+(defun (prelude-split g decls)
+  (match (record-ref g edges)
+    ((Cons e _) #:when (string-ends-with? (record-ref e dll) "/lib/std/prelude.dll")
+     (def key (string->symbol (record-ref (record-ref e dll-decls) key)))
+     (let go ((ds decls) (before Nil))
+       (match ds
+         (Nil None)
+         ((Cons (DModule n inner r) rest) #:when (= n key)
+          (Some (Tuple (list-reverse (Cons (DModule n inner r) before)) rest)))
+         ((Cons d rest) (go rest (Cons d before))))))
+    (_ None)))
 
-;; `xs` cut into lists of the lengths `ns`, and what is left.
-(: (-> (List int) (List %a) (Tuple (List (List %a)) (List %a))))
-(defun (cut-lengths ns xs)
-  (let go ((ns ns) (xs xs) (out Nil))
-    (match ns
-      (Nil (Tuple (list-reverse out) xs))
-      ((Cons n more) (go more (list-drop-n xs n) (Cons (list-take-n xs n) out))))))
+;; The prelude's part of an import graph checked (`check-split`): the
+;; prelude's environment and the declarations it was checked from, the
+;; scratch Ctx it was checked in, and what the check made.
+(type (: PreludeSnapshot (Record (: prelude Env)
+                                 (: raw (List Decl))
+                                 (: cx Ctx)
+                                 (: env Env)
+                                 (: typed (List TDecl)))))
 
-;; One block of an import graph checked (`check-split`), after the blocks
-;; of `before`: the declarations it was checked from, the scratch Ctx it was
-;; checked in, the environment it made, and what all the blocks up to it
-;; made. The first block's `before` is `None`, and `prelude` the prelude's
-;; environment it started from.
-(type (: BlockSnapshot (Record (: before (Option BlockSnapshot))
-                               (: prelude Env)
-                               (: raw (List Decl))
-                               (: cx Ctx)
-                               (: env Env)
-                               (: typed (List TDecl)))))
+;; The prelude's part, checked, by the prelude's assembly.
+(: (MutableMap string PreludeSnapshot))
+(def prelude-snapshots (mutablemap))
 
-;; The blocks checked, by the paths of their assemblies and those before
-;; them. When full, it is emptied.
-(: (MutableMap string BlockSnapshot))
-(def block-snapshots (mutablemap))
-
-(: int)
-(def block-cache-size (match (get-environment-variable "BJOC_BLOCK_CACHE_SIZE") ((Some n) (string->int/raise n)) (None 64)))
-
-;; Whether the block of the assembly at `dll` is kept checked: one of the
-;; library's, which many graphs share.
-(: (-> string bool))
-(defun (shared-block? dll)
-  (string-contains? dll "/lib/"))
-
-;; `check-imports` over `decls`, the normalized `raw`, from `start`, the
-;; prelude's environment with the facts of all of `g`.
-;; - When `cx` has no cells in use, the leading blocks of library
-;;   assemblies (`graph-blocks`, `shared-block?`) are checked one at a
-;;   time, each in the environment the one before made, with the facts of
-;;   its assembly and those before it. Each is kept checked
-;;   (`block-snapshots`) and reused when the blocks before it were and its
-;;   declarations are the same. The rest is checked after them, with the
-;;   facts of all of `g` added, and `cx` gets a copy of the state.
-;; - The leading blocks stop at the first whose facts, with those before
-;;   it, are not among those of all of `g` (a later import overrides one,
-;;   or rebinds its name).
-;; - Otherwise all of `decls` is checked from `start`.
-(: (-> Ctx Env Env ImportGraph (List Decl) (List Decl) (Tuple Env (List TDecl))))
-(defun (check-split cx prelude start g raw decls)
-  (def full (record-ref start registry))
-  (def (Tuple raw-blocks _) (graph-blocks g raw))
-  (def (Tuple blocks _) (cut-lengths {listing (list-length b) (:for (Tuple _ b) raw-blocks)} decls))
-  (def dd-of {listing (Tuple (record-ref e dll) (record-ref e dll-decls)) (:for e (record-ref g edges))})
-  (: (-> string DllDecls))
-  (defun (dd dll) (loop (:for (Tuple p d) dd-of) (:finish (= p dll) d) => (fail (str "bjoc: no edge " dll))))
-  ;; The leading blocks to check one at a time, each with its facts.
-  (def leading
-    (let go ((rbs raw-blocks) (bs blocks) (facts no-facts) (prefix Nil) (out Nil))
-      (match (Tuple rbs bs)
-        ((Tuple (Cons (Tuple dll rb) rbs*) (Cons b bs*)) #:when (shared-block? dll)
-         (def facts* (merge-facts facts (dll-facts (dd dll))))
-         (def prefix* (list-append prefix rb))
-         (def own (facts-registry (record-ref prelude registry) facts* prefix*))
-         (if (facts-within? own full)
-             (go rbs* bs* facts* prefix* (Cons (Tuple dll rb b own) out))
-             (list-reverse out)))
-        (_ (list-reverse out)))))
-  (if (or (list-empty? leading) (not (= (list-length raw) (list-length decls)))
-          (not (= (record-ref (ctx-cells cx) count) 0)) (not start-cache?))
-      (let () (set! start-wholes (+ start-wholes 1)) (check-imports cx start decls))
+;; `check-imports` over `prefix`, the prelude's part of a graph whose first
+;; edge is `dll`, from `start`.
+;; - When `cx` has no cells in use, the check is made in a scratch Ctx once
+;;   per prelude environment and declarations (`prelude-snapshots`), and
+;;   `cx` gets a copy of its state.
+(: (-> Ctx Env Env string (List Decl) (List Decl) (Tuple Env (List TDecl))))
+(defun (check-prelude-part cx prelude start dll raw prefix)
+  (if (and start-cache? (= (record-ref (ctx-cells cx) count) 0))
       (let ()
-        (set! start-splits (+ start-splits 1))
-        (: (-> (Option BlockSnapshot) string (List Decl) (List Decl) Registry BlockSnapshot))
-        (defun (block-of before key rb b own)
-          (: (-> BlockSnapshot bool))
-          (defun (usable? found)
-            (and (eq? (cast ClrObject (record-ref found prelude)) (cast ClrObject prelude))
-                 (match (Tuple (record-ref found before) before)
-                   ((Tuple None None) #t)
-                   ((Tuple (Some x) (Some y)) (eq? (cast ClrObject x) (cast ClrObject y)))
-                   (_ #f))
-                 (= (record-ref found raw) rb)))
-          (match (mutablemap-try-ref block-snapshots key)
-            ((Some found) #:when (usable? found)
+        (: (-> PreludeSnapshot bool))
+        (defun (usable? found)
+          (and (eq? (cast ClrObject (record-ref found prelude)) (cast ClrObject prelude))
+               (= (record-ref found raw) raw)))
+        (def snap
+          (match (mutablemap-try-ref prelude-snapshots dll)
+            ((Some found)
+             #:when (usable? found)
              (set! prelude-hits (+ prelude-hits 1))
              found)
             (_
-             (set! blocks-made (+ blocks-made 1))
              (def scratch (make-ctx))
-             ;; The first block starts from the prelude's environment with
-             ;; its facts; each later one from the block before's, with the
-             ;; facts up to it added.
-             (def base
-               (match before
-                 ((Some p)
-                  (copy-ctx-into! (record-ref p cx) scratch)
-                  (def e (record-ref p env))
-                  (set e .registry (with-facts-of (record-ref e registry) own)))
-                 (None (set prelude .registry own))))
-             (def (Tuple env typed) (check-imports scratch base b))
+             (def (Tuple env typed) (check-imports scratch start prefix))
              (compact-cells! (ctx-cells scratch))
-             (def made (BlockSnapshot (before before) (prelude prelude) (raw rb) (cx scratch) (env env)
-                                      (typed (match before ((Some p) (list-append (record-ref p typed) typed)) (None typed)))))
-             (when (>= (mutablemap-length block-snapshots) block-cache-size) (mutablemap-clear! block-snapshots))
-             (mutablemap-set! block-snapshots key made)
+             (def made (PreludeSnapshot (prelude prelude) (raw raw) (cx scratch) (env env) (typed typed)))
+             (mutablemap-set! prelude-snapshots dll made)
              made)))
-        (def last
-          (loop (:for (Tuple dll rb b own) leading)
-                (:acc state (folding (Tuple None "")
-                                     (match state
-                                       ((Tuple before key)
-                                        (def key* (str key "|" dll))
-                                        (Tuple (Some (block-of before key* rb b own)) key*)))))
-            => (match state ((Tuple (Some snap) _) snap) (_ (fail "bjoc: no leading block")))))
-        (copy-ctx-into! (record-ref last cx) cx)
-        (def rest (list-drop-n decls (loop (:for (Tuple _ rb _ _) leading) (:acc n (summing (list-length rb))) => n)))
-        (def env1 (record-ref last env))
-        (def (Tuple env2 typed2) (check-imports cx (set env1 .registry (with-facts-of (record-ref env1 registry) full)) rest))
-        (Tuple env2 (list-append (record-ref last typed) typed2)))))
+        (copy-ctx-into! (record-ref snap cx) cx)
+        (Tuple (record-ref snap env) (record-ref snap typed)))
+      (check-imports cx start prefix)))
+
+;; `check-imports` over `decls`, the normalized `raw`, from `start`, the
+;; prelude's environment with the facts of all of `g`.
+;; - When `g` starts with the prelude (`prelude-split`), its part is checked
+;;   first, with the facts of the prelude's assembly alone, and the rest
+;;   after, with those of all of `g` added. What the prelude's part is
+;;   checked in then depends on nothing else in `g`.
+;; - When a fact of the prelude's alone is not among those of all of `g`
+;;   (a later import overrides it, or rebinds its name), all of `decls` is
+;;   checked from `start`.
+(: (-> Ctx Env Env ImportGraph (List Decl) (List Decl) (Tuple Env (List TDecl))))
+(defun (check-split cx prelude start g raw decls)
+  (match (Tuple (prelude-split g raw) (prelude-split g decls))
+    ((Tuple (Some (Tuple raw-prefix _)) (Some (Tuple prefix rest))) #:when (not (list-empty? rest))
+     (def own-facts (merge-facts no-facts (dll-facts (record-ref (list-head (record-ref g edges)) dll-decls))))
+     (def own (facts-registry (record-ref prelude registry) own-facts raw-prefix))
+     (def full (record-ref start registry))
+     (if (facts-within? own full)
+         (let ()
+           (set! start-splits (+ start-splits 1))
+           (def (Tuple env1 typed1)
+             (check-prelude-part cx prelude (set prelude .registry own) (record-ref (list-head (record-ref g edges)) dll) raw-prefix prefix))
+           (def (Tuple env2 typed2) (check-imports cx (set env1 .registry (with-facts-of (record-ref env1 registry) full)) rest))
+           (Tuple env2 (list-append typed1 typed2)))
+         (let () (set! start-wholes (+ start-wholes 1)) (check-imports cx start decls))))
+    (_ (set! start-wholes (+ start-wholes 1)) (check-imports cx start decls))))
 
 ;; A start environment and the state `loaded-start-env` left: the scratch
 ;; Ctx it checked the imports in, and the imports it noted.
