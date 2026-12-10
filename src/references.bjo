@@ -1,0 +1,190 @@
+;; (bjoc references) — the assemblies a compilation references, loaded apart
+;; from the compiler's own.
+;;
+;; - A module's `.dll` is loaded into one load context of its own
+;;   (`load-reference`), not the default one. A compiler whose modules have
+;;   the program's names (bjoc compiling bjoc, or the standard library) then
+;;   compiles against the files the roots name, not against itself.
+;; - Any other assembly, such as the runtime's, is loaded as before, into
+;;   the default context, and shared with the compiler: the types a macro
+;;   exchanges with the compiler (`Syntax`, `Symbol`) are the runtime's.
+;; - Loading a module also loads the module assemblies it references, by
+;;   name, into the same context (`reference-path`). The runtime asks the
+;;   default context for a reference the context does not hold, and that
+;;   would return the compiler's own module of that name.
+;; - A reference found no other way is resolved by the context's
+;;   `Resolving` handler, with the same rules.
+;; - Types are looked up in `reference-assemblies`: the context's
+;;   assemblies, and the default context's but the compiler's own modules
+;;   (`BjoMod.*`) and its entry assembly. The framework and the runtime
+;;   assemblies are shared with the compiler.
+
+(export load-reference
+        reference-assemblies
+        note-reference!)
+
+(import (std prelude))
+(import (std mutable map))
+(import (only (std interop) clr-default add-event-handler!))
+
+(import/class
+  (Assembly (: System.Reflection.Assembly))
+  (ClrString (: System.String))
+  (AssemblyName (: System.Reflection.AssemblyName))
+  (AppDomain (: System.AppDomain))
+  (LoadContext (: System.Runtime.Loader.AssemblyLoadContext (-> string bool LoadContext)))
+  (SearchOption (: System.IO.SearchOption)))
+
+(import/extern
+  (from-clr (: BjolangRuntime.StringFromClr (-> ClrString string) #:no-raise))
+  (current-domain (: System.AppDomain.CurrentDomain (-> AppDomain) #:get))
+  (context-of (: System.Runtime.Loader.AssemblyLoadContext.GetLoadContext (-> Assembly LoadContext)))
+  (entry-assembly (: System.Reflection.Assembly.GetEntryAssembly (-> Assembly)))
+  (load-from (: System.Reflection.Assembly.LoadFrom (-> string Assembly)))
+  (assembly-name-at (: System.Reflection.AssemblyName.GetAssemblyName (-> string AssemblyName)))
+  (full-path (: System.IO.Path.GetFullPath (-> string string)))
+  (directory-of (: System.IO.Path.GetDirectoryName (-> string string)))
+  (directory-exists? (: System.IO.Directory.Exists (-> string bool)))
+  (files-under (: System.IO.Directory.GetFiles (-> string string SearchOption (Array ClrString)))))
+
+(: (-> (Array %a) (List %a)))
+(defun (array-list xs)
+  (vec->list (array->vec xs)))
+
+;; The context, made at the first load.
+(def/mutable context (: None (Option LoadContext)))
+
+;; The assemblies loaded into the context, by name.
+(: (MutableMap string Assembly))
+(def loaded (mutablemap))
+
+;; The `.dll` of each module an import has loaded, by assembly name
+;; (`note-reference!`).
+(: (MutableMap string string))
+(def noted (mutablemap))
+
+;; Notes that the module assembly `name` is the one at `path`.
+(: (-> string string void))
+(defun (note-reference! name path)
+  (mutablemap-set! noted name path))
+
+;; The `.dll` files under `dir`, by assembly name, read once per directory.
+;; - `deep?`: with the subdirectories.
+(: (MutableMap string (MutableMap string string)))
+(def indexes (mutablemap))
+
+(: (-> string bool (MutableMap string string)))
+(defun (index-of dir deep?)
+  (def key (str (if deep? "deep:" "flat:") dir))
+  (match (mutablemap-try-ref indexes key)
+    ((Some m) m)
+    (None
+     (def m (: (mutablemap) (MutableMap string string)))
+     (when (directory-exists? dir)
+       (loop (:for f (array-list (files-under dir "*.dll" (if deep? SearchOption.AllDirectories SearchOption.TopDirectoryOnly))))
+             (:let path (from-clr f))
+             (:do (match (try (.-Name (assembly-name-at path)) #:catch (System.Exception))
+                    ((Ok n) (when (not (mutablemap-contains? m n)) (mutablemap-set! m n path)))
+                    ((Err _) unit)))))
+     (mutablemap-set! indexes key m)
+     m)))
+
+;; The `.dll` of the module assembly `name`, which the assembly at `beside`
+;; references:
+;; - the one `note-reference!` noted;
+;; - for `BjoMod.std.a.b`, `lib/std/a/b.dll`, then `lib/std/a.dll`;
+;; - one in the directory of `beside`;
+;; - one under the installation's `lib`.
+(: (-> string string (Option string)))
+(defun (reference-path name beside)
+  (def home (get-environment-variable "BJOLANG_HOME"))
+  (: (-> (Option string)))
+  (defun (std-path)
+    (match home
+      ((Some h) #:when (string-starts-with? name "BjoMod.std.")
+       (def parts (string-split (string-drop name (string-length "BjoMod.std.")) "."))
+       (loop (:for i (range 0 (vec-length parts)))
+             (:let path (str h "/lib/std/" (string-join (vec-take parts (- (vec-length parts) i)) "/") ".dll"))
+             (:finish (file-exists? path) (Some path))
+         => None))
+      (_ None)))
+  (cond
+    ((mutablemap-contains? noted name) (Some (mutablemap-ref noted name)))
+    (:def std (std-path))
+    ((some? std) std)
+    (:def near (if (= beside "") None (mutablemap-try-ref (index-of (directory-of (full-path beside)) #f) name)))
+    ((some? near) near)
+    (else
+     (match home
+       ((Some h) (mutablemap-try-ref (index-of (str h "/lib") #t) name))
+       (None None)))))
+
+(: (-> LoadContext))
+(defun (the-context)
+  (match context
+    ((Some c) c)
+    (None
+     (def c (LoadContext. "bjoc-references" #f))
+     (ignore (add-event-handler! c "Resolving" on-resolving))
+     (set! context (Some c))
+     c)))
+
+;; The context's `Resolving` handler: a module assembly by
+;; `reference-path`, from the installation's `lib`; null for any other.
+(: (-> LoadContext AssemblyName Assembly))
+(defun (on-resolving c name)
+  (def n (.-Name name))
+  (match (if (string-starts-with? n "BjoMod.") (reference-path n "") None)
+    ((Some path) (load-reference path))
+    (None (: (clr-default) Assembly))))
+
+;; The assembly at `path`:
+;; - a module assembly (`BjoMod.*`), loaded into the context once per name,
+;;   with the module assemblies it references (`reference-path`). Of two
+;;   files with one assembly name, the first loaded is returned;
+;; - any other, such as the runtime's, by `Assembly.LoadFrom`, shared with
+;;   the compiler.
+(: (-> string Assembly))
+(defun (load-reference path)
+  (def full (full-path path))
+  (def name (.-Name (assembly-name-at full)))
+  (match (mutablemap-try-ref loaded name)
+    ((Some a) a)
+    (None #:when (not (string-starts-with? name "BjoMod."))
+     (load-from full))
+    (None
+     (def a (.LoadFromAssemblyPath (the-context) full))
+     (mutablemap-set! loaded name a)
+     (loop (:for r (array-list (.GetReferencedAssemblies a)))
+           (:let n (.-Name r))
+           (:when (and (string-starts-with? n "BjoMod.") (not (mutablemap-contains? loaded n))))
+           (:do (match (reference-path n full)
+                  ((Some p) (ignore (load-reference p)))
+                  (None unit))))
+     a)))
+
+;; `reference-assemblies` as it was at the last count of loaded assemblies.
+(def/mutable counted -1)
+(def/mutable visible (: '() (List Assembly)))
+
+;; The assemblies types are looked up in: the context's, then the default
+;; context's but the compiler's own modules and entry assembly, each in
+;; load order.
+(: (-> (List Assembly)))
+(defun (reference-assemblies)
+  (def all (.GetAssemblies current-domain))
+  (when (not (= (array-length all) counted))
+    (set! counted (array-length all))
+    (def entry (entry-assembly))
+    (def as (array-list all))
+    (def own
+      (match context
+        ((Some c) {listing a (:for a as) (:when (eq? (context-of a) c))})
+        (None '())))
+    (def shared
+      {listing a (:for a as)
+                 (:when (and (not (eq? a entry))
+                             (not (string-starts-with? (.-Name (.GetName a)) "BjoMod."))
+                             (match context ((Some c) (not (eq? (context-of a) c))) (None #t))))})
+    (set! visible (list-append own shared)))
+  visible)
