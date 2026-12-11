@@ -94,8 +94,12 @@
 (import (only (bjoc parser) parse-warnings Hooks current-hooks))
 (import (only (bjoc docs) check-docs published-docs forget-doc-sources!))
 (import (only (bjoc exports) Declared library-metadata))
+(import (only (bjoc publish-text) hm-type-text))
+(import (only (bjoc repl-entry) compiling-repl-entry? set-compiling-repl-entry!))
+(import (only (bjoc naming) bare-type-name))
+(import (only (bjoc repl) repl-main Visible))
 (import (only (bjoc metadata-write) Published empty-published published-empty? serialize-metadata))
-(import (only (bjoc ast) Decl))
+(import (only (bjoc ast) Decl AliasKind ImportAlias))
 (import (only (bjoc trait-decl) suspending-copy))
 (import (std hashset))
 (import (bjoc normalize))
@@ -169,6 +173,7 @@
   (SyntaxOrigin (: Bjolang.Runtime.SyntaxOrigin)))
 
 (import/extern
+  (write-time (: System.IO.File.GetLastWriteTimeUtc (-> string System.DateTime)))
   (sha256 (: System.Security.Cryptography.SHA256.HashData (-> (Array byte) (Array byte))))
   (hex-string (: System.Convert.ToHexString (-> (Array byte) string)))
   (timestamp (: System.Diagnostics.Stopwatch.GetTimestamp (-> long) #:no-raise))
@@ -742,6 +747,15 @@
 ;;   to the same path with the extension `.dll`.
 (def/mutable il-path "")
 
+;; The type of `__bjo_value` in the REPL entry last checked, as published
+;; (`hm-type-text`); `None` when the entry has none.
+(def/mutable repl-value-type (: None (Option string)))
+
+;; Whether the REPL entry being compiled is a probe of what is in scope
+;; (`repl-probe`), and the names it found.
+(def/mutable repl-probe? #f)
+(def/mutable repl-visible (: '() (List Visible)))
+
 ;; Whether the "il" stage writes a module with a `main` as a library, as
 ;; `--lib` does: no entry point, the metadata a library publishes. Set by
 ;; `build-program`.
@@ -959,6 +973,25 @@
                                                                     (None ""))))))))
   (write-phases))
 
+;; The declarations of each assembly that a REPL entry imported, by path,
+;; with the time the file was written when they were read.
+(: (MutableMap string (Tuple long (Result string DllDecls))))
+(def kept-decls (mutablemap))
+
+;; The declarations of the assembly at `dll`, with the module key `key`.
+;; - While a REPL entry is compiled, kept across compiles until the file is
+;;   written again (`kept-decls`): each entry imports the prelude.
+(: (-> string string (Result string DllDecls)))
+(defun (decls-of dll key)
+  (if (compiling-repl-entry?)
+      (let ((written (.-Ticks (write-time dll))))
+        (match (mutablemap-try-ref kept-decls dll)
+          ((Some (Tuple t r)) #:when (= t written) r)
+          (_ (def r (dll-decls dll key))
+             (mutablemap-set! kept-decls dll (Tuple written r))
+             r)))
+      (dll-decls dll key)))
+
 ;; Loads an assembly's declarations once each.
 (: (-> (-> string string) (-> string (Result string DllDecls))))
 (defun (dll-loader key-of)
@@ -967,7 +1000,7 @@
     (match (mutablemap-try-ref loaded dll)
       ((Some r) r)
       (None
-       (def r (dll-decls dll (key-of dll)))
+       (def r (decls-of dll (key-of dll)))
        (note-module-assembly! (key-of dll) dll)
        (mutablemap-set! loaded dll r)
        r))))
@@ -1168,13 +1201,18 @@
 (def start-snapshots (mutablemap))
 
 ;; The key a start environment is kept under: the `.dll` of each edge, in
-;; order. None when an edge has modifiers: a renamed type's alias holds the
-;; importing file's range (`module-view`), so its environment is its own.
+;; order, with the time it was written. None when an edge has modifiers: a
+;; renamed type's alias holds the importing file's range (`module-view`),
+;; so its environment is its own.
+;; - The time makes a module rebuilt in this process, as one a REPL session
+;;   imports, a new key.
 (: (-> ImportGraph (Option string)))
 (defun (start-key g)
   (if (loop (:for e (record-ref g edges)) (:finish (not (list-empty? (record-ref e modifiers))) #t) => #f)
       None
-      (Some (string-join (list->vec {listing (record-ref e dll) (:for e (record-ref g edges))}) "|"))))
+      (Some (string-join (list->vec {listing (str (record-ref e dll) "@" (long->string (.-Ticks (write-time (record-ref e dll)))))
+                                             (:for e (record-ref g edges))})
+                         "|"))))
 
 ;; `loaded-start-env` for `cx`, checked once per `start-key`.
 ;; - A miss checks the imports in a scratch Ctx and keeps it
@@ -1719,6 +1757,14 @@
       (println "NOT CHECKED")
       (let ()
         (def ch (ctx-checker cx))
+        (when (compiling-repl-entry?)
+          (set! repl-value-type
+                (match (map-try-ref (record-ref final-env bindings) '__bjo_value)
+                  ((Some b) (Some (hm-type-text (record-ref ch cells)
+                                                (match (record-ref b scheme)
+                                                  ((Mono t) t)
+                                                  ((Poly _ _ t) t)))))
+                  (None None))))
         (def (Some facts) imported-facts :panic)
         (def reg
           (record-set checked-reg
@@ -1733,6 +1779,8 @@
                                                                   (map-set acc trait origin)
                                                                   acc)))
                                        => acc))))
+        (when (and (compiling-repl-entry?) repl-probe?)
+          (set! repl-visible (visible-names (record-set final-env (registry reg)))))
         (def all (list-append imported-typed typed))
         (def module-of (module-of-name all))
         (def qualified-env (qualify-inline-templates module-of (record-set final-env (registry reg))))
@@ -2288,11 +2336,16 @@
 ;; - A compile is first offered to a compile server (`(bjoc serve)`).
 ;; - `--serve SOCKET NUGET` runs a compile server.
 ;; - `--graph-worker` runs a worker of a graph build (`graph-worker-main`).
+;; - `--repl`, after at most `--roots FILE`, runs the REPL (`repl-main`).
 (defun (main args)
   (def given (vec->list args))
   (match given
     ((Cons "--graph-worker" _)
      (graph-worker-main (fun (job) (driver-main job build-program))))
+    ;; The REPL with any other flag, such as `--nuget`, is the F# compiler's
+    ;; (`driver-main`).
+    ((List "--repl") (repl-main build-program repl-compile repl-probe None))
+    ((List "--roots" file "--repl") (repl-main build-program repl-compile repl-probe (Some file)))
     ((Cons "--serve" (Cons socket rest))
      (serve socket (match rest ((Cons n _) n) (Nil "")) served-compile))
     (_ #:when (driver-args? given)
@@ -2300,6 +2353,103 @@
        ((Some code) code)
        (None (driver-main given build-program))))
     (_ (stage-main args))))
+
+;; Compiles the REPL entry at `source` as a library (`build-program`).
+;; - Returns what was built, and the type of the entry's `__bjo_value`
+;;   (`repl-value-type`).
+(: (-> string (Tuple Built (Option string))))
+(defun (repl-compile source)
+  (set! repl-value-type None)
+  (set-compiling-repl-entry! #t)
+  (def built (build-program source (change-extension source ".exe") None (Plan (lib? #t) (check? #f) (debug? #f))))
+  (set-compiling-repl-entry! #f)
+  (Tuple built repl-value-type))
+
+;; The names that the REPL entry at `source` has in scope, from what
+;; its imports bind (`Repl.visibleNames`); the entry is checked, and nothing
+;; is written. Of a name bound twice, the first is the one in scope.
+(: (-> string (List Visible)))
+(defun (repl-probe source)
+  (set! repl-probe? #t)
+  (set! repl-visible '())
+  (set-compiling-repl-entry! #t)
+  (ignore (build-program source (change-extension source ".exe") None (Plan (lib? #t) (check? #t) (debug? #f))))
+  (set-compiling-repl-entry! #f)
+  (set! repl-probe? #f)
+  repl-visible)
+
+;; The names in scope in a module whose checked environment is `env`, and
+;; where each is defined: what the imports bind, the foreign imports a
+;; module published, the traits and their methods, then the builtins.
+;; - A union's cases are left out: the union's doc documents them.
+;; - A type's, a trait's and a method's original name is the name its key
+;;   was written as.
+;; - A trait and its methods are found under the module that declared the
+;;   trait (`trait-origins`).
+(: (-> Env (List Visible)))
+(defun (visible-names env)
+  (def (Some home) (get-environment-variable "BJOLANG_HOME") :panic)
+  (def maker (maker-for home))
+  (def reg (record-ref env registry))
+  (def dll-of (mutablemap))
+  (loop (:for dll loaded-assemblies)
+        (:do (mutablemap-set! dll-of (module-key-of-path maker dll) dll)))
+  (: (-> string string string (Option Visible)))
+  (defun (imported origin original name)
+    (match (mutablemap-try-ref dll-of origin)
+      ((Some dll)
+       (Some (Visible (name name)
+                      (original original)
+                      (module (match (dependency-entries (list dll)) ((Cons m _) m) (Nil dll)))
+                      (dll (Some dll)))))
+      (None None)))
+  (: (-> (Tuple Symbol ImportAlias) (Option Visible)))
+  (defun (aliased entry)
+    (def (Tuple n a) entry)
+    (def origin (record-ref a origin-module))
+    (def original (symbol->string (record-ref a original-name)))
+    (match (record-ref a kind)
+      (AliasConstructor None)
+      (AliasType (imported origin (bare-type-name origin original) (symbol->string n)))
+      ;; Under the module that declared the trait, not one that re-exports it.
+      ((or AliasTrait AliasMethod)
+       (def key (record-ref a original-name))
+       (def trait
+         (match (record-ref a kind)
+           (AliasMethod (match (map-try-ref (record-ref reg trait-methods) key) ((Some t) t) (None key)))
+           (_ key)))
+       (def declared (match (map-try-ref (record-ref reg trait-origins) trait) ((Some o) o) (None origin)))
+       (imported declared (bare-trait-name original) (symbol->string n)))
+      (_ (imported origin original (symbol->string n)))))
+  (: (-> Symbol Symbol (Option Visible)))
+  (defun (trait-of trait name)
+    (match (map-try-ref (record-ref reg trait-origins) trait)
+      ((Some origin)
+       (def bare (bare-trait-name (symbol->string name)))
+       (imported origin bare bare))
+      (None None)))
+  (def prelude-dll (mutablemap-try-ref dll-of (module-key-of-path maker (str home "/lib/std/prelude.bjo"))))
+  (list-append
+   {listing v
+            (:for entry (list-append (map->list (record-ref reg import-aliases))
+                                     (list-append (map->list (record-ref reg type-spellings))
+                                                  (map->list (record-ref reg trait-spellings)))))
+            (:when-let (Some v) (aliased entry))}
+   (list-append
+    {listing v
+             (:for (Tuple n origin) (map->list (record-ref reg extern-origins)))
+             (:when-let (Some v) (imported origin (symbol->string n) (symbol->string n)))}
+    (list-append
+     {listing v
+              (:for (Tuple t _) (map->list (record-ref reg traits)))
+              (:when-let (Some v) (trait-of t t))}
+     (list-append
+      {listing v
+               (:for (Tuple m _) (map->list (record-ref env trait-method-names)))
+               (:when-let (Some t) (map-try-ref (record-ref reg trait-methods) m))
+               (:when-let (Some v) (trait-of t m))}
+      {listing (Visible (name n) (original n) (module "builtin") (dll prelude-dll))
+               (:for n (list-sort {listing (symbol->string n) (:for n (hashset->list builtin-names))}))})))))
 
 ;; Runs one compile of a compile server.
 ;; - Forgets what earlier compiles read from sources, which may have changed

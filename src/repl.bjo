@@ -1,0 +1,1312 @@
+;; (bjoc repl) — the terminal REPL, `--repl` (`Repl.fs`).
+;;
+;; - Each entry is a module of its own, `Bjo_Repl_N.bjo` in the session
+;;   directory, compiled in this process to `Bjo_Repl_N.dll`
+;;   (`(bjoc repl-entry)`).
+;; - An entry imports the earlier entries that provide a name it mentions,
+;;   and every earlier entry that declares an impl or a trait
+;;   (`needed-entries`). Each entry exports what it defines.
+;; - An expression entry is compiled as `(def __bjo_value TEXT)` and
+;;   `(def __bjo_show (written __bjo_value))`. Reading the field runs the
+;;   entry; its text is printed unless the value is `void` or `Unit`.
+;; - The entries run in one load context of their own. The standard library
+;;   and the runtime resolve through the default context, which is the
+;;   compiler's own: a session shares its ports and scopes with the REPL.
+;; - A signature typed as an entry of its own waits for the entry that
+;;   defines its name, and is compiled into that entry.
+;; - `BJOLANG_REPL_DIR` names the session directory, which is then kept.
+;;   Otherwise the session directory is a new one under the temporary
+;;   directory, deleted when the session ends.
+
+(export repl-main
+        Visible)
+
+(import (std prelude))
+(import (std mutable map))
+(import (only (std interop) clr-default add-event-handler!))
+(import (only (bjoc name) name-text))
+(import (only (bjoc lexer) Tok Token tokenize))
+(import (only (bjoc syntax-reader) read-syntax))
+(import (only (bjoc decl-parser) try-parse-decl-group))
+(import (only (bjoc parse-forms) nameless-signature? name-signatures nameless-signature-error ident-sym?))
+(import (only (bjoc ast) Decl TypeDef TypeDefKind UnionCase))
+(import (only (bjoc ast-util) pattern-binders))
+(import (only (bjoc diagnostics) Diagnostic Severity diagnostic-text humanize))
+(import (only (bjoc driver) Built Plan installation build-imports))
+(import (only (bjoc repl-entry) repl-entry-prefix))
+(import (only (bjoc module-key) standard-roots configure-roots! Root))
+(import (only (bjoc project-inputs) load-roots))
+(import (only (bjoc import-graph) forget-assembly-reads!))
+(import (only (bjoc import-macros) forget-assembly-exports!))
+(import (only (bjoc references) forget-loaded-references!))
+(import (only (bjoc resolve) forget-resolved-types!))
+(import (only (bjoc il-emit) forget-emit-types!))
+(import (only (bjoc grammar-check) forget-key-assemblies!))
+
+(import/class
+  (ClrObject (: System.Object))
+  (ClrType (: System.Type))
+  (Assembly (: System.Reflection.Assembly))
+  (AssemblyName (: System.Reflection.AssemblyName))
+  (FieldInfo (: System.Reflection.FieldInfo))
+  (PropertyInfo (: System.Reflection.PropertyInfo))
+  (RuntimeTypeHandle (: System.RuntimeTypeHandle))
+  (LoadContext (: System.Runtime.Loader.AssemblyLoadContext (-> string bool LoadContext)))
+  (ClrException (: System.Exception))
+  (ReplScope (: BjolangRuntime.Scope))
+  (Stream (: System.IO.Stream))
+  (MemoryStream (: System.IO.MemoryStream (-> (Array byte) MemoryStream)))
+  (DateTime (: System.DateTime)))
+
+(import/extern
+  (full-path (: System.IO.Path.GetFullPath (-> string string)))
+  (rooted? (: System.IO.Path.IsPathRooted (-> string bool)))
+  (temp-path (: System.IO.Path.GetTempPath (-> string)))
+  (file-name-of (: System.IO.Path.GetFileName (-> string string)))
+  (create-directory (: System.IO.Directory.CreateDirectory (-> string System.IO.DirectoryInfo)))
+  (delete-directory (: System.IO.Directory.Delete (-> string bool void)))
+  (write-all-text (: System.IO.File.WriteAllText (-> string string void)))
+  (read-all-bytes (: System.IO.File.ReadAllBytes (-> string (Array byte))))
+  (write-time (: System.IO.File.GetLastWriteTimeUtc (-> string DateTime)))
+  (directory-name-of (: System.IO.Path.GetDirectoryName (-> string string)))
+  (change-extension (: System.IO.Path.ChangeExtension (-> string string string)))
+  (new-guid (: System.Guid.NewGuid (-> System.Guid)))
+  (guid-text (: System.Guid.ToString (-> System.Guid string string)))
+  (assembly-name-at (: System.Reflection.AssemblyName.GetAssemblyName (-> string AssemblyName)))
+  (run-class-constructor (: System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor
+                            (-> RuntimeTypeHandle void)))
+  (open-repl-session (: BjolangRuntime.OpenReplSession (-> ReplScope)))
+  (close-repl-session (: BjolangRuntime.CloseReplSession (-> ReplScope Unit)))
+  (read-docs (: Bjolang.Runtime.BjoInterfaceFile.ReadDocs (-> string string)))
+  (regex-replace (: System.Text.RegularExpressions.Regex.Replace (-> string string string string)))
+  (directory-exists? (: System.IO.Directory.Exists (-> string bool)))
+  (sub-directories (: System.IO.Directory.GetDirectories (-> string (Array string))))
+  (files-in (: System.IO.Directory.GetFiles (-> string string (Array string))))
+  (file-name-without-extension (: System.IO.Path.GetFileNameWithoutExtension (-> string string))))
+
+;; ---------------------------------------------------------------------------
+;; The session
+;; ---------------------------------------------------------------------------
+
+;; One entry that was compiled and loaded.
+;; - `provides`: each name a later entry may write that this entry defines
+;;   (`provided-names`).
+;; - `sticky`: every later entry imports it (`sticky?`).
+;; - `text`: what was typed, its import paths made absolute.
+;; - `replayed`: a group of definitions rather than an expression.
+(type (: Entry (Record (: index int)
+                       (: provides (List string))
+                       (: sticky bool)
+                       (: dll string)
+                       (: text string)
+                       (: replayed bool))))
+
+;; The number the next entry is compiled under.
+(def/mutable next-index 1)
+
+;; The `(import ...)` forms typed at the prompt, oldest first. Each later
+;; entry repeats them.
+(def/mutable imports (: '() (List string)))
+
+;; The signatures typed for a name no entry has defined yet, as the name and
+;; the form's text.
+(def/mutable pending (: '() (List (Tuple string string))))
+
+;; A signature without a name typed as an entry of its own. The next entry
+;; starts with it.
+(def/mutable unnamed (: None (Option string)))
+
+;; The entries, newest first.
+(def/mutable entries (: '() (List Entry)))
+
+;; The directory the entries are written to.
+(def/mutable session-dir "")
+
+;; The context the entries run in.
+(def/mutable context (: None (Option LoadContext)))
+
+;; The module assemblies outside the standard library that the session's
+;; entries were compiled against, with the time each was written then
+;; (`note-compiled!`). One written since was rebuilt, and the session is
+;; reloaded (`reload!`).
+(: (MutableMap string long))
+(def compiled (mutablemap))
+
+;; Whether the session's definitions are being compiled again after a
+;; reload. Nothing is printed for them but their errors.
+(def/mutable replaying? #f)
+
+;; The module assemblies the entries were compiled against, by assembly
+;; name: what the context's `Resolving` handler loads.
+(: (MutableMap string string))
+(def module-dlls (mutablemap))
+
+;; A name that an entry typed now could write, and where it is defined.
+;; - `original`: its name in the module that defines it. A rename or a
+;;   prefix on the import makes it differ from `name`.
+;; - `module`: `(std random)`, `entry 3` or `builtin`.
+;; - `dll`: the assembly whose published docs document the name.
+(type (: Visible (Record (: name string)
+                         (: original string)
+                         (: module string)
+                         (: dll (Option string)))))
+
+;; ---------------------------------------------------------------------------
+;; Reading
+;; ---------------------------------------------------------------------------
+
+;; The tokens of `text`, or `None` when it does not lex.
+(: (-> string (Option (Array Token))))
+(defun (tokens-of text)
+  (def b (string->bytes text))
+  (match (tokenize "<repl>" b 0 (array-length b))
+    ((Ok toks) (Some toks))
+    ((Err _) None)))
+
+;; How much a token opens (1) or closes (-1) a bracket.
+(: (-> Token int))
+(defun (depth-change t)
+  (match (record-ref t tok)
+    ((or TLParen TLBracket TLBrace) 1)
+    ((or TRParen TRBracket TRBrace) -1)
+    (_ 0)))
+
+;; Whether `text` has a bracket open, or does not lex, as a string that is
+;; not closed: the entry continues on the next line.
+(: (-> string bool))
+(defun (incomplete? text)
+  (match (tokens-of text)
+    ((Some toks) (> (loop (:for t toks) (:acc (summing (depth-change t)))) 0))
+    (None #t)))
+
+;; Reads one entry from standard input, a line at a time while a bracket is
+;; open. A line that starts with `:` is a command, and an entry of its own.
+;; - Returns `None` at the end of the input.
+(: (-> (Option string)))
+(defun (read-entry)
+  (def out (parameter-ref current-output-port))
+  (def in (parameter-ref current-input-port))
+  (: (-> string (Option string)))
+  (defun (go acc)
+    (write-string out (if (= acc "") "bjo> " "...> "))
+    (flush-port out)
+    (match (read-line/opt in)
+      (None (if (= (string-trim acc) "") None (Some acc)))
+      ((Some line) #:when (and (= acc "") (string-starts-with? (string-trim-left line) ":")) (Some line))
+      ((Some line)
+       (def text (if (= acc "") line (str acc "\n" line)))
+       (if (incomplete? text) (go text) (Some text)))))
+  (go ""))
+
+;; The forms of the entry `text`, read in the module of the next entry, or
+;; the message of the reader's error.
+(: (-> string (Result string (List Syntax))))
+(defun (read-text text)
+  (def b (string->bytes text))
+  (match (tokenize "<repl>" b 0 (array-length b))
+    ((Err message) (Err message))
+    ((Ok toks) (read-syntax "<repl>" (entry-name next-index) toks))))
+
+;; The module name of entry `n`: `Bjo_Repl_N`.
+(: (-> int string))
+(defun (entry-name n)
+  (str repl-entry-prefix (int->string n)))
+
+;; The symbols `text` mentions.
+(: (-> string (List string)))
+(defun (symbols-in text)
+  (match (tokens-of text)
+    ((Some toks)
+     (loop (:for t toks)
+           (:when-let (TSymbol id) (record-ref t tok))
+           (:acc out (listing (name-text id)))
+       => out))
+    (None '())))
+
+;; The cursor `col` code points into `line`.
+(: (-> string int StringCursor))
+(defun (column-cursor line col)
+  (loop (:for _ (range 0 col))
+        (:acc c (folding (string-cursor-start line) (string-cursor-next line c)))
+    => c))
+
+;; The text of `text` from line `sl`, column `sc` to line `el`, column `ec`.
+;; Lines count from 1 and columns count code points from 0.
+(: (-> string int int int int string))
+(defun (slice-text text sl sc el ec)
+  (def lines (string-split text "\n"))
+  (def first (vec-ref lines (- sl 1)))
+  (def last (vec-ref lines (- el 1)))
+  (if (= sl el)
+      (substring first (column-cursor first sc) (column-cursor first ec))
+      (string-join (list->vec (list-append (Cons (substring first (column-cursor first sc) (string-cursor-end first))
+                                                 {listing (vec-ref lines (- l 1)) (:for l (range (+ sl 1) el))})
+                                           (list (substring last (string-cursor-start last) (column-cursor last ec)))))
+                   "\n")))
+
+;; The index of the token that closes the bracket the token at `i` opens;
+;; `i` itself for a token that opens none.
+(: (-> (Array Token) int int))
+(defun (closing toks i)
+  (let go ((j i) (depth 0))
+    (def d (+ depth (depth-change (array-ref toks j))))
+    (if (or (<= d 0) (= j (- (array-length toks) 1))) j (go (+ j 1) d))))
+
+;; The text of `form` as it was written in `text`, the form alone.
+(: (-> string Syntax string))
+(defun (text-of text form)
+  (def (Some toks) (tokens-of text) :panic)
+  (def r (.-Range form))
+  (def first
+    (loop (:for i (range 0 (array-length toks)))
+          (:let t (array-ref toks i))
+          (:finish (and (= (record-ref t sl) (.-StartLine r)) (= (record-ref t sc) (.-StartColumn r))) i)
+      => 0))
+  (def stop (array-ref toks (closing toks first)))
+  (slice-text text (.-StartLine r) (.-StartColumn r) (record-ref stop el) (record-ref stop ec)))
+
+;; Whether `form` is a `(:doc ...)`.
+(: (-> Syntax bool))
+(defun (doc-form? form)
+  (match form
+    ((SList (Cons (SKey k) _)) (= (keyword->string k) "doc"))
+    (_ #f)))
+
+;; Whether `form` is an `(import ...)`.
+(: (-> Syntax bool))
+(defun (import-form? form)
+  (match form
+    ((SList (Cons head _)) (ident-sym? head 'import))
+    (_ #f)))
+
+;; `text` with each relative path an `(import "...")` names made absolute,
+;; against the working directory. Only string paths: a module path is the
+;; installation's. Of a modifier, such as `(prefix "a.bjo" "a/")`, the first
+;; argument is the path.
+(: (-> string (List Syntax) string))
+(defun (absolutize-imports text forms)
+  (: (-> Syntax (List Syntax)))
+  (defun (paths s)
+    (match s
+      ((SStr _) (list s))
+      ((SList (Cons _ (Cons inner _))) (paths inner))
+      (_ '())))
+  (def relative
+    (loop (:for form forms)
+          (:when (import-form? form))
+          (:subloop)
+          (:for arg (match form ((SList (Cons _ args)) args) (_ '())))
+          (:subloop)
+          (:for s (paths arg))
+          (:when-let (SStr p) s)
+          (:when (not (rooted? p)))
+          (:acc out (listing (Tuple (.-Range s) p)))
+      => out))
+  (if (list-empty? relative)
+      text
+      (let ()
+        (def (Some toks) (tokens-of text) :panic)
+        (def lines (vec->array (string-split text "\n")))
+        ;; The last first, so that each replacement leaves the columns of
+        ;; the ones before it on its line as they were.
+        (: (-> (Tuple SrcRange string) int))
+        (defun (place x)
+          (match x ((Tuple r _) (+ (* (.-StartLine r) 100000) (.-StartColumn r)))))
+        (def ordered (vec->list (vec-sort-by (fun (a b) (compare (place b) (place a))) (list->vec relative))))
+        (loop (:for (Tuple r p) ordered)
+              (:let t (loop (:for t toks)
+                            (:finish (and (= (record-ref t sl) (.-StartLine r)) (= (record-ref t sc) (.-StartColumn r))) t)
+                        => (array-ref toks 0)))
+              (:let line (array-ref lines (- (.-StartLine r) 1)))
+              (:do (array-set! lines (- (.-StartLine r) 1)
+                             (str (substring line (string-cursor-start line) (column-cursor line (record-ref t sc)))
+                                  (quoted (full-path p))
+                                  (substring line (column-cursor line (record-ref t ec)) (string-cursor-end line))))))
+        (string-join (array->vec lines) "\n"))))
+
+;; `s` as a string literal.
+(: (-> string string))
+(defun (quoted s)
+  (str "\"" (string-replace (string-replace s "\\" "\\\\") "\"" "\\\"") "\""))
+
+;; ---------------------------------------------------------------------------
+;; What an entry is
+;; ---------------------------------------------------------------------------
+
+;; What an entry is.
+;; - `Definitions`: every form is a declaration. The names it defines, the
+;;   names it provides (`provided-names`), its signatures with the form of
+;;   each, and whether it is sticky (`sticky?`).
+;; - `Expression`: one form, and it is an expression.
+;; - `Malformed`: neither, and why.
+(type (: Shape (Union (: Definitions (List string) (List string) (List (Tuple string Syntax)) bool)
+                      Expression
+                      (: Malformed string))))
+
+;; The top-level names `decl` defines.
+(: (-> Decl (List string)))
+(defun (defined-names decl)
+  (def names
+    (match decl
+      ((DDef n _ _) (list n))
+      ((DDefMutable n _ _) (list n))
+      ((DDefun n _ _ _ _) (list n))
+      ((DDefDouble n _ _ _ _) (list n))
+      ((DDefTuple ns _ _) ns)
+      ((DDefPattern p _ _) (pattern-binders p))
+      ((DType defs _) {listing (record-ref d name) (:for d defs)})
+      ((DTypeRec defs _) {listing (record-ref d name) (:for d defs)})
+      ((DTrait n _ _ _ _ _ _ _ _) (list n))
+      (_ '())))
+  {listing (symbol->string n) (:for n names)})
+
+;; Each name a later entry may write that `decl` provides: what it defines,
+;; a union's cases, and a trait's methods.
+(: (-> Decl (List string)))
+(defun (provided-names decl)
+  (: (-> TypeDef (List string)))
+  (defun (of-type d)
+    (Cons (symbol->string (record-ref d name))
+          (match (record-ref d kind)
+            ((Union cases)
+             {listing (symbol->string (match c ((SimpleCase n _) n) ((DataCase n _ _) n))) (:for c cases)})
+            (_ '()))))
+  (match decl
+    ((DType defs _) (loop (:for d defs) (:subloop) (:for n (of-type d)) (:acc out (listing n)) => out))
+    ((DTypeRec defs _) (loop (:for d defs) (:subloop) (:for n (of-type d)) (:acc out (listing n)) => out))
+    ((DTrait n _ _ _ signatures _ _ _ _)
+     (Cons (symbol->string n) {listing (symbol->string m) (:for (Tuple m _ _) signatures)}))
+    (_ (defined-names decl))))
+
+;; Whether every later entry imports the entry that declares `decl`: an
+;; impl, which no name of a later entry mentions, or a trait.
+(: (-> Decl bool))
+(defun (sticky? decl)
+  (match decl
+    ((or (DImpl _ _ _ _ _ _ _) (DImplExtern _ _ _ _ _) (DImplVia _ _ _ _ _) (DInlineImpl _ _ _ _ _ _ _ _)
+         (DTrait _ _ _ _ _ _ _ _ _))
+     #t)
+    (_ #f)))
+
+;; The declarations of `form`, each with the form; `None` when it is an
+;; expression.
+;; - A doc declares nothing.
+;; - A declaration that does not parse is one: compiling it reports why.
+(: (-> Syntax (Option (List (Tuple Decl Syntax)))))
+(defun (as-decls form)
+  (if (doc-form? form)
+      (Some '())
+      (match (try (try-parse-decl-group form) #:catch (System.Exception))
+        ((Ok (Some decls)) (Some {listing (Tuple d form) (:for d decls)}))
+        ((Ok None) None)
+        ((Err _) (Some (list (Tuple (DExport '() (.-Range form)) form)))))))
+
+;; The forms of `form` at the top level: a `begin`'s forms, or `form`.
+(: (-> Syntax (List Syntax)))
+(defun (spliced form)
+  (match form
+    ((SList (Cons head inner)) #:when (ident-sym? head 'begin)
+     (loop (:for f inner) (:subloop) (:for s (spliced f)) (:acc out (listing s)) => out))
+    (_ (list form))))
+
+;; What the entry of `forms` is (`shapeOf`).
+(: (-> (List Syntax) Shape))
+(defun (shape-of forms*)
+  (def forms (name-signatures forms*))
+  (cond
+    ((list-empty? forms) (Malformed "nothing to evaluate"))
+    ((all? doc-form? forms)
+     (Malformed "(:doc ...) documents what its own entry defines. At the prompt, write it in the same entry as \
+                 the definition, on the same line or inside (begin ...)."))
+    (else
+     (def direct (list-map as-decls forms))
+     (def parsed
+       (if (all? some? direct)
+           direct
+           (let ((expanded (list-map as-decls
+                                     (name-signatures (loop (:for f forms) (:subloop) (:for s (spliced f))
+                                                            (:acc out (listing s)) => out)))))
+             (if (all? some? expanded) expanded direct))))
+     (cond
+       ((all? some? parsed)
+        (def decls (loop (:for p parsed) (:subloop) (:for d (option-ref p)) (:acc out (listing d)) => out))
+        (Definitions (loop (:for (Tuple d _) decls) (:subloop) (:for n (defined-names d)) (:acc out (listing n)) => out)
+                     (loop (:for (Tuple d _) decls) (:subloop) (:for n (provided-names d)) (:acc out (listing n)) => out)
+                     (loop (:for (Tuple d form) decls)
+                           (:when-let (DSignature n _ _ _) d)
+                           (:acc out (listing (Tuple (symbol->string n) form)))
+                       => out)
+                     (any? (fun (x) (match x ((Tuple d _) (sticky? d)))) decls)))
+       ((= (list-length forms) 1) Expression)
+       (else (Malformed "an entry is either a group of definitions or one expression"))))))
+
+;; ---------------------------------------------------------------------------
+;; An entry's source
+;; ---------------------------------------------------------------------------
+
+;; The earlier entries an entry imports: for each symbol of `sources` that
+;; is not in `defined`, the newest entry providing it, and each sticky
+;; entry; oldest first, so that of two entries providing a name the later
+;; one's import binds it.
+(: (-> (List string) (List string) (List Entry)))
+(defun (needed-entries defined sources)
+  (def mentioned (mutablemap))
+  (loop (:for s sources) (:subloop) (:for n (symbols-in s))
+        (:when (not (list-contains? defined n)))
+        (:do (mutablemap-set! mentioned n #t)))
+  (def chosen (mutablemap))
+  (loop (:for (Tuple n _) (mutablemap->list mentioned))
+        (:do (match (provider-of n)
+               ((Some e) (mutablemap-set! chosen (record-ref e index) e))
+               (None unit))))
+  (loop (:for e entries)
+        (:when (record-ref e sticky))
+        (:do (mutablemap-set! chosen (record-ref e index) e)))
+  (vec->list (vec-sort-by (fun (a b) (compare (record-ref a index) (record-ref b index)))
+                          (list->vec {listing e (:for (Tuple _ e) (mutablemap->list chosen))}))))
+
+;; The newest entry that provides `name`.
+(: (-> string (Option Entry)))
+(defun (provider-of name)
+  (loop (:for e entries)
+        (:finish (list-contains? (record-ref e provides) name) (Some e))
+    => None))
+
+;; The `.bjo` an entry is compiled from: what was typed, then the imports
+;; typed before it, the signatures it consumes, the imports of `linked`, and
+;; the `(export ...)` of what it defines.
+;; - An expression is `(def __bjo_value TEXT)` and its rendering, the
+;;   closing bracket on a line of its own after a comment.
+;; - An entry that defines nothing but declares an impl exports
+;;   `__bjo_anchor`, so that its metadata is written.
+(: (-> (List Entry) Shape (List string) string string))
+(defun (entry-source linked shape replayed text)
+  (def preamble
+    (list-append imports
+                 (list-append replayed
+                              {listing (str "(import \"" (file-name-of (record-ref e dll)) "\")") (:for e linked)})))
+  (def trailer
+    (match shape
+      ((Definitions defined _ _ sticky) #:when (or (not (list-empty? defined)) sticky)
+       (if (list-empty? defined)
+           (list "(: __bjo_anchor int)" "(def __bjo_anchor 0)" "(export __bjo_anchor)")
+           (list (str "(export " (string-join (list->vec defined) " ") ")"))))
+      (_ '())))
+  (def body
+    (match shape
+      (Expression (list (str "(def __bjo_value " text "\n)") "(def __bjo_show (written __bjo_value))"))
+      (_ (list text))))
+  (str (string-join (list->vec (list-append body (list-append preamble trailer))) "\n") "\n"))
+
+;; ---------------------------------------------------------------------------
+;; Running an entry
+;; ---------------------------------------------------------------------------
+
+;; The context entries run in, made at the first entry.
+(: (-> LoadContext))
+(defun (the-context)
+  (match context
+    ((Some c) c)
+    (None
+     (def c (LoadContext. "Bjolang REPL session" #t))
+     (ignore (add-event-handler! c "Resolving" on-resolving))
+     (set! context (Some c))
+     c)))
+
+;; The context's `Resolving` handler: an entry or a module assembly an entry
+;; was compiled against; null for any other.
+;; - A module is loaded from its bytes, not its path: the runtime keeps the
+;;   image it mapped for a path, and rejects a module rebuilt at the same
+;;   path as a corrupt copy of it.
+(: (-> LoadContext AssemblyName Assembly))
+(defun (on-resolving c name)
+  (match (mutablemap-try-ref module-dlls (.-Name name))
+    ((Some path)
+     (if (= (directory-name-of path) session-dir)
+         (.LoadFromAssemblyPath c path)
+         (.LoadFromStream c (cast Stream (MemoryStream. (read-all-bytes path))))))
+    (None (: (clr-default) Assembly))))
+
+;; The time the file at `path` was last written, in ticks.
+(: (-> string long))
+(defun (written-at path)
+  (.-Ticks (write-time path)))
+
+;; Whether the module assembly at `dll` can be rebuilt while the session
+;; runs: one outside the installation's `lib` and the session directory,
+;; with its source beside it.
+(: (-> string string bool))
+(defun (reloadable? home dll)
+  (and (not (string-starts-with? (full-path dll) (full-path (str home "/lib/"))))
+       (not (= (directory-name-of dll) session-dir))
+       (file-exists? (change-extension dll ".bjo"))))
+
+;; Records the module assemblies an entry was compiled against
+;; (`compiled`).
+(: (-> string (List string) void))
+(defun (note-compiled! home dlls)
+  (loop (:for dll dlls)
+        (:when (reloadable? home dll))
+        (:do (mutablemap-set! compiled (full-path dll) (written-at dll)))))
+
+;; The module assemblies of `compiled` written since an entry was compiled
+;; against them.
+(: (-> (List string)))
+(defun (changed-modules)
+  {listing dll (:for (Tuple dll t) (mutablemap->list compiled)) (:when (not (= (written-at dll) t)))})
+
+;; Whether a module of `compiled` has a source newer than its assembly: the
+;; next entry builds it first.
+(: (-> bool))
+(defun (imports-stale?)
+  (loop (:for (Tuple dll _) (mutablemap->list compiled))
+        (:finish (> (written-at (change-extension dll ".bjo")) (written-at dll)) #t)
+    => #f))
+
+;; The class of the entry `module` in the assembly at `dll`: `MODULE_Module`.
+(: (-> string string ClrType))
+(defun (entry-class dll module)
+  (def a (.LoadFromAssemblyPath (the-context) dll))
+  (match (loop (:for t (vec->list (array->vec (.GetTypes a))))
+               (:finish (= (.-Name t) (str module "_Module")) (Some t))
+           => None)
+    ((Some t) t)
+    (None (panic! (str "The entry compiled, but " module " is not in the assembly it produced.")))))
+
+;; The value of the module-level `name` of the entry class `t`.
+(: (-> ClrType string ClrObject))
+(defun (read-binding t name)
+  (def field (.GetField t name))
+  (if (eq? (cast ClrObject field) (clr-default))
+      (let ((p (.GetProperty t name)))
+        (if (eq? (cast ClrObject p) (clr-default))
+            (panic! (str "The entry compiled, but " (.-Name t) " has no " name "."))
+            (.GetValue p (clr-default))))
+      (.GetValue field (clr-default))))
+
+;; The exception that `ex` reports, without the reflection and class
+;; initialization wrappers around it.
+(: (-> ClrException ClrException))
+(defun (unwrapped ex)
+  (def inner (.-InnerException ex))
+  (if (and (or (= (.-Name (.GetType ex)) "TargetInvocationException")
+               (= (.-Name (.GetType ex)) "TypeInitializationException"))
+           (not (eq? (cast ClrObject inner) (clr-default))))
+      (unwrapped inner)
+      ex))
+
+;; Prints what running an entry raised: `panic: MESSAGE` for a panic, the
+;; exception's class and message for anything else.
+(: (-> ClrException void))
+(defun (print-raised ex)
+  (def cause (unwrapped ex))
+  (def kind (.-Name (.GetType cause)))
+  (if (= kind "PanicException")
+      (println (str "panic: " (.-Message cause)))
+      (println (str kind ": " (humanize (.-Message cause))))))
+
+;; Writes `line` on standard error, after what standard output holds.
+(: (-> string void))
+(defun (note line)
+  (flush-port (parameter-ref current-output-port))
+  (def err (parameter-ref current-error-port))
+  (write-string err (str line "\n"))
+  (flush-port err))
+
+;; ---------------------------------------------------------------------------
+;; One entry
+;; ---------------------------------------------------------------------------
+
+;; How an entry is compiled: the entry's source, then what was built and the
+;; type of its `__bjo_value`.
+(type (: Compile (-> string (Tuple Built (Option string)))))
+
+;; Evaluates the entry `text`, prints what it did, and records it in the
+;; session.
+;; - `home`: the installation.
+;; - `build`: builds the modules an entry imports (`build-imports`).
+;; - `compile`: compiles an entry (`Compile`).
+(: (-> string (-> string string (Option string) Plan Built) Compile string void))
+(defun (evaluate home build compile text*)
+  (match (read-text text*)
+    ((Err message) (println (humanize message)))
+    ((Ok Nil) unit)
+    ((Ok (List form)) #:when (and (nameless-signature? form) (not replaying?))
+     (println "The signature takes the name of the definition in the next entry.")
+     (set! unnamed (Some text*)))
+    ((Ok forms*)
+     ;; A nameless signature typed before goes in front, when this entry
+     ;; starts with a definition it can name.
+     (def text
+       (match unnamed
+         ((Some signature)
+          (def joined (str signature "\n" text*))
+          (match (read-text joined)
+            ((Ok joined-forms)
+             (match (name-signatures joined-forms)
+               ((Cons first _) #:when (nameless-signature? first)
+                (match (try (nameless-signature-error first) #:catch (System.Exception))
+                  ((Err ex) (println (humanize (.-Message ex))))
+                  (_ unit))
+                text*)
+               (_ joined)))
+            ((Err _) text*)))
+         (None text*)))
+     (set! unnamed None)
+     (match (read-text text)
+       ((Err message) (println (humanize message)))
+       ((Ok forms0)
+        (def text (absolutize-imports text forms0))
+        (def (Ok forms) (read-text text) :panic)
+        (match (shape-of forms)
+          ((Malformed reason) (println reason))
+          (shape (evaluate-shape home build compile text forms shape))))))))
+
+;; Compiles and runs an entry of the shape `shape`, which is not
+;; `Malformed`.
+(: (-> string (-> string string (Option string) Plan Built) Compile string (List Syntax) Shape void))
+(defun (evaluate-shape home build compile text forms shape)
+  (def index next-index)
+  (def module (entry-name index))
+  (def source (str session-dir "/" module ".bjo"))
+  (def dll (str session-dir "/" module ".dll"))
+  (def (Tuple defined provided signed sticky)
+    (match shape
+      ((Definitions d p s k) (Tuple d p s k))
+      (_ (Tuple '() '() '() #f))))
+  (def signed-here {listing n (:for (Tuple n _) signed)})
+  ;; The waiting signatures of the names this entry defines, but those it
+  ;; writes itself.
+  (def consumed
+    (list-filter (fun (x) (match x ((Tuple n _) (and (list-contains? defined n) (not (list-contains? signed-here n))))))
+                 pending))
+  (def still-pending (list-filter (fun (x) (match x ((Tuple n _) (not (list-contains? defined n))))) pending))
+  (def replayed {listing t (:for (Tuple _ t) consumed)})
+  (def linked (needed-entries provided (Cons text replayed)))
+  (write-all-text source (entry-source linked shape replayed text))
+  ;; A new import, or a module the session imports edited since: its
+  ;; imports are built first, as a compile does.
+  (when (or (any? import-form? forms) (imports-stale?))
+    (ignore (build-imports home source build)))
+  ;; What the compiler read of a module rebuilt since is read again, and
+  ;; the assemblies it loaded are loaded again.
+  (def changed (changed-modules))
+  (loop (:for dll changed)
+        (:do (forget-assembly-reads! dll)
+             (forget-assembly-exports! dll)))
+  (unless (list-empty? changed)
+    (forget-loaded-references!)
+    (forget-resolved-types!)
+    (forget-emit-types!)
+    (forget-key-assemblies!))
+  (def (Tuple built value-type) (compile source))
+  (def errors {listing d (:for d (record-ref built diagnostics)) (:when (match (record-ref d severity) (Error #t) (_ #f)))})
+  (def failed {listing l (:for l (record-ref built lines))
+                         (:when (or (string-starts-with? l "FAILED ") (string-starts-with? l "SKIPPED ")))})
+  (loop (:for d (record-ref built diagnostics))
+        (:when (match (record-ref d severity) (Warning #t) (_ #f)))
+        (:do (note (str "Warning: " (diagnostic-text d)))))
+  (cond
+    ((not (list-empty? errors))
+     (loop (:for d errors) (:do (println (diagnostic-text d)))))
+    ((= (record-ref built output) "")
+     (println (str "The entry could not be compiled: "
+                   (match failed ((Cons l _) l) (Nil "nothing was written")))))
+    ((and (not replaying?) (not (list-empty? (changed-modules))))
+     (reload! home build compile text))
+    (else
+     (note-compiled! home (record-ref built imports))
+     (loop (:for p (record-ref built imports))
+           (:do (mutablemap-set! module-dlls (.-Name (assembly-name-at p)) p)))
+     (mutablemap-set! module-dlls (.-Name (assembly-name-at dll)) dll)
+     (match (try (run-entry dll module shape value-type) #:catch (System.Exception))
+       ((Ok _) unit)
+       ((Err ex) (print-raised ex)))
+     (loop (:for n defined)
+           (:when (not replaying?))
+           (:do (match (provider-of n)
+                  ((Some earlier)
+                   (note (str "  note: " n " shadows the one from entry " (int->string (record-ref earlier index))
+                              ". Anything already compiled against that one still calls it.")))
+                  (None unit))))
+     (unless (or replaying? (list-empty? defined))
+       (println (string-join (list->vec defined) " ")))
+     (set! next-index (+ index 1))
+     (set! imports (list-append imports {listing (text-of text f) (:for f forms) (:when (import-form? f))}))
+     (def waiting {listing (Tuple n (text-of text f)) (:for (Tuple n f) signed) (:when (not (list-contains? defined n)))})
+     (set! pending
+           (list-append (list-filter (fun (x) (match x ((Tuple n _) (not (any? (fun (w) (match w ((Tuple m _) (= m n))))
+                                                                                waiting)))))
+                                     still-pending)
+                        waiting))
+     (set! entries (Cons (Entry (index index)
+                                (provides provided)
+                                (sticky sticky)
+                                (dll dll)
+                                (text text)
+                                (replayed (match shape (Expression #f) (_ #t))))
+                         entries)))))
+
+;; Starts the session again in a new load context, when a module it was
+;; compiled against was rebuilt (`changed-modules`), and evaluates `text`
+;; in it.
+;; - The old context cannot load the rebuilt module beside the one it
+;;   holds, so it is unloaded.
+;; - The session's definitions are compiled again, in the order typed, and
+;;   run. Expressions are not: what they did happened already.
+(: (-> string (-> string string (Option string) Plan Built) Compile string void))
+(defun (reload! home build compile text)
+  (def changed (list-sort {listing (file-name-of (change-extension dll ".bjo")) (:for dll (changed-modules))}))
+  (def definitions (list-reverse (list-filter (fun (e) (record-ref e replayed)) entries)))
+  (def n (list-length definitions))
+  (println (str (string-join (list->vec changed) ", ") " changed: reloading the session, and compiling its "
+                (int->string n) " definition " (if (= n 1) "entry" "entries") " again."))
+  (match context
+    ((Some c) (.Unload c))
+    (None unit))
+  (set! context None)
+  (set! imports '())
+  (set! pending '())
+  (set! unnamed None)
+  (set! entries '())
+  (mutablemap-clear! compiled)
+  (set! replaying? #t)
+  (loop (:for e definitions) (:do (evaluate home build compile (record-ref e text))))
+  (set! replaying? #f)
+  (evaluate home build compile text))
+
+;; Runs the entry in the assembly at `dll`, and prints an expression's value.
+;; - An expression whose value is `void` or `Unit` runs, and prints nothing.
+;; - A group of definitions runs its initializers.
+(: (-> string string Shape (Option string) void))
+(defun (run-entry dll module shape value-type)
+  (def t (entry-class dll module))
+  (match shape
+    (Expression
+     (match value-type
+       ((Some ty) #:when (not (or (= ty "void") (= ty "Unit")))
+        (ignore (read-binding t "__bjo_value"))
+        (println (cast string (read-binding t "__bjo_show"))))
+       (_ (ignore (read-binding t "__bjo_value")))))
+    (_ (run-class-constructor (.-TypeHandle t)))))
+
+;; ---------------------------------------------------------------------------
+;; :show
+;; ---------------------------------------------------------------------------
+
+;; How the probe entry is compiled: the probe's source, then the names in
+;; scope in it.
+(type (: Probe (-> string (List Visible))))
+
+;; The names visible at the prompt, with the entry number they were found
+;; at. Finding them compiles a probe entry, so they are kept until the next
+;; entry is evaluated.
+(def/mutable visible-cache (: None (Option (Tuple int (List Visible)))))
+
+;; Every name the next entry could write, and where it is defined
+;; (`visibleNames`).
+;; - Compiles an entry that holds only the session's imports, and reads the
+;;   scope off what the compiler built.
+;; - The earlier entries' names come first and the builtins last, so that a
+;;   name an entry defined shadows an import, and an import a builtin.
+;; - Leaves out the names with `__` or `::`, which the compiler made.
+(: (-> Probe (List Visible)))
+(defun (visible-names probe)
+  (match visible-cache
+    ((Some (Tuple n names)) #:when (= n next-index) names)
+    (_
+     (def source (str session-dir "/Bjo_Repl_show.bjo"))
+     (write-all-text source (str (string-join (list->vec (list-append imports (list "(def __bjo_value 0)"))) "\n") "\n"))
+     (def found (probe source))
+     (def from-entries
+       {listing (Visible (name n) (original n) (module (str "entry " (int->string (record-ref e index))))
+                         (dll (Some (record-ref e dll))))
+                (:for e entries)
+                (:subloop)
+                (:for n (list-sort (record-ref e provides)))})
+     (def seen (mutablemap))
+     (def names
+       {listing v
+                (:for v (list-append from-entries found))
+                (:let n (record-ref v name))
+                (:when (not (or (string-contains? n "__") (string-contains? n "::") (mutablemap-contains? seen n))))
+                (:do (mutablemap-set! seen n #t))})
+     (set! visible-cache (Some (Tuple next-index names)))
+     names)))
+
+;; The published docs of each assembly read so far, by assembly path.
+(: (MutableMap string (MutableMap string Syntax)))
+(def doc-cache (mutablemap))
+
+;; The `(:doc ...)` forms in `s`.
+(: (-> Syntax (List Syntax)))
+(defun (doc-forms-in s)
+  (cond
+    ((doc-form? s) (list s))
+    (else (match s
+            ((SList items) (loop (:for i items) (:subloop) (:for d (doc-forms-in i)) (:acc out (listing d)) => out))
+            (_ '())))))
+
+;; The published docs of the assembly at `dll`, by the name each documents:
+;; `#name` for a reader extension. An assembly that cannot be read has none.
+(: (-> string (MutableMap string Syntax)))
+(defun (docs-of dll)
+  (match (mutablemap-try-ref doc-cache dll)
+    ((Some docs) docs)
+    (None
+     (def docs (mutablemap))
+     (def text (match (try (read-docs dll) #:catch (System.Exception)) ((Ok t) t) ((Err _) "")))
+     (def b (string->bytes text))
+     (match (tokenize dll b 0 (array-length b))
+       ((Ok toks)
+        (match (read-syntax dll "Bjo_Repl_docs" toks)
+          ((Ok forms)
+           (loop (:for f forms)
+                 (:subloop)
+                 (:for d (doc-forms-in f))
+                 (:do (match d
+                        ((SList (Cons _ (Cons (SSym n) (Cons (SKey k) _)))) #:when (= (keyword->string k) "reader")
+                         (mutablemap-set! docs (str "#" (symbol->string n)) d))
+                        ((SList (Cons _ (Cons (SSym n) _))) (mutablemap-set! docs (symbol->string n) d))
+                        (_ unit)))))
+          ((Err _) unit)))
+       ((Err _) unit))
+     (mutablemap-set! doc-cache dll docs)
+     docs)))
+
+;; The doc of `v`, if its assembly publishes one.
+(: (-> Visible (Option Syntax)))
+(defun (doc-of v)
+  (match (record-ref v dll)
+    ((Some dll) (mutablemap-try-ref (docs-of dll) (record-ref v original)))
+    (None None)))
+
+;; A form as source writes it.
+(: (-> Syntax string))
+(defun (source-text s)
+  (match s
+    ((SStr text) (str "\"" text "\""))
+    ((SKey k) (str "#:" (keyword->string k)))
+    ((SList items) (str "(" (string-join (list->vec (list-map source-text items)) " ") ")"))
+    (_ (syntax->string s))))
+
+;; The clauses of a published doc, by head, in the order written.
+(: (-> Syntax (List (Tuple string (List Syntax)))))
+(defun (clauses-of form)
+  (match form
+    ((SList (Cons _ rest))
+     {listing (Tuple (symbol->string h) parts) (:for c rest) (:when-let (SList (Cons (SSym h) parts)) c)})
+    (_ '())))
+
+;; A clause's text: a string with its Samizdat markup as plain text, as
+;; `@code{hi}` as `hi` and `@"@"` as `@`; any other form as source.
+(: (-> Syntax string))
+(defun (clause-string s)
+  (match s
+    ((SStr text)
+     (regex-replace (regex-replace text "@\"([^\"]*)\"" "$1") "@[A-Za-z][A-Za-z0-9-]*\\{([^{}]*)\\}" "$1"))
+    (_ (source-text s))))
+
+;; The summary of a doc, or "".
+(: (-> Syntax string))
+(defun (summary-of form)
+  (loop (:for (Tuple h parts) (clauses-of form))
+        (:finish (and (= h "summary") (= (list-length parts) 1)) (clause-string (list-ref parts 0)))
+    => ""))
+
+;; `text` with each line but the first indented by `width` spaces.
+(: (-> int string string))
+(defun (hanging width text)
+  (string-replace text "\n" (str "\n" (spaces width))))
+
+;; `s` without the `#` and `:` characters it starts with.
+(: (-> string string))
+(defun (without-key-mark s)
+  (list->string (let go ((cs (string->list s)))
+                  (match cs
+                    ((Cons c rest) #:when (or (= c #\#) (= c #\:)) (go rest))
+                    (_ cs)))))
+
+;; `n` spaces.
+(: (-> int string))
+(defun (spaces n)
+  (string-join (list->vec {listing " " (:for _ (range 0 n))}) ""))
+
+;; `s` padded with spaces to `width`.
+(: (-> string int string))
+(defun (pad-right s width)
+  (str s (spaces (- width (string-length s)))))
+
+;; Prints the doc `form` of `v`: what the name is and where it is from, how
+;; it is called, then its clauses in the order written (`showDoc`).
+(: (-> Visible Syntax void))
+(defun (show-doc v form)
+  (def clauses (clauses-of form))
+  (: (-> string (Option string)))
+  (defun (single head)
+    (loop (:for (Tuple h parts) clauses)
+          (:finish (and (= h head) (= (list-length parts) 1)) (Some (clause-string (list-ref parts 0))))
+      => None))
+  (def name (record-ref v name))
+  (def original (record-ref v original))
+  (def what
+    (list-append (match (single "kind") ((Some k) (list k)) (None '()))
+                 (list-append (if (= original name) '() (list original))
+                              (list (str "from " (record-ref v module))))))
+  (println (str name ": " (string-join (list->vec what) " ")))
+  (match (single "definition")
+    ((Some head) (println (str "  " head)))
+    (None
+     (def forms {listing parts (:for (Tuple h parts) clauses) (:when (= h "form"))})
+     (loop (:for parts forms) (:subloop) (:for p parts) (:do (println (str "  " (source-text p)))))
+     (when (and (list-empty? forms) (= (single "kind") (Some "function")))
+       (def parameters
+         {listing p
+                  (:for (Tuple h parts) clauses)
+                  (:when (not (list-empty? parts)))
+                  (:let n (source-text (list-ref parts 0)))
+                  (:when-let (Some p) (cond
+                                        ((= h "arg") (Some n))
+                                        ((= h "key") (Some (str "#:" (without-key-mark n))))
+                                        ((= h "rest") (Some (str n " ...")))
+                                        (else None)))})
+       (println (str "  (" (string-join (list->vec (Cons original parameters)) " ") ")")))))
+  (match (single "signature") ((Some t) (println (str "  : " t))) (None unit))
+  (match (single "summary") ((Some s) (println (str "\n  " s))) (None unit))
+  (def rows
+    {listing row
+             (:for (Tuple h parts) clauses)
+             (:when-let (Some row)
+                        (match parts
+                          ((List n text) #:when (or (= h "arg") (= h "field") (= h "case") (= h "tparam"))
+                           (Some (Tuple (source-text n) (clause-string text))))
+                          ((List n text) #:when (= h "rest") (Some (Tuple (str "#:rest " (source-text n)) (clause-string text))))
+                          ((List n text) #:when (= h "key")
+                           (Some (Tuple (str "#:" (without-key-mark (source-text n))) (clause-string text))))
+                          ((List text) #:when (= h "returns") (Some (Tuple "returns" (clause-string text))))
+                          ((List n text) #:when (= h "raises")
+                           (Some (Tuple "raises" (str (source-text n) ": " (clause-string text)))))
+                          (_ None)))})
+  (unless (list-empty? rows)
+    (println "")
+    (def width (min 24 (loop (:for (Tuple l _) rows) (:acc m (folding 0 (max m (string-length l)))) => m)))
+    (loop (:for (Tuple label text) rows)
+          (:do (println (str "  " (pad-right label width) "  " (hanging (+ width 4) text))))))
+  (loop (:for (Tuple h parts) clauses)
+        (:do (match parts
+               ((List text) #:when (= h "example")
+                (println (str "\n  Example:\n    " (hanging 4 (clause-string text)))))
+               ((List text) #:when (= h "reference")
+                (println (str "\n  " (hanging 2 (clause-string text)))))
+               (names #:when (= h "literal")
+                (println (str "\n  Literals: " (string-join (list->vec (list-map source-text names)) " "))))
+               (_ unit))))
+  (match {listing p (:for (Tuple h parts) clauses) (:when (= h "see")) (:subloop) (:for p parts)}
+    (Nil unit)
+    (names (println (str "\n  See also: " (string-join (list->vec (list-map source-text names)) ", "))))))
+
+;; `:show query`: the doc of the visible name `query`, and a line for each
+;; other visible name that contains it, in any case. Prints nothing when no
+;; visible name does.
+(: (-> Probe string void))
+(defun (show probe query)
+  (def needle (string-downcase query))
+  (def matches
+    (vec->list (vec-sort-by (fun (a b) (compare (record-ref a name) (record-ref b name)))
+                            (list->vec (list-filter (fun (v) (string-contains? (string-downcase (record-ref v name)) needle))
+                                                    (visible-names probe))))))
+  (def exact (list-filter (fun (v) (= (record-ref v name) query)) matches))
+  (def others (list-filter (fun (v) (not (= (record-ref v name) query))) matches))
+  (loop (:for v exact)
+        (:do (match (doc-of v)
+               ((Some form) (show-doc v form))
+               (None (println (str (record-ref v name) ": from " (record-ref v module) ", with no doc"))))))
+  (unless (list-empty? others)
+    (unless (list-empty? exact) (println ""))
+    (def width (min 32 (loop (:for v others) (:acc m (folding 0 (max m (string-length (record-ref v name))))) => m)))
+    (def module-width (loop (:for v others) (:acc m (folding 0 (max m (string-length (record-ref v module))))) => m))
+    (loop (:for v others)
+          (:let summary (match (doc-of v) ((Some form) (summary-of form)) (None "")))
+          (:do (println (string-trim-right (str "  " (pad-right (record-ref v name) width) "  "
+                                                (pad-right (record-ref v module) module-width) "  " summary)))))))
+
+;; ---------------------------------------------------------------------------
+;; :complete
+;; ---------------------------------------------------------------------------
+
+;; The REPL's own commands.
+(def commands (list ":complete" ":help" ":quit" ":show"))
+
+;; The heads the parsers read themselves, which are in no scope the probe
+;; can read (`specialForms`).
+(def special-forms
+  (list "->" "and" "begin" "bjo" "bjoroutine" "by-colour" "case" "cast" "def" "def*" "def/hash-extend"
+        "def/macro" "def/mutable" "def/pattern" "def/trait" "defbjo" "defbjouble" "defun" "dyn"
+        "export" "fun" "if" "impl" "impl/extern" "import" "import/class" "import/extern" "include"
+        "let" "let/mono" "letrec" "loop" "match" "module" "or" "parameterize" "re-export"
+        "record" "record-ref" "record-set" "record-set!" "seq" "seql" "set!" "spawn" "spawn-evt"
+        "spawn/daemon" "spawn/detached" "struct" "struct-ref" "struct-set" "struct-set!" "task->event"
+        "try" "type" "type-rec" "def/grammar" "unless" "when" "with-open" "with-return" "yield" "yield-from"))
+
+;; What an import may wrap a module path in.
+(def import-modifiers
+  (list "except" "only" "postfix" "postfix-defs" "postfix-types" "prefix" "prefix-defs" "prefix-types" "rename"))
+
+;; What kind of word the cursor is in.
+;; - `Command`: a REPL command at the start of the entry.
+;; - `ShowArgument`: the argument of `:show`.
+;; - `ImportClause`: the first word of a list inside an import.
+;; - `InModulePath`: a later segment of a module path, after those given.
+;; - `Code`: anything else, with the symbols written before the cursor.
+;; - `Silent`: inside a string or a comment, after `#:`, or after text that
+;;   does not lex. Nothing is offered.
+(type (: Context (Union Command
+                        ShowArgument
+                        ImportClause
+                        (: InModulePath (List string))
+                        (: Code (List string))
+                        Silent)))
+
+;; Whether `c` can be part of a symbol (`isSymbolChar`).
+(: (-> char bool))
+(defun (symbol-char? c)
+  (not (or (char-whitespace? c) (string-contains? "()[]{},:\";'" (char->string c)))))
+
+;; The text of the characters `cs` from `from` to `to`.
+(: (-> (Vec char) int int string))
+(defun (chars-text cs from to)
+  (list->string {listing (vec-ref cs i) (:for i (range from to))}))
+
+;; Where the word that ends at the end of `cs` starts: the symbol characters
+;; before it, and a command's leading colon.
+(: (-> (Vec char) int))
+(defun (word-start cs)
+  (def start
+    (let go ((i (vec-length cs)))
+      (if (and (> i 0) (symbol-char? (vec-ref cs (- i 1)))) (go (- i 1)) i)))
+  (if (and (> start 0) (= (vec-ref cs (- start 1)) #\:) (= (string-trim (chars-text cs 0 (- start 1))) ""))
+      (- start 1)
+      start))
+
+;; The context of the word that starts at `start` in `cs` (`contextAt`).
+(: (-> (Vec char) int Context))
+(defun (context-at cs start)
+  (def before (chars-text cs 0 start))
+  (def rest (chars-text cs start (vec-length cs)))
+  (cond
+    ((and (= (string-trim before) "") (string-starts-with? rest ":")) Command)
+    ((string-starts-with? (string-trim-left before) ":")
+     (if (string-starts-with? (string-trim-left before) ":show ") ShowArgument Silent))
+    ((string-ends-with? before "#:") Silent)
+    (else
+     (match (tokens-of before)
+       (None Silent)
+       ((Some toks)
+        ;; Where the last token ends, as an index into `before`.
+        (def after-last
+          (if (= (array-length toks) 0)
+              0
+              (let ((t (array-ref toks (- (array-length toks) 1))))
+                (let go ((i 0) (line 1))
+                  (cond
+                    ((= line (record-ref t el)) (min start (+ i (record-ref t ec))))
+                    ((>= i start) start)
+                    ((= (vec-ref cs i) #\newline) (go (+ i 1) (+ line 1)))
+                    (else (go (+ i 1) line)))))))
+        (if (string-contains? (chars-text cs after-last start) ";")
+            Silent
+            (let ()
+              ;; The open lists, innermost first, each with its elements so
+              ;; far in reverse: a symbol, or `None` for anything else.
+              (def frames
+                (loop (:for t toks)
+                      (:acc frames
+                            (folding (: '() (List (List (Option string))))
+                                     (match (Tuple (record-ref t tok) frames)
+                                       ((Tuple (or TLParen TLBracket TLBrace) _) (Cons '() frames))
+                                       ((Tuple (or TRParen TRBracket TRBrace) (Cons _ (Cons parent rest)))
+                                        (Cons (Cons None parent) rest))
+                                       ((Tuple (or TRParen TRBracket TRBrace) _) '())
+                                       ((Tuple (TSymbol id) (Cons top rest)) (Cons (Cons (Some (name-text id)) top) rest))
+                                       ((Tuple _ (Cons top rest)) (Cons (Cons None top) rest))
+                                       ((Tuple _ Nil) '()))))
+                  => (list-map list-reverse frames)))
+              (def seen (mutablemap))
+              (def written
+                {listing n
+                         (:for t toks)
+                         (:when-let (TSymbol id) (record-ref t tok))
+                         (:let n (name-text id))
+                         (:when (not (mutablemap-contains? seen n)))
+                         (:do (mutablemap-set! seen n #t))})
+              (match (list-reverse frames)
+                ((Cons (Cons (Some "import") _) (Cons _ _))
+                 (def elements (list-ref frames 0))
+                 (cond
+                   ((list-empty? elements) ImportClause)
+                   ((match elements ((Cons (Some head) _) (list-contains? import-modifiers head)) (_ #f)) Silent)
+                   ((all? some? elements) (InModulePath (list-map option-ref elements)))
+                   (else Silent)))
+                ((Cons (Cons (Some "import") _) _) Silent)
+                (_ (Code written))))))))))
+
+;; `xs` without its first `n` elements.
+(: (-> (List string) int (List string)))
+(defun (drop-n xs n)
+  (match xs
+    ((Cons _ rest) #:when (> n 0) (drop-n rest (- n 1)))
+    (_ xs)))
+
+;; Whether `shorter` is a prefix of `longer`.
+(: (-> (List string) (List string) bool))
+(defun (prefix-of? shorter longer)
+  (match (Tuple shorter longer)
+    ((Tuple Nil _) #t)
+    ((Tuple (Cons a as) (Cons b bs)) (and (= a b) (prefix-of? as bs)))
+    (_ #f)))
+
+;; The next segments of a module path after `parts`: the package names that
+;; continue them, and the directories and `.bjo` files under the package they
+;; are inside.
+(: (-> string (List string) (List string)))
+(defun (module-segments home parts)
+  (def roots (standard-roots home))
+  (def n (list-length parts))
+  (def package-segments
+    {listing (list-ref (record-ref r name) n)
+             (:for r roots)
+             (:when (and (> (list-length (record-ref r name)) n) (prefix-of? parts (record-ref r name))))})
+  (def file-segments
+    {listing s
+             (:for r roots)
+             (:when (prefix-of? (record-ref r name) parts))
+             (:let dir (string-join (list->vec (Cons (record-ref r dir) (drop-n parts (list-length (record-ref r name))))) "/"))
+             (:when (directory-exists? dir))
+             (:subloop)
+             (:for s (list-append {listing (file-name-of d) (:for d (vec->list (array->vec (sub-directories dir))))}
+                                  {listing (file-name-without-extension f) (:for f (vec->list (array->vec (files-in dir "*.bjo"))))}))})
+  (def seen (mutablemap))
+  {listing s
+           (:for s (list-append package-segments file-segments))
+           (:when (and (not (= s "")) (all? symbol-char? (string->list s)) (not (mutablemap-contains? seen s))))
+           (:do (mutablemap-set! seen s #t))})
+
+;; `:complete text`: what could be written at the end of `text`, one name
+;; per line, with where it comes from after a tab.
+(: (-> string Probe string void))
+(defun (complete home probe text)
+  (def cs (list->vec (string->list text)))
+  (def start (word-start cs))
+  (def prefix (chars-text cs start (vec-length cs)))
+  (: (-> string (List string) (List (Tuple string string))))
+  (defun (plain source names)
+    {listing (Tuple n source) (:for n names)})
+  (: (-> (List (Tuple string string))))
+  (defun (names)
+    {listing (Tuple (record-ref v name) (record-ref v module)) (:for v (visible-names probe))})
+  (def candidates
+    (match (context-at cs start)
+      (Command (plain "command" commands))
+      (ShowArgument (names))
+      (ImportClause (list-append (plain "import modifier" import-modifiers) (plain "module" (module-segments home '()))))
+      ((InModulePath parts) (plain "module" (module-segments home parts)))
+      ((Code written) (list-append (names) (list-append (plain "special form" special-forms) (plain "this entry" written))))
+      (Silent '())))
+  (def seen (mutablemap))
+  (def chosen
+    {listing c
+             (:for c candidates)
+             (:let n (match c ((Tuple n _) n)))
+             (:when (and (string-starts-with? n prefix) (not (mutablemap-contains? seen n))))
+             (:do (mutablemap-set! seen n #t))})
+  (loop (:for (Tuple n source) (vec->list (vec-sort-by (fun (a b) (compare (match a ((Tuple n _) n)) (match b ((Tuple n _) n))))
+                                                       (list->vec chosen))))
+        (:do (println (str n "\t" source)))))
+
+;; ---------------------------------------------------------------------------
+;; The loop
+;; ---------------------------------------------------------------------------
+
+;; What `:help` prints.
+(def help-text
+  "  :help       this
+  :quit       leave (so does Ctrl-D)
+  :show name  the doc of the visible name, and the other visible
+              names containing it. A name is visible when an entry
+              typed now could use it: a builtin, one an import
+              brings in, or one an earlier entry defined.
+
+  Anything else is a Bjolang entry: a group of definitions, or one
+  expression, whose value is printed with written.
+
+  A top-level defun needs a signature. Write it on the definition,
+  which is one entry:
+
+    (defun (double (: x int)) : int (* x 2))
+
+  Or on the line before, which the next entry picks up:
+
+    (: double (-> int int))
+    (defun (double x) (* x 2))
+
+  Redefining a name shadows it. Code compiled against the earlier
+  one goes on calling the earlier one.
+
+  A def/mutable from an earlier entry can be assigned with set!,
+  which in a file only its own module can do.
+
+  For tools rather than people:
+
+  :complete text
+              what could be written at the end of text, one name
+              per line with where it comes from after a tab. A
+              completion source for an editor.")
+
+;; Runs the REPL on standard input; returns the exit code.
+;; - `build`: builds a module, for the modules an entry imports.
+;; - `compile`: compiles an entry (`Compile`).
+;; - `probe`: compiles the probe of `:show` and `:complete` (`Probe`).
+;; - `roots`: the roots file `--roots` names.
+(: (-> (-> string string (Option string) Plan Built) Compile Probe (Option string) int))
+(defun (repl-main build compile probe roots)
+  (match (installation)
+    (None
+     (writeln (parameter-ref current-error-port)
+              "bjoc: set BJOLANG_HOME or BJO_ROOT to the Bjolang installation.")
+     2)
+    ((Some home)
+     (match roots
+       ((Some file) (configure-roots! (load-roots file (standard-roots home))))
+       (None unit))
+     (def keep? (some? (get-environment-variable "BJOLANG_REPL_DIR")))
+     (set! session-dir
+           (match (get-environment-variable "BJOLANG_REPL_DIR")
+             ((Some dir) (full-path dir))
+             (None (str (temp-path) "Bjolang_repl_" (guid-text (new-guid) "N")))))
+     (ignore (create-directory session-dir))
+     (def session (open-repl-session))
+     (println "Bjolang REPL. :help for commands, Ctrl-D to leave.")
+     ;; `panic!` raises rather than ends the process while
+     ;; `currently-in-repl` is set.
+     (parameterize ((currently-in-repl #t))
+      (let next ()
+       (match (read-entry)
+         (None (println ""))
+         ((Some text)
+          (def trimmed (string-trim text))
+          (cond
+            ((= trimmed "") (next))
+            ((or (= trimmed ":quit") (= trimmed ":q")) unit)
+            ((or (= trimmed ":help") (= trimmed ":h")) (println help-text) (next))
+            ((= trimmed ":show") (println "  :show name  the doc of a visible name") (next))
+            ((string-starts-with? trimmed ":show ") (show probe (string-trim (string-drop trimmed 6))) (next))
+            ((= trimmed ":complete") (complete home probe "") (next))
+            ;; From the line as typed: a space at its end asks for every
+            ;; name rather than for those that continue the last word.
+            ((string-starts-with? trimmed ":complete ") (complete home probe (string-drop (string-trim-left text) 10)) (next))
+            (else (evaluate home build compile trimmed) (next)))))))
+     (flush-port (parameter-ref current-output-port))
+     (ignore (close-repl-session session))
+     (unless keep?
+       (ignore (try (delete-directory session-dir #t) #:catch (System.Exception))))
+     0)))
