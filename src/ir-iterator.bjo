@@ -8,6 +8,13 @@
 ;;   `<name>5__N` for a local the source named and `<>h__N` for any other,
 ;;   Roslyn's names, which a debugger reads. The exception local of a
 ;;   `catch` stays a local.
+;; - So does a temporary, a local a debugger hides, that never holds a
+;;   value across a yield (`staying`), as Roslyn keeps one: all its
+;;   references are in one part of the body with no yield and no label
+;;   to resume at, and the first is a write that runs each time that part
+;;   does. One in the `finally` of a `try` that yields becomes a local of
+;;   the `finally` method. The locals that stay are numbered anew. Not in a
+;;   debug build, which hoists every local.
 ;; - `IYield x` stores `x` in `<>2__current` and the yield's number in
 ;;   `<>1__state`, and returns `true`. The next call resumes at the
 ;;   `ILabel` after it, which sets the state back to that of the innermost
@@ -35,6 +42,7 @@
 (export lower-iterators)
 
 (import (std prelude))
+(import (std mutable map))
 (import (bjoc ir))
 (import (only (bjoc resolve) clr-named))
 (import (only (bjoc ast-util) source-name))
@@ -54,10 +62,15 @@
 ;;   innermost `try` around it (or -1), newest first;
 ;; - `tries`, `finallies`: the yielding `try` blocks and their methods,
 ;;   newest first.
+;; - `locals`: `MoveNext`'s locals as the body has them;
+;; - `numbers`: the number in the method being written of each local
+;;   that stays one.
 (type (: Ix (Record (: class IrType)
                     (: path string)
                     (: type-params (List string))
                     (: hoisted (List (Tuple int IrMember)))
+                    (: locals (Vec IrLocal))
+                    (: numbers (MutableMap int int) #:mutable)
                     (: added (List IrLocal) #:mutable)
                     (: next-local int #:mutable)
                     (: next-label int #:mutable)
@@ -162,6 +175,21 @@
 (defun (hoisted ix n)
   (loop (:for (Tuple k f) (record-ref ix hoisted)) (:finish (= k n) (Some f)) => None))
 
+;; The number in the method being written of `n`, a local of `MoveNext`
+;; that is not hoisted.
+(: (-> Ix int int))
+(defun (number ix n)
+  (match (mutablemap-try-ref (record-ref ix numbers) n)
+    ((Some k) k)
+    (None (fail (str "the local " (int->string n) " of a sequence is not in the method it is used in")))))
+
+;; The local `n` of `MoveNext` added to the method being written.
+(: (-> Ix int Unit))
+(defun (adopt-local! ix n)
+  (def k (record-ref ix next-local))
+  (record-set! ix (next-local (+ k 1)) (added (Cons (vec-ref (record-ref ix locals) n) (record-ref ix added))))
+  (mutablemap-set! (record-ref ix numbers) n k))
+
 ;; A new local of type `t`, which holds a value only between two yields.
 (: (-> Ix IrType int))
 (defun (new-local! ix t)
@@ -214,15 +242,15 @@
     ((ILocal n)
      (match (hoisted ix n)
        ((Some f) (node (IRead f (list (this ix r)))))
-       (None e)))
+       (None (node (ILocal (number ix n))))))
     ((ISetLocal n v)
      (match (hoisted ix n)
        ((Some f) (store ix r f (go v)))
-       (None (node (ISetLocal n (go v))))))
+       (None (node (ISetLocal (number ix n) (go v))))))
     ((IAddrLocal n)
      (match (hoisted ix n)
        ((Some _) (fail (str "an out argument in a sequence, at " (format-pos r))))
-       (None e)))
+       (None (node (IAddrLocal (number ix n))))))
     ((IYield v)
      (when (record-ref cx il-try) (fail (str "a yield inside a try with a catch, at " (format-pos r))))
      (def k (+ (list-length (record-ref ix resumes)) 1))
@@ -249,7 +277,7 @@
     ((ITryFinally a b)
      (when (yields? b) (fail (str "a yield in a finally, at " (format-pos r))))
      (node (ITryFinally (in-il-try a) (in-il-try b))))
-    ((ITryCatch a n f b) (node (ITryCatch (in-il-try a) n (match f ((Some x) (Some (in-il-try x))) (None None)) (in-il-try b))))
+    ((ITryCatch a n f b) (node (ITryCatch (in-il-try a) (number ix n) (match f ((Some x) (Some (in-il-try x))) (None None)) (in-il-try b))))
     ((ITryFault a b) (node (ITryFault (in-il-try a) (in-il-try b))))
     ((ISeq xs) (node (ISeq (all xs))))
     ((ISetArg n v) (node (ISetArg n (go v))))
@@ -283,7 +311,12 @@
   ;; The `finally` method has locals of its own.
   (def saved-added (record-ref ix added))
   (def saved-next (record-ref ix next-local))
-  (record-set! ix (added '()) (next-local 0))
+  (def saved-numbers (record-ref ix numbers))
+  (record-set! ix (added '()) (next-local 0) (numbers (mutablemap)))
+  ;; The locals that stay, of which the `finally` holds every reference.
+  (loop (:for n (locals-in b))
+        (:when (none? (hoisted ix n)))
+        (:do (adopt-local! ix n)))
   (def cleanup (discard (lower ix (Cx (open '()) (labels '()) (il-try #f)) b)))
   (def method
     (IrMethodDef (function (IrFunction (async #f) (name name) (type-params '()) (params '()) (result t-void)
@@ -291,7 +324,7 @@
                                        (body (mk t-void r (ISeq (list (set-state ix r (open-state cx)) cleanup))))))
                  (attributes 129)
                  (overrides None)))
-  (record-set! ix (added saved-added) (next-local saved-next)
+  (record-set! ix (added saved-added) (next-local saved-next) (numbers saved-numbers)
                (finallies (Cons method (record-ref ix finallies))))
   (def body (lower ix (record-set cx (open (Cons y (record-ref cx open)))) a))
   (def t (record-ref e type))
@@ -357,6 +390,122 @@
     ((Some s) (str "<" s ">5__" (int->string (+ n 1))))
     (None (str "<>h__" (int->string (+ n 1))))))
 
+;; The locals `e` refers to, each once.
+(: (-> IrExpr (List int)))
+(defun (locals-in e)
+  (def own
+    (match (record-ref e node)
+      ((ILocal n) (list n))
+      ((ISetLocal n _) (list n))
+      ((IAddrLocal n) (list n))
+      ((ITryCatch _ n _ _) (list n))
+      (_ '())))
+  (loop (:for x (ir-children e))
+        (:acc out (folding own (loop (:for n (locals-in x)) (:acc o (folding out (if (list-contains? o n) o (Cons n o)))) => o)))
+    => out))
+
+;; The locals the `finally` of a `try` that yields refers to.
+(: (-> IrExpr (List int)))
+(defun (finally-locals e)
+  (def own (match (record-ref e node) ((ITryFinally a b) #:when (yields? a) (locals-in b)) (_ '())))
+  (loop (:for x (ir-children e)) (:acc out (folding own (list-append out (finally-locals x)))) => out))
+
+;; Whether `e` holds a yield or a label, where `MoveNext` returns or
+;; resumes.
+(: (-> IrExpr bool))
+(defun (resumes? e)
+  (match (record-ref e node)
+    ((IYield _) #t)
+    ((ILabel _) #t)
+    (_ (loop (:for x (ir-children e)) (:finish (resumes? x) #t) => #f))))
+
+;; A reference to a local: the part of the body it is in (-1 for none, a
+;; node that yields), the branches of that part it is in, innermost first
+;; (an `if`'s branch, a join's block, a `try`'s body or handler), and
+;; whether it writes the local.
+(type (: Use (Record (: part int) (: branches (List int)) (: write? bool))))
+
+;; What `staying` collects: each local's references, newest first.
+(type (: Uses (Record (: parts int #:mutable)
+                      (: branches int #:mutable)
+                      (: refs (MutableMap int (List Use))))))
+
+;; Records the references of `e`, in the part `part` (-1 for none) and the
+;; branches `bs` of it, in the order the code runs them.
+(: (-> Uses IrExpr int (List int) Unit))
+(defun (walk-uses! u e part bs)
+  (def fresh? (and (< part 0) (not (resumes? e))))
+  (def p (if fresh?
+             (let ((n (record-ref u parts))) (record-set! u (parts (+ n 1))) n)
+             part))
+  (def here (if fresh? '() bs))
+  (: (-> int bool Unit))
+  (defun (use! n write?)
+    (mutablemap-set! (record-ref u refs) n
+                     (Cons (Use (part p) (branches here) (write? write?)) (mutablemap-ref-or (record-ref u refs) n '()))))
+  (: (-> IrExpr Unit))
+  (defun (inner x) (walk-uses! u x p here))
+  (: (-> IrExpr Unit))
+  (defun (branch x)
+    (def b (record-ref u branches))
+    (record-set! u (branches (+ b 1)))
+    (walk-uses! u x p (Cons b here)))
+  (match (record-ref e node)
+    ((ILocal n) (use! n #f))
+    ((IAddrLocal n) (use! n #f) (use! n #t))
+    ((ISetLocal n v) (inner v) (use! n #t))
+    ((IIf x a b) (inner x) (branch a) (branch b))
+    ((IJoin entry blocks) (inner entry) (loop (:for (Tuple _ b) blocks) (:do (branch b))))
+    ((ITryFinally a b) (branch a) (branch b))
+    ((ITryFault a b) (branch a) (branch b))
+    ((ITryCatch a n f h)
+     (branch a)
+     (def b (record-ref u branches))
+     (record-set! u (branches (+ b 1)))
+     (walk-uses! u (IrExpr (type (record-ref e type)) (range (record-ref e range)) (node (ISetLocal n (IrExpr (type (record-ref e type)) (range (record-ref e range)) (node (ISeq '()))))))
+                 p (Cons b here))
+     (match f ((Some x) (walk-uses! u x p (Cons b here))) (None (ignore 0)))
+     (walk-uses! u h p (Cons b here)))
+    (_ (loop (:for x (ir-children e)) (:do (inner x))))))
+
+;; Whether the branches `outer` hold the branches `bs`: code in `outer`
+;; that runs before code in `bs` runs each time that code does.
+(: (-> (List int) (List int) bool))
+(defun (inside-branches? bs outer)
+  (: (-> (List int) int (List int)))
+  (defun (drop xs k) (if (= k 0) xs (drop (list-tail xs) (- k 1))))
+  (def extra (- (list-length bs) (list-length outer)))
+  (and (>= extra 0) (= (drop bs extra) outer)))
+
+;; The temporaries of `body` (`locals`) that never hold a value across a
+;; yield: all their references are in one part with no yield or label to
+;; resume at, the first is a write, and each read comes after a write in
+;; its own branch of that part or one around it.
+(: (-> (List IrLocal) IrExpr (List int)))
+(defun (staying locals body)
+  (def u (Uses (parts 0) (branches 0) (refs (mutablemap))))
+  (walk-uses! u body -1 '())
+  (: (-> (List Use) bool))
+  (defun (written-first? uses)
+    (loop (:for x uses)
+          (:acc ok (folding (Tuple #t '())
+                            (match ok
+                              ((Tuple good writes)
+                               (if (record-ref x write?)
+                                   (Tuple good (Cons (record-ref x branches) writes))
+                                   (Tuple (and good (any? #(inside-branches? (record-ref x branches) &) writes)) writes))))))
+      => (fst ok)))
+  (loop (:for l locals) (:with n 0 (+ n 1))
+        (:let uses (list-reverse (mutablemap-ref-or (record-ref u refs) n '())))
+        (:when (and (none? (source-name (record-ref l name) (record-ref l hidden)))
+                    (match uses
+                      ((Cons first _)
+                       (and (>= (record-ref first part) 0)
+                            (all? #(= (record-ref & part) (record-ref first part)) uses)
+                            (written-first? uses)))
+                      (Nil #f))))
+        (:acc out (listing n))))
+
 ;; The function of `k`'s method `name`.
 (: (-> IrClass string IrFunction))
 (defun (method-named k name)
@@ -366,8 +515,8 @@
 
 ;; The iterator class `k` with its `MoveNext` lowered, its `Dispose`
 ;; written and its `finally` methods added.
-(: (-> IrClass IrClass))
-(defun (lower-iterator k)
+(: (-> IrClass bool IrClass))
+(defun (lower-iterator k debug?)
   (def path (class-path k))
   (def class (IrNested (IrOwn "" (match (record-ref k outer) ((Some o) o) (None "")) '())
                        (record-ref k name)
@@ -375,15 +524,23 @@
   (def move-next (method-named k "MoveNext"))
   (def locals (record-ref move-next locals))
   (def body (record-ref move-next body))
-  (def kept (catch-locals body))
+  (def kept (list-append (catch-locals body) (if debug? '() (staying locals body))))
   (def lifted
     {listing (Tuple n l (field-name l n))
              (:for l locals) (:with n 0 (+ n 1))
              (:when (not (list-contains? kept n)))})
+  ;; The locals that stay in `MoveNext`: those not in a `finally` that
+  ;; becomes a method.
+  (def in-finallies (finally-locals body))
+  (def own {listing n (:for n (range 0 (list-length locals))) (:when (and (list-contains? kept n) (not (list-contains? in-finallies n))))})
+  (def numbers (: (mutablemap) (MutableMap int int)))
+  (loop (:for n own) (:with k 0 (+ k 1)) (:do (mutablemap-set! numbers n k)))
   (def ix (Ix (class class) (path path) (type-params (record-ref k type-params))
               (hoisted {listing (Tuple n (IrOwnField class (str "F:" path "." name))) (:for (Tuple n _ name) lifted)})
+              (locals (list->vec locals))
+              (numbers numbers)
               (added '())
-              (next-local (list-length locals))
+              (next-local (list-length own))
               (next-label (+ (max-label body) 1))
               (resumes '())
               (tries '())
@@ -409,8 +566,7 @@
                                  (mk t-void r (IReturn (bool-value r #f))))))
         (record-set run (type t-bool))))
   (def new-locals
-    (list-append {listing (if (list-contains? kept n) l (record-set l (hidden #t)))
-                          (:for l locals) (:with n 0 (+ n 1))}
+    (list-append {listing (vec-ref (record-ref ix locals) n) (:for n own)}
                  (list-reverse (record-ref ix added))))
   (def dispose-body (mk t-void r (ISeq (list (disposing ix r -1) (set-state ix r -1)))))
   (record-set k
@@ -432,7 +588,8 @@
 (defun (iterator? k)
   (loop (:for f (record-ref k fields)) (:finish (= (record-ref f name) "<>1__state") #t) => #f))
 
-;; `m` with each iterator class's `MoveNext` lowered.
-(: (-> IrModule IrModule))
-(defun (lower-iterators m)
-  (record-set m (classes {listing (if (iterator? k) (lower-iterator k) k) (:for k (record-ref m classes))})))
+;; `m` with each iterator class's `MoveNext` lowered; for a debug build
+;; (`debug?`), with every local but a `catch`'s hoisted.
+(: (-> IrModule bool IrModule))
+(defun (lower-iterators m debug?)
+  (record-set m (classes {listing (if (iterator? k) (lower-iterator k debug?) k) (:for k (record-ref m classes))})))
