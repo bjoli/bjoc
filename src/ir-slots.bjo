@@ -1,0 +1,235 @@
+;; (bjoc ir-slots) — lets the compiler's temporaries of a method share local
+;; slots, as Roslyn's release build reuses the slot of a local whose scope
+;; has ended.
+;;
+;; - Only a local a debugger hides (`source-name`) shares a slot, and only
+;;   with locals of the same type whose live ranges it does not overlap. A
+;;   local the debugger shows keeps a slot of its own, so it never shows
+;;   another local's value. A hidden local nothing reads or writes gets no
+;;   slot.
+;; - A live range runs from the first to the last reference of the local
+;;   in the order the emitter writes the code. A loop is a join whose
+;;   blocks are jumped to again, so the range of a local that is used in a
+;;   join's blocks covers the whole join, unless the local is fresh there:
+;;   all its references are in one block, and the first is a write that
+;;   runs each time the block does (`fresh-in?`).
+;; - A method with an `ILabel`, which a jump reaches from anywhere (an
+;;   iterator's `MoveNext`), is left as it is. So is a local a `catch`
+;;   filter reads or writes: the filter runs before the `finally` blocks
+;;   inside the `try`, which may still read their locals.
+
+(export share-slots)
+
+(import (std prelude))
+(import (std mutable map))
+(import (bjoc ir))
+(import (only (bjoc ast-util) source-name))
+
+;; A reference to a local: its position, whether it writes the local, and
+;; the join blocks it is in, innermost first, as (join, block, conditional?).
+;; - The block is -1 for a join's entry.
+;; - `conditional?`: something between the start of that block and the
+;;   reference may not run each time the block does: a branch of an `if`, a
+;;   `try`, a handler, or the blocks of a join inside it.
+(type (: Ref (Record (: at int)
+                     (: write? bool)
+                     (: frames (List (Tuple int int bool))))))
+
+;; What the walk of a body collects.
+;; - `refs`: the references of each local, newest first.
+;; - `joins`: the first and last position of each join.
+;; - `pinned`: the locals a `catch` filter refers to.
+;; - `labelled?`: the body has an `ILabel`.
+(type (: Walk (Record (: position int #:mutable)
+                      (: joins-made int #:mutable)
+                      (: refs (MutableMap int (List Ref)))
+                      (: joins (MutableMap int (Tuple int int)))
+                      (: pinned (MutableMap int bool))
+                      (: labelled? bool #:mutable))))
+
+(: (-> Walk int))
+(defun (tick! w)
+  (def p (record-ref w position))
+  (record-set! w (position (+ p 1)))
+  p)
+
+(: (-> Walk int bool (List (Tuple int int bool)) bool Unit))
+(defun (refer! w n write? frames in-filter?)
+  (mutablemap-set! (record-ref w refs) n
+                   (Cons (Ref (at (tick! w)) (write? write?) (frames frames))
+                         (mutablemap-ref-or (record-ref w refs) n '())))
+  (when in-filter? (mutablemap-set! (record-ref w pinned) n #t)))
+
+;; `frames` with every block marked conditional.
+(: (-> (List (Tuple int int bool)) (List (Tuple int int bool))))
+(defun (conditional frames)
+  {listing (Tuple j b #t) (:for (Tuple j b _) frames)})
+
+;; Records the references of `e` and of what is inside it, in the order the
+;; emitter writes them.
+(: (-> Walk IrExpr (List (Tuple int int bool)) bool Unit))
+(defun (walk! w e frames in-filter?)
+  (defun (each xs fs) (loop (:for x xs) (:do (walk! w x fs in-filter?))))
+  (match (record-ref e node)
+    ((ILocal n) (refer! w n #f frames in-filter?))
+    ((IAddrLocal n)
+     ;; The address may be written through: a read and a write.
+     (refer! w n #f frames in-filter?)
+     (refer! w n #t frames in-filter?))
+    ((ISetLocal n v)
+     (walk! w v frames in-filter?)
+     (refer! w n #t frames in-filter?))
+    ((ILabel _) (record-set! w (labelled? #t)))
+    ((IIf c a b)
+     (walk! w c frames in-filter?)
+     (each (list a b) (conditional frames)))
+    ((IJoin entry blocks)
+     (def id (record-ref w joins-made))
+     (record-set! w (joins-made (+ id 1)))
+     (def start (tick! w))
+     (walk! w entry (Cons (Tuple id -1 #f) frames) in-filter?)
+     (loop (:for (Tuple _ b) blocks)
+           (:for k (range 0 (list-length blocks)))
+           (:do (walk! w b (Cons (Tuple id k #f) (conditional frames)) in-filter?)))
+     (mutablemap-set! (record-ref w joins) id (Tuple start (tick! w))))
+    ((ITryFinally a b) (each (list a b) (conditional frames)))
+    ((ITryFault a b) (each (list a b) (conditional frames)))
+    ((ITryCatch a n filter handler)
+     (def inner (conditional frames))
+     (walk! w a inner in-filter?)
+     (match filter
+       ((Some f)
+        (refer! w n #t inner #t)
+        (walk! w f inner #t))
+       (None (refer! w n #t inner in-filter?)))
+     (walk! w handler inner in-filter?))
+    (_ (each (ir-children e) frames))))
+
+;; Whether the local with references `refs` (oldest first) is fresh in the
+;; join `j`: all of them are in one block of it, and the first writes the
+;; local each time that block runs.
+(: (-> (List Ref) int bool))
+(defun (fresh-in? refs j)
+  (: (-> Ref (Option (Tuple int bool))))
+  (defun (block-of r)
+    (loop (:for (Tuple j* b c) (record-ref r frames))
+          (:finish (= j* j) (Some (Tuple b c)))
+      => None))
+  (match refs
+    ((Cons first _)
+     (match (block-of first)
+       ((Some (Tuple b #f))
+        (and (>= b 0)
+             (record-ref first write?)
+             (all? #(match (block-of &) ((Some (Tuple b* _)) (= b* b)) (None #f)) refs)))
+       (_ #f)))
+    (Nil #t)))
+
+;; The live range of a local with the references `refs` (oldest first),
+;; given each join's first and last position.
+(: (-> (List Ref) (MutableMap int (Tuple int int)) (Tuple int int)))
+(defun (live-range refs joins)
+  (def first (record-ref (list-head refs) at))
+  (def last (loop (:for r refs) (:acc m (folding first (max m (record-ref r at)))) => m))
+  ;; The joins whose blocks hold a reference.
+  (def looped
+    (loop (:for r refs)
+          (:subloop)
+          (:for (Tuple j b _) (record-ref r frames))
+          (:when (>= b 0))
+          (:acc js (folding '() (if (list-contains? js j) js (Cons j js))))
+      => js))
+  (loop (:for j looped)
+        (:when (not (fresh-in? refs j)))
+        (:let (Tuple s e) (mutablemap-ref joins j))
+        (:acc span (folding (Tuple first last)
+                            (Tuple (min (fst span) s) (max (snd span) e))))
+    => span))
+
+;; The local `n` of `e`'s locals as the slot `slots` maps it to.
+(: (-> (MutableMap int int) IrExpr IrExpr))
+(defun (renumbered slots e)
+  (defun (slot n) (mutablemap-ref slots n))
+  (def inner (with-children e {listing (renumbered slots x) (:for x (ir-children e))}))
+  (def node
+    (match (record-ref inner node)
+      ((ILocal n) (ILocal (slot n)))
+      ((IAddrLocal n) (IAddrLocal (slot n)))
+      ((ISetLocal n v) (ISetLocal (slot n) v))
+      ((ITryCatch a n f h) (ITryCatch a (slot n) f h))
+      (other other)))
+  (IrExpr (type (record-ref e type)) (range (record-ref e range)) (node node)))
+
+;; `f` with its hidden locals in shared slots (see the module's header).
+(: (-> IrFunction IrFunction))
+(defun (share-slots f)
+  (def w (Walk (position 0) (joins-made 0) (refs (mutablemap)) (joins (mutablemap)) (pinned (mutablemap))
+               (labelled? #f)))
+  (walk! w (record-ref f body) '() #f)
+  (def locals (record-ref f locals))
+  (def by-number (list->vec locals))
+  (: (-> int IrLocal bool))
+  (defun (shareable? n l)
+    (and (none? (source-name (record-ref l name) (record-ref l hidden)))
+         (not (match (record-ref l type) ((IrByRef _) #t) (_ #f)))
+         (not (mutablemap-ref-or (record-ref w pinned) n #f))))
+  (if (record-ref w labelled?)
+      f
+      (let ()
+        ;; Each local's group: its own for one that keeps its slot, a
+        ;; shared one otherwise, or none for a hidden one never used.
+        ;; Groups are numbered as they are made; a shared group is open to
+        ;; a local whose range starts after the group's last ends.
+        (def group-of (: (mutablemap) (MutableMap int int)))
+        (def group-end (: (mutablemap) (MutableMap int int)))
+        (def group-type (: (mutablemap) (MutableMap int string)))
+        (def/mutable groups 0)
+        (defun (new-group! n)
+          (mutablemap-set! group-of n groups)
+          (set! groups (+ groups 1))
+          (- groups 1))
+        (def ranged
+          (loop (:for l locals)
+                (:for n (range 0 (list-length locals)))
+                (:let refs (list-reverse (mutablemap-ref-or (record-ref w refs) n '())))
+                (:when (and (not (list-empty? refs)) (shareable? n l)))
+                (:acc out (listing (Tuple n (live-range refs (record-ref w joins)))))))
+        (loop (:for (Tuple n span)
+                    (vec->list (vec-sort-by (fun (a b) (compare (fst (snd a)) (fst (snd b)))) (list->vec ranged))))
+              (:let (Tuple start end) span)
+              (:let t (canonical-type (record-ref (vec-ref by-number n) type)))
+              (:do (match (loop (:for g (range 0 groups))
+                                (:finish (and (= (mutablemap-ref-or group-type g "") t)
+                                              (< (mutablemap-ref group-end g) start))
+                                         (Some g))
+                            => None)
+                     ((Some g)
+                      (mutablemap-set! group-of n g)
+                      (mutablemap-set! group-end g end))
+                     (None
+                      (def g (new-group! n))
+                      (mutablemap-set! group-type g t)
+                      (mutablemap-set! group-end g end)))))
+        (loop (:for l locals)
+              (:for n (range 0 (list-length locals)))
+              (:when (or (not (shareable? n l))
+                         (and (list-empty? (mutablemap-ref-or (record-ref w refs) n '()))
+                              (not (none? (source-name (record-ref l name) (record-ref l hidden)))))))
+              (:do (ignore (new-group! n))))
+        ;; Slots in the order of the locals: a group's slot is the place of
+        ;; its first local.
+        (def slot-of-group (: (mutablemap) (MutableMap int int)))
+        (def slots (: (mutablemap) (MutableMap int int)))
+        (def kept
+          (loop (:for l locals)
+                (:for n (range 0 (list-length locals)))
+                (:when-let (Some g) (mutablemap-try-ref group-of n))
+                (:acc out (listing (match (mutablemap-try-ref slot-of-group g)
+                                     ((Some s) (mutablemap-set! slots n s) None)
+                                     (None
+                                      (def s (mutablemap-length slot-of-group))
+                                      (mutablemap-set! slot-of-group g s)
+                                      (mutablemap-set! slots n s)
+                                      (Some l)))))
+            => {listing l (:for o out) (:when-let (Some l) o)}))
+        (record-set f (locals kept) (body (renumbered slots (record-ref f body)))))))
