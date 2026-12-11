@@ -1,0 +1,238 @@
+;; (bjoc graph-workers) — bjoc processes that build modules of a graph at
+;; the same time.
+;;
+;; - Each worker is a bjoc process (`--graph-worker`, `graph-worker-main`)
+;;   that runs command lines from its standard input, one per line, and
+;;   writes `done` to its standard output after each. It runs each command
+;;   line as a new bjoc process would run it, but stays warm between them.
+;; - Processes and not threads: bjoc's state is module-level, so one copy
+;;   of bjoc cannot run two compiles at once. A copy loaded into another
+;;   load context of the same process does not use bjoc's precompiled code
+;;   and compiles about 25,000 methods with the JIT, which made each module
+;;   about 3 times slower than in a warm process.
+;; - A worker reads assemblies as the graph's own process does: a module's
+;;   assembly is first read after it is built (`(bjoc driver)`,
+;;   `build-in-graph`).
+;; - A worker loads bjoc's own module assemblies before it reports that it
+;;   is ready, and the graph build waits for each worker to be ready before
+;;   it gives out jobs. A module assembly is found under `BJOLANG_LIB` first
+;;   (`(bjoc ir-entry)`, `Resolve`), so a worker that loaded one later could
+;;   load a library the graph build has just written, or is writing.
+;; - A worker's standard output carries only its `ready` and `done` lines,
+;;   each after a `\u{1}`. `Console.Out` writes to standard error in a
+;;   worker, and a process it starts has its output captured
+;;   (`graph-worker?`, `(bjoc driver)`, `exec`). Any other line is copied to
+;;   standard error.
+;; - A thread of this process feeds each worker. The workers end with the
+;;   graph build (`stop-workers`).
+
+(export Workers
+        graph-worker?
+        start-workers
+        stop-workers
+        submit!
+        next-done
+        graph-worker-main)
+
+(import (std prelude))
+(import (std mutable set))
+(import (only (std interop) as-delegate clr-default))
+
+(import/class
+  (Assembly (: System.Reflection.Assembly))
+  (AssemblyName (: System.Reflection.AssemblyName))
+  (ClrString (: System.String))
+  (ClrObject (: System.Object))
+  (ProcessStartInfo (: System.Diagnostics.ProcessStartInfo (-> ProcessStartInfo)))
+  (Process (: System.Diagnostics.Process))
+  (StreamWriter (: System.IO.StreamWriter))
+  (StreamReader (: System.IO.StreamReader))
+  (TextWriter (: System.IO.TextWriter))
+  (ThreadStart (: System.Threading.ThreadStart))
+  (Thread (: System.Threading.Thread (-> ThreadStart Thread)))
+  ((Queue %a) (: System.Collections.Concurrent.BlockingCollection)))
+
+(import/extern
+  (entry-assembly (: System.Reflection.Assembly.GetEntryAssembly (-> Assembly)))
+  (referenced-assemblies (: System.Reflection.Assembly.GetReferencedAssemblies (-> Assembly (Array AssemblyName))))
+  (load-assembly (: System.Reflection.Assembly.Load (-> AssemblyName Assembly)))
+  (assembly-name-text (: System.Reflection.AssemblyName.Name (-> AssemblyName string) #:get))
+  (clr-text (: System.String.ToString (-> ClrString string)))
+  (console-set-out! (: System.Console.SetOut (-> TextWriter void)))
+  (console-error (: System.Console.Error (-> TextWriter) #:get))
+  (text-write-line (: System.IO.TextWriter.WriteLine (-> TextWriter string void) #:blocking))
+  (text-flush (: System.IO.TextWriter.Flush (-> TextWriter void) #:blocking))
+  (settings-program! (: System.Diagnostics.ProcessStartInfo.FileName (-> ProcessStartInfo string void) #:set))
+  (settings-use-shell! (: System.Diagnostics.ProcessStartInfo.UseShellExecute (-> ProcessStartInfo bool void) #:set))
+  (settings-redirect-input! (: System.Diagnostics.ProcessStartInfo.RedirectStandardInput (-> ProcessStartInfo bool void) #:set))
+  (settings-redirect-output! (: System.Diagnostics.ProcessStartInfo.RedirectStandardOutput (-> ProcessStartInfo bool void) #:set))
+  (settings-argument (: BjoProc.AddArgument (-> ProcessStartInfo string ProcessStartInfo)))
+  (process-start (: System.Diagnostics.Process.Start (-> ProcessStartInfo Process)))
+  (process-input (: System.Diagnostics.Process.StandardInput (-> Process StreamWriter) #:get))
+  (process-output (: System.Diagnostics.Process.StandardOutput (-> Process StreamReader) #:get))
+  (process-wait (: System.Diagnostics.Process.WaitForExit (-> Process void) #:blocking))
+  (write-line (: System.IO.StreamWriter.WriteLine (-> StreamWriter string void) #:blocking))
+  (writer-flush (: System.IO.StreamWriter.Flush (-> StreamWriter void) #:blocking))
+  (writer-close (: System.IO.StreamWriter.Close (-> StreamWriter void) #:blocking))
+  (read-clr-line (: System.IO.StreamReader.ReadLine (-> StreamReader ClrString) #:blocking))
+  (queue-add! (: System.Collections.Concurrent.BlockingCollection.Add (-> (Queue %a) %a void)))
+  (queue-take (: System.Collections.Concurrent.BlockingCollection.Take (-> (Queue %a) %a) #:blocking))
+  (thread-start! (: System.Threading.Thread.Start (-> Thread void)))
+  (set-background! (: System.Threading.Thread.IsBackground (-> Thread bool void) #:set)))
+
+;; Separates the arguments of a command line on a worker's input.
+(: string)
+(def separator "\u{1}")
+
+;; The line a worker writes when it is ready, and after each job.
+(: string)
+(def ready-line "\u{1}ready")
+(: string)
+(def done-line "\u{1}done")
+
+;; Whether this process is a worker (`graph-worker-main`).
+(def/mutable worker? #f)
+
+;; Whether this process is a worker of a graph build.
+(: (-> bool))
+(defun (graph-worker?) worker?)
+
+;; Reads lines of a worker's output `output` up to `marker`, and copies
+;; each other line to standard error.
+;; - Returns #f when the output ends first.
+(: (-> StreamReader string bool) #:sync)
+(defun (await-line output marker)
+  (let next ()
+    (def line (read-clr-line output))
+    (cond
+      ((eq? (cast ClrObject line) (clr-default)) #f)
+      ((= (clr-text line) marker) #t)
+      (else (text-write-line console-error (clr-text line))
+            (text-flush console-error)
+            (next)))))
+
+;; A job: its id and the command line to run. Id -1 stops a worker.
+(type (: Job (Record (: id int) (: args (List string)))))
+
+;; The queue of jobs, the queue of finished job ids, and the worker
+;; processes.
+(type (: Workers (Record (: jobs (Queue Job))
+                         (: done (Queue int))
+                         (: processes (List Process)))
+         #:opaque))
+
+;; A new worker process.
+(: (-> Process))
+(defun (start-process)
+  (def settings (ProcessStartInfo.))
+  (settings-program! settings "dotnet")
+  (settings-use-shell! settings #f)
+  (settings-redirect-input! settings #t)
+  (settings-redirect-output! settings #t)
+  (ignore (settings-argument settings (.-Location (entry-assembly))))
+  (ignore (settings-argument settings "--graph-worker"))
+  (process-start settings))
+
+;; Feeds `p` the jobs of `ws` until a stop job, and adds the id of each job
+;; it finishes to the done queue.
+;; - After the worker exits, each job it is given finishes at once. Its
+;;   report is then missing, and the caller reports a failure.
+(: (-> Workers Process void))
+(defun (feed ws p)
+  (def input (process-input p))
+  (def output (process-output p))
+  (def/mutable alive #t)
+  (let next ()
+    (def job (queue-take (record-ref ws jobs)))
+    (cond
+      ((= (record-ref job id) -1)
+       (ignore (try (writer-close input) #:catch (System.Exception))))
+      (else
+       (when alive
+         (match (try (let ()
+                       (write-line input (string-join (list->vec (record-ref job args)) separator))
+                       (writer-flush input)
+                       (await-line output done-line))
+                     #:catch (System.Exception))
+           ((Ok #t) unit)
+           (_ (set! alive #f))))
+       (queue-add! (record-ref ws done) (record-ref job id))
+       (next)))))
+
+;; Starts `n` worker processes, waits until each is ready, and starts a
+;; thread to feed each.
+;; - A worker that exits before it is ready is fed all the same: each job
+;;   it is given then fails (`feed`).
+(: (-> int Workers))
+(defun (start-workers n)
+  (def processes {listing (start-process) (:for _ (range 0 n))})
+  (loop (:for p processes)
+        (:do (ignore (try (await-line (process-output p) ready-line) #:catch (System.Exception)))))
+  (def ws (Workers (jobs (Queue.)) (done (Queue.)) (processes processes)))
+  (loop (:for p processes)
+        (:do (def t (Thread. (: (as-delegate (fun () (feed ws p))) ThreadStart)))
+             (set-background! t #t)
+             (thread-start! t)))
+  ws)
+
+;; Stops the workers of `ws`, and waits for their processes to exit.
+(: (-> Workers void))
+(defun (stop-workers ws)
+  (loop (:for _ (record-ref ws processes))
+        (:do (queue-add! (record-ref ws jobs) (Job (id -1) (args '())))))
+  (loop (:for p (record-ref ws processes))
+        (:do (ignore (try (process-wait p) #:catch (System.Exception))))))
+
+;; Queues the command line `args` as job `id`.
+(: (-> Workers int (List string) void))
+(defun (submit! ws id args)
+  (queue-add! (record-ref ws jobs) (Job (id id) (args args))))
+
+;; Waits for a job to finish, and returns its id.
+(: (-> Workers int))
+(defun (next-done ws)
+  (queue-take (record-ref ws done)))
+
+;; Loads the module assemblies the entry assembly references, directly or
+;; through another module assembly: those named `BjoMod.`.
+;; - An assembly that does not load is left out.
+(: (-> void))
+(defun (load-module-assemblies)
+  (def seen (: (mutableset) (MutableSet string)))
+  (: (-> Assembly void))
+  (defun (visit a)
+    (loop (:for n (referenced-assemblies a))
+          (:let name (assembly-name-text n))
+          (:when (string-starts-with? name "BjoMod."))
+          (:when (not (mutableset-contains? seen name)))
+          (:do (mutableset-add! seen name)
+               (match (try (load-assembly n) #:catch (System.Exception))
+                 ((Ok loaded) (visit loaded))
+                 (_ unit)))))
+  (visit (entry-assembly)))
+
+;; The main loop of a worker process: runs each command line on standard
+;; input with `run`, and writes `done` to standard output after it.
+;; - Writes `ready` first, once it has loaded bjoc's module assemblies
+;;   (`load-module-assemblies`).
+;; - What a command line writes to standard output goes to standard error,
+;;   which the worker shares with the graph build.
+;; - Returns 0 at the end of the input.
+(: (-> (-> (List string) int) int))
+(defun (graph-worker-main run)
+  (def out (parameter-ref current-output-port))
+  (def err (parameter-ref current-error-port))
+  (set! worker? #t)
+  (console-set-out! console-error)
+  (load-module-assemblies)
+  (write-string out (str ready-line "\n"))
+  (flush-port out)
+  (let next ()
+    (match (read-line/opt (parameter-ref current-input-port))
+      ((Some line)
+       (parameterize ((current-output-port err))
+         (ignore (try (run (vec->list (string-split line separator))) #:catch (System.Exception))))
+       (write-string out (str done-line "\n"))
+       (flush-port out)
+       (next))
+      (None 0))))

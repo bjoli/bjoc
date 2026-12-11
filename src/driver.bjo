@@ -39,6 +39,7 @@
 (import (bjoc build-graph))
 (import (only (bjoc il-emit) write-runtime-config))
 (import (only (bjoc references) serving?))
+(import (bjoc graph-workers))
 
 (import/class
   (ProcessStartInfo (: System.Diagnostics.ProcessStartInfo (-> ProcessStartInfo)))
@@ -49,7 +50,8 @@
   (FileMode (: System.IO.FileMode))
   (FileAccess (: System.IO.FileAccess))
   (FileShare (: System.IO.FileShare))
-  (DirectoryInfo (: System.IO.DirectoryInfo)))
+  (DirectoryInfo (: System.IO.DirectoryInfo))
+  (TimeSpan (: System.TimeSpan)))
 
 (import/extern
   (settings-program! (: System.Diagnostics.ProcessStartInfo.FileName (-> ProcessStartInfo string void) #:set))
@@ -66,6 +68,9 @@
   (create-directory (: System.IO.Directory.CreateDirectory (-> string DirectoryInfo)))
   (hex-string (: System.Convert.ToHexString (-> (Array byte) string)))
   (sleep-ms (: System.Threading.Thread.Sleep (-> int void) #:blocking))
+  (processor-count (: System.Environment.ProcessorCount (-> int) #:get))
+  (jit-count (: System.Runtime.JitInfo.GetCompiledMethodCount (-> bool long)))
+  (jit-ms (: System.Runtime.JitInfo.GetCompilationTime (-> bool TimeSpan)))
   (clr-ticks (: System.DateTime.Ticks (-> DateTime long) #:get))
   (write-all-text (: System.IO.File.WriteAllText (-> string string void)))
   (full-path (: System.IO.Path.GetFullPath (-> string string)))
@@ -310,9 +315,11 @@
 ;; - In a compile server, they are files instead, and what the program wrote
 ;;   is copied to the current output and error ports when it exits: the
 ;;   server's own streams do not reach the client.
+;; - The same in a worker of a graph build (`graph-worker?`), whose standard
+;;   input and output carry its jobs.
 (: exec (-> string (List string) int) #:sync)
 (defun (exec program arguments)
-  (if (serving?)
+  (if (or (serving?) (graph-worker?))
       (exec-captured program arguments)
       (exec-inherited program arguments)))
 
@@ -805,30 +812,45 @@
              (unless (= (string-trim output) "") (println (string-trim-right output))))
             ((SkippedLib cause)
              (println (str "Skipped: " (dll-of m) " (it imports " (shown cause) ", which failed)")))))
-        (loop (:for m order)
-              (:do
-               (def outcome
-                 (cond
-                   ((not (list-contains? stale m)) Current)
-                   (:def cause
-                     (loop (:for d (mutablemap-ref-or imports m '()))
-                           (:finish (match (mutablemap-ref-or outcomes d Current)
-                                      ((FailedLib _) #t)
-                                      ((SkippedLib _) #t)
-                                      (_ #f))
-                                    (match (mutablemap-ref-or outcomes d Current)
-                                      ((SkippedLib c) (Some c))
-                                      (_ (Some d))))
-                       => None))
-                   ((some? cause) (SkippedLib (match cause ((Some c) c) (None ""))))
-                   ((and (not (list-contains? (record-ref graph unreadable) m)) (module-current? home m)) Current)
-                   (else
-                    (def (Tuple status output) (build-in-graph home req m build))
-                    (if (and (= status 0) (file-exists? (change-extension m ".dll")))
-                        (BuiltLib output)
-                        (FailedLib output)))))
-               (mutablemap-set! outcomes m outcome)
-               (when (list-contains? stale m) (say m outcome))))
+        ;; The outcome of `m` without building it, once what it imports has
+        ;; one; None when it must be built.
+        (: (-> string (Option GraphOutcome)))
+        (defun (settled m)
+          (cond
+            ((not (list-contains? stale m)) (Some Current))
+            (:def cause
+              (loop (:for d (mutablemap-ref-or imports m '()))
+                    (:finish (match (mutablemap-ref-or outcomes d Current)
+                               ((FailedLib _) #t)
+                               ((SkippedLib _) #t)
+                               (_ #f))
+                             (match (mutablemap-ref-or outcomes d Current)
+                               ((SkippedLib c) (Some c))
+                               (_ (Some d))))
+                => None))
+            ((some? cause) (Some (SkippedLib (match cause ((Some c) c) (None "")))))
+            ((and (not (list-contains? (record-ref graph unreadable) m)) (module-current? home m)) (Some Current))
+            (else None)))
+        (: (-> string (Tuple int string) GraphOutcome))
+        (defun (built-outcome m result)
+          (def (Tuple status output) result)
+          (if (and (= status 0) (file-exists? (change-extension m ".dll")))
+              (BuiltLib output)
+              (FailedLib output)))
+        (def workers (graph-workers (list-length stale)))
+        (cond
+          ((and (> workers 1) (not (= (get-environment-variable "BJOC_GRAPH_PROCESSES") (Some "1"))))
+           (build-on-workers home req order imports outcomes workers settled built-outcome
+                             (fun (m o) (when (list-contains? stale m) (say m o)))))
+          (else
+           (loop (:for m order)
+                 (:do
+                  (def outcome
+                    (match (settled m)
+                      ((Some o) o)
+                      (None (built-outcome m (build-in-graph home req m build)))))
+                  (mutablemap-set! outcomes m outcome)
+                  (when (list-contains? stale m) (say m outcome))))))
         (defun (count-of pred) (loop (:for m order) (:when (pred (mutablemap-ref-or outcomes m Current))) (:acc n (counting #t)) => n))
         (def built (count-of #(match & ((BuiltLib _) #t) (_ #f))))
         (def failed (count-of #(match & ((FailedLib _) #t) (_ #f))))
@@ -840,6 +862,110 @@
                         (int->string current) " up to date, " (int->string failed) " failed, "
                         (int->string skipped) " skipped.")))
         (if (and (= failed 0) (= skipped 0)) 0 1))))))
+
+;; How many worker processes build the `stale` modules of a graph; 1 builds
+;; them in this process, in graph order.
+;; - `BJOC_GRAPH_WORKERS`, when it is set: that many, for 2 or more stale
+;;   modules.
+;; - Else the processor count, at most 8, for 6 or more stale modules. A
+;;   new worker takes about 1.3 s over its first module, so a few modules
+;;   are built sooner by this process alone.
+(: (-> int int))
+(defun (graph-workers stale)
+  (match (option-bind-string->int (get-environment-variable "BJOC_GRAPH_WORKERS"))
+    ((Some n) #:when (> n 0) (if (>= stale 2) n 1))
+    (_ (if (>= stale 6) (min processor-count 8) 1))))
+
+(: (-> (Option string) (Option int)))
+(defun (option-bind-string->int o)
+  (match o
+    ((Some t) (string->int t))
+    (None None)))
+
+;; Builds the modules of a graph on `count` worker processes
+;; (`(bjoc graph-workers)`).
+;; - A module is taken in graph order once every module it imports has an
+;;   outcome. `settled` gives the outcome of one that need not be built; any
+;;   other is built by a worker, as `build-in-process` builds it in a new
+;;   process.
+;; - `report` is called for each module in graph order, after the modules
+;;   before it: the output is the same as a build on one thread.
+;; - Fills `outcomes`.
+;; - The workers start with the build and end with it.
+(: build-on-workers (-> string Request (List string) (MutableMap string (List string)) (MutableMap string GraphOutcome) int
+                        (-> string (Option GraphOutcome)) (-> string (Tuple int string) GraphOutcome)
+                        (-> string GraphOutcome void) void) #:sync)
+(defun (build-on-workers home req order imports outcomes count settled built-outcome report)
+  (set-environment-variable! "BJOLANG_SERVE" "0")
+  (def ws (start-workers count))
+  (def in-graph (: (mutablemap) (MutableMap string bool)))
+  (loop (:for m order) (:do (mutablemap-set! in-graph m #t)))
+  (def flags (Cons "--imports-built" (Cons "--lib" (forwarded-flags req))))
+  (def running (: (mutablemap) (MutableMap int (Tuple string string))))
+  (def trace? (some? (get-environment-variable "BJOC_GRAPH_TRACE")))
+  (def started-at (clr-ticks utc-now))
+  (: (-> string string void))
+  (defun (trace m what)
+    (when trace?
+      (writeln (parameter-ref current-error-port)
+               (str "graph " (long->string (quotient (- (clr-ticks utc-now) started-at) 10000L)) " ms " what " " (file-name-of m)))))
+  (def/mutable pending order)
+  (def/mutable unreported order)
+  (def/mutable next-id 0)
+  (defun (ready? m)
+    (loop (:for d (mutablemap-ref-or imports m '()))
+          (:finish (and (mutablemap-contains? in-graph d) (not (mutablemap-contains? outcomes d))) #f)
+      => #t))
+  (defun (report-ready!)
+    (let next ()
+      (match unreported
+        ((Cons m rest) #:when (mutablemap-contains? outcomes m)
+         (report m (mutablemap-ref outcomes m))
+         (set! unreported rest)
+         (next))
+        (_ unit))))
+  (let step ()
+    ;; Takes each pending module whose imports have outcomes, in graph order.
+    (def/mutable progress #f)
+    (set! pending
+          (loop (:for m pending)
+                (:acc kept
+                      (folding '()
+                               (cond
+                                 ((not (ready? m)) (Cons m kept))
+                                 (else
+                                  (match (settled m)
+                                    ((Some o) (mutablemap-set! outcomes m o) (set! progress #t) kept)
+                                    (None
+                                     (cond
+                                       ((>= (mutablemap-length running) count) (Cons m kept))
+                                       (else
+                                        (def (Tuple args report-file) (batch-job flags (list m)))
+                                        (mutablemap-set! running next-id (Tuple m report-file))
+                                        (trace m "start")
+                                        (submit! ws next-id args)
+                                        (set! next-id (+ next-id 1))
+                                        (set! progress #t)
+                                        kept))))))))
+            => (list-reverse kept)))
+    (report-ready!)
+    (cond
+      ((and (= pending '()) (= (mutablemap-length running) 0)) unit)
+      (progress (step))
+      ((> (mutablemap-length running) 0)
+       (def id (next-done ws))
+       (def (Tuple m report-file) (mutablemap-ref running id))
+       (ignore (mutablemap-remove! running id))
+       (trace m "end")
+       (mutablemap-set! outcomes m (built-outcome m (report-result (read-report report-file) 0)))
+       (step))
+      (else unit)))
+  (when trace?
+    (writeln (parameter-ref current-error-port)
+             (str "graph JIT: " (long->string (jit-count #f)) " methods, "
+                  (double->string (.-TotalMilliseconds (jit-ms #f))) " ms")))
+  (stop-workers ws)
+  (report-ready!))
 
 ;; Runs `build` while this process holds the lock of the module at `source`
 ;; (`ModuleLock.withLock`), so that two compilers do not build one module at
@@ -990,15 +1116,35 @@
 ;; exit code and the lines of its report.
 (: sub-batch (-> (-> (List string) int) (List string) (List string) (Tuple int (List string))) #:sync)
 (defun (sub-batch run roots files)
+  (def (Tuple args report-file) (batch-job roots files))
+  (def code (run args))
+  (Tuple code (read-report report-file)))
+
+;; The command line of a batch over `files` with the flags `roots`, and its
+;; report file.
+(: (-> (List string) (List string) (Tuple (List string) string)))
+(defun (batch-job roots files)
   (def list-file (str (temp-file) ".files"))
   (def report-file (str (temp-file) ".report"))
   (write-all-text list-file (str (string-join (list->vec files) "\n") "\n"))
-  (def code (run (list-append (list "--batch" "--files-from" list-file "--report" report-file) roots)))
-  (def lines
-    (match (file-read-text report-file)
-      ((Ok text) {listing l (:for l (vec->list (string-split text "\n"))) (:when (not (= (string-trim l) "")))})
-      ((Err _) '())))
-  (Tuple code lines))
+  (Tuple (list-append (list "--batch" "--files-from" list-file "--report" report-file) roots) report-file))
+
+;; The lines of a batch's report.
+(: (-> string (List string)))
+(defun (read-report report-file)
+  (match (file-read-text report-file)
+    ((Ok text) {listing l (:for l (vec->list (string-split text "\n"))) (:when (not (= (string-trim l) "")))})
+    ((Err _) '())))
+
+;; The status and output of a batch over one module, from its report
+;; `lines`, or 1 and why there are none.
+(: (-> (List string) int (Tuple int string)))
+(defun (report-result lines code)
+  (match lines
+    ((Cons line _)
+     (Tuple (match (json-int-field line "status") ((Some n) n) (None 1))
+            (match (json-string-field line "output") ((Some o) o) (None ""))))
+    (Nil (Tuple 1 (str "The compiler building this module stopped without answering (exit code " (int->string code) ").")))))
 
 (: (-> int string))
 (defun (hex-digit n)
