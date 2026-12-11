@@ -23,8 +23,13 @@
 ;;   worker, and a process it starts has its output captured
 ;;   (`graph-worker?`, `(bjoc driver)`, `exec`). Any other line is copied to
 ;;   standard error.
-;; - A thread of this process feeds each worker. The workers end with the
-;;   graph build (`stop-workers`).
+;; - A thread of this process feeds each worker from the worker's own queue.
+;;   A job goes to the idle worker that has been given the most jobs
+;;   (`submit!`): a worker's first module takes about 1.3 s longer, and a
+;;   job given to the first worker free took a cold worker for each module
+;;   of the chain of imports the standard library starts with.
+;; - `submit!` and `next-done` are called from one thread.
+;; - The workers end with the graph build (`stop-workers`).
 
 (export Workers
         graph-worker?
@@ -36,6 +41,7 @@
 
 (import (std prelude))
 (import (std mutable set))
+(import (std mutable map))
 (import (only (std interop) as-delegate clr-default))
 
 (import/class
@@ -50,6 +56,7 @@
   (TextWriter (: System.IO.TextWriter))
   (ThreadStart (: System.Threading.ThreadStart))
   (Thread (: System.Threading.Thread (-> ThreadStart Thread)))
+  (TimeSpan (: System.TimeSpan))
   ((Queue %a) (: System.Collections.Concurrent.BlockingCollection)))
 
 (import/extern
@@ -78,7 +85,9 @@
   (queue-add! (: System.Collections.Concurrent.BlockingCollection.Add (-> (Queue %a) %a void)))
   (queue-take (: System.Collections.Concurrent.BlockingCollection.Take (-> (Queue %a) %a) #:blocking))
   (thread-start! (: System.Threading.Thread.Start (-> Thread void)))
-  (set-background! (: System.Threading.Thread.IsBackground (-> Thread bool void) #:set)))
+  (set-background! (: System.Threading.Thread.IsBackground (-> Thread bool void) #:set))
+  (jit-count (: System.Runtime.JitInfo.GetCompiledMethodCount (-> bool long)))
+  (jit-ms (: System.Runtime.JitInfo.GetCompilationTime (-> bool TimeSpan))))
 
 ;; Separates the arguments of a command line on a worker's input.
 (: string)
@@ -114,11 +123,19 @@
 ;; A job: its id and the command line to run. Id -1 stops a worker.
 (type (: Job (Record (: id int) (: args (List string)))))
 
-;; The queue of jobs, the queue of finished job ids, and the worker
-;; processes.
-(type (: Workers (Record (: jobs (Queue Job))
+;; The workers of a graph build:
+;; - `queues`: each worker's queue of jobs, by worker number;
+;; - `done`: the ids of finished jobs;
+;; - `processes`: the worker processes;
+;; - `given`: how many jobs each worker has been given;
+;; - `busy`: the workers running a job;
+;; - `owners`: the worker of each running job, by job id.
+(type (: Workers (Record (: queues (Vec (Queue Job)))
                          (: done (Queue int))
-                         (: processes (List Process)))
+                         (: processes (List Process))
+                         (: given (MutableMap int int))
+                         (: busy (MutableMap int bool))
+                         (: owners (MutableMap int int)))
          #:opaque))
 
 ;; A new worker process.
@@ -133,17 +150,17 @@
   (ignore (settings-argument settings "--graph-worker"))
   (process-start settings))
 
-;; Feeds `p` the jobs of `ws` until a stop job, and adds the id of each job
-;; it finishes to the done queue.
+;; Feeds `p` the jobs of `jobs` until a stop job, and adds the id of each
+;; job it finishes to `done`.
 ;; - After the worker exits, each job it is given finishes at once. Its
 ;;   report is then missing, and the caller reports a failure.
-(: (-> Workers Process void))
-(defun (feed ws p)
+(: (-> (Queue Job) (Queue int) Process void))
+(defun (feed jobs done p)
   (def input (process-input p))
   (def output (process-output p))
   (def/mutable alive #t)
   (let next ()
-    (def job (queue-take (record-ref ws jobs)))
+    (def job (queue-take jobs))
     (cond
       ((= (record-ref job id) -1)
        (ignore (try (writer-close input) #:catch (System.Exception))))
@@ -156,7 +173,7 @@
                      #:catch (System.Exception))
            ((Ok #t) unit)
            (_ (set! alive #f))))
-       (queue-add! (record-ref ws done) (record-ref job id))
+       (queue-add! done (record-ref job id))
        (next)))))
 
 ;; Starts `n` worker processes, waits until each is ready, and starts a
@@ -168,9 +185,13 @@
   (def processes {listing (start-process) (:for _ (range 0 n))})
   (loop (:for p processes)
         (:do (ignore (try (await-line (process-output p) ready-line) #:catch (System.Exception)))))
-  (def ws (Workers (jobs (Queue.)) (done (Queue.)) (processes processes)))
+  (def queues (list->vec {listing (: (Queue.) (Queue Job)) (:for _ processes)}))
+  (def ws (Workers (queues queues) (done (Queue.)) (processes processes)
+                   (given (mutablemap)) (busy (mutablemap)) (owners (mutablemap))))
   (loop (:for p processes)
-        (:do (def t (Thread. (: (as-delegate (fun () (feed ws p))) ThreadStart)))
+        (:for i (range 0 n))
+        (:do (def jobs (vec-ref queues i))
+             (def t (Thread. (: (as-delegate (fun () (feed jobs (record-ref ws done) p))) ThreadStart)))
              (set-background! t #t)
              (thread-start! t)))
   ws)
@@ -178,20 +199,38 @@
 ;; Stops the workers of `ws`, and waits for their processes to exit.
 (: (-> Workers void))
 (defun (stop-workers ws)
-  (loop (:for _ (record-ref ws processes))
-        (:do (queue-add! (record-ref ws jobs) (Job (id -1) (args '())))))
+  (loop (:for q (record-ref ws queues))
+        (:do (queue-add! q (Job (id -1) (args '())))))
   (loop (:for p (record-ref ws processes))
         (:do (ignore (try (process-wait p) #:catch (System.Exception))))))
 
-;; Queues the command line `args` as job `id`.
+;; Queues the command line `args` as job `id` for the idle worker that has
+;; been given the most jobs, the first of those that tie.
+;; - With no idle worker, queues it for worker 0.
 (: (-> Workers int (List string) void))
 (defun (submit! ws id args)
-  (queue-add! (record-ref ws jobs) (Job (id id) (args args))))
+  (def given (record-ref ws given))
+  (def busy (record-ref ws busy))
+  (def w
+    (loop (:for i (range 0 (vec-length (record-ref ws queues))))
+          (:when (not (mutablemap-ref-or busy i #f)))
+          (:acc best (folding -1 (if (or (< best 0) (> (mutablemap-ref-or given i 0) (mutablemap-ref-or given best 0))) i best)))
+      => (max best 0)))
+  (mutablemap-set! given w (+ (mutablemap-ref-or given w 0) 1))
+  (mutablemap-set! busy w #t)
+  (mutablemap-set! (record-ref ws owners) id w)
+  (queue-add! (vec-ref (record-ref ws queues) w) (Job (id id) (args args))))
 
-;; Waits for a job to finish, and returns its id.
+;; Waits for a job to finish, marks its worker idle, and returns its id.
 (: (-> Workers int))
 (defun (next-done ws)
-  (queue-take (record-ref ws done)))
+  (def id (queue-take (record-ref ws done)))
+  (match (mutablemap-try-ref (record-ref ws owners) id)
+    ((Some w)
+     (mutablemap-set! (record-ref ws busy) w #f)
+     (ignore (mutablemap-remove! (record-ref ws owners) id)))
+    (None unit))
+  id)
 
 ;; Loads the module assemblies the entry assembly references, directly or
 ;; through another module assembly: those named `BjoMod.`.
@@ -217,7 +256,8 @@
 ;;   (`load-module-assemblies`).
 ;; - What a command line writes to standard output goes to standard error,
 ;;   which the worker shares with the graph build.
-;; - Returns 0 at the end of the input.
+;; - Returns 0 at the end of the input. With `BJOC_GRAPH_TRACE` set, first
+;;   writes to standard error how many methods it compiled with the JIT.
 (: (-> (-> (List string) int) int))
 (defun (graph-worker-main run)
   (def out (parameter-ref current-output-port))
@@ -227,12 +267,20 @@
   (load-module-assemblies)
   (write-string out (str ready-line "\n"))
   (flush-port out)
+  (def/mutable jobs-run 0)
   (let next ()
     (match (read-line/opt (parameter-ref current-input-port))
       ((Some line)
+       (set! jobs-run (+ jobs-run 1))
        (parameterize ((current-output-port err))
          (ignore (try (run (vec->list (string-split line separator))) #:catch (System.Exception))))
        (write-string out (str done-line "\n"))
        (flush-port out)
        (next))
-      (None 0))))
+      (None
+       (when (some? (get-environment-variable "BJOC_GRAPH_TRACE"))
+         (text-write-line console-error
+                          (str "worker JIT: " (long->string (jit-count #f)) " methods, "
+                               (double->string (.-TotalMilliseconds (jit-ms #f))) " ms, "
+                               (int->string jobs-run) " jobs")))
+       0))))
