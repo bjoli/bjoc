@@ -28,7 +28,7 @@
 (import (only (std maths) quotient remainder))
 (import (under (bjoc) types registry typed-ast typed-visit ir resolve))
 (import (only (bjoc match-tree) MatchTree Decision Occ Access Literal Test compile-match runtime-type null-case-of tagged-union?
-              access-key))
+              access-key literal-key))
 (import (only (bjoc ast) SrcRange TypeDef TypeDefKind SpawnKind))
 (import (only (bjoc fail) fail format-pos))
 (import (only (bjoc literals) unit-type bool-type int-type uint-type obj-type literal-digits real-literal?))
@@ -326,7 +326,7 @@
 ;; An array of type `t` of `items`: `Array.Empty` for none, which allocates
 ;; nothing.
 (: (-> Fx TypedExpr IrType (List IrExpr) IrExpr))
-(defun (make-array fx e t items)
+(defun (array-of-items fx e t items)
   (def r (record-ref e range))
   (match t
     ((IrArray elt)
@@ -703,12 +703,12 @@
        (_ made)))
     ((TApply callee args kws) (apply fx env e callee args kws))
     ((TTupleMake Nil) (mk t r (IDefault t)))
-    ((TArrayMake items) (make-array fx e t {listing (lower fx env x) (:for x items)}))
+    ((TArrayMake items) (array-of-items fx e t {listing (lower fx env x) (:for x items)}))
     ((TListMake items) (make-list fx e t {listing (lower fx env x) (:for x items)}))
     ((TVecMake items)
      (match t
        ((IrClr _ (Cons elt Nil))
-        (def array (make-array fx e (IrArray elt) {listing (lower fx env x) (:for x items)}))
+        (def array (array-of-items fx e (IrArray elt) {listing (lower fx env x) (:for x items)}))
         (match (generic-clr "Bjolang.Runtime.Rrb.RrbBuilder`1" (list elt))
           ((Some builder)
            (with-member fx e (resolve-instance-method builder "FromArray" (list (IrArray elt) (irt fx bool-type)))
@@ -3121,7 +3121,11 @@
                     (: occ-locals (MutableMap string (Tuple int IrType)))
                     (: labels (List int))
                     (: names (MutableMap string int))
-                    (: reached (MutableMap int bool)))))
+                    (: reached (MutableMap int bool))
+                    (: ids (MutableMap string int))
+                    (: shared (MutableMap string int))
+                    (: blocks (MutableMap int IrExpr))
+                    (: made (List int) #:mutable))))
 
 ;; The type of `o`'s local: a case's class for `ACase`, the .NET type named
 ;; for `ACast`.
@@ -3354,9 +3358,88 @@
                                 (BLocal n))))
     => en))
 
-;; The code of `d` on a path that has stored the parts `known`.
+;; The number of `d` among the decisions of `mx`'s tree: the same for equal
+;; decisions. A decision's guard is its clause's, so the clause's number
+;; stands for it.
+(: (-> Mx Decision int))
+(defun (decision-id mx d)
+  (: (-> Occ string))
+  (defun (occ o) (int->string (record-ref o id)))
+  (: (-> (List (Tuple Symbol Occ)) string))
+  (defun (binds bs) (string-join (list->vec {listing (str (symbol->string k) "=" (occ o)) (:for (Tuple k o) bs)}) " "))
+  (: (-> Decision string))
+  (defun (sub x) (int->string (decision-id mx x)))
+  (: (-> (Option Decision) string))
+  (defun (sub-or x) (match x ((Some y) (sub y)) (None "-")))
+  (def shallow
+    (match d
+      ((DLeaf i bs) (str "leaf " (int->string i) " " (binds bs)))
+      ((DGuard i bs _ else) (str "guard " (int->string i) " " (binds bs) " " (sub else)))
+      ((DView o next) (str "view " (occ o) " " (sub next)))
+      ((DSwitch o cases other)
+       (str "switch " (occ o) " "
+            (string-join (list->vec {listing (str (symbol->string k) ":" (sub x)) (:for (Tuple k x) cases)}) " ")
+            " " (sub-or other)))
+      ((DLiteral o cases other)
+       (str "literal " (occ o) " "
+            (string-join (list->vec {listing (str (literal-key l) ":" (sub x)) (:for (Tuple l x) cases)}) " ")
+            " " (sub other)))
+      ((DTest o test yes no)
+       (def what
+         (match test
+           ((TRange bounds) (string-join (list->vec {listing (str op (literal-key l)) (:for (Tuple op l) bounds)}) " "))
+           ((TLength exact? n) (str "length " (if exact? "=" ">=") (int->string n)))
+           ((TType name) (str "type " name))))
+       (str "test " (occ o) " " what " " (sub yes) " " (sub no)))
+      (DFail "fail")))
+  (def ids (record-ref mx ids))
+  (match (mutablemap-try-ref ids shallow)
+    ((Some n) n)
+    (None
+     (def n (mutablemap-length ids))
+     (mutablemap-set! ids shallow n)
+     n)))
+
+;; The parts `known` as text, the same for the same parts in any order.
+(: (-> (List string) string))
+(defun (known-text known)
+  (string-join (list->vec (list-sort known)) ","))
+
+;; Whether `d` is only a jump to its clause, with no names to store.
+(: (-> Decision bool))
+(defun (bare-leaf? d)
+  (match d ((DLeaf _ Nil) #t) (_ #f)))
+
+;; The code of `d` on a path that has stored the parts `known`: a jump to
+;; the block of `d`'s code, made the first time a path reaches `d` with
+;; those parts stored. Equal decisions with the same parts stored share
+;; the block, so a test the tree repeats on two paths, or the throw of a
+;; match failure, is written once. `lower-match` puts a block one jump
+;; reaches back in place of the jump.
 (: (-> Mx Decision (List string) IrExpr))
 (defun (decide mx d known)
+  (if (bare-leaf? d)
+      (decide-here mx d known)
+      (let ()
+        (def key
+          (match d
+            (DFail "fail")
+            (_ (str (int->string (decision-id mx d)) "|"
+                    (known-text known)))))
+        (def label
+          (match (mutablemap-try-ref (record-ref mx shared) key)
+            ((Some l) l)
+            (None
+             (def l (new-label (record-ref mx fx)))
+             (mutablemap-set! (record-ref mx shared) key l)
+             (mutablemap-set! (record-ref mx blocks) l (decide-here mx d known))
+             (record-set! mx (made (Cons l (record-ref mx made))))
+             l)))
+        (mk (record-ref mx result) (record-ref mx range) (IGoto label)))))
+
+;; The code of `d` itself on a path that has stored the parts `known`.
+(: (-> Mx Decision (List string) IrExpr))
+(defun (decide-here mx d known)
   (def fx (record-ref mx fx))
   (def r (record-ref mx range))
   (def t (record-ref mx result))
@@ -3582,6 +3665,29 @@
          (in-order r (list (mk void-type r (ISetLocal n (mk ct r (IIsInst ct v))))
                       (mk t r (IIf (mk ct r (ILocal n)) (decide mx yes (Cons part-key known)) (decide mx no known)))))))))
 
+;; Counts the jumps of `e` to each label in `counts`.
+(: (-> (MutableMap int int) IrExpr Unit))
+(defun (count-jumps! counts e)
+  (match (record-ref e node)
+    ((IGoto l) (mutablemap-set! counts l (+ 1 (mutablemap-ref-or counts l 0))))
+    (_ (ignore 0)))
+  (loop (:for x (ir-children e)) (:do (count-jumps! counts x))))
+
+;; Whether `l` is the label of a decision's block in `decisions` that one
+;; jump reaches.
+(: (-> (MutableMap int IrExpr) (MutableMap int int) int bool))
+(defun (jumped-once? decisions counts l)
+  (and (mutablemap-contains? decisions l) (= (mutablemap-ref-or counts l 0) 1)))
+
+;; `e` with each jump to a decision's block that one jump reaches replaced
+;; by the block's code.
+(: (-> (MutableMap int IrExpr) (MutableMap int int) IrExpr IrExpr))
+(defun (inline-once decisions counts e)
+  (match (record-ref e node)
+    ((IGoto l) #:when (jumped-once? decisions counts l)
+     (inline-once decisions counts (mutablemap-ref decisions l)))
+    (_ (with-children e {listing (inline-once decisions counts x) (:for x (ir-children e))}))))
+
 ;; A match of `scrutinee` against `clauses`, of type `t`: its tree's tests,
 ;; then a block per clause a path reaches.
 ;; - A clause is a pattern, a guard, and its body, made from the clause's
@@ -3598,14 +3704,26 @@
   (def root (match held ((Some n) (mk st r (ILocal n))) (None value)))
   (def mx (Mx (fx fx) (env env) (range r) (result t) (root root)
               (occ-locals (mutablemap)) (labels {listing (new-label fx) (:for _ clauses)})
-              (names (mutablemap)) (reached (mutablemap))))
-  (def entry (decide mx (record-ref tree decision) '()))
+              (names (mutablemap)) (reached (mutablemap))
+              (ids (mutablemap)) (shared (mutablemap)) (blocks (mutablemap)) (made '())))
+  (def decided (decide mx (record-ref tree decision) '()))
+  ;; A decision's block that one jump reaches goes in place of the jump.
+  (def order (list-reverse (record-ref mx made)))
+  (def decisions (record-ref mx blocks))
+  (def counts (: (mutablemap) (MutableMap int int)))
+  (count-jumps! counts decided)
+  (loop (:for l order) (:do (count-jumps! counts (mutablemap-ref decisions l))))
+  (def entry (inline-once decisions counts decided))
   (def blocks
-    {listing (Tuple l (body (clause-env mx i)))
-             (:for (Tuple _ _ body) clauses)
-             (:for l (record-ref mx labels))
-             (:with i 0 (+ i 1))
-             (:when (mutablemap-contains? (record-ref mx reached) i))})
+    (list-append
+     {listing (Tuple l (inline-once decisions counts (mutablemap-ref decisions l)))
+              (:for l order)
+              (:when (not (jumped-once? decisions counts l)))}
+     {listing (Tuple l (body (clause-env mx i)))
+              (:for (Tuple _ _ body) clauses)
+              (:for l (record-ref mx labels))
+              (:with i 0 (+ i 1))
+              (:when (mutablemap-contains? (record-ref mx reached) i))}))
   (def join (mk t r (IJoin entry blocks)))
   (match held
     ((Some n) (in-order r (list (mk void-type r (ISetLocal n value)) join)))
