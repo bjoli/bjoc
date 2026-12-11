@@ -5,9 +5,11 @@
 # - Run it after `bjo build`. A build writes IL again: main.exe is rebuilt
 #   when the libraries it loads change, and each library bjoc rebuilds.
 # - Each assembly is compiled on its own, as the F# compiler does for the
-#   standard library (`Build.fs`, "ReadyToRun"). A composite image of all
-#   of them (`--composite --inputbubble`) crashed in `infer`; see
-#   compile-speed-plan.org.
+#   standard library (`Build.fs`, "ReadyToRun"), so that `bjo build` can
+#   rebuild one of them: it then runs as IL. A composite image is 0.16 s
+#   faster to start, but the runtime rejects it once one assembly
+#   changes, and needs `--codegenopt JitObjectStackAllocation=0` (see
+#   compile-speed-plan.org).
 # - Needs tiered compilation on (manifest.bjodat): precompiled code is not
 #   optimized as fully, and only tiering compiles the hot methods again.
 # - Running it again gives the same files: crossgen2 compiles the IL a
