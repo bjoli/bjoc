@@ -1,0 +1,573 @@
+;; (bjoc serve) — a compile server: a bjoc process that keeps running and
+;; runs the compiles of short-lived bjoc processes. A compile then skips
+;; bjoc's start, and reuses the assemblies and caches that earlier compiles
+;; loaded.
+;;
+;; - Protocol: the F# compiler's (`Serve.fs`), on a socket of its own. The
+;;   identity names bjoc's assemblies, so the two compilers never share a
+;;   server.
+;; - Client (`forward`): sends the command line, the working directory and
+;;   the environment, and copies the output the server sends back. With no
+;;   server listening, it starts one for the next compile and compiles
+;;   itself.
+;; - Server (`serve`): runs one compile at a time. A client that arrives
+;;   during a compile finds the server busy, and compiles itself.
+;; - Output: a compile's output is kept until the compile ends, then sent,
+;;   standard error first, as a process that block-buffers standard output
+;;   writes it.
+;; - State: assemblies stay loaded across compiles. The server rejects a
+;;   compile and exits when a file a loaded assembly was made from changed
+;;   (`changed-file`), or when the compile needs another file under a loaded
+;;   assembly's name (`served-stale`). The client then compiles itself, and
+;;   the next compile starts a new server.
+;; - Exits after `BJOLANG_SERVE_IDLE` seconds without a compile (600 by
+;;   default), when bjoc's assemblies change, and above 2 GB of memory.
+;; - Unix only. `BJOLANG_SERVE=0` turns forwarding off.
+
+(export forward
+        serve)
+
+(import (std prelude))
+(import (std mutable map))
+(import (only (std ports) write-bytes!))
+(import (only (std crypto hash) hash-string))
+(import (only (bjoc references) served-stale loaded-paths))
+(import (only (bjoc build-graph) library-record LibraryRecord mtime))
+
+(import/class
+  (Assembly (: System.Reflection.Assembly))
+  (Socket (: System.Net.Sockets.Socket (-> AddressFamily SocketType ProtocolType Socket)))
+  (AddressFamily (: System.Net.Sockets.AddressFamily))
+  (SocketType (: System.Net.Sockets.SocketType))
+  (ProtocolType (: System.Net.Sockets.ProtocolType))
+  (SelectMode (: System.Net.Sockets.SelectMode))
+  (EndPoint (: System.Net.EndPoint))
+  (UnixEndPoint (: System.Net.Sockets.UnixDomainSocketEndPoint (-> string UnixEndPoint)))
+  (NetworkStream (: System.Net.Sockets.NetworkStream (-> Socket NetworkStream)))
+  (BinaryReader (: System.IO.BinaryReader (-> NetworkStream BinaryReader)))
+  (BinaryWriter (: System.IO.BinaryWriter (-> NetworkStream BinaryWriter)))
+  (FileStream (: System.IO.FileStream (-> string FileMode FileAccess FileShare FileStream)))
+  (FileMode (: System.IO.FileMode))
+  (FileAccess (: System.IO.FileAccess))
+  (FileShare (: System.IO.FileShare))
+  (DirectoryInfo (: System.IO.DirectoryInfo))
+  (ProcessStartInfo (: System.Diagnostics.ProcessStartInfo (-> ProcessStartInfo)))
+  (Process (: System.Diagnostics.Process))
+  (DateTime (: System.DateTime)))
+
+(import/extern
+  (entry-assembly (: System.Reflection.Assembly.GetEntryAssembly (-> Assembly)))
+  (process-path (: System.Environment.ProcessPath (-> string) #:get))
+  (user-name (: System.Environment.UserName (-> string) #:get))
+  (working-set (: System.Environment.WorkingSet (-> long) #:get))
+  (unix? (: System.OperatingSystem.IsLinux (-> bool)))
+  (set-cwd! (: System.IO.Directory.SetCurrentDirectory (-> string void)))
+  (temp-directory (: System.IO.Path.GetTempPath (-> string)))
+  (path-combine (: System.IO.Path.Combine (-> string string string)))
+  (directory-of (: System.IO.Path.GetDirectoryName (-> string string)))
+  (stem-of (: System.IO.Path.GetFileNameWithoutExtension (-> string string)))
+  (full-path (: System.IO.Path.GetFullPath (-> string string)))
+  (change-extension (: System.IO.Path.ChangeExtension (-> string string string)))
+  (directory-exists? (: System.IO.Directory.Exists (-> string bool)))
+  (create-directory (: System.IO.Directory.CreateDirectory (-> string DirectoryInfo)))
+  (files-in (: System.IO.Directory.GetFiles (-> string string (Array string))))
+  (sleep-ms (: System.Threading.Thread.Sleep (-> int void) #:blocking))
+  (utc-now (: System.DateTime.UtcNow (-> DateTime) #:get))
+  (clr-ticks (: System.DateTime.Ticks (-> DateTime long) #:get))
+  (socket-connect (: System.Net.Sockets.Socket.Connect (-> Socket EndPoint void) #:blocking))
+  (socket-bind (: System.Net.Sockets.Socket.Bind (-> Socket EndPoint void)))
+  (socket-listen (: System.Net.Sockets.Socket.Listen (-> Socket int void)))
+  (socket-poll (: System.Net.Sockets.Socket.Poll (-> Socket int SelectMode bool) #:blocking))
+  (socket-accept (: System.Net.Sockets.Socket.Accept (-> Socket Socket) #:blocking))
+  (socket-dispose (: System.Net.Sockets.Socket.Dispose (-> Socket void)))
+  (stream-read-byte (: System.Net.Sockets.NetworkStream.ReadByte (-> NetworkStream int) #:blocking))
+  (stream-write-byte (: System.Net.Sockets.NetworkStream.WriteByte (-> NetworkStream byte void) #:blocking))
+  (stream-write (: System.Net.Sockets.NetworkStream.Write (-> NetworkStream (Array byte) int int void) #:blocking))
+  (stream-flush (: System.Net.Sockets.NetworkStream.Flush (-> NetworkStream void) #:blocking))
+  (read-int (: System.IO.BinaryReader.ReadInt32 (-> BinaryReader int) #:blocking))
+  (read-text (: System.IO.BinaryReader.ReadString (-> BinaryReader string) #:blocking))
+  (read-count (: System.IO.BinaryReader.ReadBytes (-> BinaryReader int (Array byte)) #:blocking))
+  (write-int (: System.IO.BinaryWriter.Write (-> BinaryWriter int void)))
+  (write-text (: System.IO.BinaryWriter.Write (-> BinaryWriter string void)))
+  (writer-flush (: System.IO.BinaryWriter.Flush (-> BinaryWriter void) #:blocking))
+  (int-bytes (: System.BitConverter.GetBytes (-> int (Array byte))))
+  (append-text (: System.IO.File.AppendAllText (-> string string void)))
+  (hex-string (: System.Convert.ToHexString (-> (Array byte) string)))
+  (settings-program! (: System.Diagnostics.ProcessStartInfo.FileName (-> ProcessStartInfo string void) #:set))
+  (settings-use-shell! (: System.Diagnostics.ProcessStartInfo.UseShellExecute (-> ProcessStartInfo bool void) #:set))
+  (settings-argument (: BjoProc.AddArgument (-> ProcessStartInfo string ProcessStartInfo)))
+  (process-start (: System.Diagnostics.Process.Start (-> ProcessStartInfo Process)))
+  (process-wait (: System.Diagnostics.Process.WaitForExit (-> Process void) #:blocking)))
+
+;; ---------------------------------------------------------------------------
+;; The protocol
+;; ---------------------------------------------------------------------------
+
+(: int)
+(def protocol-version 1)
+
+;; The tags of the frames a server sends (`Serve.fs`, `Tag`).
+(: int) (def tag-stdout 1)
+(: int) (def tag-stderr 2)
+(: int) (def tag-exit 3)
+(: int) (def tag-busy 4)
+(: int) (def tag-refused 5)
+
+;; The variables that may differ between the compiles of one server: they
+;; are read per compile, not when bjoc starts (`Serve.fs`, `perCompile`).
+(: (List string))
+(def per-compile
+  (list "BJOLANG_BUILD_CHAIN" "BJOLANG_SERVE" "BJOLANG_SERVE_IDLE" "BJOLANG_SERIAL_DEPS"
+        "BJOLANG_OUT_OF_PROCESS_DEPS" "BJOLANG_BATCH_NO_CACHE" "BJOLANG_NO_CSC_SERVER"
+        "BJOLANG_RAW_PDB" "BJOLANG_NO_FUSION" "BJOLANG_NO_VECTORS"))
+
+;; The arguments of the modes that always run in the process itself.
+(: (List string))
+(def local-only
+  (list "--repl" "--worker" "--serve" "--help" "--dump-read" "--solve-units"))
+
+;; The process's environment, as name and value pairs sorted by name.
+;; - Read from `/proc/self/environ`: the variables the process started with.
+(: (-> (List (Tuple string string))))
+(defun (start-environment)
+  (match (file-read-text "/proc/self/environ")
+    ((Ok text)
+     (list-sort {listing pair
+                         (:for e (vec->list (string-split text "\u{0}")))
+                         (:when-let (Some pair) (string-split-once e "="))}))
+    ((Err _) '())))
+
+;; The compiler: the entry assembly.
+(: (-> string))
+(defun (compiler-path)
+  (.-Location (entry-assembly)))
+
+;; The newest last write of the compiler and the assemblies beside it.
+(: (-> long))
+(defun (compiler-stamp)
+  (def dir (directory-of (compiler-path)))
+  (loop (:for f (cons (compiler-path) (vec->list (array->vec (files-in dir "*.dll")))))
+        (:acc newest (folding 0L (max newest (mtime f))))
+    => newest))
+
+;; The `--nuget` directory of a command line, as a full path.
+(: (-> (List string) (Option string)))
+(defun (nuget-of args)
+  (match args
+    ((Cons "--nuget" (Cons dir _)) (Some (full-path dir)))
+    ((Cons _ rest) (nuget-of rest))
+    (Nil None)))
+
+;; What a server is for (`Serve.fs`, `identity`): the compiler and its
+;; stamp, the `BJOLANG_*` and `BJOC_*` variables that are read once per
+;; process, and the `--nuget` directory with the stamps of its lists. A
+;; server runs only requests with its own.
+(: (-> (List (Tuple string string)) (Option string) string))
+(defun (identity env nuget)
+  (def vars
+    {listing (str n "=" v "\n")
+             (:for (Tuple n v) env)
+             (:when (and (or (string-starts-with? n "BJOLANG_") (string-starts-with? n "BJOC_"))
+                         (not (list-contains? per-compile n))))})
+  (def lists
+    (match nuget
+      ((Some dir)
+       (str "nuget=" dir "\n"
+            (string-join (list->vec {listing (str l "=" (long->string (mtime (path-combine dir l))) "\n")
+                                             (:for l (list "runtime.txt" "native.txt" "r2r.txt"))})
+                         "")))
+      (None "")))
+  (str (compiler-path) "\n" (long->string (compiler-stamp)) "\n" (string-join (list->vec vars) "") lists))
+
+;; The directory of the sockets, readable by this user only.
+(: (-> string))
+(defun (socket-directory)
+  (def dir
+    (match (get-environment-variable "XDG_RUNTIME_DIR")
+      ((Some runtime) #:when (directory-exists? runtime) (path-combine runtime "bjolang-serve"))
+      (_ (path-combine (temp-directory) (str "bjolang-serve-" user-name)))))
+  (ignore (create-directory dir))
+  dir)
+
+(: (-> string string))
+(defun (socket-path-for id)
+  (path-combine (socket-directory) (str "bjoc-" (string-take (hex-string (hash-string id)) 16) ".sock")))
+
+;; The file a server holds open while it compiles or warms up.
+(: (-> string string))
+(defun (busy-path socket)
+  (str socket ".busy"))
+
+;; ---------------------------------------------------------------------------
+;; The client
+;; ---------------------------------------------------------------------------
+
+;; Starts a server for `socket` in the background, in a session of its own,
+;; with its standard streams on /dev/null.
+(: (-> string (Option string) void))
+(defun (start-server socket nuget)
+  (def host process-path)
+  (def command
+    (list-append (if (= (stem-of host) "dotnet") (list host (compiler-path)) (list host))
+                 (list "--serve" socket (match nuget ((Some n) n) (None "")))))
+  (def setsid (if (file-exists? "/usr/bin/setsid") "/usr/bin/setsid" ""))
+  (def settings (ProcessStartInfo.))
+  (settings-program! settings "/bin/sh")
+  (settings-use-shell! settings #f)
+  (loop (:for a (list-append (list "-c" "\"$@\" </dev/null >/dev/null 2>&1 &" "sh")
+                             (if (= setsid "") command (Cons setsid command))))
+        (:do (ignore (settings-argument settings a))))
+  (match (try (process-wait (process-start settings)) #:catch (System.Exception))
+    (_ unit)))
+
+;; Whether a server holds `socket`'s busy file.
+(: (-> string bool))
+(defun (busy? socket)
+  (def path (busy-path socket))
+  (and (file-exists? path)
+       (match (try (FileStream. path FileMode.Open FileAccess.Read FileShare.None) #:catch (System.IO.IOException))
+         ((Ok s) (.Dispose s) #f)
+         ((Err _) #t))))
+
+;; How a forwarded compile ended.
+(type (: Outcome (Union (: Done int) Busy Refused Lost Absent)))
+
+;; Writes the request to `stream`.
+(: (-> NetworkStream string (List string) (List (Tuple string string)) void))
+(defun (write-request stream id args env)
+  (def w (BinaryWriter. stream))
+  (write-int w protocol-version)
+  (write-text w id)
+  (write-text w (current-directory))
+  (write-int w (list-length args))
+  (loop (:for a args) (:do (write-text w a)))
+  (write-int w (list-length env))
+  (loop (:for (Tuple n v) env) (:do (write-text w n) (write-text w v)))
+  (writer-flush w))
+
+;; Copies the server's frames to standard output and standard error.
+;; - A connection that ends after some output is `Done 1`, with a line that
+;;   says so: the client cannot compile again without repeating it.
+(: (-> NetworkStream Outcome))
+(defun (relay stream)
+  (def r (BinaryReader. stream))
+  (def/mutable wrote #f)
+  (defun (lost)
+    (cond
+      (wrote
+       (writeln (parameter-ref current-error-port) "bjoc: the compile server stopped before the compile ended.")
+       (Done 1))
+      (else Lost)))
+  (let next ()
+    (def tag (stream-read-byte stream))
+    (cond
+      ((= tag -1) (lost))
+      ((or (= tag tag-stdout) (= tag tag-stderr))
+       (def count (read-int r))
+       (def bytes (read-count r count))
+       (cond
+         ((< (array-length bytes) count) (lost))
+         (else
+          (def port (if (= tag tag-stdout) (parameter-ref current-output-port) (parameter-ref current-error-port)))
+          (write-bytes! port bytes)
+          (flush-port port)
+          (set! wrote #t)
+          (next))))
+      ((= tag tag-exit) (Done (read-int r)))
+      ((= tag tag-busy) Busy)
+      (else Refused))))
+
+;; Connects to `socket` and runs the request there.
+(: (-> string string (List string) Outcome))
+(defun (attempt socket id args)
+  (cond
+    ((busy? socket) Busy)
+    (else
+     (def s (Socket. AddressFamily.Unix SocketType.Stream ProtocolType.Unspecified))
+     (def outcome
+       (match (try (socket-connect s (UnixEndPoint. socket)) #:catch (System.Net.Sockets.SocketException))
+         ((Err _) Absent)
+         ((Ok _)
+          (def stream (NetworkStream. s))
+          (match (try (let () (write-request stream id args (start-environment)) (relay stream))
+                      #:catch (System.IO.IOException System.Net.Sockets.SocketException System.IO.EndOfStreamException))
+            ((Ok o) o)
+            ((Err _) Lost)))))
+     (socket-dispose s)
+     outcome)))
+
+;; Runs the compile `args` in a server, and returns its exit code.
+;; - None means this process compiles: forwarding is off, the arguments are
+;;   for a local mode, or no server took the compile. When no server is
+;;   listening, or the server rejected the compile, a new one is started for
+;;   the next compile.
+;; - With `BJOLANG_SERVE=wait`, a server always runs the compile: a busy one
+;;   is asked again, and one is started when none listens or the one there
+;;   rejected the compile. Raises after 60 seconds.
+(: (-> (List string) (Option int)))
+(defun (forward args)
+  (def mode (get-environment-variable "BJOLANG_SERVE"))
+  (cond
+    ((or (not (unix?)) (= mode (Some "0")) (= args '())
+         (any? #(or (list-contains? local-only &) (string-starts-with? & "--precompile-")) args))
+     None)
+    (else
+     (def nuget (nuget-of args))
+     (def id (identity (start-environment) nuget))
+     (def socket (socket-path-for id))
+     (cond
+       ((not (= mode (Some "wait")))
+        (match (attempt socket id args)
+          ((Done code) (Some code))
+          (Absent (start-server socket nuget) None)
+          (Refused (start-server socket nuget) None)
+          (_ None)))
+       (else
+        (def start (clr-ticks utc-now))
+        (let again ((started #f))
+          (cond
+            ((> (- (clr-ticks utc-now) start) 600000000L)
+             (writeln (parameter-ref current-error-port)
+                      "bjoc: BJOLANG_SERVE=wait, and no compile server took the compile within 60 seconds.")
+             (Some 1))
+            (else
+             (match (attempt socket id args)
+               ((Done code) (Some code))
+               (Refused (start-server socket nuget) (sleep-ms 20) (again #t))
+               (Absent
+                (when (not started) (start-server socket nuget))
+                (sleep-ms 20)
+                (again #t))
+               (_ (sleep-ms 20) (again started)))))))))))
+
+;; ---------------------------------------------------------------------------
+;; The server
+;; ---------------------------------------------------------------------------
+
+;; The last write of each file the loaded assemblies were made from, as it
+;; was when the server first saw the assembly loaded.
+(: (MutableMap string long))
+(def watched (mutablemap))
+
+;; The files an assembly at `dll` was made from: itself, its record and
+;; interface file, and the sources its record names, else the `.bjo`
+;; beside it.
+(: (-> string (List string)))
+(defun (made-from dll)
+  (def sources
+    (match (library-record dll)
+      ((Some r) (record-ref r sources))
+      (None (list (change-extension dll ".bjo")))))
+  (list-append (list dll (change-extension dll ".bjobuild") (change-extension dll ".bjoi")) sources))
+
+;; Adds the files of the assemblies loaded since the last call to `watched`.
+(: (-> void))
+(defun (watch-loaded!)
+  (loop (:for dll (loaded-paths))
+        (:when (not (mutablemap-contains? watched dll)))
+        (:do (loop (:for f (made-from dll))
+                   (:when (not (mutablemap-contains? watched f)))
+                   (:do (mutablemap-set! watched f (mtime f)))))))
+
+;; A watched file that changed since the server saw it, if one did.
+(: (-> (Option string)))
+(defun (changed-file)
+  (loop (:for (Tuple f t) (mutablemap->list watched))
+        (:finish (not (= (mtime f) t)) (Some f))
+    => None))
+
+;; Sends a frame of `bytes` with `tag`, when there are any.
+(: (-> NetworkStream int (Array byte) void))
+(defun (send stream tag bytes)
+  (when (> (array-length bytes) 0)
+    (stream-write-byte stream (cast System.Byte tag))
+    (stream-write stream (int-bytes (array-length bytes)) 0 4)
+    (stream-write stream bytes 0 (array-length bytes))))
+
+;; A request, as the client sent it.
+(type (: Request (Record (: id string)
+                         (: cwd string)
+                         (: args (List string))
+                         (: env (List (Tuple string string))))))
+
+;; Reads a request, or None for another protocol version.
+(: (-> NetworkStream (Option Request)))
+(defun (read-request stream)
+  (def r (BinaryReader. stream))
+  (cond
+    ((not (= (read-int r) protocol-version)) None)
+    (else
+     (def id (read-text r))
+     (def cwd (read-text r))
+     (def args (loop (:for _ (range 0 (read-int r))) (:acc xs (listing (read-text r))) => xs))
+     (def env (loop (:for _ (range 0 (read-int r)))
+                    (:let n (read-text r))
+                    (:acc xs (listing (Tuple n (read-text r))))
+                => xs))
+     (Some (Request (id id) (cwd cwd) (args args) (env env))))))
+
+;; The names of the variables the server has set, or started with.
+(: (MutableMap string bool))
+(def env-names (mutablemap))
+
+;; Makes the process environment `env`.
+(: (-> (List (Tuple string string)) void))
+(defun (apply-environment! env)
+  (def wanted (list->map env))
+  (loop (:for (Tuple n _) (mutablemap->list env-names))
+        (:when (not (map-contains? wanted n)))
+        (:do (set-environment-variable! n "")
+             (ignore (mutablemap-remove! env-names n))))
+  (loop (:for (Tuple n v) env)
+        (:do (when (not (= (get-environment-variable n) (Some v)))
+               (set-environment-variable! n v))
+             (mutablemap-set! env-names n #t))))
+
+;; The text in `o`, or "".
+(: (-> (Option string) string))
+(defun (or-empty o)
+  (match o ((Some t) t) (None "")))
+
+;; Runs the request on `conn`, and returns whether the server can take
+;; another.
+;; - Appends why it rejects a request and exits to `log`.
+(: (-> Socket string string (-> (List string) int) bool))
+(defun (serve-connection conn own-id log handle)
+  (def stream (NetworkStream. conn))
+  (defun (reject keep?)
+    (stream-write-byte stream (cast System.Byte tag-refused))
+    (stream-flush stream)
+    keep?)
+  (defun (restart why)
+    (ignore (try (append-text log (str why "\n")) #:catch (System.Exception)))
+    (reject #f))
+  (match (read-request stream)
+    (None (reject #t))
+    ((Some req) #:when (or (not (= (record-ref req id) own-id)) (not (directory-exists? (record-ref req cwd))))
+     (reject #t))
+    ((Some req)
+     (cond
+       ((some? (changed-file)) (restart (str "changed: " (or-empty (changed-file)))))
+       (else
+        (set-cwd! (record-ref req cwd))
+        (apply-environment! (record-ref req env))
+        ;; A bjoc the compile runs would otherwise wait for this server.
+        (set-environment-variable! "BJOLANG_SERVE" "0")
+        (def out (open-output-string))
+        (def err (open-output-string))
+        (def result
+          (parameterize ((current-output-port out) (current-error-port err))
+            (try (handle (record-ref req args)) #:catch (System.Exception))))
+        (def code
+          (match result
+            ((Ok code) code)
+            ((Err e)
+             (write-string err (str "bjoc: the compile server failed: " (.-Message e) "\n"))
+             70)))
+        (cond
+          ((some? (served-stale)) (restart (or-empty (served-stale))))
+          (else
+           (flush-port out)
+           (flush-port err)
+           (send stream tag-stderr (get-output-bytes err))
+           (send stream tag-stdout (get-output-bytes out))
+           (stream-write-byte stream (cast System.Byte tag-exit))
+           (stream-write stream (int-bytes code) 0 4)
+           (stream-flush stream)
+           (def changed (changed-file))
+           (watch-loaded!)
+           (and (ok? result) (none? changed) (<= working-set 2147483648L)))))))))
+
+;; Checks an empty module with `handle`, and drops the output.
+(: (-> (-> (List string) int) void))
+(defun (warm handle)
+  (def dir (path-combine (temp-directory) (str "bjoc-warm-" user-name)))
+  (ignore (create-directory dir))
+  (def file (path-combine dir "warm.bjo"))
+  (ignore (file-write-text file "(import (std prelude))\n"))
+  (parameterize ((current-output-port (open-output-string)) (current-error-port (open-output-string)))
+    (ignore (handle (list "--check" file)))))
+
+;; Takes the lock of `socket`, waiting up to 3 seconds for a server that is
+;; exiting. None when another server holds it.
+(: (-> string (Option FileStream)))
+(defun (take-lock socket)
+  (let again ((n 30))
+    (match (try (FileStream. (str socket ".lock") FileMode.OpenOrCreate FileAccess.ReadWrite FileShare.None)
+                #:catch (System.IO.IOException))
+      ((Ok s) (Some s))
+      ((Err _) #:when (> n 0) (sleep-ms 100) (again (- n 1)))
+      ((Err _) None))))
+
+;; Holds the busy file of `socket` until the result is disposed.
+(: (-> string (Option FileStream)))
+(defun (hold-busy socket)
+  (match (try (FileStream. (busy-path socket) FileMode.OpenOrCreate FileAccess.ReadWrite FileShare.None)
+              #:catch (System.IO.IOException))
+    ((Ok s) (Some s))
+    ((Err _) None)))
+
+(: (-> (Option FileStream) void))
+(defun (release held)
+  (match held
+    ((Some s) (.Dispose s))
+    (None unit)))
+
+;; The seconds a server waits for a compile before it exits.
+(: (-> int))
+(defun (idle-limit)
+  (match (get-environment-variable "BJOLANG_SERVE_IDLE")
+    ((Some text)
+     (match (string->int text)
+       ((Some s) #:when (> s 0) s)
+       (_ 600)))
+    (None 600)))
+
+;; Serves compiles on `socket` until the server exits, and returns the exit
+;; code of the process.
+;; - `nuget` is the `--nuget` directory of the compiles this server takes, or
+;;   "" for compiles without one.
+;; - Checks an empty module before the first compile, so that the prelude
+;;   is loaded. Clients find the server busy meanwhile.
+;; - `handle` runs one compile, with the working directory, the environment
+;;   and the output ports set for its client, and returns its exit code.
+;; - The lock file beside the socket is held while the process lives. A
+;;   second server for the same socket exits at once.
+(: (-> string string (-> (List string) int) int))
+(defun (serve socket nuget handle)
+  (match (take-lock socket)
+    (None 0)
+    ((Some lock)
+     (loop (:for e (start-environment)) (:do (mutablemap-set! env-names (fst e) #t)))
+     (def own-id (identity (start-environment) (if (= nuget "") None (Some nuget))))
+     (def stamp (compiler-stamp))
+     (ignore (file-delete socket))
+     (def listener (Socket. AddressFamily.Unix SocketType.Stream ProtocolType.Unspecified))
+     (socket-bind listener (UnixEndPoint. socket))
+     (socket-listen listener 16)
+     (def busy (hold-busy socket))
+     (ignore (try (warm handle) #:catch (System.Exception)))
+     (watch-loaded!)
+     (release busy)
+     (let wait ((last-used (clr-ticks utc-now)))
+       (cond
+         ((socket-poll listener 2000000 SelectMode.SelectRead)
+          (def conn (socket-accept listener))
+          (def held (hold-busy socket))
+          (def keep?
+            (match (try (serve-connection conn own-id (str socket ".log") handle) #:catch (System.Exception))
+              ((Ok k) k)
+              ((Err _) #t)))
+          (socket-dispose conn)
+          (release held)
+          (when keep? (wait (clr-ticks utc-now))))
+         ((and (< (- (clr-ticks utc-now) last-used) (* (cast System.Int64 (idle-limit)) 10000000L))
+               (= (compiler-stamp) stamp))
+          (wait last-used))
+         (else unit)))
+     (socket-dispose listener)
+     (ignore (file-delete socket))
+     (ignore (file-delete (busy-path socket)))
+     (.Dispose lock)
+     (ignore (file-delete (str socket ".lock")))
+     0)))

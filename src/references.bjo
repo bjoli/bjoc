@@ -18,14 +18,24 @@
 ;;   assemblies, and the default context's but the compiler's own modules
 ;;   (`BjoMod.*`) and its entry assembly. The framework and the runtime
 ;;   assemblies are shared with the compiler.
+;; - In a compile server (`(bjoc serve)`), each compile is one request.
+;;   Assemblies stay loaded across requests, so a request that needs another
+;;   file under a loaded assembly's name, or writes over a file an earlier
+;;   request loaded, marks the server stale (`served-stale`).
 
 (export load-reference
         reference-assemblies
-        note-reference!)
+        note-reference!
+        begin-request!
+        serving?
+        served-stale
+        note-written!
+        loaded-paths)
 
 (import (std prelude))
 (import (std mutable map))
 (import (only (std interop) clr-default add-event-handler!))
+(import (only (bjoc fail) fail!))
 
 (import/class
   (Assembly (: System.Reflection.Assembly))
@@ -45,7 +55,9 @@
   (full-path (: System.IO.Path.GetFullPath (-> string string)))
   (directory-of (: System.IO.Path.GetDirectoryName (-> string string)))
   (directory-exists? (: System.IO.Directory.Exists (-> string bool)))
-  (files-under (: System.IO.Directory.GetFiles (-> string string SearchOption (Array ClrString)))))
+  (files-under (: System.IO.Directory.GetFiles (-> string string SearchOption (Array ClrString))))
+  (default-context (: System.Runtime.Loader.AssemblyLoadContext.Default (-> LoadContext) #:get))
+  (runtime-directory (: System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory (-> string))))
 
 (: (-> (Array %a) (List %a)))
 (defun (array-list xs)
@@ -72,6 +84,142 @@
 ;; - `deep?`: with the subdirectories.
 (: (MutableMap string (MutableMap string string)))
 (def indexes (mutablemap))
+
+;; The request this process runs: 0 outside a compile server
+;; (`begin-request!`).
+(def/mutable request 0)
+
+;; The file each module assembly was loaded from, by assembly name, with the
+;; request that loaded it.
+(: (MutableMap string (Tuple string int)))
+(def loaded-from (mutablemap))
+
+;; The assemblies loaded with `Assembly.LoadFrom`, by full path.
+(: (MutableMap string bool))
+(def shared-loads (mutablemap))
+
+;; Why this request cannot be served from the state of earlier requests.
+(def/mutable stale (: None (Option string)))
+
+;; The request each assembly in the process was first seen after, by
+;; `assembly-key` (`tag-assemblies!`). 0 for the assemblies of the
+;; process's start.
+(: (MutableMap string int))
+(def seen-in (mutablemap))
+
+;; The names of the assemblies `load-reference` returned in this request.
+(: (MutableMap string bool))
+(def touched (mutablemap))
+
+;; An assembly's full name and file: a module can be loaded twice under one
+;; name, once in each context.
+(: (-> Assembly string))
+(defun (assembly-key a)
+  (str (.-FullName a) "|" (.-Location a)))
+
+;; Notes the request `r` for each assembly not seen yet.
+(: (-> int void))
+(defun (tag-assemblies! r)
+  (loop (:for a (array-list (.GetAssemblies current-domain)))
+        (:let k (assembly-key a))
+        (:when (not (mutablemap-contains? seen-in k)))
+        (:do (mutablemap-set! seen-in k r))))
+
+;; Whether an assembly is the same in every request: the runtime's, the
+;; installation's, and the compiler's own.
+(: (-> Assembly bool))
+(defun (shared-by-requests? a)
+  (def file (.-Location a))
+  (def home (match (get-environment-variable "BJOLANG_HOME") ((Some h) (full-path h)) (None "")))
+  (or (= file "")
+      (string-starts-with? file (runtime-directory))
+      (and (not (= home "")) (string-starts-with? file home))
+      (and (eq? (context-of a) default-context)
+           (= (directory-of file) (directory-of (.-Location (entry-assembly)))))))
+
+;; An assembly an earlier request loaded that this request neither loaded
+;; nor references, if there is one. Such an assembly is visible to type
+;; lookups, where a new process would not have it.
+;; - Returns the assemblies `load-reference` returned in this request, and
+;;   the assemblies they reference, by name, to any depth.
+(: (-> (Option string)))
+(defun (foreign-assembly)
+  (tag-assemblies! request)
+  (def all (array-list (.GetAssemblies current-domain)))
+  (def reached (: (mutablemap) (MutableMap string bool)))
+  (: (-> string void))
+  (defun (reach! name)
+    (when (not (mutablemap-contains? reached name))
+      (mutablemap-set! reached name #t)
+      (loop (:for a all)
+            (:when (= (.-Name (.GetName a)) name))
+            (:do (loop (:for r (array-list (.GetReferencedAssemblies a)))
+                       (:do (reach! (.-Name r))))))))
+  (loop (:for (Tuple n _) (mutablemap->list touched)) (:do (reach! n)))
+  (loop (:for a all)
+        (:let r (mutablemap-ref-or seen-in (assembly-key a) 0))
+        (:finish (and (> r 0) (< r request)
+                      (not (mutablemap-contains? reached (.-Name (.GetName a))))
+                      (not (shared-by-requests? a)))
+                 (Some (str "an earlier compile loaded " (.-Location a))))
+    => None))
+
+;; Starts a request of a compile server.
+;; - Forgets the module files imports noted, and the indexes of single
+;;   directories: files there may have been built, moved or deleted since
+;;   the last request. Keeps the index of the installation's `lib`.
+(: (-> void))
+(defun (begin-request!)
+  (tag-assemblies! request)
+  (set! request (+ request 1))
+  (set! stale None)
+  (mutablemap-clear! touched)
+  (mutablemap-clear! noted)
+  (loop (:for (Tuple k _) (mutablemap->list indexes))
+        (:when (string-starts-with? k "flat:"))
+        (:do (ignore (mutablemap-remove! indexes k)))))
+
+;; Whether this process is a compile server running a request.
+(: (-> bool))
+(defun (serving?)
+  (> request 0))
+
+;; Why the result of the current request may differ from a new process's,
+;; if it may. The server then rejects the request and exits.
+;; - The request needed another file under a loaded assembly's name, or
+;;   wrote over a loaded assembly (`mark-stale!`).
+;; - An assembly an earlier request loaded was visible to it
+;;   (`foreign-assembly`).
+(: (-> (Option string)))
+(defun (served-stale)
+  (cond
+    ((some? stale) stale)
+    ((= request 0) None)
+    (else (foreign-assembly))))
+
+;; Marks the current request stale and raises.
+(: (-> string void))
+(defun (mark-stale! why)
+  (set! stale (Some why))
+  (fail! (str "bjoc: the compile server must restart: " why)))
+
+;; Notes that the compiler is about to write `path`. Marks the request
+;; stale when an earlier request loaded the assembly at `path`: it stays
+;; loaded, and a later import would read the old one.
+(: (-> string void))
+(defun (note-written! path)
+  (when (> request 0)
+    (def full (full-path path))
+    (loop (:for (Tuple _ at) (mutablemap->list loaded-from))
+          (:let (Tuple p r) at)
+          (:do (when (and (= p full) (< r request))
+                 (mark-stale! (str "writes " full ", which an earlier compile loaded")))))))
+
+;; The files of every assembly loaded for a compilation, as full paths.
+(: (-> (List string)))
+(defun (loaded-paths)
+  (list-append {listing (fst at) (:for (Tuple _ at) (mutablemap->list loaded-from))}
+               {listing p (:for (Tuple p _) (mutablemap->list shared-loads))}))
 
 (: (-> string bool (MutableMap string string)))
 (defun (index-of dir deep?)
@@ -148,13 +296,21 @@
 (defun (load-reference path)
   (def full (full-path path))
   (def name (.-Name (assembly-name-at full)))
+  (mutablemap-set! touched name #t)
   (match (mutablemap-try-ref loaded name)
-    ((Some a) a)
+    ((Some a)
+     (match (mutablemap-try-ref loaded-from name)
+       ((Some (Tuple p r)) #:when (and (< r request) (not (= p full)))
+        (mark-stale! (str "loads " full ", and an earlier compile loaded " p " under the same name")))
+       (_ unit))
+     a)
     (None #:when (not (string-starts-with? name "BjoMod."))
+     (mutablemap-set! shared-loads full #t)
      (load-from full))
     (None
      (def a (.LoadFromAssemblyPath (the-context) full))
      (mutablemap-set! loaded name a)
+     (mutablemap-set! loaded-from name (Tuple full request))
      (loop (:for r (array-list (.GetReferencedAssemblies a)))
            (:let n (.-Name r))
            (:when (and (string-starts-with? n "BjoMod.") (not (mutablemap-contains? loaded n))))
