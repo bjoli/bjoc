@@ -1238,6 +1238,26 @@
     (("System.IntPtr" "System.UIntPtr") (op bx ILOpCode.Stelem_i))
     (else (if (reference-type? t) (op bx ILOpCode.Stelem_ref) (op-token bx ILOpCode.Stelem tok)))))
 
+;; Pushes the 64-bit or native-sized constant `v` (in the range of a
+;; `long`) as Roslyn does: as an `int` widened by `widen` when it is in the
+;; range of one, three bytes or fewer in place of nine.
+;; - `widen` sign-extends (`conv.i8`, `conv.i`) or zero-extends
+;;   (`conv.u`); `conv.i8` is right for a `ulong` too, as `v` is its value
+;;   wrapped to a `long`.
+;; - A constant out of that range is an `ldc.i8`, widened to native size
+;;   when `widen` is not `conv.i8`.
+(: (-> Bx bigint ILOpCode Unit))
+(defun (load-wide! bx v widen)
+  (def il (record-ref bx b-il))
+  (def low (if (= widen ILOpCode.Conv_u) 0I -2147483648I))
+  (cond
+    ((and (>= v low) (<= v 2147483647I))
+     (.LoadConstantI4 il (cast int v))
+     (op bx widen))
+    (else
+     (.LoadConstantI8 il (cast long v))
+     (unless (= widen ILOpCode.Conv_i8) (op bx widen)))))
+
 ;; Pushes the default value of `t`.
 ;; - A value type's is made in its scratch local, which is read back at
 ;;   once, so one local of each type serves the whole body.
@@ -1247,7 +1267,7 @@
   (def pn (primitive-name t))
   (cond
     ((reference-type? t) (op bx ILOpCode.Ldnull))
-    ((list-contains? (list "System.Int64" "System.UInt64") pn) (.LoadConstantI8 il (cast long 0)))
+    ((list-contains? (list "System.Int64" "System.UInt64") pn) (load-wide! bx 0I ILOpCode.Conv_i8))
     ((= pn "System.Double") (.LoadConstantR8 il 0.0))
     ((= pn "System.Single") (.LoadConstantR4 il (cast float 0.0)))
     ((list-contains? (list "System.IntPtr" "System.UIntPtr") pn) (.LoadConstantI4 il 0) (op bx ILOpCode.Conv_i))
@@ -1290,9 +1310,9 @@
               ((Some d) d)
               (None (fail (str "the number " text)))))
      (if (= pn "System.Single") (.LoadConstantR4 il (cast float d)) (.LoadConstantR8 il d)))
-    ((list-contains? (list "System.Int64" "System.UInt64") pn) (.LoadConstantI8 il (cast long (wrap64 (integer)))))
-    ((= pn "System.IntPtr") (.LoadConstantI8 il (cast long (wrap64 (integer)))) (op bx ILOpCode.Conv_i))
-    ((= pn "System.UIntPtr") (.LoadConstantI8 il (cast long (wrap64 (integer)))) (op bx ILOpCode.Conv_u))
+    ((list-contains? (list "System.Int64" "System.UInt64") pn) (load-wide! bx (wrap64 (integer)) ILOpCode.Conv_i8))
+    ((= pn "System.IntPtr") (load-wide! bx (wrap64 (integer)) ILOpCode.Conv_i))
+    ((= pn "System.UIntPtr") (load-wide! bx (wrap64 (integer)) ILOpCode.Conv_u))
     ((list-contains? numeric-names pn) (.LoadConstantI4 il (cast int (wrap32 (integer)))))
     ((= pn "System.Decimal") (emit-decimal em bx text digits))
     (else (fail! (str "the number " text " at " (canonical-type t))))))
@@ -2000,20 +2020,138 @@
 (: (-> Em Bx IrExpr IrExpr IrExpr IrExpr Unit))
 (defun (emit-if em bx e c a b)
   (def t (record-ref e type))
-  (def otherwise (new-label bx))
-  (def end (new-label bx))
-  (emit em bx c)
-  (when (or (record-ref bx b-live) (holds-label? a) (holds-label? b))
+  ;; The block a branch that is only a `goto` jumps to, when the condition
+  ;; can branch there itself: the other branch holds no label, and the
+  ;; block is in the same `try` blocks.
+  (: (-> IrExpr IrExpr (Option Lab)))
+  (defun (direct-target branch other)
+    (match (record-ref branch node)
+      ((IGoto n) #:when (not (holds-label? other))
+       (def l (label-at bx n))
+       (if (= (record-ref l l-tries) (record-ref bx b-tries)) (Some l) None))
+      (_ None)))
+  (match (Tuple (direct-target a b) (direct-target b a))
+    ((Tuple (Some l) _)
+     (branch-on! em bx c l #t)
+     (point! bx (record-ref b range))
+     (emit-as em bx b t))
+    ((Tuple _ (Some l))
+     (branch-on! em bx c l #f)
+     (point! bx (record-ref a range))
+     (emit-as em bx a t))
+    (_
+     (def otherwise (new-label bx))
+     (def end (new-label bx))
+     (branch-on! em bx c otherwise #f)
+     ;; A constant condition may leave the code here unreached, and still
+     ;; have jumped to `otherwise`.
+     (when (or (record-ref bx b-live) (record-ref otherwise l-used) (holds-label? a) (holds-label? b))
+       (point! bx (record-ref a range))
+       (emit-as em bx a t)
+       (when (record-ref bx b-live) (jump! bx end))
+       (mark! bx otherwise)
+       (point! bx (record-ref b range))
+       (emit-as em bx b t)
+       (mark! bx end)))))
+
+;; Writes the condition `c`, which jumps to `target` when its value is
+;; `sense` and goes on to what follows otherwise, as Roslyn writes one:
+;; - A constant jumps, or does nothing.
+;; - `not` turns `sense` round; `and` and `or` (an `if` with a constant
+;;   branch) jump on each operand.
+;; - A comparison of primitive numbers is one compare-and-branch (`blt`,
+;;   `bge.un`, ...); a comparison of a reference with `null` branches on
+;;   the reference.
+;; - Anything else is its value, then `brtrue` or `brfalse`.
+;; `target` is in the `try` blocks the code is in.
+(: (-> Em Bx IrExpr Lab bool Unit))
+(defun (branch-on! em bx c target sense)
+  (: (-> Unit))
+  (defun (plain)
+    (emit-as em bx c (clr-named-type "System.Boolean"))
     (when (record-ref bx b-live)
       (push! bx -1)
-      (branch! bx ILOpCode.Brfalse otherwise))
-    (point! bx (record-ref a range))
-    (emit-as em bx a t)
-    (when (record-ref bx b-live) (jump! bx end))
-    (mark! bx otherwise)
-    (point! bx (record-ref b range))
-    (emit-as em bx b t)
-    (mark! bx end)))
+      (branch! bx (if sense ILOpCode.Brtrue ILOpCode.Brfalse) target)))
+  (when (record-ref bx b-live)
+    (match (record-ref c node)
+      ((ILit (CBool v)) (when (= v sense) (jump! bx target)))
+      ((ICall (IrOperator "op_LogicalNot" _) (Cons x Nil)) (branch-on! em bx x target (not sense)))
+      ;; `(and x y)`: false when either is.
+      ((IIf x y z) #:when (constant-is? z #f)
+       (if sense
+           (let ((skip (new-label bx)))
+             (branch-on! em bx x skip #f)
+             (branch-on! em bx y target #t)
+             (mark! bx skip))
+           (let ()
+             (branch-on! em bx x target #f)
+             (branch-on! em bx y target #f))))
+      ;; `(or x y)`: true when either is.
+      ((IIf x y z) #:when (constant-is? y #t)
+       (if sense
+           (let ()
+             (branch-on! em bx x target #t)
+             (branch-on! em bx z target #t))
+           (let ((skip (new-label bx)))
+             (branch-on! em bx x skip #t)
+             (branch-on! em bx z target #f)
+             (mark! bx skip))))
+      ((ICall (IrOperator name on) (Cons x (Cons y Nil)))
+       #:when (and (or (= name "op_Equality") (= name "op_Inequality"))
+                   (or (and (null-literal? y) (reference-type? (record-ref x type)))
+                       (and (null-literal? x) (reference-type? (record-ref y type)))))
+       (emit em bx (if (null-literal? x) y x))
+       (when (record-ref bx b-live)
+         (push! bx -1)
+         (branch! bx (if (= sense (= name "op_Inequality")) ILOpCode.Brtrue ILOpCode.Brfalse) target)))
+      ((ICall (IrOperator name on) (Cons x (Cons y Nil)))
+       #:when (and (list-contains? numeric-names (primitive-name on))
+                   (some? (compare-branch name (primitive-name on) sense)))
+       (emit-as em bx x on)
+       (emit-as em bx y on)
+       (when (record-ref bx b-live)
+         (push! bx -2)
+         (branch! bx (option-ref (compare-branch name (primitive-name on) sense)) target)))
+      (_ (plain)))))
+
+;; Whether `x` is the `bool` constant `v`.
+(: (-> IrExpr bool bool))
+(defun (constant-is? x v)
+  (match (record-ref x node)
+    ((ILit (CBool b)) (= b v))
+    (_ #f)))
+
+;; Whether `x` is the constant `null`.
+(: (-> IrExpr bool))
+(defun (null-literal? x)
+  (match (record-ref x node)
+    ((ILit CNull) #t)
+    (_ #f)))
+
+;; The compare-and-branch that jumps when the comparison `name` of two
+;; numbers of the primitive type `pn` is `sense`, or none for another
+;; operator.
+;; - Unsigned numbers compare unsigned. A branch on a comparison that is
+;;   false jumps when the operands are unordered too (a `NaN`), so on
+;;   floating point numbers it is the `.un` form.
+(: (-> string string bool (Option ILOpCode)))
+(defun (compare-branch name pn sense)
+  (def unsigned (list-contains? unsigned-names pn))
+  (def un (or unsigned (and (not sense) (or (= pn "System.Single") (= pn "System.Double")))))
+  (match (Tuple name sense)
+    ((Tuple "op_Equality" #t) (Some ILOpCode.Beq))
+    ((Tuple "op_Equality" #f) (Some ILOpCode.Bne_un))
+    ((Tuple "op_Inequality" #t) (Some ILOpCode.Bne_un))
+    ((Tuple "op_Inequality" #f) (Some ILOpCode.Beq))
+    ((Tuple "op_LessThan" #t) (Some (if un ILOpCode.Blt_un ILOpCode.Blt)))
+    ((Tuple "op_LessThan" #f) (Some (if un ILOpCode.Bge_un ILOpCode.Bge)))
+    ((Tuple "op_GreaterThan" #t) (Some (if un ILOpCode.Bgt_un ILOpCode.Bgt)))
+    ((Tuple "op_GreaterThan" #f) (Some (if un ILOpCode.Ble_un ILOpCode.Ble)))
+    ((Tuple "op_LessThanOrEqual" #t) (Some (if un ILOpCode.Ble_un ILOpCode.Ble)))
+    ((Tuple "op_LessThanOrEqual" #f) (Some (if un ILOpCode.Bgt_un ILOpCode.Bgt)))
+    ((Tuple "op_GreaterThanOrEqual" #t) (Some (if un ILOpCode.Bge_un ILOpCode.Bge)))
+    ((Tuple "op_GreaterThanOrEqual" #f) (Some (if un ILOpCode.Blt_un ILOpCode.Blt)))
+    (_ None)))
 
 ;; A new closure of class `t`, as Roslyn makes one: `newobj` of its
 ;; constructor, which takes nothing, then a `stfld` of each value. A
