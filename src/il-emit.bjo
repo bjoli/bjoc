@@ -23,6 +23,7 @@
 (import (std prelude))
 (import (std mutable map))
 (import (only (std interop) clr-default))
+(import (only (std maths) quotient))
 (import (bjoc ir))
 (import (only (bjoc fail) fail fail!))
 (import (only (bjoc ir-slots) share-slots))
@@ -108,6 +109,7 @@
 
 (import/extern
   (entity-handle (: System.Reflection.Metadata.Ecma335.MetadataTokens.EntityHandle (-> int EntityHandle)))
+  (short-branch (: System.Reflection.Metadata.ILOpCodeExtensions.GetShortBranch (-> ILOpCode ILOpCode)))
   (type-def-handle (: System.Reflection.Metadata.Ecma335.MetadataTokens.TypeDefinitionHandle
                       (-> int System.Reflection.Metadata.TypeDefinitionHandle)))
   (field-handle (: System.Reflection.Metadata.Ecma335.MetadataTokens.FieldDefinitionHandle
@@ -1082,6 +1084,23 @@
                      (: l-used bool #:mutable)
                      (: l-tries int))))
 
+;; A place in a body's code that `relaxed` rewrites, by its offset in the
+;; code as first written, where every branch is the long form:
+;; - `FMark`: a label, by its number, is placed;
+;; - `FBranch`: a branch with the opcode to a label;
+;; - `FSwitch`: a `switch` to the labels.
+(type (: Flow (Union (: FMark int int)
+                     (: FBranch int ILOpCode int)
+                     (: FSwitch int (List int)))))
+
+;; An exception region of a body, by the numbers of its labels: the `try`
+;; block's start and end, the handler's start and end, and for a filter
+;; the filter's start, for a `catch` the type it catches.
+(type (: Region (Union (: RFinally int int int int)
+                       (: RFault int int int int)
+                       (: RCatch int int int int EntityHandle)
+                       (: RFilter int int int int int))))
+
 ;; Pushes the function pointer of the .NET method `mb`, virtual for a
 ;; virtual one, whose target is on the stack.
 (: (-> Em Bx MethodBase IrType (List IrType) Unit))
@@ -1118,7 +1137,22 @@
                     ;; Sequence points, newest first, and the IR's locals,
                     ;; named, for the PDB.
                     (: b-points (List (Tuple int SrcRange)) #:mutable)
-                    (: b-named (List IrLocal) #:mutable))))
+                    (: b-named (List IrLocal) #:mutable)
+                    ;; The branches, switches and placed labels, newest
+                    ;; first, and the exception regions (`relaxed`).
+                    (: b-flow (List Flow) #:mutable)
+                    (: b-regions (List Region) #:mutable))))
+
+(: (-> Lab int))
+(defun (label-id l) (.-Id (record-ref l l-handle)))
+
+(: (-> Bx Flow Unit))
+(defun (flow! bx f)
+  (record-set! bx (b-flow (Cons f (record-ref bx b-flow)))))
+
+(: (-> Bx Region Unit))
+(defun (region! bx r)
+  (record-set! bx (b-regions (Cons r (record-ref bx b-regions)))))
 
 (: (-> Bx ILOpCode Unit))
 (defun (op bx code)
@@ -1183,6 +1217,7 @@
 (defun (branch! bx code l)
   (when (not (record-ref l l-used))
     (record-set! l (l-used #t) (l-depth (record-ref bx b-depth))))
+  (flow! bx (FBranch (.-Offset (record-ref bx b-il)) code (label-id l)))
   (.Branch (record-ref bx b-il) code (record-ref l l-handle)))
 
 ;; A jump to `l`, which leaves the `try` blocks `l` is not in.
@@ -1201,11 +1236,13 @@
     ((record-ref l l-used)
      (record-set! bx (b-depth (record-ref l l-depth)) (b-live #t)))
     (else (ignore 0)))
+  (flow! bx (FMark (.-Offset (record-ref bx b-il)) (label-id l)))
   (.MarkLabel (record-ref bx b-il) (record-ref l l-handle)))
 
 ;; Places `l` where a handler or a `try` begins, `depth` values on the stack.
 (: (-> Bx Lab int Unit))
 (defun (mark-region! bx l depth)
+  (flow! bx (FMark (.-Offset (record-ref bx b-il)) (label-id l)))
   (.MarkLabel (record-ref bx b-il) (record-ref l l-handle))
   (record-set! bx (b-live #t))
   (set-depth! bx depth))
@@ -1917,11 +1954,9 @@
   (emit-as em bx cleanup (clr-named-type "System.Void"))
   (when (record-ref bx b-live) (op bx ILOpCode.Endfinally))
   (after-try! bx slot after)
-  (if fault?
-      (.AddFaultRegion (record-ref bx b-cfb) (record-ref start l-handle) (record-ref handler l-handle)
-                       (record-ref handler l-handle) (record-ref after l-handle))
-      (.AddFinallyRegion (record-ref bx b-cfb) (record-ref start l-handle) (record-ref handler l-handle)
-                         (record-ref handler l-handle) (record-ref after l-handle))))
+  (region! bx (if fault?
+                  (RFault (label-id start) (label-id handler) (label-id handler) (label-id after))
+                  (RFinally (label-id start) (label-id handler) (label-id handler) (label-id after)))))
 
 (: (-> Em Bx IrExpr IrExpr int (Option IrExpr) IrExpr Unit))
 (defun (emit-try-catch em bx e body n filter handler)
@@ -1956,14 +1991,14 @@
   (leave-with! bx slot after)
   (record-set! bx (b-tries (- (record-ref bx b-tries) 1)))
   (after-try! bx slot after)
-  (def cfb (record-ref bx b-cfb))
-  (match filter
-    ((Some _)
-     (.AddFilterRegion cfb (record-ref start l-handle) (record-ref filter-start l-handle) (record-ref handler-start l-handle)
-                       (record-ref after l-handle) (record-ref filter-start l-handle)))
-    (None
-     (.AddCatchRegion cfb (record-ref start l-handle) (record-ref handler-start l-handle) (record-ref handler-start l-handle)
-                      (record-ref after l-handle) (entity-handle (type-ref em (clr-type "System.Exception")))))))
+  (region! bx
+           (match filter
+             ((Some _)
+              (RFilter (label-id start) (label-id filter-start) (label-id handler-start) (label-id after)
+                       (label-id filter-start)))
+             (None
+              (RCatch (label-id start) (label-id handler-start) (label-id handler-start) (label-id after)
+                      (entity-handle (type-ref em (clr-type "System.Exception"))))))))
 
 (: (-> Em Bx IrExpr Unit))
 (defun (emit-return em bx v)
@@ -2266,6 +2301,7 @@
        (loop (:for l targets)
              (:do (when (not (record-ref l l-used))
                     (record-set! l (l-used #t) (l-depth (record-ref bx b-depth))))))
+       (flow! bx (FSwitch (.-Offset (record-ref bx b-il)) {listing (label-id l) (:for l targets)}))
        (def sw (.Switch (record-ref bx b-il) (list-length targets)))
        (loop (:for l targets) (:do (.Branch sw (record-ref l l-handle))))))
     ((IIsInst it v)
@@ -2326,7 +2362,9 @@
       (b-params ps)
       (b-result result)
       (b-points '())
-      (b-named '())))
+      (b-named '())
+      (b-flow '())
+      (b-regions '())))
 
 ;; Adds the body written in `bx` for the method at `row`.
 (: (-> Em Bx int Unit))
@@ -2344,14 +2382,125 @@
           (ignore (.AddStandaloneSignature (record-ref em md) (record-ref (sig-of em b) s-handle)))
           (set! signature-row (add-row! em table-signature))
           (sig-handle signature-row))))
-  (mutablemap-set! (record-ref em debug) row
-                   (MethodDebug (md-points (list-reverse (record-ref bx b-points)))
-                                (md-locals (record-ref bx b-named))
-                                (md-signature signature-row)
-                                (md-length (.-Offset (record-ref bx b-il)))))
-  (def offset (.AddMethodBody (record-ref em bodies) (record-ref bx b-il) (+ (record-ref bx b-max) 2) signature
-                              (cast MethodBodyAttributes 1) #f))
-  (mutablemap-set! (record-ref em offsets) row offset))
+  (match (relaxed bx)
+    ((Tuple il moved)
+     (mutablemap-set! (record-ref em debug) row
+                      (MethodDebug (md-points (moved-points moved (list-reverse (record-ref bx b-points))))
+                                   (md-locals (record-ref bx b-named))
+                                   (md-signature signature-row)
+                                   (md-length (.-Offset il))))
+     (def offset (.AddMethodBody (record-ref em bodies) il (+ (record-ref bx b-max) 2) signature
+                                 (cast MethodBodyAttributes 1) #f))
+     (mutablemap-set! (record-ref em offsets) row offset))))
+
+;; The size a branch written as the long form takes when the code is
+;; rewritten (`relaxed`): none for a `br` to the next instruction, the short
+;; form's 2 bytes when the long form's distance fits in a signed byte, else
+;; the long form's 5.
+;; - Rewriting only takes bytes out, so no distance grows: a branch whose
+;;   distance fits as first written still fits.
+(: (-> ILOpCode int int int))
+(defun (branch-size code from target)
+  (def distance (- target (+ from 5)))
+  (cond
+    ((and (= distance 0) (= code ILOpCode.Br)) 0)
+    ((and (>= distance -128) (<= distance 127)) 2)
+    (else 5)))
+
+;; The offset that `at`, an offset in the code as first written, has after
+;; the rewrite, given `cuts`: the offset of each branch made smaller, with
+;; the bytes taken out up to and including it, in order.
+(: (-> (Vec (Tuple int int)) int int))
+(defun (moved-offset cuts at)
+  ;; The number of cuts before `at`, by bisection.
+  (: (-> int int int))
+  (defun (count lo hi)
+    (if (>= lo hi)
+        lo
+        (let ((mid (quotient (+ lo hi) 2)))
+          (if (< (fst (vec-ref cuts mid)) at) (count (+ mid 1) hi) (count lo mid)))))
+  (def n (count 0 (vec-length cuts)))
+  (if (= n 0) at (- at (snd (vec-ref cuts (- n 1))))))
+
+;; The sequence points `points` (oldest first) at their offsets after the
+;; rewrite. Of two that come to the same offset, the second is kept, as
+;; `point!` keeps the inner statement's.
+(: (-> (Vec (Tuple int int)) (List (Tuple int SrcRange)) (List (Tuple int SrcRange))))
+(defun (moved-points cuts points)
+  (def out
+    (loop (:for (Tuple at r) points)
+          (:let at* (moved-offset cuts at))
+          (:acc ps (folding '()
+                            (match ps
+                              ((Cons (Tuple o _) rest) #:when (= o at*) (Cons (Tuple at* r) rest))
+                              (_ (Cons (Tuple at* r) ps)))))
+      => ps))
+  (list-reverse out))
+
+;; The code of `bx` rewritten with each branch at its size (`branch-size`),
+;; in a new encoder with the same labels and exception regions, and the
+;; cuts that give an old offset's new one (`moved-offset`). The code is
+;; written with every branch the long form first, as which form fits is
+;; known only once the labels are placed.
+(: (-> Bx (Tuple InstructionEncoder (Vec (Tuple int int)))))
+(defun (relaxed bx)
+  (def flow (list-reverse (record-ref bx b-flow)))
+  (def placed (: (mutablemap) (MutableMap int int)))
+  (loop (:for f flow) (:do (match f ((FMark at id) (mutablemap-set! placed id at)) (_ (ignore 0)))))
+  (: (-> int ILOpCode int int))
+  (defun (size-at at code id) (branch-size code at (mutablemap-ref placed id)))
+  (def cuts
+    (loop (:for f flow)
+          (:when-let (FBranch at code id) f)
+          (:let size (size-at at code id))
+          (:when (< size 5))
+          (:acc out (folding (Tuple 0 '()) (Tuple (+ (fst out) (- 5 size)) (Cons (Tuple at (+ (fst out) (- 5 size))) (snd out)))))
+      => (list->vec (list-reverse (snd out)))))
+  (def old (.ToArray (.-CodeBuilder (record-ref bx b-il))))
+  (def cfb (ControlFlowBuilder.))
+  (def il (InstructionEncoder. (BlobBuilder. (+ (array-length old) 16)) cfb))
+  (def labels (: (mutablemap) (MutableMap int LabelHandle)))
+  (: (-> int LabelHandle))
+  (defun (label id)
+    (match (mutablemap-try-ref labels id)
+      ((Some l) l)
+      (None
+       (def l (.DefineLabel il))
+       (mutablemap-set! labels id l)
+       l)))
+  (def/mutable cursor 0)
+  (: (-> int Unit))
+  (defun (copy-to! at)
+    (when (> at cursor) (.WriteBytes (.-CodeBuilder il) old cursor (- at cursor)))
+    (set! cursor at))
+  (loop (:for f flow)
+        (:do (match f
+               ((FMark at id)
+                (copy-to! at)
+                (.MarkLabel il (label id)))
+               ((FBranch at code id)
+                (copy-to! at)
+                (match (size-at at code id)
+                  (0 (ignore 0))
+                  (2 (.Branch il (short-branch code) (label id)))
+                  (_ (.Branch il code (label id))))
+                (set! cursor (+ at 5)))
+               ((FSwitch at ids)
+                (copy-to! at)
+                ;; The labels are made before the switch: one made between
+                ;; it and its targets ends it.
+                (def targets {listing (label id) (:for id ids)})
+                (def sw (.Switch il (list-length ids)))
+                (loop (:for l targets) (:do (.Branch sw l)))
+                (set! cursor (+ at 5 (* 4 (list-length ids))))))))
+  (copy-to! (array-length old))
+  (loop (:for r (list-reverse (record-ref bx b-regions)))
+        (:do (match r
+               ((RFinally a b c d) (.AddFinallyRegion cfb (label a) (label b) (label c) (label d)))
+               ((RFault a b c d) (.AddFaultRegion cfb (label a) (label b) (label c) (label d)))
+               ((RCatch a b c d t) (.AddCatchRegion cfb (label a) (label b) (label c) (label d) t))
+               ((RFilter a b c d f) (.AddFilterRegion cfb (label a) (label b) (label c) (label d) (label f))))))
+  (Tuple il cuts))
 
 ;; Drops the stops and the local names of the method at `row`, one with no
 ;; Bjolang source, as the synthesized entry point.
