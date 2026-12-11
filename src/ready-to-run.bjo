@@ -1,0 +1,202 @@
+;; (bjoc ready-to-run) — precompiles a module of the installation with
+;; crossgen2 (ReadyToRun), as the F# compiler does (`Build.fs`,
+;; "ReadyToRun").
+;;
+;; - A program JIT-compiles less of a precompiled library at start. With
+;;   tiered compilation on, the JIT compiles a hot method again with full
+;;   optimization, so the precompiled code only replaces the first tier.
+;; - Each assembly is compiled on its own, not as one version bubble with
+;;   others, so that one of them can be rebuilt alone.
+;; - crossgen2 keeps the assembly's MVID, so the interface file written
+;;   beside it before still belongs to it.
+
+(export precompile!)
+
+(import (std prelude))
+
+(import/class
+  (ProcessStartInfo (: System.Diagnostics.ProcessStartInfo (-> ProcessStartInfo)))
+  (Process (: System.Diagnostics.Process))
+  (Version (: System.Version))
+  (ClrObject (: System.Object))
+  (Architecture (: System.Runtime.InteropServices.Architecture)))
+
+(import/extern
+  (settings-program! (: System.Diagnostics.ProcessStartInfo.FileName (-> ProcessStartInfo string void) #:set))
+  (settings-use-shell! (: System.Diagnostics.ProcessStartInfo.UseShellExecute (-> ProcessStartInfo bool void) #:set))
+  (settings-argument (: BjoProc.AddArgument (-> ProcessStartInfo string ProcessStartInfo)))
+  (process-start (: System.Diagnostics.Process.Start (-> ProcessStartInfo Process)))
+  (process-wait (: System.Diagnostics.Process.WaitForExit (-> Process void) #:blocking))
+  (process-code (: System.Diagnostics.Process.ExitCode (-> Process int) #:get))
+  (temp-file (: System.IO.Path.GetTempFileName (-> string)))
+  (runtime-directory (: System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory (-> string)))
+  (directories-in (: System.IO.Directory.GetDirectories (-> string (Array string))))
+  (directory-exists? (: System.IO.Directory.Exists (-> string bool)))
+  (path-combine (: System.IO.Path.Combine (-> string string string)))
+  (file-name-of (: System.IO.Path.GetFileName (-> string string)))
+  (file-move (: System.IO.File.Move (-> string string bool void)))
+  (version-parse (: System.Version.Parse (-> string Version)))
+  (version-major (: System.Version.Major (-> Version int) #:get))
+  (version-compare (: System.Version.CompareTo (-> Version Version int)))
+  (environment-version (: System.Environment.Version (-> Version) #:get))
+  (windows? (: System.OperatingSystem.IsWindows (-> bool)))
+  (macos? (: System.OperatingSystem.IsMacOS (-> bool)))
+  (process-architecture (: System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture (-> Architecture) #:get))
+  (object-text (: System.Object.ToString (-> ClrObject string))))
+
+;; The directory of the running runtime's implementation, without a
+;; trailing separator. crossgen2 needs `System.Private.CoreLib`, which only
+;; the implementation has.
+(: (-> string))
+(defun (framework-directory)
+  (def d (runtime-directory))
+  (if (or (string-ends-with? d "/") (string-ends-with? d "\\"))
+      (string-take d (- (string-length d) 1))
+      d))
+
+;; The operating system and architecture, as crossgen2 and the package
+;; names spell them (`portableRid`).
+(: (-> (Tuple string string)))
+(defun (platform)
+  (def arch
+    (match (string-downcase (object-text (cast ClrObject process-architecture)))
+      ("arm64" "arm64")
+      ("x86" "x86")
+      (_ "x64")))
+  (Tuple (cond ((windows?) "win") ((macos?) "osx") (else "linux")) arch))
+
+;; The NuGet package directories crossgen2 is looked for in:
+;; `NUGET_PACKAGES`, then `~/.nuget/packages`.
+(: (-> (List string)))
+(defun (package-directories)
+  (def home (match (get-environment-variable "HOME")
+              ((Some h) (Some h))
+              (None (get-environment-variable "USERPROFILE"))))
+  (def found
+    (list-append (match (get-environment-variable "NUGET_PACKAGES")
+                   ((Some d) #:when (not (= d "")) (list d))
+                   (_ '()))
+                 (match home
+                   ((Some h) (list (path-combine h ".nuget/packages")))
+                   (None '()))))
+  (match found
+    ((Cons a (Cons b Nil)) #:when (= a b) (list a))
+    (_ found)))
+
+;; The version a package directory is named by: its numeric part, so
+;; that a prerelease (`11.0.0-rc.3.26522.148`) counts as `11.0.0`.
+(: (-> string (Option Version)))
+(defun (directory-version name)
+  (match (try (version-parse (vec-ref (string-split name "-") 0)) #:catch (System.Exception))
+    ((Ok v) (Some v))
+    (_ None)))
+
+;; The crossgen2 that the F# compiler's ReadyToRun publish restored, if it
+;; is there, as the executable's path (`Build.crossgen2`):
+;; - the package for this machine whose directory is named as the running
+;;   runtime's;
+;; - else the one of the running runtime's version;
+;; - else the newest one of the same major version.
+(: (-> (Option string)))
+(defun (find-crossgen2)
+  (def (Tuple os arch) (platform))
+  (def running environment-version)
+  (def running-name (file-name-of (framework-directory)))
+  (def candidates
+    (loop (:for packages (package-directories))
+          (:let dir (path-combine packages (str "microsoft.netcore.app.crossgen2." os "-" arch)))
+          (:when (directory-exists? dir))
+          (:for d (directories-in dir))
+          (:when-let (Some v) (directory-version (file-name-of d)))
+          (:when (= (version-major v) (version-major running)))
+          (:acc out (listing (Tuple v d)))
+      => out))
+  ;; The first candidate that `better?` prefers to each other one.
+  (: (-> (-> (Tuple Version string) (Tuple Version string) bool) (Option (Tuple Version string))))
+  (defun (best better?)
+    (loop (:for c candidates)
+          (:acc b (folding None (match b ((Some x) (if (better? c x) (Some c) b)) (None (Some c)))))
+      => b))
+  (def named (list-filter (fun (c) (= (file-name-of (snd c)) running-name)) candidates))
+  (def same (list-filter (fun (c) (= (version-compare (fst c) running) 0)) candidates))
+  (def chosen
+    (match (Tuple named same)
+      ((Tuple (Cons c _) _) (Some c))
+      ((Tuple Nil (Cons c _)) (Some c))
+      (_ (best (fun (a b) (> (version-compare (fst a) (fst b)) 0))))))
+  (match chosen
+    ((Some (Tuple _ d))
+     (loop (:for name (list "crossgen2" "crossgen2.exe"))
+           (:let exe (path-combine d (str "tools/" name)))
+           (:finish (file-exists? exe) (Some exe))
+       => None))
+    (None None)))
+
+;; `find-crossgen2`, found once per process.
+(def/mutable crossgen2-found (: None (Option (Option string))))
+
+(: (-> (Option string)))
+(defun (crossgen2)
+  (match crossgen2-found
+    ((Some c) c)
+    (None
+     (def c (find-crossgen2))
+     (set! crossgen2-found (Some c))
+     c)))
+
+;; Runs `program` with `arguments`, its output in files, and returns its
+;; exit code with the first line it wrote to standard error or standard
+;; output.
+(: (-> string (List string) (Tuple int string)) #:sync)
+(defun (run-quietly program arguments)
+  (def out (temp-file))
+  (def err (temp-file))
+  (def settings (ProcessStartInfo.))
+  (settings-program! settings "/bin/sh")
+  (settings-use-shell! settings #f)
+  (loop (:for a (list-append (list "-c" "o=$1; e=$2; shift 2; exec \"$@\" <\"/dev/null\" >\"$o\" 2>\"$e\""
+                                   "sh" out err program)
+                             arguments))
+        (:do (ignore (settings-argument settings a))))
+  (def child (process-start settings))
+  (process-wait child)
+  (: (-> string string))
+  (defun (text-of path)
+    (def t (match (file-read-text path) ((Ok t) t) ((Err _) "")))
+    (ignore (file-delete path))
+    t)
+  (def said (str (text-of err) "\n" (text-of out)))
+  (def first
+    (loop (:for l (string-split said "\n"))
+          (:let t (string-trim l))
+          (:finish (not (= t "")) t)
+      => (str "exit code " (int->string (process-code child)))))
+  (Tuple (process-code child) first))
+
+;; Precompiles the assembly at `dll` in place, against the assemblies
+;; `references` that exist and the running runtime's implementation
+;; (`Build.precompile`).
+;; - Writes `DLL.r2r` and moves it over `dll`.
+;; - Returns #t when `dll` was precompiled.
+;; - Without crossgen2, does nothing. When crossgen2 fails, leaves the IL
+;;   assembly, which runs the same, and prints why on standard output.
+(: (-> string (List string) bool))
+(defun (precompile! dll references)
+  (match (crossgen2)
+    (None #f)
+    ((Some exe)
+     (def output (str dll ".r2r"))
+     (def (Tuple os arch) (platform))
+     (def args
+       (list-append (list dll "-o" output "-O" "--targetos" (match os ("win" "windows") (o o)) "--targetarch" arch
+                          "-r" (path-combine (framework-directory) "*.dll"))
+                    {listing x (:for r references) (:when (file-exists? r)) (:for x (list "-r" r))}))
+     (def (Tuple code said) (run-quietly exe args))
+     (cond
+       ((and (= code 0) (file-exists? output))
+        (file-move output dll #t)
+        #t)
+       (else
+        (ignore (file-delete output))
+        (println (str "Note: " (file-name-of dll) " is not precompiled with ReadyToRun: " said))
+        #f)))))
