@@ -1595,13 +1595,17 @@
 
 ;; Whether a loop group is lowered as a method (`loop-method`,
 ;; `loop-group-method`), which is a closure, rather than as a join: a member
-;; is called by a call that is not a jump, or `body`, where given, enters
-;; the members other than by a jump.
+;; is called by a call that is not a jump, or `body` enters the members
+;; other than by a jump.
+;; - A group with no `body` is a function's body, and is always a join. A
+;;   call of its member that is not a jump calls the function itself, at
+;;   the function's colour.
 (: (-> (List TLoopMember) (Option TypedExpr) bool))
 (defun (loop-called? members body)
   (def names {listing (record-ref m loop-name) (:for m members)})
-  (or (not (members-jump? members))
-      (match body ((Some b) (not (tail-calls-only? names b))) (None #f))))
+  (match body
+    ((Some b) (or (not (members-jump? members)) (not (tail-calls-only? names b))))
+    (None #f)))
 
 ;; A loop group as a join, its members its blocks.
 (: (-> Fx Env TypedExpr (List TLoopMember) (Option TypedExpr) (List Symbol) IrExpr))
@@ -1617,9 +1621,12 @@
              (:for (Tuple n st) (record-ref m slots))})
   (def slots {listing (slots-of m) (:for m members)})
   (def group {listing (Tuple l s) (:for l labels) (:for s slots)})
+  ;; With no `body`, a member's name is the function's: a call of it that
+  ;; is not a `TRecur` calls the function.
   (def outer
     (loop (:for m members) (:for l labels) (:for s slots)
-          (:acc en (folding (record-set env (loops (Cons group (record-ref env loops)))) (bind en (record-ref m loop-name) (BMember l s))))
+          (:acc en (folding (record-set env (loops (Cons group (record-ref env loops))))
+                            (if (some? body) (bind en (record-ref m loop-name) (BMember l s)) en)))
       => en))
   ;; A member's body reads its locals, which are its slots here.
   (: (-> TLoopMember (List Bound) Env))
@@ -1995,10 +2002,15 @@
                            (:with i 0 (+ i 1))})
                 (interleave (record-ref o positions) {listing (IrByRef (irt fx x)) (:for x (record-ref o types))} converted))
                (None ins)))
+           ;; The ambient token is a parameter like the others, so that an
+           ;; overload with another parameter in its place (`CopyToAsync`'s
+           ;; `bufferSize`) is not taken.
            (def found (resolve-foreign-method def on name (none? receiver)
-                                              {listing (irt fx a) (:for a (record-ref m type-arguments))}
-                                              params
-                                              (if ambient 1 0)))
+                                              {listing (value-type fx a) (:for a (record-ref m type-arguments))}
+                                              (if ambient
+                                                  (list-append params (list (clr-named "System.Threading.CancellationToken")))
+                                                  params)
+                                              0))
            (def ret (irt fx (record-ref m return-type)))
            ;; `set_Item` on a type whose indexer returns a writable `ref T`
            ;; (`Span<T>`): the getter's reference, stored through.
@@ -4004,6 +4016,8 @@
 ;; - An inline trait declares nothing.
 ;; - A trait standing for a .NET interface declares its helper class
 ;;   instead (`clr-helper-class`).
+;; - `Eq` and `Ord` also implement .NET's comparer interface
+;;   (`comparer-bridge`).
 (: (-> Cells Registry string Symbol Symbol TraitKind (List Symbol) (Map Symbol HMType) SrcRange (List (Result string IrClass))))
 (defun (trait-classes c reg key name var kind assoc sigs r)
   (def info (map-try-ref (record-ref reg traits) name))
@@ -4023,15 +4037,20 @@
           (match (dyn-trio c reg ns name var assoc sigs)
             ((Some t) {listing (Ok k) (:for k (dyn-classes ns (trim-at (sanitize (symbol->string name))) var assoc t r))})
             (None '())))
+        (def tname (trim-at (sanitize (symbol->string name))))
+        (def cps {listing (type-param-name v) (:for v (Cons var assoc))})
+        (def methods (trait-methods c reg name var assoc sigs))
+        (def bridge (comparer-bridge (IrOwn ns tname {listing (IrParam p) (:for p cps)}) cps name var sigs methods r))
         (Cons (Ok (IrClass (namespace ns)
-                           (name (trim-at (sanitize (symbol->string name))))
+                           (name tname)
                            (outer None)
                            (attributes 161)
-                           (type-params {listing (type-param-name v) (:for v (Cons var assoc))})
+                           (type-params cps)
                            (base None)
-                           (interfaces '())
+                           (interfaces (record-ref bridge interfaces))
                            (fields '())
-                           (methods {listing (IrMethodDef
+                           (methods (list-append
+                                     {listing (IrMethodDef
                                               (function (IrFunction (async #f) (name (record-ref m name))
                                                                     (type-params (record-ref m type-params))
                                                                     (params {listing (Tuple (str "arg" (int->string i)) pt)
@@ -4041,10 +4060,89 @@
                                                                     (body (mk (record-ref m result) r (ISeq '())))))
                                               (attributes 1478)
                                               (overrides None))
-                                             (:for m (trait-methods c reg name var assoc sigs))})
-                           (properties '())
+                                             (:for m methods)}
+                                     (record-ref bridge methods)))
+                           (properties (record-ref bridge properties))
                            (custom '())))
               trio))))))
+
+;; What a trait's interface adds to stand for a .NET comparer.
+(type (: ComparerBridge (Record (: interfaces (List IrType))
+                                (: methods (List IrMethodDef))
+                                (: properties (List IrPropertyDef)))))
+
+;; The .NET comparer the interface `self` of the trait `name` stands for
+;; (`Codegen`'s `comparerInterface`), with the trait's class parameters
+;; `cps`, implementor `var`, signatures `sigs` and methods `methods`:
+;; - `Eq` with exactly `=` and `eq-hash`: `IEqualityComparer<T>`, whose
+;;   `Equals` and `GetHashCode` call them.
+;; - `Ord` with exactly `compare`: `IComparer<T>`, whose `Compare` calls it.
+;; - Either also implements `IEvidence`, whose `AgreesWithClr` returns
+;;   false here; an impl class may say otherwise.
+;; - Each bridge method is a default implementation on the interface, an
+;;   explicit implementation as C# writes one.
+;; - Any other trait adds nothing.
+(: (-> IrType (List string) Symbol Symbol (Map Symbol HMType) (List TraitMethod) SrcRange ComparerBridge))
+(defun (comparer-bridge self cps name var sigs methods r)
+  (def members (list-sort {listing (symbol->string m) (:for (Tuple m _) (map->list sigs))}))
+  (def t (IrParam (type-param-name var)))
+  (def t-bool (clr-named "System.Boolean"))
+  (def t-int (clr-named "System.Int32"))
+  (: (-> Symbol TraitMethod))
+  (defun (method-named m)
+    (def n (trim-at (sanitize (symbol->string m))))
+    (def (Some found) (loop (:for tm methods) (:finish (= (record-ref tm name) n) (Some tm)) => None) :panic)
+    found)
+  ;; A call of the trait's method `m` on this interface, with `args`.
+  (: (-> Symbol (List IrExpr) IrExpr))
+  (defun (call-own m args)
+    (def tm (method-named m))
+    (mk (record-ref tm result) r
+        (ICall (IrOwnMethod self (record-ref tm name)
+                            (own-method-doc-id (own-class-name self) cps (record-ref tm name) '() (record-ref tm params))
+                            '())
+               (Cons (mk self r IThis) args))))
+  ;; The explicit implementation of `member` of `iface`, spelled `spelled`,
+  ;; with `params`, returning `result` from `body`.
+  (: (-> IrType string string (List IrType) IrType int IrExpr IrMethodDef))
+  (defun (explicit iface spelled member params result attributes body)
+    (IrMethodDef (function (IrFunction (async #f) (name (str spelled "." member)) (type-params '())
+                                       (params {listing (Tuple (str "arg" (int->string i)) p) (:for p params) (:with i 0 (+ i 1))})
+                                       (result result) (locals '()) (body body)))
+                 (attributes attributes)
+                 (overrides (match (resolve-instance-method iface member params)
+                              ((Ok m) (Some m))
+                              ((Err why) (fail why))))))
+  (: (-> string IrType))
+  (defun (comparer name) (IrClr (generic-definition name) (list t)))
+  (def arg0 (mk t r (IArg 0)))
+  (def arg1 (mk t r (IArg 1)))
+  (def tname (type-param-name var))
+  (def found
+    (match (Tuple (symbol->string name) members)
+      ((Tuple "Eq" (List "=" "eq-hash"))
+       (def iface (comparer "System.Collections.Generic.IEqualityComparer`1"))
+       (def spelled (str "System.Collections.Generic.IEqualityComparer<" tname ">"))
+       (Some (Tuple iface
+                    (list (explicit iface spelled "Equals" (list t t) t-bool 481 (call-own '= (list arg0 arg1)))
+                          (explicit iface spelled "GetHashCode" (list t) t-int 481 (call-own 'eq-hash (list arg0)))))))
+      ((Tuple "Ord" (List "compare"))
+       (def iface (comparer "System.Collections.Generic.IComparer`1"))
+       (def spelled (str "System.Collections.Generic.IComparer<" tname ">"))
+       (Some (Tuple iface
+                    (list (explicit iface spelled "Compare" (list t t) t-int 481 (call-own 'compare (list arg0 arg1)))))))
+      (_ None)))
+  (match found
+    ((Some (Tuple iface bridged))
+     (def evidence (clr-named "BjolangRuntime.IEvidence"))
+     (def getter (explicit evidence "BjolangRuntime.IEvidence" "get_AgreesWithClr" '() t-bool 2529
+                           (mk t-bool r (ILit (CBool #f)))))
+     (ComparerBridge (interfaces (list iface evidence))
+                     (methods (list-append bridged (list getter)))
+                     (properties (list (IrPropertyDef (name "BjolangRuntime.IEvidence.AgreesWithClr") (type t-bool)
+                                                      (getter (Some "BjolangRuntime.IEvidence.get_AgreesWithClr"))
+                                                      (setter None) (init #f))))))
+    (None (ComparerBridge (interfaces '()) (methods '()) (properties '())))))
 
 ;; The helper class `<Trait>_Clr` of the trait `name`, which stands for the
 ;; .NET interface `clr` (decl-spec §6.2, `Codegen`'s `clrHelperClassName`):
