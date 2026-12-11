@@ -36,6 +36,7 @@
 (import (std mutable map))
 (import (only (bjoc diagnostics) Diagnostic Severity diagnostic-text))
 (import (bjoc build-graph))
+(import (only (bjoc il-emit) write-runtime-config))
 
 (import/class
   (ProcessStartInfo (: System.Diagnostics.ProcessStartInfo (-> ProcessStartInfo)))
@@ -111,6 +112,10 @@
 ;;   graph build hands to a new process: its imports are not looked at.
 ;; - `lib?`: `--lib`. A source with no `main` is a library without it; one
 ;;   with a `main` goes to the F# compiler.
+;; - `runtime`: the `--runtime` settings, as `parse-runtime-setting` returns
+;;   them, the last of each name, sorted by name.
+;; - `refusal`: why a `--runtime` setting is not one, as the F# compiler
+;;   prints it.
 ;; - `own?`: whether every flag is one the driver handles. `-j` and
 ;;   `--jobs` are read and ignored: a graph build runs one module at a time.
 (type (: Request (Record (: roots (Option string))
@@ -124,6 +129,8 @@
                          (: quiet? bool)
                          (: imports-built? bool)
                          (: lib? bool)
+                         (: runtime (List (Tuple string string)))
+                         (: refusal (Option string))
                          (: own? bool))))
 
 ;; Whether `args` is the F# compiler's command line rather than a bjoc
@@ -150,6 +157,12 @@
       ((Cons "--deps-only" rest) (go rest (record-set r (deps-only? #t))))
       ((Cons "--imports-built" rest) (go rest (record-set r (imports-built? #t))))
       ((Cons "--lib" rest) (go rest (record-set r (lib? #t))))
+      ((Cons "--runtime" (Cons setting rest))
+       (match (parse-runtime-setting setting)
+         ((Ok (Tuple name value))
+          (def others {listing p (:for p (record-ref r runtime)) (:when (not (= (fst p) name)))})
+          (go rest (record-set r (runtime (sorted-by-name (Cons (Tuple name value) others))))))
+         ((Err why) (go rest (record-set r (refusal (Some why)))))))
       ((Cons "-j" (Cons _ rest)) (go rest r))
       ((Cons "--jobs" (Cons _ rest)) (go rest r))
       ((Cons "--batch" rest) (go rest (record-set r (batch? #t))))
@@ -164,7 +177,101 @@
       ((Cons a rest) #:when (string-starts-with? a "-") (go rest (record-set r (own? #f))))
       ((Cons a rest) (go rest (record-set r (files (Cons a (record-ref r files))))))))
   (go args (Request (roots None) (files '()) (batch? #f) (report None) (rest-to None)
-                    (graph? #f) (dry-run? #f) (deps-only? #f) (quiet? #f) (imports-built? #f) (lib? #f) (own? #t))))
+                    (graph? #f) (dry-run? #f) (deps-only? #f) (quiet? #f) (imports-built? #f) (lib? #f)
+                    (runtime '()) (refusal None) (own? #t))))
+
+;; ---------------------------------------------------------------------------
+;; Runtime settings
+;; ---------------------------------------------------------------------------
+
+;; What a runtime setting's value is (`Build.RuntimeSettingKind`):
+;; - `Flag`: `true` or `false`.
+;; - `Count`: a whole number from 1.
+;; - `Mode`: `true` or `false`, written as 1 or 0.
+;; - `Millis`: a number of milliseconds from 0.
+(type (: RuntimeKind (Union Flag Count Mode Millis)))
+
+;; The runtime settings a program may set, by the name `--runtime` gives
+;; them, with the `configProperties` key of the runtimeconfig each one is
+;; (`Build.runtimeSettings`).
+(: (List (Tuple string string RuntimeKind)))
+(def runtime-settings
+  (list (Tuple "gc-server" "System.GC.Server" Flag)
+        (Tuple "gc-concurrent" "System.GC.Concurrent" Flag)
+        (Tuple "gc-heap-count" "System.GC.HeapCount" Count)
+        (Tuple "gc-dynamic-adaptation" "System.GC.DynamicAdaptationMode" Mode)
+        (Tuple "tiered-compilation" "System.Runtime.TieredCompilation" Flag)
+        (Tuple "tiered-pgo" "System.Runtime.TieredPGO" Flag)
+        (Tuple "call-counting-delay" "System.Runtime.TieredCompilation.CallCountingDelayMs" Millis)
+        (Tuple "invariant-globalization" "System.Globalization.Invariant" Flag)))
+
+;; `settings` sorted by name. Each name is in it once.
+(: (-> (List (Tuple string string)) (List (Tuple string string))))
+(defun (sorted-by-name settings)
+  {listing (Tuple n v)
+           (:for n (list-sort {listing n (:for (Tuple n _) settings)}))
+           (:subloop)
+           (:for (Tuple m v) settings)
+           (:when (= m n))})
+
+;; The setting `text`, `name=value` as `--runtime` takes it, as its name and
+;; its value as the runtimeconfig writes it, or why it is not one
+;; (`Build.parseRuntimeSetting`).
+(: (-> string (Result string (Tuple string string))))
+(defun (parse-runtime-setting text)
+  (def known (string-join (list->vec {listing n (:for (Tuple n _ _) runtime-settings)}) ", "))
+  (: (-> string string int string (Result string (Tuple string string))))
+  (defun (number name value least what)
+    (match (string->int value)
+      ((Some n) #:when (>= n least) (Ok (Tuple name (int->string n))))
+      (_ (Err (str "--runtime: " name " is " what ", not '" value "'.")))))
+  (match (string-split-once text "=")
+    ((Some (Tuple name value))
+     (match (loop (:for (Tuple n _ k) runtime-settings) (:finish (= n name) (Some k)) => None)
+       (None (Err (str "--runtime: '" name "' is not a runtime setting. The settings are: " known ".")))
+       ((Some Count) (number name value 1 "a whole number from 1"))
+       ((Some Millis) (number name value 0 "a number of milliseconds from 0"))
+       ((Some _)
+        (if (or (= value "true") (= value "false"))
+            (Ok (Tuple name value))
+            (Err (str "--runtime: " name " is true or false, not '" value "'."))))))
+    (None (Err (str "--runtime: '" text "' is not name=value. The settings are: " known ".")))))
+
+;; The settings a program's runtimeconfig gets (`Build.withRuntimeDefaults`):
+;; `settings`, and the defaults that differ from .NET's, sorted by name.
+;; - `gc-dynamic-adaptation` is off with server GC, unless it is given.
+;; - `call-counting-delay` is 0, unless it is given.
+(: (-> (List (Tuple string string)) (List (Tuple string string))))
+(defun (with-runtime-defaults settings)
+  (defun (says? name) (any? #(= (fst &) name) settings))
+  (def server? (list-contains? settings (Tuple "gc-server" "true")))
+  (sorted-by-name
+   (list-append (list-append (if (and server? (not (says? "gc-dynamic-adaptation")))
+                                 (list (Tuple "gc-dynamic-adaptation" "false"))
+                                 '())
+                             (if (says? "call-counting-delay") '() (list (Tuple "call-counting-delay" "0"))))
+                settings)))
+
+;; The `configProperties` of a program with the runtime settings `settings`:
+;; each key, and its value as JSON writes it (`Build.runtimeProperties`).
+(: (-> (List (Tuple string string)) (List (Tuple string string))))
+(defun (runtime-properties settings)
+  (loop (:for (Tuple name value) (with-runtime-defaults settings))
+        (:subloop)
+        (:for (Tuple n key kind) runtime-settings)
+        (:when (= n name))
+        (:acc out (listing (Tuple key (match kind
+                                        (Mode (if (= value "true") "1" "0"))
+                                        (_ value)))))))
+
+;; Whether the runtime and the standard library are precompiled
+;; (`Paths.readyToRun`): unless `BJOLANG_NO_R2R` is set to something other
+;; than `0`.
+(: (-> bool))
+(defun (ready-to-run?)
+  (match (get-environment-variable "BJOLANG_NO_R2R")
+    ((Some v) (or (= v "") (= v "0")))
+    (None #t)))
 
 ;; Runs `program` with `arguments`, its standard streams the driver's, and
 ;; returns its exit code.
@@ -236,6 +343,9 @@
      (def files (record-ref req files))
      (cond
        ((not (record-ref req own?)) (delegate home args))
+       ((some? (record-ref req refusal))
+        (println (str "Error: " (option-ref (record-ref req refusal))))
+        1)
        ((record-ref req graph?) (run-graph home req #f))
        ((not (all? #(string-ends-with? & ".bjo") files)) (delegate home args))
        ((record-ref req batch?) (run-batch home req build))
@@ -269,6 +379,7 @@
     (if (and (not (record-ref req imports-built?)) (imports-first? source out) (imports-first? source library-out))
         (run-graph home (Request (roots roots) (files (list source)) (batch? #f) (report None) (rest-to None)
                                  (graph? #t) (dry-run? #f) (deps-only? #t) (quiet? #t) (imports-built? #f) (lib? #f)
+                                 (runtime '()) (refusal None)
                                  (own? #t))
                    #t)
         0))
@@ -290,8 +401,16 @@
      Handed)
     ((= output out)
      (def links (record-ref built links))
+     (def settings (record-ref req runtime))
+     (when (and (list-contains? settings (Tuple "tiered-compilation" "false")) (ready-to-run?))
+       (writeln (parameter-ref current-error-port)
+                "Warning: tiered-compilation is off, so this program runs the precompiled (ReadyToRun) code of the \
+                 runtime and the standard library without compiling it again, and is slower: 1.1 s became 1.4 s on \
+                 one program. Build the standard library with BJOLANG_NO_R2R=1 for this program, or leave tiered \
+                 compilation on."))
+     (write-runtime-config out (runtime-properties settings))
      (write-deps-json out)
-     (write-record home source out roots {listing p (:for (Tuple _ p) links)} links None)
+     (write-record home source out roots {listing p (:for (Tuple _ p) links)} links None settings)
      (Wrote out diagnostics))
     ((under? (path-combine home "lib") output)
      (note (str "the F# compiler builds " source ": a library of the installation"))
@@ -300,7 +419,8 @@
      (write-record home source output roots
                    (list-append (runtime-assemblies home) (record-ref built imports))
                    '()
-                   (record-ref built interface))
+                   (record-ref built interface)
+                   '())
      (Wrote output diagnostics))))
 
 (: (-> Diagnostic bool))
@@ -366,7 +486,7 @@
 (: run-batch (-> string Request Builder int) #:sync)
 (defun (run-batch home req build)
   (def files {listing (full-path f) (:for f (record-ref req files))})
-  (def roots (roots-flags (record-ref req roots)))
+  (def roots (forwarded-flags req))
   ;; The files bjoc built or rejected, as `own-line` takes them, the ones
   ;; it handed to the F# compiler, and the ones after the first library it
   ;; wrote.
@@ -588,7 +708,7 @@
 (defun (build-in-process req m)
   (def (Tuple code lines)
     (sub-batch #(exec "dotnet" (Cons (.-Location (entry-assembly)) &))
-               (Cons "--imports-built" (roots-flags (record-ref req roots)))
+               (Cons "--imports-built" (forwarded-flags req))
                (list m)))
   (match lines
     ((Cons line _)
@@ -687,6 +807,15 @@
                (else (stringbuilder-add! b c)))))
   (stringbuilder-add-string! b "\"")
   (stringbuilder->string b))
+
+;; The flags a new bjoc process needs to build as this one does: `--roots`
+;; and `--runtime` (`Build.forwardedArguments`).
+(: (-> Request (List string)))
+(defun (forwarded-flags req)
+  (list-append (roots-flags (record-ref req roots))
+               (loop (:for (Tuple n v) (record-ref req runtime))
+                     (:acc out (folding '() (list-append out (list "--runtime" (str n "=" v)))))
+                 => out)))
 
 (: (-> (Option string) (List string)))
 (defun (roots-flags roots)
@@ -793,8 +922,9 @@
 ;;   links, is judged by its time.
 ;; - `facts`: the files the module is made of and its import forms
 ;;   (`fact-lines`), which the staleness check reads instead of the source.
-(: (-> string string string (Option string) (List string) (List (Tuple string string)) (Option string) void))
-(defun (write-record home source out roots deps links iface)
+(: (-> string string string (Option string) (List string) (List (Tuple string string)) (Option string)
+       (List (Tuple string string)) void))
+(defun (write-record home source out roots deps links iface settings)
   (def dir (directory-of out))
   (def doc (change-extension source ".bjodoc"))
   (def facts (facts-of home source))
@@ -816,7 +946,8 @@
         ((Some file) (list (str "roots " (rel file))))
         (None '()))
       (list-append
-       {listing (str "source " (rel s)) (:for s sources)}
+       (list-append {listing (str "runtime " n "=" v) (:for (Tuple n v) settings)}
+                    {listing (str "source " (rel s)) (:for s sources)})
        (list-append
         {listing (str "dep " (rel p)) (:for p (sorted-distinct {listing (full-path p) (:for p deps)}))}
         (list-append
