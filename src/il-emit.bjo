@@ -1276,6 +1276,61 @@
     (("System.IntPtr" "System.UIntPtr") (op bx ILOpCode.Stelem_i))
     (else (if (reference-type? t) (op bx ILOpCode.Stelem_ref) (op-token bx ILOpCode.Stelem tok)))))
 
+;; Loads an array element of type `t`, with the instruction of its kind
+;; for a primitive or a reference.
+(: (-> Em Bx IrType Unit))
+(defun (load-element em bx t)
+  (case (primitive-name t)
+    ("System.SByte" (op bx ILOpCode.Ldelem_i1))
+    (("System.Boolean" "System.Byte") (op bx ILOpCode.Ldelem_u1))
+    ("System.Int16" (op bx ILOpCode.Ldelem_i2))
+    (("System.UInt16" "System.Char") (op bx ILOpCode.Ldelem_u2))
+    ("System.Int32" (op bx ILOpCode.Ldelem_i4))
+    ("System.UInt32" (op bx ILOpCode.Ldelem_u4))
+    (("System.Int64" "System.UInt64") (op bx ILOpCode.Ldelem_i8))
+    ("System.Single" (op bx ILOpCode.Ldelem_r4))
+    ("System.Double" (op bx ILOpCode.Ldelem_r8))
+    (("System.IntPtr" "System.UIntPtr") (op bx ILOpCode.Ldelem_i))
+    (else (if (reference-type? t) (op bx ILOpCode.Ldelem_ref) (op-token bx ILOpCode.Ldelem (type-token em t))))))
+
+;; The name of the array helper of `BjolangRuntime` that `m` is, whose
+;; body the emitter writes in place of a call, as F#'s Codegen writes
+;; `a[i]` and `a.Length`: `arraysubref`, `arraysublength` or
+;; `arraysubset_BANG`. None for another method.
+(: (-> MethodBase (Option string)))
+(defun (array-helper m)
+  (def name (.-Name m))
+  (if (and (.-IsStatic m)
+           (= (.-Name (.-DeclaringType m)) "BjolangRuntime")
+           (list-contains? (list "arraysubref" "arraysublength" "arraysubset_BANG") name))
+      (Some name)
+      None))
+
+;; Whether `e` is a call of `arraysubset_BANG`, which a statement writes as
+;; `stelem` (`emit-array-store`).
+(: (-> IrExpr bool))
+(defun (array-store? e)
+  (match (record-ref e node)
+    ((ICall (IrMethod mb _ (Cons _ Nil)) (Cons _ (Cons _ (Cons _ Nil))))
+     (= (array-helper mb) (Some "arraysubset_BANG")))
+    (_ #f)))
+
+;; Writes `e`, a call of `arraysubset_BANG` whose value is not wanted, as
+;; the store it makes.
+(: (-> Em Bx IrExpr Unit))
+(defun (emit-array-store em bx e)
+  (match (record-ref e node)
+    ((ICall (IrMethod _ _ (Cons elt Nil)) (Cons a (Cons i (Cons v Nil))))
+     (when (record-ref bx b-live)
+       (def base (record-ref bx b-depth))
+       (emit-as em bx a (record-ref a type))
+       (emit-as em bx i (clr-named-type "System.Int32"))
+       (emit-as em bx v elt)
+       (when (record-ref bx b-live)
+         (store-element em bx elt (type-token em elt))
+         (set-depth! bx base))))
+    (_ (fail! "an array store that is not a call of arraysubset_BANG"))))
+
 ;; Pushes the 64-bit or native-sized constant `v` (in the range of a
 ;; `long`) as Roslyn does: as an `int` widened by `widen` when it is in the
 ;; range of one, three bytes or fewer in place of nine.
@@ -1528,6 +1583,17 @@
     ((Some m) (Some m))
     (None (declared-on from))))
 
+;; Whether a reference of type `from` is always one of type `to`, so that
+;; a cast from one to the other needs no `castclass`: `to` is `Object`, or
+;; both are .NET types with no type arguments and `to` is a base class or
+;; an interface of `from`.
+(: (-> IrType IrType bool))
+(defun (upcast? from to)
+  (or (= (canonical-type to) "System.Object")
+      (match (Tuple (resolved from) (resolved to))
+        ((Tuple (IrClr f Nil) (IrClr t Nil)) (.IsAssignableFrom t f))
+        (_ #f))))
+
 ;; Converts the value on the stack from `from` to `to`, as a C# cast.
 (: (-> Em Bx IrType IrType Unit))
 (defun (emit-cast em bx from to)
@@ -1553,7 +1619,7 @@
      (op-token bx ILOpCode.Box (type-token em from))
      (op-token bx ILOpCode.Unbox_any (type-token em to)))
     ((and (reference-type? from) (reference-type? to))
-     (when (not (= (canonical-type to) "System.Object")) (op-token bx ILOpCode.Castclass (type-token em to))))
+     (when (not (upcast? from to)) (op-token bx ILOpCode.Castclass (type-token em to))))
     (else (fail! (str "a cast from " (canonical-type from) " to " (canonical-type to))))))
 
 ;; Writes `e`, leaving its value on the stack unless its type is `Void`.
@@ -1586,8 +1652,10 @@
 ;; A value dropped that has no effect (`pure-leaf?`) is not written at all.
 (: (-> Em Bx IrExpr IrType Unit))
 (defun (emit-as em bx e t)
-  (unless (and (void-type? t) (pure-leaf? e))
-    (emit-as-written em bx e t)))
+  (cond
+    ((and (void-type? t) (pure-leaf? e)) (ignore 0))
+    ((and (void-type? t) (array-store? e)) (emit-array-store em bx e))
+    (else (emit-as-written em bx e t))))
 
 ;; Whether `e` only pushes a value, with no effect: nothing need be written
 ;; when the value is not wanted.
@@ -1633,6 +1701,15 @@
 
 ;; Writes the receiver of an instance member: a value type's or a type
 ;; parameter's by its address. Returns whether it is by address.
+(: (-> IrExpr IrType))
+(defun (stack-type e)
+  ;; A shared value is read from a field of the type of the value made,
+  ;; which may be more precise than the type the IR gives it (a factory's
+  ;; sealed class, where the IR has the trait's interface).
+  (match (record-ref e node)
+    ((IShared x) (record-ref x type))
+    (_ (record-ref e type))))
+
 (: (-> Em Bx IrExpr bool))
 (defun (emit-receiver em bx x)
   (def t (record-ref x type))
@@ -1670,11 +1747,16 @@
        (match (type-args on)
          ((Cons c _) (op-token bx ILOpCode.Constrained (type-token em c)))
          (Nil (fail! (str "a static interface method on " (canonical-type on))))))
-     (op-token bx ILOpCode.Call t))
+     (match (Tuple (array-helper d) targs)
+       ((Tuple (Some "arraysubref") (Cons elt Nil)) (load-element em bx elt))
+       ((Tuple (Some "arraysublength") _)
+        (op bx ILOpCode.Ldlen)
+        (op bx ILOpCode.Conv_i4))
+       (_ (op-token bx ILOpCode.Call t))))
     (else
      (match xs
        ((Cons recv rest)
-        (def rt (record-ref recv type))
+        (def rt (stack-type recv))
         (def by-address (emit-receiver em bx recv))
         ;; A receiver typed by an interface, for a method of a class.
         (when (and (not by-address) (not (.-IsInterface declaring))
