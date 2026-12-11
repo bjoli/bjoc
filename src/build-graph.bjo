@@ -1,0 +1,425 @@
+;; (bjoc build-graph) — the graph of modules a build reaches, and whether a
+;; module's `.dll` is current, as the F# compiler's `BuildGraph` and
+;; `Pipeline.isCurrent` judge them.
+;;
+;; - `read-graph`: the given sources and everything they import, in an order
+;;   where each module comes after what it imports.
+;; - `module-current?`: whether a module's `.dll` is current against the
+;;   `.dll`s of its imports as they are on disk now (`upToDateAgainst`).
+;; - `affected-modules`: the modules that are behind, and the ones that may
+;;   have to be built because something they import may be.
+;; - Reads build records (`BuildRecord`): `record-lines`, `value-of`,
+;;   `resolve-in`, `library-record`.
+;; - Not ported: the checks on a package's frameworks and NuGet packages
+;;   (`Frameworks.declarationsChanged`, `NuGetRefs.changedSince`), and the
+;;   recorded `fact-import` lines: the imports are always read from the
+;;   source.
+
+(export Graph
+        facts-of
+        LibraryRecord
+        mtime
+        record-lines
+        value-of
+        resolve-in
+        library-record
+        interface-digest
+        runtime-assemblies
+        configure-build-roots!
+        sources-under
+        imported-sources
+        read-graph
+        module-current?
+        affected-modules)
+
+(import (std prelude))
+(import (std mutable map))
+(import (bjoc fail))
+(import (only (bjoc ast) ImportSpec))
+(import (only (bjoc front) file-imports source-facts))
+(import (only (bjoc load-dll) resolve-import))
+(import (only (bjoc module-key) maker-for module-key-of-path package-root configure-roots! standard-roots Root))
+(import (only (bjoc project-inputs) load-roots))
+
+(import/class
+  (DateTime (: System.DateTime)))
+
+(import/extern
+  (clr-mtime (: System.IO.File.GetLastWriteTimeUtc (-> string DateTime)))
+  (clr-ticks (: System.DateTime.Ticks (-> DateTime long) #:get))
+  (full-path (: System.IO.Path.GetFullPath (-> string string)))
+  (path-rooted? (: System.IO.Path.IsPathRooted (-> string bool)))
+  (path-combine (: System.IO.Path.Combine (-> string string string)))
+  (directory-of (: System.IO.Path.GetDirectoryName (-> string string)))
+  (file-name-of (: System.IO.Path.GetFileName (-> string string)))
+  (change-extension (: System.IO.Path.ChangeExtension (-> string string string)))
+  (directory-exists? (: System.IO.Directory.Exists (-> string bool)))
+  (files-in (: System.IO.Directory.GetFiles (-> string string (Array string))))
+  (directories-in (: System.IO.Directory.GetDirectories (-> string (Array string)))))
+
+;; ---------------------------------------------------------------------------
+;; Build records
+;; ---------------------------------------------------------------------------
+
+;; A file's last write, in ticks; 0 when it does not exist.
+(: (-> string long))
+(defun (mtime path)
+  (if (file-exists? path) (clr-ticks (clr-mtime path)) 0L))
+
+;; The lines of the record beside `path`, or none.
+(: (-> string (List string)))
+(defun (record-lines path)
+  (match (file-read-text (change-extension path ".bjobuild"))
+    ((Ok text) (vec->list (string-split text "\n")))
+    ((Err _) '())))
+
+;; A path read from a record in `dir` (`BuildRecord.resolveIn`).
+(: (-> string string string))
+(defun (resolve-in dir path)
+  (if (path-rooted? path) path (full-path (path-combine dir path))))
+
+;; The value of `line` when its key is `key`.
+(: (-> string string (Option string)))
+(defun (value-of key line)
+  (if (string-starts-with? line (str key " "))
+      (Some (string-drop line (+ (string-count key) 1)))
+      None))
+
+;; What the staleness check reads from a library's record
+;; (`BuildRecord.Record`). Paths are full.
+;; - `compiler`: the compiler that built it.
+;; - `deps`: every assembly the build linked.
+;; - `interface`: its interface digest, when it has one.
+;; - `interface-of`: the digest of each linked module as the build saw it.
+;; - `fact-sources`: the files the module is made of, when the record says.
+;; - `sources`: every `source` line.
+(type (: LibraryRecord (Record (: compiler (Option string))
+                               (: deps (List string))
+                               (: interface (Option string))
+                               (: interface-of (List (Tuple string string)))
+                               (: fact-sources (Option (List string)))
+                               (: sources (List string)))))
+
+;; The record of the build that wrote `dll`, if that is what is on disk now
+;; (`BuildRecord.ofArtefact`): its `output` is `dll`, its `written` is the
+;; `.dll`'s last write, and the interface file it names exists.
+(: (-> string (Option LibraryRecord)))
+(defun (library-record dll*)
+  (def dll (full-path dll*))
+  (def lines (record-lines dll))
+  (def dir (directory-of dll))
+  (defun (values key) {listing v (:for l lines) (:when-let (Some v) (value-of key l))})
+  (defun (paths key) {listing (resolve-in dir v) (:for v (values key))})
+  (def facts? (list-contains? lines "facts"))
+  (cond
+    ((not (file-exists? dll)) None)
+    ((not (= (paths "output") (list dll))) None)
+    ((not (= (values "written") (list (long->string (mtime dll))))) None)
+    ((and (list-contains? lines "interface-file") (not (file-exists? (change-extension dll ".bjoi")))) None)
+    (else
+     (Some (LibraryRecord
+            (compiler (match (paths "compiler") ((Cons c _) (Some c)) (Nil None)))
+            (deps (paths "dep"))
+            (interface (match (values "interface") ((Cons d _) (Some d)) (Nil None)))
+            (interface-of {listing (Tuple (resolve-in dir p) d)
+                                   (:for v (values "interface-of"))
+                                   (:when-let (Some (Tuple d p)) (string-split-once v " "))})
+            (fact-sources (if facts? (Some (paths "fact-source")) None))
+            (sources (paths "source")))))))
+
+;; The interface digest of a built library, if its record vouches for one
+;; (`BuildRecord.interfaceOf`).
+(: (-> string (Option string)))
+(defun (interface-digest dll)
+  (match (library-record dll)
+    ((Some r) (record-ref r interface))
+    (None None)))
+
+;; The runtime's assemblies, as an installed compiler links them
+;; (`Paths.runtimeAssemblies`).
+(: (-> string (List string)))
+(defun (runtime-assemblies home)
+  {listing p
+           (:for name (list "BjolangRuntime" "SchemeList" "BjoString" "BjoRx"))
+           (:let p (path-combine home (str "bin/compiler/" name ".dll")))
+           (:when (file-exists? p))})
+
+;; ---------------------------------------------------------------------------
+;; Imports
+;; ---------------------------------------------------------------------------
+
+;; Sets the package roots of `roots`, a `--roots` file, for resolving
+;; imports.
+(: (-> string (Option string) void))
+(defun (configure-build-roots! home roots)
+  (match roots
+    ((Some file) (configure-roots! (load-roots file (standard-roots home))))
+    (None unit)))
+
+;; The imports of each source read so far, by full path, or why they could
+;; not be read.
+(def imports-read (: (mutablemap) (MutableMap string (Result string (List (Tuple ImportSpec SrcRange))))))
+
+;; The imports of the module at `path`, the implicit prelude's first.
+(: (-> string string (Result string (List ImportSpec))))
+(defun (imports-of home path)
+  (def found
+    (match (mutablemap-try-ref imports-read path)
+      ((Some r) r)
+      (None
+       (def r (match (try (file-imports home path (module-key-of-path (maker-for home) path)) #:catch (System.Exception))
+                ((Ok r) r)
+                ((Err e) (Err (.-Message e)))))
+       (mutablemap-set! imports-read path r)
+       r)))
+  (match found
+    ((Ok pairs) (Ok {listing spec (:for (Tuple spec _) pairs)}))
+    ((Err m) (Err m))))
+
+;; The facts of the module at `path` (`source-facts`): the files it is made
+;; of and its import forms, or the message of the error that stopped reading
+;; them.
+(: (-> string string (Result string (Tuple (List string) (List (Option string))))))
+(defun (facts-of home path)
+  (match (try (source-facts home path (module-key-of-path (maker-for home) path)) #:catch (System.Exception))
+    ((Ok r) r)
+    ((Err e) (Err (.-Message e)))))
+
+;; Whether the package that holds `source` is built by another project
+;; (`Paths.builtBy`).
+(: (-> string string bool))
+(defun (built-elsewhere? home source)
+  (match (package-root (maker-for home) source)
+    ((Some root) (some? (record-ref root built-by)))
+    (None #f)))
+
+;; The sources of the modules `path` imports, as full paths, each once
+;; (`Pipeline.importedSources`): an import that resolves to an assembly with
+;; a `.bjo` beside it, not built by another project. Raises when the imports
+;; cannot be read.
+(: (-> string string (List string)))
+(defun (imported-sources home path)
+  (def specs
+    (match (imports-of home path)
+      ((Ok specs) specs)
+      ((Err message) (fail message))))
+  (loop (:for spec specs)
+        (:when-let (Ok artefact) (resolve-import home path spec))
+        (:let source (full-path (change-extension artefact ".bjo")))
+        (:when (and (file-exists? source) (not (built-elsewhere? home source))))
+        (:acc seen (folding '() (if (list-contains? seen source) seen (Cons source seen))))
+    => (list-reverse seen)))
+
+;; ---------------------------------------------------------------------------
+;; Staleness
+;; ---------------------------------------------------------------------------
+
+;; Whether the module at `path`'s `.dll` is current, without building
+;; anything (`Pipeline.isCurrent`). Against the `.dll`s of its imports as
+;; they are on disk now.
+;; - Stale without a `.dll` or its interface file.
+;; - Stale when the compiler that built it, a runtime assembly, or one of its
+;;   files was written after it, or it was built against the runtime in
+;;   another directory.
+;; - Stale when an import does not resolve, or an import or a module it
+;;   linked was written after it, unless the build saw the interface that
+;;   module has now (early cutoff).
+;; - The compiler is the one its record names, where the F# compiler takes
+;;   itself: a module either compiler built is judged against that one.
+(: (-> string string bool))
+(defun (module-current? home path)
+  (def dll (change-extension path ".dll"))
+  (def built (mtime dll))
+  (def record (library-record dll))
+  (def runtime {listing (full-path p) (:for p (runtime-assemblies home))})
+  (defun (no-later? p) (<= (mtime p) built))
+  (defun (unchanged dep)
+    (def dep-built (mtime dep))
+    (and (> dep-built 0L)
+         (or (<= dep-built built)
+             (match record
+               ((Some r)
+                (match (loop (:for (Tuple p d) (record-ref r interface-of)) (:finish (= p (full-path dep)) (Some d)) => None)
+                  ((Some seen) (= (interface-digest dep) (Some seen)))
+                  (None #f)))
+               (None #f)))))
+  (def runtime-moved?
+    (match record
+      ((Some r)
+       (def names {listing (file-name-of p) (:for p runtime)})
+       (loop (:for d (record-ref r deps))
+             (:finish (and (list-contains? names (file-name-of d))
+                           (not (list-contains? runtime d))
+                           (file-exists? (path-combine (directory-of d) "BjolangRuntime.dll")))
+                      #t)
+         => #f))
+      (None #f)))
+  (defun (own-sources)
+    (match (facts-of home path)
+      ((Ok (Tuple fs _)) fs)
+      ((Err _) (list path))))
+  (def sources
+    (match record
+      ((Some r)
+       (match (record-ref r fact-sources)
+         ((Some fs) fs)
+         (None (own-sources))))
+      (None (own-sources))))
+  (and (> built 0L)
+       (file-exists? (change-extension dll ".bjoi"))
+       (match record
+         ((Some r) (match (record-ref r compiler) ((Some c) (no-later? c)) (None #t)))
+         (None #t))
+       (not runtime-moved?)
+       (all? no-later? runtime)
+       (all? #(or (not (file-exists? &)) (no-later? &)) sources)
+       (match (imports-of home path)
+         ((Ok specs)
+          (all? (fun (spec)
+                  (match (resolve-import home path spec)
+                    ((Ok dep) (unchanged dep))
+                    ((Err _) #f)))
+                specs))
+         ((Err _) #f))
+       (match record
+         ((Some r) (all? unchanged {listing d (:for d (record-ref r deps)) (:when (not (list-contains? runtime d)))}))
+         (None #t))))
+
+;; ---------------------------------------------------------------------------
+;; The graph
+;; ---------------------------------------------------------------------------
+
+;; The sources under `path`: the file itself, or every `.bjo` below a
+;; directory, except under directories whose names begin with a dot
+;; (`BuildGraph.sourcesUnder`). Raises when there is neither.
+(: (-> string (List string)))
+(defun (sources-under path)
+  (: (-> string (List string)))
+  (defun (walk dir)
+    (list-append (list-sort (vec->list (array->vec (files-in dir "*.bjo"))))
+                 (loop (:for sub (list-sort (vec->list (array->vec (directories-in dir)))))
+                       (:when (not (string-starts-with? (file-name-of sub) ".")))
+                       (:acc out (folding '() (list-append out (walk sub))))
+                   => out)))
+  (def full (full-path path))
+  (cond
+    ((directory-exists? full) (list-sort {listing (full-path f) (:for f (walk full))}))
+    ((file-exists? full) (list full))
+    (else (fail (str "--build-graph: no such file or directory '" path "'.")))))
+
+;; The graph a set of sources and their imports make (`BuildGraph.Graph`).
+;; - `order`: every module, each after all it imports.
+;; - `imports`: what each module imports, of the modules in the graph.
+;; - `imported-by`: what imports each module.
+;; - `unreadable`: the modules whose imports could not be read. Built
+;;   anyway, so that the compiler says what is wrong, and counted stale.
+(type (: Graph (Record (: order (List string))
+                       (: imports (MutableMap string (List string)))
+                       (: imported-by (MutableMap string (List string)))
+                       (: unreadable (List string)))))
+
+;; One import cycle among `modules`, as a chain that starts and ends with
+;; the same module (`findCycle`).
+(: (-> (MutableMap string (List string)) (List string) (List string)))
+(defun (find-cycle imports modules)
+  (def visited (: (mutablemap) (MutableMap string bool)))
+  (: (-> (List string) string (Option (List string))))
+  (defun (visit path m)
+    (cond
+      ((list-contains? path m)
+       (def chain (list-reverse (Cons m path)))
+       (Some (loop (:for x chain) (:acc out (folding '() (if (or (not (list-empty? out)) (= x m)) (list-append out (list x)) out))) => out)))
+      ((mutablemap-contains? visited m) None)
+      (else
+       (def found
+         (let try-next ((nexts (list-filter #(list-contains? modules &) (mutablemap-ref-or imports m '()))))
+           (match nexts
+             (Nil None)
+             ((Cons next more)
+              (match (visit (Cons m path) next)
+                ((Some c) (Some c))
+                (None (try-next more)))))))
+       (mutablemap-set! visited m #t)
+       found)))
+  (let try-from ((ms modules))
+    (match ms
+      (Nil modules)
+      ((Cons m more)
+       (match (visit '() m)
+         ((Some c) c)
+         (None (try-from more)))))))
+
+;; The graph of `sources` and everything they import, however far down
+;; (`readGraph`), or the error that an import cycle makes.
+;; - With `deps-only?`, the sources themselves are left out
+;;   (`withoutSources`).
+(: (-> string (List string) bool (Result string Graph)))
+(defun (read-graph home sources deps-only?)
+  (def imports (: (mutablemap) (MutableMap string (List string))))
+  (def/mutable unreadable '())
+  (let next ((queue sources))
+    (match queue
+      (Nil unit)
+      ((Cons m rest)
+       (if (mutablemap-contains? imports m)
+           (next rest)
+           (let ()
+             (def found
+               (match (try (imported-sources home m) #:catch (System.Exception))
+                 ((Ok fs) fs)
+                 ((Err _) (set! unreadable (Cons m unreadable)) '())))
+             (mutablemap-set! imports m found)
+             (next (list-append rest {listing d (:for d found) (:when (not (mutablemap-contains? imports d)))})))))))
+  (def modules (list-sort (->list (mutablemap-keys imports))))
+  (def imported-by (: (mutablemap) (MutableMap string (List string))))
+  (loop (:for m modules) (:do (mutablemap-set! imported-by m '())))
+  (loop (:for m modules)
+        (:subloop)
+        (:for d (mutablemap-ref-or imports m '()))
+        (:do (mutablemap-set! imported-by d (Cons m (mutablemap-ref-or imported-by d '())))))
+  ;; Kahn's algorithm, taking the ready modules in name order.
+  (def remaining (: (mutablemap) (MutableMap string int)))
+  (loop (:for m modules) (:do (mutablemap-set! remaining m (list-length (mutablemap-ref-or imports m '())))))
+  (def order
+    (let go ((ready (list-filter #(= (mutablemap-ref-or remaining & 0) 0) modules)) (out '()))
+      (match (list-sort ready)
+        (Nil (list-reverse out))
+        ((Cons m more)
+         (def released
+           (loop (:for user (mutablemap-ref-or imported-by m '()))
+                 (:do (mutablemap-set! remaining user (- (mutablemap-ref-or remaining user 0) 1)))
+                 (:when (= (mutablemap-ref-or remaining user 0) 0))
+                 (:acc xs (listing user))
+             => xs))
+         (go (list-append more released) (Cons m out))))))
+  (cond
+    ((< (list-length order) (list-length modules))
+     (def stuck (list-filter #(> (mutablemap-ref-or remaining & 0) 0) modules))
+     (Err (str "Import Error: these modules import each other, so none of them can be built first: "
+               (string-join (list->vec (find-cycle imports stuck)) " -> "))))
+    (else
+     (def dropped (if deps-only? sources '()))
+     (defun (keep ms) (list-filter #(not (list-contains? dropped &)) ms))
+     (def kept-imports (: (mutablemap) (MutableMap string (List string))))
+     (def kept-by (: (mutablemap) (MutableMap string (List string))))
+     (loop (:for m (keep order))
+           (:do (mutablemap-set! kept-imports m (keep (mutablemap-ref-or imports m '())))
+                (mutablemap-set! kept-by m (keep (mutablemap-ref-or imported-by m '())))))
+     (Ok (Graph (order (keep order)) (imports kept-imports) (imported-by kept-by) (unreadable unreadable))))))
+
+;; The modules that are behind, and the ones that may have to be built: the
+;; ones behind, and the ones that import one that may be
+;; (`affectedModules`). A module of the second kind is decided when its
+;; imports are done.
+(: (-> string Graph (Tuple (List string) (List string))))
+(defun (affected-modules home graph)
+  (let go ((ms (record-ref graph order)) (behind '()) (affected '()))
+    (match ms
+      (Nil (Tuple (list-reverse behind) (list-reverse affected)))
+      ((Cons m more)
+       (cond
+         ((or (list-contains? (record-ref graph unreadable) m) (not (module-current? home m)))
+          (go more (Cons m behind) (Cons m affected)))
+         ((any? #(list-contains? affected &) (mutablemap-ref-or (record-ref graph imports) m '()))
+          (go more behind (Cons m affected)))
+         (else (go more behind affected)))))))
