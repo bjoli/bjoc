@@ -14,9 +14,8 @@
 ;; - Prints a module's errors and warnings as the F# compiler does
 ;;   (`Diagnostics.report`), and rejects a module with errors.
 ;; - Hands every other command line to the F# compiler unchanged, and returns
-;;   its exit code: other flags, several files, `--lib` on a program, a
-;;   library in the installation's `lib`, and a module that bjoc does not
-;;   compile.
+;;   its exit code: other flags, several files, a library in the
+;;   installation's `lib`, and a module that bjoc does not compile.
 ;; - Builds stale imports first with a graph build (`--build-graph
 ;;   --deps-only`), when the record says something other than the file
 ;;   itself changed, or a module it links lost its output (`bjo`'s
@@ -33,6 +32,7 @@
 
 (import (std prelude))
 (import (only (std maths) quotient remainder))
+(import (only (std crypto hash) hash-string))
 (import (std mutable map))
 (import (only (bjoc diagnostics) Diagnostic Severity diagnostic-text))
 (import (bjoc build-graph))
@@ -42,7 +42,12 @@
   (ProcessStartInfo (: System.Diagnostics.ProcessStartInfo (-> ProcessStartInfo)))
   (Process (: System.Diagnostics.Process))
   (Assembly (: System.Reflection.Assembly))
-  (DateTime (: System.DateTime)))
+  (DateTime (: System.DateTime))
+  (FileStream (: System.IO.FileStream (-> string FileMode FileAccess FileShare FileStream)))
+  (FileMode (: System.IO.FileMode))
+  (FileAccess (: System.IO.FileAccess))
+  (FileShare (: System.IO.FileShare))
+  (DirectoryInfo (: System.IO.DirectoryInfo)))
 
 (import/extern
   (settings-program! (: System.Diagnostics.ProcessStartInfo.FileName (-> ProcessStartInfo string void) #:set))
@@ -54,6 +59,11 @@
   (entry-assembly (: System.Reflection.Assembly.GetEntryAssembly (-> Assembly)))
   (set-environment-variable! (: System.Environment.SetEnvironmentVariable (-> string string void)))
   (clr-mtime (: System.IO.File.GetLastWriteTimeUtc (-> string DateTime)))
+  (utc-now (: System.DateTime.UtcNow (-> DateTime) #:get))
+  (temp-directory (: System.IO.Path.GetTempPath (-> string)))
+  (create-directory (: System.IO.Directory.CreateDirectory (-> string DirectoryInfo)))
+  (hex-string (: System.Convert.ToHexString (-> (Array byte) string)))
+  (sleep-ms (: System.Threading.Thread.Sleep (-> int void) #:blocking))
   (clr-ticks (: System.DateTime.Ticks (-> DateTime long) #:get))
   (write-all-text (: System.IO.File.WriteAllText (-> string string void)))
   (full-path (: System.IO.Path.GetFullPath (-> string string)))
@@ -95,8 +105,9 @@
                         Handed)))
 
 ;; What `bjoc` builds a module with: the source, the output path of a
-;; program and the roots file.
-(type (: Builder (-> string string (Option string) Built)))
+;; program, the roots file, and whether a module with a `main` is built as
+;; a library (`--lib`).
+(type (: Builder (-> string string (Option string) bool Built)))
 
 ;; A command line as the driver reads it.
 ;; - `roots`: the file `--roots` names.
@@ -110,8 +121,7 @@
 ;;   `--dry-run`, `--deps-only`, `--quiet`.
 ;; - `imports-built?`: `--imports-built`, bjoc's own flag for a module a
 ;;   graph build hands to a new process: its imports are not looked at.
-;; - `lib?`: `--lib`. A source with no `main` is a library without it; one
-;;   with a `main` goes to the F# compiler.
+;; - `lib?`: `--lib`: a source with a `main` is built as a library too.
 ;; - `runtime`: the `--runtime` settings, as `parse-runtime-setting` returns
 ;;   them, the last of each name, sorted by name.
 ;; - `refusal`: why a `--runtime` setting is not one, as the F# compiler
@@ -325,10 +335,38 @@
     ((Some path) path)
     (None (path-combine home "bin/compiler/Bjolang.dll"))))
 
-;; Runs the F# compiler with the command line `args`.
+;; Runs the F# compiler with the command line `args`, and claims the
+;; records it wrote (`claim-records!`).
 (: delegate (-> string (List string) int) #:sync)
 (defun (delegate home args)
-  (exec "dotnet" (Cons (fallback-compiler home) args)))
+  (def start (clr-ticks utc-now))
+  (def code (exec "dotnet" (Cons (fallback-compiler home) args)))
+  (claim-records! (match (try (record-ref (parse args) files) #:catch (System.Exception))
+                    ((Ok files) {listing f (:for f files) (:when (string-ends-with? f ".bjo"))})
+                    ((Err _) '()))
+                  start)
+  code)
+
+;; Makes each build record of `sources` written since `start` (ticks) name
+;; this bjoc as its compiler. `bjo` builds a file again when its record
+;; names another compiler than `BJOLANG_COMPILER`, and the F# compiler
+;; writes its own path there for a file bjoc handed it. A newer bjoc still
+;; makes the file stale.
+(: (-> (List string) long void))
+(defun (claim-records! sources start)
+  (loop (:for source sources)
+        (:let record (change-extension (full-path source) ".bjobuild"))
+        (:when (>= (mtime record) start))
+        (:do
+         (def dir (directory-of record))
+         (def lines (record-lines record))
+         (def claimed
+           {listing (if (string-starts-with? l "compiler ")
+                        (str "compiler " (relative-to dir (.-Location (entry-assembly))))
+                        l)
+                    (:for l lines)
+                    (:when (not (= l "")))})
+         (write-all-text record (str (string-join (list->vec claimed) "\n") "\n")))))
 
 ;; Handles the F# compiler's command line `args`; returns the exit code.
 (: driver-main (-> (List string) Builder int) #:sync)
@@ -352,9 +390,19 @@
        (else
         (match files
           ((List source)
+           ;; The F# compiler's first and last progress lines
+           ;; (`Diagnostics.progress`), not each step's. `--quiet` does not
+           ;; hide them: it is for a graph build.
            (match (attempt home req (full-path source) build)
-             ((Wrote _ ds) (print-diagnostics ds) 0)
-             ((Rejected ds) (print-diagnostics ds) 1)
+             ((Wrote out ds)
+              (println (str "Compiling " source))
+              (print-diagnostics ds)
+              (println (str "Successfully built " out))
+              0)
+             ((Rejected ds)
+              (println (str "Compiling " source))
+              (print-diagnostics ds)
+              1)
              (Handed (delegate home args))))
           (_ (delegate home args))))))))
 
@@ -366,7 +414,9 @@
 ;; - A library in the installation's `lib` goes to the F# compiler, which
 ;;   precompiles it (ReadyToRun).
 ;; - Builds stale imports first, with a graph build (`run-graph`), unless
-;;   `--imports-built` says they are.
+;;   `--imports-built` says they are. With it, as a graph build's worker,
+;;   builds while it holds the module's lock (`with-module-lock`), and
+;;   builds nothing when another compiler built the module meanwhile.
 ;; - A report line the diagnostics do not explain (`handed-line?`) sends
 ;;   the file to the F# compiler: a crash, a declaration the emitter cannot
 ;;   write, or an error recorded outside the check.
@@ -385,7 +435,15 @@
         0))
   (cond
     ((not (= deps 0)) Handed)
-    (:def built (build source out roots))
+    (:def built
+      (if (record-ref req imports-built?)
+          (with-module-lock source
+                            #(not (module-current? home source))
+                            None
+                            #(Some (build source out roots (record-ref req lib?))))
+          (Some (build source out roots (record-ref req lib?)))))
+    ((none? built) (Wrote library-out '()))
+    (:def built (option-ref built))
     (:def output (record-ref built output))
     (:def diagnostics (record-ref built diagnostics))
     ((any? error? diagnostics) (Rejected diagnostics))
@@ -395,9 +453,6 @@
                 (match failed
                   ((Cons l _) l)
                   (Nil "nothing was emitted"))))
-     Handed)
-    ((and (= output out) (record-ref req lib?))
-     (note (str "the F# compiler builds " source ": --lib with a main"))
      Handed)
     ((= output out)
      (def links (record-ref built links))
@@ -700,6 +755,44 @@
                         (int->string skipped) " skipped.")))
         (if (and (= failed 0) (= skipped 0)) 0 1))))))
 
+;; Runs `build` while this process holds the lock of the module at `source`
+;; (`ModuleLock.withLock`), so that two compilers do not build one module at
+;; once.
+;; - The lock is a file under the temporary directory's `bjolang-locks`,
+;;   named by the hash of the source's full path, opened with
+;;   `FileShare.None`: the F# compiler's, so the two exclude each other. The
+;;   system releases it when the process ends.
+;; - When another compiler holds it, prints `Waiting for another build of
+;;   FILE` and waits; then, unless `still-needed?`, the module is current:
+;;   returns `current` and does not build it.
+;; - Taken by the process that builds the module, as the F# compiler's
+;;   graph workers take it, and released before the module is handed to the
+;;   F# compiler, which takes it too.
+(: with-module-lock (-> string (-> bool) %a (-> %a) %a) #:sync)
+(defun (with-module-lock source still-needed? current build)
+  (def directory (path-combine (temp-directory) "bjolang-locks"))
+  (ignore (create-directory directory))
+  (def path (path-combine directory (str (string-take (hex-string (hash-string (full-path source))) 32) ".lock")))
+  (: (-> (Option FileStream)))
+  (defun (try-take)
+    (match (try (FileStream. path FileMode.OpenOrCreate FileAccess.ReadWrite FileShare.None)
+                #:catch (System.IO.IOException))
+      ((Ok stream) (Some stream))
+      ((Err _) None)))
+  (def (Tuple held waited?)
+    (match (try-take)
+      ((Some stream) (Tuple stream #f))
+      (None
+       (println (str "Waiting for another build of " (file-name-of source)))
+       (let wait ()
+         (sleep-ms 50)
+         (match (try-take)
+           ((Some stream) (Tuple stream #t))
+           (None (wait)))))))
+  (def outcome (if (and waited? (not (still-needed?))) current (build)))
+  (.Dispose held)
+  outcome)
+
 ;; Builds the module at `m` in a new `bjoc` process, with `--batch
 ;; --imports-built`: a process keeps the assemblies it has read, and would
 ;; see an import as it was before this build wrote it. Returns the status
@@ -708,7 +801,7 @@
 (defun (build-in-process req m)
   (def (Tuple code lines)
     (sub-batch #(exec "dotnet" (Cons (.-Location (entry-assembly)) &))
-               (Cons "--imports-built" (forwarded-flags req))
+               (Cons "--imports-built" (Cons "--lib" (forwarded-flags req)))
                (list m)))
   (match lines
     ((Cons line _)
