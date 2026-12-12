@@ -1,0 +1,245 @@
+;; (bjoc native-aot) — `--aot`: a program published as a Native AOT
+;; executable as well, beside its `.exe` (`Build.fs`, `publishNative`).
+;;
+;; - The program's assembly and the assemblies it links are references of a
+;;   C# project whose `Main` calls the program's `BjolangEntryPoint.Main`.
+;;   `dotnet publish` with `PublishAot` compiles them all into one native
+;;   file, so nothing is resolved at run time.
+;; - ILCompiler finds a reference by its file name, so each one is copied
+;;   under its assembly's name.
+;; - The runtime settings are compiled into the file, which has no
+;;   runtimeconfig: the GC's as ILCompiler options, invariant globalization
+;;   as a host option.
+;; - The NuGet packages are referenced by their implementation assemblies:
+;;   a package's reference assembly has no code to compile.
+;; - The project and its output are in a temporary directory, deleted when
+;;   the publish succeeds and kept when it fails.
+
+(export native-path publish-native)
+
+(import (std prelude))
+(import (only (bjoc nuget) implementation-assemblies))
+
+(import/class
+  (ProcessStartInfo (: System.Diagnostics.ProcessStartInfo (-> ProcessStartInfo)))
+  (Process (: System.Diagnostics.Process))
+  (Architecture (: System.Runtime.InteropServices.Architecture))
+  (Stream (: System.IO.Stream))
+  ;; Named first, so that the assembly of `System.Reflection.Metadata` is
+  ;; loaded when `PEReader` is looked for.
+  (MetadataReader (: System.Reflection.Metadata.MetadataReader))
+  (PEReader (: System.Reflection.PortableExecutable.PEReader (-> Stream PEReader)))
+  (TableIndex (: System.Reflection.Metadata.Ecma335.TableIndex))
+  (Guid (: System.Guid)))
+
+(import/extern
+  (settings-program! (: System.Diagnostics.ProcessStartInfo.FileName (-> ProcessStartInfo string void) #:set))
+  (settings-use-shell! (: System.Diagnostics.ProcessStartInfo.UseShellExecute (-> ProcessStartInfo bool void) #:set))
+  (settings-argument (: BjoProc.AddArgument (-> ProcessStartInfo string ProcessStartInfo)))
+  (process-start (: System.Diagnostics.Process.Start (-> ProcessStartInfo Process)))
+  (process-wait (: System.Diagnostics.Process.WaitForExit (-> Process void) #:blocking))
+  (process-code (: System.Diagnostics.Process.ExitCode (-> Process int) #:get))
+  (temp-path (: System.IO.Path.GetTempPath (-> string)))
+  (path-combine (: System.IO.Path.Combine (-> string string string)))
+  (change-extension (: System.IO.Path.ChangeExtension (-> string string string)))
+  (directory-of (: System.IO.Path.GetDirectoryName (-> string string)))
+  (file-stem-of (: System.IO.Path.GetFileNameWithoutExtension (-> string string)))
+  (create-directory (: System.IO.Directory.CreateDirectory (-> string System.IO.DirectoryInfo)))
+  (delete-directory (: System.IO.Directory.Delete (-> string bool void)))
+  (file-copy (: System.IO.File.Copy (-> string string bool void)))
+  (file-move (: System.IO.File.Move (-> string string bool void)))
+  (write-all-text (: System.IO.File.WriteAllText (-> string string void)))
+  (open-read (: System.IO.File.OpenRead (-> string System.IO.FileStream)))
+  (metadata-reader (: System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader (-> PEReader MetadataReader)))
+  (table-rows (: System.Reflection.Metadata.Ecma335.MetadataReaderExtensions.GetTableRowCount (-> MetadataReader TableIndex int)))
+  (assembly-ref-handle (: System.Reflection.Metadata.Ecma335.MetadataTokens.AssemblyReferenceHandle
+                          (-> int System.Reflection.Metadata.AssemblyReferenceHandle)))
+  (assembly-name-at (: System.Reflection.AssemblyName.GetAssemblyName (-> string System.Reflection.AssemblyName)))
+  (new-guid (: System.Guid.NewGuid (-> Guid)))
+  (guid-text (: System.Guid.ToString (-> Guid string string)))
+  (environment-version (: System.Environment.Version (-> System.Version) #:get))
+  (windows? (: System.OperatingSystem.IsWindows (-> bool)))
+  (mac-os? (: System.OperatingSystem.IsMacOS (-> bool)))
+  (process-architecture (: System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture (-> Architecture) #:get)))
+
+;; Where `--aot` puts the native executable of the program at `exe`
+;; (`Build.nativePath`): beside it, with no extension; on Windows, with
+;; `.native.exe`, since `.exe` is the name the .NET host runs.
+(: (-> string string))
+(defun (native-path exe)
+  (if (windows?)
+      (change-extension exe ".native.exe")
+      (path-combine (directory-of exe) (file-stem-of exe))))
+
+;; This machine's runtime identifier as Native AOT takes it
+;; (`Build.portableRid`): a portable one such as `linux-x64`.
+(: (-> string))
+(defun (portable-rid)
+  (def os (cond ((windows?) "win") ((mac-os?) "osx") (else "linux")))
+  (def arch
+    (cond
+      ((= process-architecture Architecture.Arm64) "arm64")
+      ((= process-architecture Architecture.X86) "x86")
+      (else "x64")))
+  (str os "-" arch))
+
+;; `s` as XML text writes it.
+(: (-> string string))
+(defun (xml-text s)
+  (string-replace (string-replace (string-replace (string-replace s "&" "&amp;") "<" "&lt;") ">" "&gt;") "\"" "&quot;"))
+
+;; A project's reference to the assembly `name` at `path`, copied into the
+;; output (`Build.referenceItem`).
+(: (-> string string string))
+(defun (reference-item name path)
+  (str "    <Reference Include=\"" (xml-text name) "\">\n      <HintPath>" (xml-text path)
+       "</HintPath>\n      <Private>true</Private>\n    </Reference>"))
+
+;; The names of the assemblies the one at `path` references; none when it
+;; cannot be read.
+(: (-> string (List string)))
+(defun (referenced-names path)
+  (match (try (let ()
+                (def fs (open-read path))
+                (def pe (PEReader. (cast Stream fs)))
+                (def md (metadata-reader pe))
+                (def names {listing (.GetString md (.-Name (.GetAssemblyReference md (assembly-ref-handle i))))
+                                 (:for i (range 1 (+ 1 (table-rows md TableIndex.AssemblyRef))))})
+                (.Dispose pe)
+                (.Dispose fs)
+                names)
+              #:catch (System.Exception))
+    ((Ok names) names)
+    ((Err _) '())))
+
+;; Runs `program` with `arguments`; returns its exit code, standard output
+;; and standard error.
+(: (-> string (List string) (Tuple int string string)) #:sync)
+(defun (run-captured program arguments)
+  (def dir (path-combine (temp-path) (str "bjoc-aot-run-" (guid-text (new-guid) "N"))))
+  (ignore (create-directory dir))
+  (def out (path-combine dir "out"))
+  (def err (path-combine dir "err"))
+  (def settings (ProcessStartInfo.))
+  (settings-program! settings "/bin/sh")
+  (settings-use-shell! settings #f)
+  (loop (:for a (list-append (list "-c" "o=$1; e=$2; shift 2; exec \"$@\" <\"/dev/null\" >\"$o\" 2>\"$e\""
+                                   "sh" out err program)
+                             arguments))
+        (:do (ignore (settings-argument settings a))))
+  (def child (process-start settings))
+  (process-wait child)
+  (: (-> string string))
+  (defun (text-of path) (match (file-read-text path) ((Ok t) t) ((Err _) "")))
+  (def result (Tuple (process-code child) (text-of out) (text-of err)))
+  (ignore (try (delete-directory dir #t) #:catch (System.Exception)))
+  result)
+
+;; Publishes the program at `exe` as a Native AOT executable at
+;; `native-path` (`publishNative`).
+;; - `links`: the assemblies the program links, each its name and path,
+;;   the runtime's among them.
+;; - `settings`: its runtime settings with the defaults
+;;   (`with-runtime-defaults`).
+;; - `invariant`: the value of `System.Globalization.Invariant` among its
+;;   runtime properties, if it has one.
+;; - `frameworks`: the shared frameworks it uses besides the core one.
+;; - `cpu`: the instruction sets to build for (`--aot-cpu`).
+;; - `keep-packages?`: the NuGet packages the program's assemblies
+;;   reference are kept whole instead of trimmed (`--aot-keep-packages`).
+;; - Returns whether the publish succeeded, and the lines to print: the
+;;   progress, or the publish's output and why it failed.
+(: (-> string (List (Tuple string string)) (List (Tuple string string)) (Option string) (List string) (Option string) bool
+       (Tuple bool (List string)))
+   #:sync)
+(defun (publish-native exe links settings invariant frameworks cpu keep-packages?)
+  (def aot-dir (path-combine (temp-path) (str "Bjolang_aot_" (guid-text (new-guid) "N"))))
+  (def refs-dir (path-combine aot-dir "refs"))
+  (ignore (create-directory refs-dir))
+  (def program-name (.-Name (assembly-name-at exe)))
+  (def package-files (implementation-assemblies))
+  (def package-names {listing (.-Name (assembly-name-at p)) (:for p package-files)})
+  (def own (Cons (Tuple program-name exe) {listing l (:for l links) (:when (not (list-contains? package-names (fst l))))}))
+  (def references
+    (loop (:for (Tuple name path) own)
+          (:let copy (path-combine refs-dir (str name ".dll")))
+          (:do (file-copy path copy #t))
+          (:acc out (listing (reference-item name copy)))
+      => out))
+  (: (-> string (Option string)))
+  (defun (value-of name)
+    (loop (:for (Tuple n v) settings) (:finish (= n name) (Some v)) => None))
+  (: (-> string string))
+  (defun (bit v) (if (= v "true") "1" "0"))
+  (def gc-options
+    (list-append
+     (match (value-of "gc-concurrent") ((Some v) (list (Tuple "gcConcurrent" (bit v)))) (None '()))
+     (list-append
+      (match (value-of "gc-heap-count")
+        ((Some v) (list (Tuple "GCHeapCount" (string-downcase (long->string (option-ref (string->long v)) #:radix 16)))))
+        (None '()))
+      (match (value-of "gc-dynamic-adaptation") ((Some v) (list (Tuple "GCDynamicAdaptationMode" (bit v)))) (None '())))))
+  (def host-options
+    (list-append
+     {listing (str "    <IlcArg Include=\"--runtimeopt:" n "=" v "\" />") (:for (Tuple n v) gc-options)}
+     (list-append
+      (match invariant
+        ((Some v) (list (str "    <RuntimeHostConfigurationOption Include=\"System.Globalization.Invariant\" Value=\"" v "\" />")))
+        (None '()))
+      ;; The fiber trace is a feature switch: set here, ILCompiler reads it
+      ;; as a constant and leaves out the trace's hooks.
+      (list "    <RuntimeHostConfigurationOption Include=\"Bjolang.FiberTrace.IsSupported\" Value=\"false\" Trim=\"true\" />"))))
+  (def package-references {listing (reference-item (.-Name (assembly-name-at p)) p) (:for p package-files)})
+  (def kept-whole
+    (if keep-packages?
+        (let ()
+          (def named
+            (loop (:for (Tuple _ path) own)
+                  (:subloop)
+                  (:for n (referenced-names path))
+                  (:when (list-contains? package-names n))
+                  (:acc out (folding '() (if (list-contains? out n) out (Cons n out))))
+              => out))
+          {listing (str "    <TrimmerRootAssembly Include=\"" n "\" />") (:for n (list-sort named))})
+        '()))
+  (def tfm (str "net" (int->string (.-Major environment-version)) ".0"))
+  (: (-> (List string) string))
+  (defun (lines xs) (string-join (list->vec xs) "\n"))
+  (def project
+    (str "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n"
+         "    <OutputType>Exe</OutputType>\n"
+         "    <TargetFramework>" tfm "</TargetFramework>\n"
+         "    <Nullable>annotations</Nullable>\n"
+         "    <Features>runtime-async=on</Features>\n"
+         "    <PublishAot>true</PublishAot>\n"
+         "    <OptimizationPreference>Speed</OptimizationPreference>\n"
+         "    <SuppressTrimAnalysisWarnings>true</SuppressTrimAnalysisWarnings>\n"
+         "    <AssemblyName>BjolangNative</AssemblyName>\n"
+         (if (= (value-of "gc-server") (Some "true")) "    <ServerGarbageCollection>true</ServerGarbageCollection>\n" "")
+         (match cpu ((Some c) (str "    <IlcInstructionSet>" (xml-text c) "</IlcInstructionSet>\n")) (None ""))
+         "  </PropertyGroup>\n  <ItemGroup>\n"
+         (lines (list-append {listing (str "    <FrameworkReference Include=\"" f "\" />") (:for f frameworks)}
+                             (list-append references
+                                          (list-append package-references (list-append kept-whole host-options)))))
+         "\n  </ItemGroup>\n</Project>\n"))
+  (def project-path (path-combine aot-dir "Native.csproj"))
+  (write-all-text project-path project)
+  (write-all-text (path-combine aot-dir "Program.cs")
+                  "public static class BjolangNativeMain\n{\n    public static int Main(string[] args) => global::BjolangEntryPoint.Main(args);\n}\n")
+  (def publish-dir (path-combine aot-dir "out"))
+  (def (Tuple code stdout stderr)
+    (run-captured "dotnet" (list "publish" project-path "-c" "Release" "-r" (portable-rid) "-o" publish-dir "--nologo")))
+  (def built (path-combine publish-dir (if (windows?) "BjolangNative.exe" "BjolangNative")))
+  (def target (native-path exe))
+  (cond
+    ((and (= code 0) (file-exists? built))
+     (file-move built target #t)
+     (ignore (try (delete-directory aot-dir #t) #:catch (System.Exception)))
+     (Tuple #t (list "Publishing the Native AOT executable..." (str "Successfully built " target))))
+    (else
+     (Tuple #f
+            (list-append
+             (Cons "Publishing the Native AOT executable..."
+                   {listing (string-trim t) (:for t (list stdout stderr)) (:when (not (string-empty? (string-trim t))))})
+             (list "The Native AOT publish failed. Native AOT needs clang or gcc, and the ILCompiler package from NuGet."
+                   (str "Temp directory: " aot-dir)))))))
