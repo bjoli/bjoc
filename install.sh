@@ -29,8 +29,9 @@
 # 4. bundle.sh --r2r makes a copy of stage 2 that runs from any directory.
 # 5. Stage 3: the copy builds REV once more, with the fallback off.
 # 6. The copy runs the full run_tests.py and run_bjo_tests.py in the
-#    Bjolang tree. A run_tests.py failure must be listed in REV's
-#    install-known-failures.txt; run_bjo_tests.py must pass whole.
+#    Bjolang tree. A run_tests.py failure, of a check or of a numbered
+#    test, must be listed in REV's install-known-failures.txt;
+#    run_bjo_tests.py must pass whole.
 # 7. The copy goes to installs/ID, with INSTALL-INFO, and bin becomes a
 #    symbolic link to it, in one rename.
 #
@@ -220,6 +221,16 @@ for line in summary.splitlines():
         section = f.group(1) if f else None
     elif section and line.startswith('  ') and not line.startswith('   '):
         found.append(f'{section}: {line.strip().split(": ")[0]}')
+# The numbered tests that failed are under "Failure Details", one
+# FAIL_COMPILE, FAIL_RUN or FAIL_LOGIC line each.
+programs = []
+for kind, name in re.findall(r'^FAIL_(COMPILE|RUN|LOGIC): (\S+)', summary, re.M):
+    programs.append(f'{"Compile" if kind == "COMPILE" else "Run"}: {name}')
+found += sorted(set(programs))
+counts = [int(x) for x in re.findall(r'^(?:Compile|Execution) failures:\s+(\d+)$', summary, re.M)]
+if len(counts) != 2 or sum(counts) != len(set(programs)):
+    print(f'install.sh: run_tests.py reports {sum(counts)} failed numbered tests, and names {len(set(programs))}')
+    sys.exit(1)
 new = [f for f in found if f not in known]
 for f in new:
     print(f'install.sh: a failure not in install-known-failures.txt: {f}')
