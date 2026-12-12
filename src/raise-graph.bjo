@@ -11,8 +11,8 @@
 ;; - Edges: calls of the module's own definitions, and a definition named as
 ;;   an argument.
 ;; - `(try body #:catch (T ...))` stops each type under one of `T ...`.
-;; - Not here: the report of `bjo raises`, the published sets and the .NET
-;;   calls no import declares.
+;; - `raise-report` is what `bjo raises` prints for a module: the sets, and
+;;   the .NET calls no import declares.
 
 (export Witness
         mixed-functions
@@ -21,7 +21,13 @@
         path-text
         under?
         uncounted?
-        forget-unresolved!)
+        forget-unresolved!
+        raise-report
+        report-raises-for!
+        raises-reported?
+        set-raise-report!
+        take-raise-report!
+        forget-raise-reports!)
 
 (import (std prelude))
 (import (std mutable map))
@@ -50,13 +56,18 @@
 
 (type (: Call (Record (: callee Symbol) (: where SrcRange) (: guard Guard))))
 
-(type (: Scan (Record (: sources (List Source)) (: calls (List Call)))))
+;; What a body can do: its sources of conditions, its calls, and the .NET
+;; members it calls with no declaration of what they raise, with where.
+(type (: Scan (Record (: sources (List Source)) (: calls (List Call)) (: undeclared (List (Tuple string SrcRange))))))
 
-;; Where a traversal is: the guard, the `try`s bound to a variable, and the
-;; `Err` variables that hold what a `try` caught.
+;; Where a traversal is: the guard, the `try`s bound to a variable, the
+;; `Err` variables that hold what a `try` caught, and whether to record the
+;; .NET calls with no declaration (not while a `try`'s body is traversed
+;; again).
 (type (: Context (Record (: guard Guard)
                          (: tries (Map Symbol (Tuple (List string) TypedExpr)))
-                         (: rethrows (Map Symbol (Tuple (List string) TypedExpr))))))
+                         (: rethrows (Map Symbol (Tuple (List string) TypedExpr)))
+                         (: record? bool))))
 
 ;; What the graph reads: the checker, the registry and the types marked
 ;; `#:defect`.
@@ -261,6 +272,7 @@
 (defun (scan-body g tasks body)
   (def sources (listbuilder-empty))
   (def calls (listbuilder-empty))
+  (def undeclared (listbuilder-empty))
   (: (-> Context string SrcRange RaisesDecl (List string) void))
   (defun (foreign ctx leaf where raises exceptions)
     (match raises
@@ -268,14 +280,18 @@
        (def guard (record-ref ctx guard))
        (listbuilder-add! sources (Source (types ts) (leaf leaf) (where where)
                                          (guard (record-set guard (caught (list-append exceptions (record-ref guard caught))))))))
-      (_ unit)))
+      (NoRaise unit)
+      (Undeclared (when (record-ref ctx record?) (listbuilder-add! undeclared (Tuple leaf where))))))
   (: (-> Context (Option string) string bool SrcRange void))
   (defun (property ctx clr-type member get? where)
     (def leaf (match clr-type
                 ((Some t) (str t "." member))
                 (None member)))
-    (loop (:for (Tuple raises exceptions) (property-decls (record-ref g reg) clr-type member get?))
-          (:do (foreign ctx leaf where raises exceptions))))
+    (match (property-decls (record-ref g reg) clr-type member get?)
+      (Nil (when (record-ref ctx record?) (listbuilder-add! undeclared (Tuple leaf where))))
+      (decls
+       (loop (:for (Tuple raises exceptions) decls)
+             (:do (foreign ctx leaf where raises exceptions))))))
   (: (-> Context Symbol SrcRange void))
   (defun (call ctx name where)
     (listbuilder-add! calls (Call (callee name) (where where) (guard (record-ref ctx guard)))))
@@ -315,7 +331,7 @@
          ;; of its body that the `#:catch` took.
          ((Tuple (TIdent v _) Nil _) #:when (map-has-key? (record-ref ctx rethrows) v)
           (def (Tuple types inner) (map-ref (record-ref ctx rethrows) v))
-          (walk (record-set ctx (guard (record-set guard (only (Cons types (record-ref guard only)))))) inner))
+          (walk (record-set ctx (guard (record-set guard (only (Cons types (record-ref guard only))))) (record? #f)) inner))
          ((Tuple _ _ (Some held))
           (match (carried-by g (typed-type held))
             (Nil unit)
@@ -402,8 +418,8 @@
        (walk* value))
       ((TBjo _ SpawnScoped) #:when (not tasks) unit)
       (_ (iter-children walk* expr))))
-  (walk (Context (guard (Guard (caught '()) (only '()))) (tries (map-empty)) (rethrows (map-empty))) body)
-  (Scan (sources (listbuilder->list sources)) (calls (listbuilder->list calls))))
+  (walk (Context (guard (Guard (caught '()) (only '()))) (tries (map-empty)) (rethrows (map-empty)) (record? #t)) body)
+  (Scan (sources (listbuilder->list sources)) (calls (listbuilder->list calls)) (undeclared (listbuilder->list undeclared))))
 
 ;; Each definition of `d` with what its body and keyword defaults can do.
 (: (-> Rg bool TDecl (List (Tuple Symbol Scan))))
@@ -412,7 +428,8 @@
     ((TDefun name _ _ kws _ _ _ body _)
      (def scans (Cons (scan-body g tasks body) {listing (scan-body g tasks e) (:for (Tuple _ _ e) kws)}))
      (list (Tuple name (Scan (sources {listing s (:for sc scans) (:subloop) (:for s (record-ref sc sources))})
-                             (calls {listing c (:for sc scans) (:subloop) (:for c (record-ref sc calls))})))))
+                             (calls {listing c (:for sc scans) (:subloop) (:for c (record-ref sc calls))})
+                             (undeclared {listing u (:for sc scans) (:subloop) (:for u (record-ref sc undeclared))})))))
     ((TModule _ ds _) {listing n (:for x ds) (:subloop) (:for n (collect-nodes g tasks x))})
     (_ '())))
 
@@ -581,3 +598,104 @@
 (defun (path-text w)
   (str (string-join (list->vec {listing (source-name p) (:for p (record-ref w path))}) " -> ")
        " (" (format-pos (record-ref w where)) ")"))
+
+;; For each definition of `decls`, the .NET members it calls itself with no
+;; declaration of what they raise, and where (`undeclaredCalls`).
+(: (-> Checker Registry (List TDecl) (Map Symbol (List (Tuple string SrcRange)))))
+(defun (undeclared-calls ch reg decls)
+  (def g (Rg (ch ch) (reg reg) (marked (marked-defects reg))))
+  (loop (:for d decls)
+        (:subloop)
+        (:for (Tuple name scan) (collect-nodes g #t d))
+        (:when (not (list-empty? (record-ref scan undeclared))))
+        (:acc out (folding (map-empty) (map-set out name (record-ref scan undeclared))))
+    => out))
+
+;; What `bjo raises` prints for a module (`RaiseGraph.report`):
+;; - each definition that can raise a condition, with each type and the
+;;   path to where it starts;
+;; - each definition that calls a .NET member with no declaration of what
+;;   it raises, with the member and where.
+;; A definition and its copies are printed once, under the source's name.
+(: (-> Checker Registry (List TDecl) string))
+(defun (raise-report ch reg decls)
+  (def raising (by-source-name ch reg decls))
+  (def calls (undeclared-calls ch reg decls))
+  ;; The calls under the names the source writes, a member once per name.
+  (def undeclared
+    (loop (:for text (list-sort {listing (symbol->string n) (:for n (->list (map-keys calls)))}))
+          (:let key (source-name text))
+          (:let these (map-ref calls (string->symbol text)))
+          (:acc acc (folding (map-empty)
+                             (map-set acc key (match (map-try-ref acc key)
+                                                ((Some old) (distinct-calls (list-append old these)))
+                                                (None (distinct-calls these))))))
+      => acc))
+  (def width
+    (loop (:for n (list-append (->list (map-keys raising)) (->list (map-keys undeclared))))
+          (:acc w (folding 0 (max w (string-length n))))
+      => w))
+  (: (-> string string))
+  (defun (pad s) (string-pad-right s (+ width 2)))
+  (def out (listbuilder-empty))
+  (: (-> string void))
+  (defun (line s) (listbuilder-add! out (str s "\n")))
+  (if (map-empty? raising)
+      (line "No definition can raise a condition.")
+      (loop (:for (Tuple name set) (sorted-entries raising))
+            (:do (loop (:for (Tuple t w) (sorted-entries set))
+                       (:with first? #t #f)
+                       (:do (line (str (pad (if first? name "")) t))
+                            (line (str (pad "") (path-text w))))))))
+  (unless (map-empty? undeclared)
+    (line "")
+    (line "Calls of .NET members that no import declares:")
+    (loop (:for (Tuple name cs) (sorted-entries undeclared))
+          (:do (loop (:for (Tuple leaf where) cs)
+                     (:with first? #t #f)
+                     (:do (line (str (pad (if first? name "")) leaf " (" (format-pos where) ")")))))))
+  (string-join (list->vec (listbuilder->list out)) ""))
+
+;; `calls` with each member once, the first of its calls kept.
+(: (-> (List (Tuple string SrcRange)) (List (Tuple string SrcRange))))
+(defun (distinct-calls calls)
+  (def seen (: (mutablemap) (MutableMap string bool)))
+  {listing c
+           (:for c calls)
+           (:let (Tuple leaf _) c)
+           (:when (not (mutablemap-contains? seen leaf)))
+           (:do (mutablemap-set! seen leaf #t))})
+
+;; The full paths of the files `--raises` names (`RaiseGraph.reportFor`),
+;; and the report a build of each made.
+(def reports (: (mutablemap) (MutableMap string (Option string))))
+
+;; Asks for the report of the file at the full path `path`.
+(: (-> string void))
+(defun (report-raises-for! path)
+  (mutablemap-set! reports path None))
+
+;; Whether `--raises` names the file at the full path `path`.
+(: (-> string bool))
+(defun (raises-reported? path)
+  (mutablemap-contains? reports path))
+
+;; Records the report a build of the file at `path` made.
+(: (-> string string void))
+(defun (set-raise-report! path text)
+  (mutablemap-set! reports path (Some text)))
+
+;; The report a build of the file at `path` made, if any; forgets it.
+(: (-> string (Option string)))
+(defun (take-raise-report! path)
+  (match (mutablemap-try-ref reports path)
+    ((Some (Some text))
+     (mutablemap-set! reports path None)
+     (Some text))
+    (_ None)))
+
+;; Forgets the files `--raises` named, for the next request of a compile
+;; server.
+(: (-> void))
+(defun (forget-raise-reports!)
+  (mutablemap-clear! reports))
