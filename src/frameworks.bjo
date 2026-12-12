@@ -1,0 +1,509 @@
+;; (bjoc frameworks) — the .NET shared frameworks besides
+;; `Microsoft.NETCore.App` that a module is compiled against: the F#
+;; compiler's `Frameworks`.
+;;
+;; - Declared per package, in the frameworks file `--frameworks` names (a
+;;   package directory, a tab and a framework name per line), and for every
+;;   file with `--framework NAME` (`set-global!`).
+;; - A module of the standard library is compiled against none.
+;; - A module is compiled against what its package declares and what its
+;;   imports' metadata says they used (`compile-against`).
+;; - What a module used (`used-here`) goes in its library's metadata and in
+;;   its program's runtimeconfig.
+;; - A type is found in a framework through the metadata of the framework's
+;;   implementation assemblies (`try-locate`), and referenced through the
+;;   framework's reference pack (`reference-dir`).
+
+(export core-framework
+        set-declared!
+        set-global!
+        declaration-file-path
+        applies-to?
+        declared-for
+        declared-here
+        implementation-dir
+        reference-dir
+        installed-frameworks
+        check-available
+        try-locate
+        framework-of-assembly-file
+        start-module!
+        declared-for-current
+        compile-against
+        note-used!
+        note-imported!
+        used-here
+        naming-error
+        hint-for)
+
+(import (std prelude))
+(import (std mutable map))
+(import (only (std interop) clr-default add-event-handler!))
+(import (only (bjoc references) load-reference))
+(import (only (bjoc module-key) Root maker-for package-root package-text))
+
+(import/class
+  (ClrObject (: System.Object))
+  (Assembly (: System.Reflection.Assembly))
+  (AppDomain (: System.AppDomain))
+  (ResolveEventArgs (: System.ResolveEventArgs))
+  (AssemblyName (: System.Reflection.AssemblyName (-> string AssemblyName)))
+  (Stream (: System.IO.Stream))
+  ;; Named before `PEReader`, so that the assembly of
+  ;; `System.Reflection.Metadata` is loaded when `PEReader` is looked for.
+  (MetadataReader (: System.Reflection.Metadata.MetadataReader))
+  (PEReader (: System.Reflection.PortableExecutable.PEReader (-> Stream PEReader)))
+  (TableIndex (: System.Reflection.Metadata.Ecma335.TableIndex)))
+
+(import/extern
+  (current-domain (: System.AppDomain.CurrentDomain (-> AppDomain) #:get))
+  (runtime-directory (: System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory (-> string)))
+  (directory-of (: System.IO.Path.GetDirectoryName (-> string string)))
+  (file-name-of (: System.IO.Path.GetFileName (-> string string)))
+  (file-stem-of (: System.IO.Path.GetFileNameWithoutExtension (-> string string)))
+  (full-path (: System.IO.Path.GetFullPath (-> string string)))
+  (path-combine (: System.IO.Path.Combine (-> string string string)))
+  (directory-exists? (: System.IO.Directory.Exists (-> string bool)))
+  (directories-in (: System.IO.Directory.GetDirectories (-> string (Array string))))
+  (files-in (: System.IO.Directory.GetFiles (-> string string (Array string))))
+  (open-read (: System.IO.File.OpenRead (-> string System.IO.FileStream)))
+  (metadata-reader (: System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader (-> PEReader MetadataReader)))
+  (type-def-handle (: System.Reflection.Metadata.Ecma335.MetadataTokens.TypeDefinitionHandle
+                      (-> int System.Reflection.Metadata.TypeDefinitionHandle)))
+  (table-rows (: System.Reflection.Metadata.Ecma335.MetadataReaderExtensions.GetTableRowCount (-> MetadataReader TableIndex int))))
+
+(: string)
+(def core-framework "Microsoft.NETCore.App")
+
+;; `dir` with one trailing `/`.
+(: (-> string string))
+(defun (with-separator dir)
+  (if (string-ends-with? dir "/") dir (str dir "/")))
+
+;; `dir` without a trailing `/`.
+(: (-> string string))
+(defun (without-separator dir)
+  (if (and (string-ends-with? dir "/") (> (string-length dir) 1)) (string-take dir (- (string-length dir) 1)) dir))
+
+;; The running runtime's implementation directory, as
+;; `DOTNET/shared/Microsoft.NETCore.App/VERSION`.
+(: (-> string))
+(defun (core-directory)
+  (without-separator (runtime-directory)))
+
+;; The .NET installation: three directories above the runtime's
+;; implementation (`Frameworks.dotnetRoot`).
+(: (-> string))
+(defun (dotnet-root)
+  (directory-of (directory-of (directory-of (core-directory)))))
+
+;; The running runtime's version, as its directory is named.
+(: (-> string))
+(defun (runtime-version-dir)
+  (file-name-of (core-directory)))
+
+;; ---------------------------------------------------------------------------
+;; What is declared
+;; ---------------------------------------------------------------------------
+
+;; The frameworks each package directory declared (with a trailing `/`),
+;; longest directory first.
+(def/mutable declared-by-root (: '() (List (Tuple string (List string)))))
+
+;; The frameworks `--framework` declared for every file.
+(def/mutable declared-globally (: '() (List string)))
+
+;; The full path of the frameworks file, when there is one.
+(def/mutable declaration-file (: None (Option string)))
+
+;; Installs the frameworks file at `file`, with its `entries` (package
+;; directory, framework name) (`Frameworks.setDeclared`). `None` installs
+;; none.
+(: (-> (Option string) (List (Tuple string string)) void))
+(defun (set-declared! file entries)
+  (set! declaration-file (option-map full-path file))
+  (def dirs (list-sort (list-dedup {listing (with-separator (full-path d)) (:for (Tuple d _) entries)})))
+  (def grouped
+    {listing (Tuple dir (list-sort (list-dedup {listing n (:for (Tuple d n) entries) (:when (= (with-separator (full-path d)) dir))})))
+             (:for dir dirs)})
+  (set! declared-by-root
+        (vec->list (vec-sort-by (fun (a b) (compare (string-length (fst b)) (string-length (fst a)))) (list->vec grouped)))))
+
+;; Installs the frameworks `--framework` declared (`Frameworks.setGlobal`).
+(: (-> (List string) void))
+(defun (set-global! names)
+  (set! declared-globally (list-sort (list-dedup names))))
+
+;; The full path of the frameworks file, when there is one.
+(: (-> (Option string)))
+(defun (declaration-file-path) declaration-file)
+
+;; `xs` with each element once, the first kept.
+(: (-> (List string) (List string)))
+(defun (list-dedup xs)
+  (def seen (: (mutablemap) (MutableMap string bool)))
+  {listing x (:for x xs) (:when (not (mutablemap-contains? seen x))) (:do (mutablemap-set! seen x #t))})
+
+;; Whether the file at `source` is a module of the standard library: under
+;; the installation's `lib`.
+(: (-> string bool))
+(defun (standard-library? source)
+  (match (get-environment-variable "BJOLANG_HOME")
+    ((Some home) (string-starts-with? (full-path source) (with-separator (path-combine home "lib"))))
+    (None #f)))
+
+;; Whether a declaration applies to the file at `source`: any file but a
+;; module of the standard library (`Frameworks.appliesTo`). An empty
+;; `source` is the command line's.
+(: (-> string bool))
+(defun (applies-to? source)
+  (or (string-empty? source) (not (standard-library? source))))
+
+;; The frameworks declared for the file at `source` (`Frameworks.declaredFor`):
+;; those of the longest package directory that holds it, else the global
+;; ones; none for a module of the standard library.
+(: (-> string (List string)))
+(defun (declared-for source)
+  (cond
+    ((string-empty? source) declared-globally)
+    ((not (applies-to? source)) '())
+    (else
+     (def full (full-path source))
+     (loop (:for (Tuple dir names) declared-by-root)
+           (:finish (string-starts-with? full dir) names)
+       => declared-globally))))
+
+;; Every framework declared, sorted.
+(: (-> (List string)))
+(defun (declared-here)
+  (list-sort (list-dedup (list-append declared-globally {listing n (:for (Tuple _ ns) declared-by-root) (:subloop) (:for n ns)}))))
+
+;; ---------------------------------------------------------------------------
+;; Where a framework is
+;; ---------------------------------------------------------------------------
+
+;; A version directory's name as its numbers and its prerelease tag, for
+;; sorting; a release sorts after its prereleases (`versionKey`).
+(: (-> string (Tuple (List int) string)))
+(defun (version-key name)
+  (def (Tuple core tag)
+    (match (string-search name "-")
+      ((Some at) (Tuple (substring name (string-cursor-start name) at)
+                        (substring name (string-cursor-forward name at 1) (string-cursor-end name))))
+      (None (Tuple name ""))))
+  (Tuple {listing (match (string->int part) ((Some n) n) (None 0)) (:for part (vec->list (string-split core ".")))}
+         (if (string-empty? tag) "~" tag)))
+
+;; Whether `a` and `b` have the same major and minor version.
+(: (-> string string bool))
+(defun (same-major-minor? a b)
+  (= (list-take-at-most (fst (version-key a)) 2) (list-take-at-most (fst (version-key b)) 2)))
+
+(: (-> (List int) int (List int)))
+(defun (list-take-at-most xs n)
+  (match xs
+    ((Cons x rest) #:when (> n 0) (Cons x (list-take-at-most rest (- n 1))))
+    (_ '())))
+
+;; Whether version key `a` sorts before `b`.
+(: (-> (Tuple (List int) string) (Tuple (List int) string) bool))
+(defun (key<? a b)
+  (: (-> (List int) (List int) int))
+  (defun (numbers x y)
+    (match (Tuple x y)
+      ((Tuple (Cons p ps) (Cons q qs)) (cond ((< p q) -1) ((> p q) 1) (else (numbers ps qs))))
+      ((Tuple Nil Nil) 0)
+      ((Tuple Nil _) -1)
+      (_ 1)))
+  (def n (numbers (fst a) (fst b)))
+  (or (< n 0) (and (= n 0) (< (compare (snd a) (snd b)) 0))))
+
+;; The version directory under `root` to use (`pickVersion`): the running
+;; runtime's, else the newest of its major and minor version.
+(: (-> string (Option string)))
+(defun (pick-version root)
+  (if (not (directory-exists? root))
+      None
+      (let ()
+        (def present {listing (file-name-of (without-separator d)) (:for d (->list (directories-in root)))})
+        (if (list-contains? present (runtime-version-dir))
+            (Some (runtime-version-dir))
+            (loop (:for v present)
+                  (:when (same-major-minor? (runtime-version-dir) v))
+                  (:acc best (folding None (match best
+                                             ((Some b) (if (key<? (version-key b) (version-key v)) (Some v) best))
+                                             (None (Some v)))))
+              => best)))))
+
+;; The implementation directory of the framework `name`
+;; (`Frameworks.implementationDir`): `DOTNET/shared/NAME/VERSION`.
+(: (-> string (Option string)))
+(defun (implementation-dir name)
+  (def root (path-combine (path-combine (dotnet-root) "shared") name))
+  (option-map #(path-combine root &) (pick-version root)))
+
+;; The reference assemblies of the framework `name`
+;; (`Frameworks.referenceDir`): the last directory of
+;; `DOTNET/packs/NAME.Ref/VERSION/ref`.
+(: (-> string (Option string)))
+(defun (reference-dir name)
+  (def root (path-combine (path-combine (dotnet-root) "packs") (str name ".Ref")))
+  (match (pick-version root)
+    ((Some v)
+     (def refs (path-combine (path-combine root v) "ref"))
+     (if (directory-exists? refs)
+         (match (list-reverse (list-sort (->list (directories-in refs))))
+           ((Cons d _) (Some d))
+           (Nil None))
+         None))
+    (None None)))
+
+;; The names of the shared frameworks installed, sorted.
+(: (-> (List string)))
+(defun (installed-frameworks)
+  (def shared (path-combine (dotnet-root) "shared"))
+  (if (directory-exists? shared)
+      (list-sort {listing (file-name-of (without-separator d)) (:for d (->list (directories-in shared)))})
+      '()))
+
+;; Whether the framework `name` can be declared (`Frameworks.checkAvailable`):
+;; not the core one, installed, and with a reference pack.
+;; - Returns the error as the F# compiler prints it.
+(: (-> string (Result string void)))
+(defun (check-available name)
+  (def shown (string-join (list->vec (installed-frameworks)) ", "))
+  (def shared-path (path-combine (path-combine (dotnet-root) "shared") name))
+  (def pack-path (path-combine (path-combine (dotnet-root) "packs") (str name ".Ref")))
+  (cond
+    ((= name core-framework)
+     (Err (str "Error: " core-framework " is the framework every program already has, so it is not declared. Remove it from the manifest.")))
+    ((none? (implementation-dir name))
+     (Err (str "Error: the shared framework '" name "' is not installed. Looked in " shared-path ".\n  Installed here: " shown ".")))
+    ((none? (reference-dir name))
+     (Err (str "Error: the shared framework '" name "' is installed, but its reference pack is not, so nothing can be compiled against it. Looked in "
+               pack-path ".\n  Installing the matching SDK, or the targeting pack, is what puts it there.")))
+    (else (Ok unit))))
+
+;; ---------------------------------------------------------------------------
+;; Finding a type
+;; ---------------------------------------------------------------------------
+
+;; The implementation assembly that declares each public type of a
+;; framework, by the type's full name, per framework.
+(: (MutableMap string (MutableMap string string)))
+(def indexes (mutablemap))
+
+;; The framework of each implementation assembly a type was found in.
+(: (MutableMap string string))
+(def framework-of-file (mutablemap))
+
+;; The file of each framework assembly `indexes` has seen, by simple name,
+;; for the `AssemblyResolve` handler.
+(: (MutableMap string string))
+(def file-of-assembly-name (mutablemap))
+
+(def/mutable resolver-installed? #f)
+
+;; Handles the default context's `AssemblyResolve` for an assembly of an
+;; indexed framework, so that a framework assembly's references load from
+;; the framework.
+(: (-> ClrObject ResolveEventArgs Assembly))
+(defun (on-assembly-resolve _ args)
+  (match (mutablemap-try-ref file-of-assembly-name (.-Name (AssemblyName. (.-Name args))))
+    ((Some path)
+     (match (try (load-reference path) #:catch (System.Exception))
+       ((Ok a) a)
+       ((Err _) (: (clr-default) Assembly))))
+    (None (: (clr-default) Assembly))))
+
+(: (-> void))
+(defun (install-resolver!)
+  (unless resolver-installed?
+    (set! resolver-installed? #t)
+    (ignore (add-event-handler! current-domain "AssemblyResolve" on-assembly-resolve))))
+
+;; The full names of the public top-level types of the assembly at `file`.
+(: (-> string (List string)))
+(defun (types-in file)
+  (def fs (open-read file))
+  (def pe (PEReader. (cast Stream fs)))
+  (def names
+    (if (.-HasMetadata pe)
+        (let ()
+          (def r (metadata-reader pe))
+          (loop (:for i (range 1 (+ 1 (table-rows r TableIndex.TypeDef))))
+                (:let td (.GetTypeDefinition r (type-def-handle i)))
+                (:when (and (.-IsNil (.GetDeclaringType td)) (= (bitwise-and (cast int (.-Attributes td)) 7) 1)))
+                (:let ns (.GetString r (.-Namespace td)))
+                (:let n (.GetString r (.-Name td)))
+                (:acc out (listing (if (string-empty? ns) n (str ns "." n))))
+            => out))
+        '()))
+  (.Dispose pe)
+  (.Dispose fs)
+  names)
+
+;; The index of the framework `framework` (`Frameworks.indexOf`): its
+;; implementation assemblies, shortest name first, and of a type two
+;; declare, the first's.
+(: (-> string (MutableMap string string)))
+(defun (index-of framework)
+  (match (mutablemap-try-ref indexes framework)
+    ((Some index) index)
+    (None
+     (def index (: (mutablemap) (MutableMap string string)))
+     (match (implementation-dir framework)
+       ((Some dir)
+        (def files
+          (vec->list (vec-sort-by (fun (a b)
+                                    (def x (file-stem-of a))
+                                    (def y (file-stem-of b))
+                                    (if (= (string-length x) (string-length y))
+                                        (compare x y)
+                                        (compare (string-length x) (string-length y))))
+                                  (array->vec (files-in dir "*.dll")))))
+        (loop (:for file files)
+              (:do (def simple (file-stem-of file))
+                   (unless (mutablemap-contains? file-of-assembly-name simple)
+                     (mutablemap-set! file-of-assembly-name simple file))
+                   (match (try (types-in file) #:catch (System.Exception))
+                     ((Ok names)
+                      (loop (:for n names)
+                            (:when (not (mutablemap-contains? index n)))
+                            (:do (mutablemap-set! index n file))))
+                     ((Err _) unit)))))
+       (None unit))
+     (mutablemap-set! indexes framework index)
+     index)))
+
+;; The implementation assembly of the first of `frameworks`, sorted, that
+;; declares the type `full-name`, with that framework (`Frameworks.tryLocate`).
+(: (-> (List string) string (Option (Tuple string string))))
+(defun (try-locate frameworks full-name)
+  (install-resolver!)
+  (loop (:for framework (list-sort frameworks))
+        (:let found (mutablemap-try-ref (index-of framework) full-name))
+        (:finish (some? found)
+                 (let ((file (option-ref found)))
+                   (mutablemap-set! framework-of-file file framework)
+                   (Some (Tuple file framework))))
+    => None))
+
+;; The shared framework, other than the core one, of the assembly loaded
+;; from `location` (`Frameworks.frameworkOfAssemblyFile`): one `try-locate`
+;; found it in, else the one whose implementation directory holds it.
+(: (-> string (Option string)))
+(defun (framework-of-assembly-file location)
+  (cond
+    ((string-empty? location) None)
+    ((mutablemap-contains? framework-of-file location) (Some (mutablemap-ref framework-of-file location)))
+    (else
+     (def shared (with-separator (path-combine (dotnet-root) "shared")))
+     (def full (with-separator (full-path (directory-of location))))
+     (if (string-starts-with? full shared)
+         (match (vec->list (string-split (string-drop full (string-length shared)) "/"))
+           ((Cons first _) #:when (and (not (= first core-framework)) (not (string-empty? first))) (Some first))
+           (_ None))
+         None))))
+
+;; ---------------------------------------------------------------------------
+;; The module being compiled
+;; ---------------------------------------------------------------------------
+
+(def/mutable current-file "")
+(def/mutable used (: '() (List string)))
+(def/mutable imported (: '() (List string)))
+
+;; Starts the module at `file` (`Frameworks.startModule`): it has used and
+;; imported no framework yet.
+(: (-> string void))
+(defun (start-module! file)
+  (set! current-file file)
+  (set! used '())
+  (set! imported '()))
+
+;; The frameworks declared for the module being compiled.
+(: (-> (List string)))
+(defun (declared-for-current)
+  (declared-for current-file))
+
+;; The frameworks the module being compiled is compiled against: those
+;; declared for it and those its imports used.
+(: (-> (List string)))
+(defun (compile-against)
+  (list-sort (list-dedup (list-append (declared-for-current) imported))))
+
+;; Notes that the module being compiled found a type in `framework`.
+(: (-> string void))
+(defun (note-used! framework)
+  (unless (list-contains? used framework)
+    (set! used (Cons framework used))))
+
+;; Notes the frameworks an import's metadata says it used: the module is
+;; compiled against them, and needs them at run time.
+(: (-> (List string) void))
+(defun (note-imported! frameworks)
+  (loop (:for f frameworks)
+        (:do (unless (list-contains? imported f) (set! imported (Cons f imported)))
+             (note-used! f))))
+
+;; The frameworks the module being compiled used, sorted.
+(: (-> (List string)))
+(defun (used-here)
+  (list-sort used))
+
+;; ---------------------------------------------------------------------------
+;; Naming a framework type
+;; ---------------------------------------------------------------------------
+
+;; The package that holds the file at `file`, as its manifest names it, else
+;; the file's name.
+(: (-> string string))
+(defun (owner-of file)
+  (match (get-environment-variable "BJOLANG_HOME")
+    ((Some home)
+     (match (package-root (maker-for home) (full-path file))
+       ((Some r) (package-text (record-ref r name)))
+       (None (file-name-of file))))
+    (None (file-name-of file))))
+
+;; The error for naming the type `full-name`, from the assembly loaded from
+;; `location`, at `pos` in the file `file` (`DotNetInterop.checkNameable`).
+;; - Returns `None` when the type is in no shared framework but the core
+;;   one, or in one the package of `file` declares, or when `file` is "".
+;; - The declarations of `file` apply, not those of the module being
+;;   compiled: an imported module's declarations are checked under its own
+;;   package.
+(: (-> string string string string (Option string)))
+(defun (naming-error file pos full-name location)
+  (if (string-empty? file)
+      None
+      (match (framework-of-assembly-file location)
+        ((Some framework)
+         #:when (not (list-contains? (declared-for file) framework))
+         (Some (str "Type Error at " pos ": " full-name " is in the shared framework\n  " framework
+                    ", which package " (owner-of file) " does not declare.\n  Add (frameworks \"" framework
+                    "\") to its manifest.")))
+        (_ None))))
+
+;; Where a type named `full-name` that was not found may live
+;; (`Frameworks.hintFor`): the first installed framework, but the core one
+;; and those in `declared`, with an assembly whose name starts with the
+;; first two parts of the name. `Microsoft.AspNetCore.Http` finds
+;; `Microsoft.AspNetCore.App`.
+;; - Returns `None` for a name of fewer than three parts.
+(: (-> (List string) string (Option string)))
+(defun (hint-for declared full-name)
+  (match (vec->list (string-split full-name "."))
+    ((Cons a (Cons b (Cons _ _)))
+     (def prefix (str a "." b))
+     (loop (:for framework (installed-frameworks))
+           (:when (and (not (= framework core-framework)) (not (list-contains? declared framework))))
+           (:when-let (Some dir) (implementation-dir framework))
+           (:finish (loop (:for file (->list (files-in dir "*.dll")))
+                          (:finish (string-starts-with? (file-stem-of file) prefix) #t)
+                      => #f)
+                    (Some (str "\n  hint: " prefix " types live in the shared framework " framework
+                               ". Declare it — (frameworks \"" framework "\") — in the manifest of the package that names one.")))
+       => None))
+    (_ None)))
