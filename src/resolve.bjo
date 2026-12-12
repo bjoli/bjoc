@@ -91,6 +91,7 @@
         operator-metadata-name)
 
 (import (std prelude))
+(import (only (std lazy) Lazy delay make-lazy force))
 (import (under (bjoc) fail types clr-reflect ir))
 (import (only (bjoc registry) Registry procedure-ctor TraitKind ClrMemberBinding ClrConstraintInfo))
 (import (only (bjoc unify) erase-newtypes prune make-checker))
@@ -841,10 +842,11 @@
 ;; (`Codegen.generateDecl`):
 ;; - `namespace`: the namespace it is emitted in;
 ;; - `type-params`: its type parameters;
-;; - `methods`: its methods, with their names.
+;; - `methods`: its methods, with their names, made when a call is first
+;;   resolved against the class.
 (type (: OwnClass (Record (: namespace string)
                           (: type-params (List string))
-                          (: methods (List (Tuple string OwnMember))))))
+                          (: methods (Lazy (List (Tuple string OwnMember)))))))
 
 ;; What the calls of a program are resolved against
 ;; (`Codegen.generateProgram`'s context).
@@ -1098,24 +1100,26 @@
 
 ;; The static methods of each module class `module-statics` listed, by the
 ;; module's key.
-(: (MutableMap string (MutableMap string (List (Tuple MethodInfo int)))))
+(: (MutableMap string (MutableMap string (List MethodInfo))))
 (def module-statics-by-key (mutablemap))
 
-;; The static methods of the class `t` of the module `key`, by name, each
-;; with its number of parameters, in the order `.GetMethods` gives them.
+;; The static methods of the class `t` of the module `key`, by name, in the
+;; order `.GetMethods` gives them.
 ;; - Remembers each module's table, as `module-class-type` remembers its
 ;;   class.
-(: (-> string ClrType (MutableMap string (List (Tuple MethodInfo int)))))
+;; - Reads no method's parameters: `imported-function` reads those of the
+;;   methods of the name it looks up.
+(: (-> string ClrType (MutableMap string (List MethodInfo))))
 (defun (module-statics key t)
   (match (mutablemap-try-ref module-statics-by-key key)
     ((Some table) table)
     (None
-     (def table (: (mutablemap) (MutableMap string (List (Tuple MethodInfo int)))))
+     (def table (: (mutablemap) (MutableMap string (List MethodInfo))))
      (def statics (list-reverse {listing m (:for m (.GetMethods t)) (:when (.-IsStatic m))}))
      (loop (:for m statics)
            (:let name (.-Name m))
            (:let earlier (match (mutablemap-try-ref table name) ((Some ms) ms) (None '())))
-           (:do (mutablemap-set! table name (Cons (Tuple m (array-length (.GetParameters m))) earlier))))
+           (:do (mutablemap-set! table name (Cons m earlier))))
      (mutablemap-set! module-statics-by-key key table)
      table)))
 
@@ -1131,7 +1135,9 @@
     ((Err reason) (Err reason))
     ((Ok t)
          (let ()
-           (def candidates (match (mutablemap-try-ref (module-statics key t) name) ((Some ms) ms) (None '())))
+           (def candidates
+             {listing (Tuple m (array-length (.GetParameters m)))
+                      (:for m (match (mutablemap-try-ref (module-statics key t) name) ((Some ms) ms) (None '())))})
            (def free
              (loop (:for (Tuple m n) candidates) (:finish (= n positional) (Some m)) => None))
            (def widest
@@ -1758,42 +1764,61 @@
                       => 0))
            (:for m ms)})
 
-;; The dyn trio of the trait `name` of the namespace `ns`, if it is
-;; dyn-safe. A superclass the box forwards is each one the trait has,
-;; transitively (`dyn-superclasses`); none where one has associated types,
-;; which the box does not forward yet.
-(: (-> Cells Registry string Symbol Symbol (List Symbol) (Map Symbol HMType) (Option DynTrio)))
-(defun (dyn-trio c reg ns name var assoc sigs)
+;; The superclasses the dyn box of the trait `name` forwards, if the trait
+;; has a dyn trio (`dyn-trio`):
+;; - The trait is a dyn-safe interface trait.
+;; - Each superclass it has, transitively (`dyn-superclasses`), is an
+;;   interface trait with no associated types. The box does not forward one
+;;   with associated types yet.
+(: (-> Registry Symbol (Option (List Symbol))))
+(defun (dyn-supers reg name)
   (match (map-try-ref (record-ref reg traits) name)
     ((Some info)
      #:when (and (match (record-ref info dyn-safe) ((Ok _) #t) (_ #f))
                  (match (record-ref info kind) (InterfaceTrait #t) (_ #f)))
-     (def tname (trim-at (sanitize (symbol->string name))))
+     (def supers (dyn-superclasses reg info))
+     (def forwarded?
+       (loop (:for s supers)
+             (:finish (match (map-try-ref (record-ref reg traits) s)
+                        ((Some si) (not (and (list-empty? (record-ref si associated-types))
+                                             (match (record-ref si kind) (InterfaceTrait #t) (_ #f)))))
+                        (None #t))
+                      #f)
+         => #t))
+     (if forwarded? (Some supers) None))
+    (_ None)))
+
+;; The name of the class of the dyn trio of the trait `name`.
+(: (-> Symbol string))
+(defun (dyn-class-name name)
+  (trim-at (sanitize (symbol->string name))))
+
+;; The dyn trio of the trait `name` of the namespace `ns`, if it has one
+;; (`dyn-supers`). A superclass the box forwards is each one `dyn-supers`
+;; returns.
+(: (-> Cells Registry string Symbol Symbol (List Symbol) (Map Symbol HMType) (Option DynTrio)))
+(defun (dyn-trio c reg ns name var assoc sigs)
+  (match (dyn-supers reg name)
+    ((Some names)
+     (def tname (dyn-class-name name))
      (def vp (IrParam (type-param-name var)))
      (def avs {listing (IrParam (type-param-name v)) (:for v assoc)})
      (def supers
-       {listing (match (map-try-ref (record-ref reg traits) s)
-                  ((Some si)
-                   #:when (and (list-empty? (record-ref si associated-types))
-                               (match (record-ref si kind) (InterfaceTrait #t) (_ #f)))
-                   (def sv (type-param-name (record-ref si implementor-var)))
-                   (: (-> IrType IrType))
-                   (defun (at t) (ir-subst (list sv) (list vp) t))
-                   (Some (DynSuper (name (trim-at (sanitize (symbol->string s))))
-                                   (iface (ir-type c reg (tcon s (list (TVar var)))))
-                                   (methods (with-receivers vp {listing (record-set m (params {listing (at p) (:for p (record-ref m params))})
-                                                                                      (result (at (record-ref m result))))
-                                                                        (:for m (trait-methods c reg s (record-ref si implementor-var) '()
-                                                                                               (record-ref si signatures)))})))))
-                  (_ None))
-                (:for s (dyn-superclasses reg info))})
-     (if (loop (:for x supers) (:finish (none? x) #t) => #f)
-         None
-         (Some (DynTrio (dyn (IrOwn ns (str tname "_Dyn") avs))
-                        (iface (IrOwn ns tname (Cons vp avs)))
-                        (methods (with-receivers vp (trait-methods c reg name var assoc sigs)))
-                        (supers {listing x (:for o supers) (:when-let (Some x) o)})))))
-    (_ None)))
+       {listing (DynSuper (name (dyn-class-name s))
+                          (iface (ir-type c reg (tcon s (list (TVar var)))))
+                          (methods (with-receivers vp {listing (record-set m (params {listing (ir-subst (list sv) (list vp) p)
+                                                                                              (:for p (record-ref m params))})
+                                                                             (result (ir-subst (list sv) (list vp) (record-ref m result))))
+                                                               (:for m (trait-methods c reg s (record-ref si implementor-var) '()
+                                                                                      (record-ref si signatures)))})))
+                (:for s names)
+                (:when-let (Some si) (map-try-ref (record-ref reg traits) s))
+                (:let sv (type-param-name (record-ref si implementor-var)))})
+     (Some (DynTrio (dyn (IrOwn ns (str tname "_Dyn") avs))
+                    (iface (IrOwn ns tname (Cons vp avs)))
+                    (methods (with-receivers vp (trait-methods c reg name var assoc sigs)))
+                    (supers supers))))
+    (None None)))
 
 ;; `ps` without the one at `i`.
 (: (-> int (List %a) (List %a)))
@@ -1810,10 +1835,12 @@
 ;; - An impl class's type parameters are the variables of its target's
 ;;   arguments, past the trait's holes. One that holds dictionaries has a
 ;;   `Make` of them.
+;; - Makes each class's methods when a call is first resolved against it,
+;;   since a program calls few of the classes of its imports.
 (: (-> Cells Registry (List (Tuple string TDecl)) (List (Tuple string OwnClass))))
 (defun (own-classes c reg all)
   (def classes (make-box (: '() (List (Tuple string OwnClass)))))
-  (: (-> string string (List string) (List (Tuple string (List string) (List IrType))) void))
+  (: (-> string string (List string) (Lazy (List (Tuple string (List string) (List IrType)))) void))
   (defun (add! module name class-params methods)
     (def ns (namespace-of-key (module-class module)))
     (def arity (if (list-empty? class-params) "" (str "`" (int->string (list-length class-params)))))
@@ -1822,10 +1849,10 @@
               (Cons (Tuple name
                            (OwnClass (namespace ns)
                                      (type-params class-params)
-                                     (methods {listing (Tuple m (OwnMember (id (own-method-doc-id class class-params m own ps))
-                                                                           (type-params own)
-                                                                           (params ps)))
-                                                       (:for (Tuple m own ps) methods)})))
+                                     (methods (delay {listing (Tuple m (OwnMember (id (own-method-doc-id class class-params m own ps))
+                                                                                  (type-params own)
+                                                                                  (params ps)))
+                                                              (:for (Tuple m own ps) (force methods))}))))
                     (box-ref classes))))
   (defun (method-name n) (trim-at (sanitize (symbol->string n))))
   (loop (:for (Tuple module d) all)
@@ -1834,60 +1861,76 @@
                 (def tname (trim-at (sanitize (symbol->string name))))
                 (def cps {listing (type-param-name v) (:for v (Cons var assoc))})
                 (add! module tname cps
-                      {listing (Tuple (record-ref m name) (record-ref m type-params) (record-ref m params)) (:for m (trait-methods c reg name var assoc sigs))})
+                      (delay {listing (Tuple (record-ref m name) (record-ref m type-params) (record-ref m params))
+                                      (:for m (trait-methods c reg name var assoc sigs))}))
                 (match (match (map-try-ref (record-ref reg traits) name) ((Some i) (record-ref i clr-constraint)) (None None))
                   ((Some clr)
                    (add! module (str tname "_Clr") '()
-                         {listing (Tuple (record-ref m name) (record-ref m type-params) (record-ref m params))
-                                  (:for h (clr-helper-methods c reg var sigs clr))
-                                  (:let m (record-ref h method))}))
+                         (delay {listing (Tuple (record-ref m name) (record-ref m type-params) (record-ref m params))
+                                         (:for h (clr-helper-methods c reg var sigs clr))
+                                         (:let m (record-ref h method))})))
                   (None unit))
-                (match (dyn-trio c reg (namespace-of-key (module-class module)) name var assoc sigs)
-                  ((Some trio)
+                (match (dyn-supers reg name)
+                  ((Some supers)
+                   (def ns (namespace-of-key (module-class module)))
+                   (def trio
+                     (delay (match (dyn-trio c reg ns name var assoc sigs)
+                              ((Some trio) trio)
+                              (None (fail (str "no dyn trio of " (symbol->string name)))))))
                    (def aps {listing (type-param-name v) (:for v assoc)})
+                   (: (-> string DynSuper))
+                   (defun (super-of sname)
+                     (loop (:for sp (record-ref (force trio) supers))
+                           (:finish (= (record-ref sp name) sname) sp)
+                       => (fail (str "no dyn superclass " sname " of " (symbol->string name)))))
                    (def unboxed
-                     (list-append
-                      {listing (Tuple (record-ref m name) (record-ref m type-params) (without-receiver i (record-ref m params)))
-                               (:for (Tuple m i) (record-ref trio methods))}
-                      {listing (Tuple (str (record-ref sp name) "_" (record-ref m name)) (record-ref m type-params) (without-receiver i (record-ref m params)))
-                               (:for sp (record-ref trio supers))
-                               (:subloop)
-                               (:for (Tuple m i) (record-ref sp methods))}))
+                     (delay
+                      (list-append
+                       {listing (Tuple (record-ref m name) (record-ref m type-params) (without-receiver i (record-ref m params)))
+                                (:for (Tuple m i) (record-ref (force trio) methods))}
+                       {listing (Tuple (str (record-ref sp name) "_" (record-ref m name)) (record-ref m type-params) (without-receiver i (record-ref m params)))
+                                (:for sp (record-ref (force trio) supers))
+                                (:subloop)
+                                (:for (Tuple m i) (record-ref sp methods))})))
                    (add! module (str tname "_Dyn") aps unboxed)
                    (add! module (str tname "_DynBox") cps
-                         (Cons (Tuple "Make" '() (list-append (Cons (record-ref trio iface) {listing (record-ref sp iface) (:for sp (record-ref trio supers))})
-                                                              (list (IrParam (type-param-name var)))))
-                               unboxed))
-                   (loop (:for sp (record-ref trio supers))
-                         (:do (add! module (str (record-ref sp name) "_Dyn_" tname "_Impl") aps
-                                    {listing (Tuple (record-ref m name) (record-ref m type-params)
-                                                    {listing (ir-subst (list (type-param-name var)) (list (record-ref trio dyn)) p) (:for p (record-ref m params))})
-                                             (:for (Tuple m _) (record-ref sp methods))})))
+                         (delay
+                          (Cons (Tuple "Make" '() (list-append (Cons (record-ref (force trio) iface)
+                                                                     {listing (record-ref sp iface) (:for sp (record-ref (force trio) supers))})
+                                                               (list (IrParam (type-param-name var)))))
+                                (force unboxed))))
+                   (loop (:for s supers)
+                         (:let sname (dyn-class-name s))
+                         (:do (add! module (str sname "_Dyn_" tname "_Impl") aps
+                                    (delay {listing (Tuple (record-ref m name) (record-ref m type-params)
+                                                           {listing (ir-subst (list (type-param-name var)) (list (record-ref (force trio) dyn)) p)
+                                                                    (:for p (record-ref m params))})
+                                                    (:for (Tuple m _) (record-ref (super-of sname) methods))}))))
                    (add! module (str tname "_DynImpl") aps
-                         {listing (Tuple (record-ref m name) (record-ref m type-params)
-                                         {listing (ir-subst (list (type-param-name var)) (list (record-ref trio dyn)) p) (:for p (record-ref m params))})
-                                  (:for (Tuple m _) (record-ref trio methods))}))
+                         (delay {listing (Tuple (record-ref m name) (record-ref m type-params)
+                                                {listing (ir-subst (list (type-param-name var)) (list (record-ref (force trio) dyn)) p)
+                                                         (:for p (record-ref m params))})
+                                         (:for (Tuple m _) (record-ref (force trio) methods))})))
                   (None unit)))
                ((TImpl trait kind hole target _ fields methods _)
                 (def (Tuple class class-params) (impl-class-shape c reg trait hole target))
-                (def make
-                  (match (Tuple kind fields)
-                    ((Tuple InterfaceTrait (Cons _ _))
-                     (list (Tuple "Make" '() {listing (ir-type c reg t) (:for (Tuple _ t) fields)})))
-                    (_ '())))
                 (add! module class class-params
-                      (list-append
-                       make
-                       {listing (Tuple (method-name n) own ps)
-                                (:for m methods)
-                                (:when-let (TDefun n targs args _ rest _ _ _ _) m)
-                                (:let own {listing (type-param-name v)
-                                                   (:for v targs)
-                                                   (:when (not (list-contains? class-params (type-param-name v))))})
-                                (:let ps (list-append {listing (ir-type c reg t) (:for (Tuple _ t) args)}
-                                                      (match rest
-                                                        ((Some (Tuple _ t)) (list (IrArray (ir-type c reg t))))
-                                                        (None '()))))})))
+                      (delay
+                       (list-append
+                        (match (Tuple kind fields)
+                          ((Tuple InterfaceTrait (Cons _ _))
+                           (list (Tuple "Make" '() {listing (ir-type c reg t) (:for (Tuple _ t) fields)})))
+                          (_ '()))
+                        {listing (Tuple (method-name n) own ps)
+                                 (:for m methods)
+                                 (:when-let (TDefun n targs args _ rest _ _ _ _) m)
+                                 (:let own {listing (type-param-name v)
+                                                    (:for v targs)
+                                                    (:when (not (list-contains? class-params (type-param-name v))))})
+                                 (:let ps (list-append {listing (ir-type c reg t) (:for (Tuple _ t) args)}
+                                                       (match rest
+                                                         ((Some (Tuple _ t)) (list (IrArray (ir-type c reg t))))
+                                                         (None '()))))}))))
                (_ unit))))
   (list-reverse (box-ref classes)))
 
@@ -1943,7 +1986,7 @@
      (def ps (record-ref k type-params))
      (Some
       (match {listing m
-                      (:for (Tuple n m) (record-ref k methods))
+                      (:for (Tuple n m) (force (record-ref k methods)))
                       (:when (and (= n member) (= (list-length (record-ref m params)) (list-length args))))}
         (Nil (Err (str class " has no method " member " of " (int->string (list-length args)) " parameters")))
         ((Cons m _)
