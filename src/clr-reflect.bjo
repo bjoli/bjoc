@@ -34,13 +34,24 @@
   (ClrType (: System.Type))
   (ClrString (: System.String))
   (ClrAssembly (: System.Reflection.Assembly))
-  (ClrAppDomain (: System.AppDomain)))
+  (ClrAppDomain (: System.AppDomain))
+  (Stream (: System.IO.Stream))
+  ;; Before `PEReader`: the compiler finds an assembly by a type's
+  ;; namespace, and this one loads System.Reflection.Metadata.
+  (MetadataReader (: System.Reflection.Metadata.MetadataReader))
+  (PEReader (: System.Reflection.PortableExecutable.PEReader (-> Stream PEReader)))
+  (TableIndex (: System.Reflection.Metadata.Ecma335.TableIndex)))
 
 (import/extern
   (clr-string (: BjolangRuntime.StringToClr (-> string ClrString) #:no-raise))
   (type-named (: System.Type.GetType (-> ClrString ClrType) #:no-raise))
   (current-domain (: System.AppDomain.CurrentDomain (-> ClrAppDomain) #:get #:no-raise))
-  (assembly-load (: System.Reflection.Assembly.Load (-> ClrString ClrAssembly))))
+  (assembly-load (: System.Reflection.Assembly.Load (-> ClrString ClrAssembly)))
+  (metadata-reader (: System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader (-> PEReader MetadataReader)))
+  (table-rows (: System.Reflection.Metadata.Ecma335.MetadataReaderExtensions.GetTableRowCount (-> MetadataReader TableIndex int)))
+  (type-def-handle (: System.Reflection.Metadata.Ecma335.MetadataTokens.TypeDefinitionHandle
+                      (-> int System.Reflection.Metadata.TypeDefinitionHandle)))
+  (open-read (: System.IO.File.OpenRead (-> string System.IO.FileStream))))
 
 ;; Assemblies worth loading before giving up on a name (`wellKnownAssemblies`).
 (def well-known-assemblies
@@ -52,10 +63,16 @@
 (defun (non-null t)
   (if (eq? t (clr-default)) None (Some t)))
 
-;; The types of the loaded assemblies by full name, the first assembly's for
-;; a name two declare (`index-loaded!`).
-(: (MutableMap string ClrType))
+;; The assembly that declares each type of the loaded assemblies, by the
+;; type's full name: the first assembly's for a name two declare
+;; (`index-loaded!`). The type is loaded when it is first looked up
+;; (`index-types`).
+(: (MutableMap string ClrAssembly))
 (def type-index (mutablemap))
+
+;; The types `type-index` has returned, by full name.
+(: (MutableMap string (Option ClrType)))
+(def index-types (mutablemap))
 
 ;; The assemblies `index-loaded!` has indexed, by full name.
 (: (MutableMap string bool))
@@ -77,8 +94,8 @@
 (def whole-assemblies (mutablemap))
 
 ;; The module assemblies indexed whole that declare each type, by the
-;; type's full name (`declarers-of`).
-(: (MutableMap string (List (Tuple ClrAssembly string ClrType))))
+;; type's full name, with each assembly's name (`declarers-of`).
+(: (MutableMap string (List (Tuple ClrAssembly string))))
 (def declarers (mutablemap))
 
 ;; Whether all the types of `asm` are in the index, so that `declarers-of`
@@ -99,7 +116,54 @@
 ;;   the caller runs it.
 (: (-> string (List (Tuple ClrAssembly string ClrType))))
 (defun (declarers-of name)
-  (match (mutablemap-try-ref declarers name) ((Some as) as) (None '())))
+  {listing (Tuple asm asm-name t)
+           (:for (Tuple asm asm-name) (match (mutablemap-try-ref declarers name) ((Some as) as) (None '())))
+           (:when-let (Some t) (type-in asm name))})
+
+;; The type `asm` declares under the full name `name`, if it loads.
+(: (-> ClrAssembly string (Option ClrType)))
+(defun (type-in asm name)
+  (match (try (.GetType asm (clr-string name)) #:catch (System.Exception))
+    ((Ok t) (non-null t))
+    ((Err _) None)))
+
+;; The full names of the types `asm` declares, as `Type.FullName` spells
+;; them (`Outer+Inner` for a nested type).
+;; - Read from the metadata of the assembly's file, so that no type is
+;;   loaded: `Assembly.GetTypes` loads them all, thousands for the prelude.
+;; - From `GetTypes` for an assembly without a file, such as one loaded
+;;   from bytes.
+;; - Raises for a file it cannot read, or a type that does not load.
+(: (-> ClrAssembly (List string)))
+(defun (declared-type-names asm)
+  (def file (.-Location asm))
+  (if (or (= file "") (not (file-exists? file)))
+      {listing (.-FullName t) (:for t (vec->list (array->vec (.GetTypes asm))))}
+      (let ()
+        (def fs (open-read file))
+        (def pe (PEReader. (cast Stream fs)))
+        (def r (metadata-reader pe))
+        (def count (table-rows r TableIndex.TypeDef))
+        (def names (: (mutablemap) (MutableMap System.Reflection.Metadata.TypeDefinitionHandle string)))
+        ;; Row 1 is `<Module>`, which `GetTypes` leaves out. An enclosing
+        ;; type's row comes before the rows of the types nested in it.
+        (def found
+          (loop (:for i (range 2 (+ count 1)))
+                (:let h (type-def-handle i))
+                (:let td (.GetTypeDefinition r h))
+                (:let ns (.GetString r (.-Namespace td)))
+                (:let n (.GetString r (.-Name td)))
+                (:let outer (.GetDeclaringType td))
+                (:let full (cond
+                             ((not (.-IsNil outer)) (str (mutablemap-ref-or names outer "") "+" n))
+                             ((string-empty? ns) n)
+                             (else (str ns "." n))))
+                (:do (mutablemap-set! names h full))
+                (:acc out (listing full))
+            => out))
+        (.Dispose pe)
+        (.Dispose fs)
+        found)))
 
 ;; Whether the types of `asm` go in `type-index`: a module's or the
 ;; runtime's.
@@ -108,10 +172,11 @@
   (def n (.-Name (.GetName asm)))
   (not (or (string-starts-with? n "System") (string-starts-with? n "Microsoft") (= n "netstandard") (= n "mscorlib"))))
 
-;; Adds the types of each assembly loaded since the last call to
-;; `type-index`, or the assembly to `unindexed` (`indexed-assembly?`). An
-;; assembly whose types do not all load is indexed with none, and its types
-;; are not found.
+;; Adds the type names of each assembly loaded since the last call to
+;; `type-index`, or the assembly to `unindexed` (`indexed-assembly?`).
+;; - An assembly whose type names cannot be read (`declared-type-names`) is
+;;   indexed with none, and its types are not found.
+;; - A type that does not load is not found.
 (: (-> void))
 (defun (index-loaded!)
   (def assemblies (reference-assemblies))
@@ -125,19 +190,18 @@
                    (let ()
                      (set! unindexed (list-append unindexed (list asm)))
                      (mutablemap-clear! unindexed-misses))
-               (match (try (.GetTypes asm) #:catch (System.Exception))
-                 ((Ok ts)
+               (match (try (declared-type-names asm) #:catch (System.Exception))
+                 ((Ok names)
                   (def asm-name (.-Name (.GetName asm)))
                   (def module? (string-starts-with? asm-name "BjoMod."))
                   (when module? (mutablemap-set! whole-assemblies id asm))
-                  (loop (:for t (vec->list (array->vec ts)))
-                        (:let n (.-FullName t))
+                  (loop (:for n names)
                         (:do (when module?
                                (mutablemap-set! declarers n
-                                                (Cons (Tuple asm asm-name t)
+                                                (Cons (Tuple asm asm-name)
                                                       (match (mutablemap-try-ref declarers n) ((Some as) as) (None '()))))))
                         (:when (not (mutablemap-contains? type-index n)))
-                        (:do (mutablemap-set! type-index n t))))
+                        (:do (mutablemap-set! type-index n asm))))
                  ((Err _) unit)))))))
 
 (: (-> string (Option ClrType)))
@@ -147,7 +211,13 @@
       (let ()
         (index-loaded!)
         (match (mutablemap-try-ref type-index name)
-          ((Some t) (Some t))
+          ((Some asm)
+           (match (mutablemap-try-ref index-types name)
+             ((Some found) found)
+             (None
+              (def found (type-in asm name))
+              (mutablemap-set! index-types name found)
+              found)))
           (None
            (if (mutablemap-contains? unindexed-misses name)
                None
