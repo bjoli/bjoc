@@ -42,7 +42,9 @@
 # 6. The copy runs the full run_tests.py and run_bjo_tests.py in the
 #    Bjolang tree. A run_tests.py failure, of a check or of a numbered
 #    test, must be listed in REV's install-known-failures.txt;
-#    run_bjo_tests.py must pass whole.
+#    run_bjo_tests.py must pass whole. The library in `home` must be
+#    current before them (build_std.sh in the tree makes it so), and they
+#    must leave it as it was.
 # 7. The copy goes to installs/ID, with INSTALL-INFO, and bin becomes a
 #    symbolic link to it, in one rename.
 #
@@ -235,7 +237,14 @@ staged="$candidate/home"
 # 5. Stage 3.
 build stage3 "$candidate/main.exe" "$nofallback"
 
-# 6. The tests.
+# 6. The tests. The library the install carries is the one its main.exe
+# links, so it must be current before them, and nothing may change it.
+dotnet "$candidate/main.exe" --build-graph "$staged/lib" --dry-run > "$logs/std-check.log" 2>&1 \
+    || die "the library check failed; see $logs/std-check.log"
+grep -q '^Graph: [0-9]* modules, 0 to build' "$logs/std-check.log" \
+    || die "the library copied from $tree is not current: $(grep -m1 '^Graph:' "$logs/std-check.log"); run build_std.sh there first"
+library() { (cd "$staged" && find lib bin -type f -printf '%p %s %T@\n' | sort | md5sum); }
+before=$(library)
 start=$SECONDS
 (cd "$tree" && BJOLANG_HOME="$staged" BJOLANG_COMPILER="$candidate/main.exe" PYTHONUNBUFFERED=1 \
      timeout 1200 ./run_tests.py > "$logs/run_tests.log" 2>&1) || true
@@ -283,6 +292,7 @@ start=$SECONDS
     || die "run_bjo_tests.py failed; see $logs/run_bjo_tests.log"
 grep -q "Everything bjo was asked to do, it did." "$logs/run_bjo_tests.log" \
     || die "run_bjo_tests.py did not pass whole; see $logs/run_bjo_tests.log"
+[ "$(library)" = "$before" ] || die "the tests changed the library in $staged"
 say "run_bjo_tests.py passed in $((SECONDS - start)) s"
 
 # 7. The install.
