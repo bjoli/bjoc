@@ -1,0 +1,97 @@
+#!/bin/bash
+# bundle.sh SRC OUT [--r2r]: makes a copy of a built bjoc that runs from any
+# directory.
+#
+# - SRC is a src/ directory that `bjo build` has built. Its main.exe names
+#   each module by its absolute path, so it runs only where it was built.
+# - OUT gets main.exe with every assembly its build record links (`link`
+#   lines of main.bjobuild): bjoc's modules, the standard library's and the
+#   runtime's. main.bjolinks names the file of each assembly, so main.exe
+#   loads only these copies (the published-program resolver).
+# - A module's file is named after its assembly. The runtime's are named
+#   runtime.NAME.dll: bjo takes a compiler with BjolangRuntime.dll beside it
+#   for the F# compiler, and runs Bjolang.dll from there (`compiler-dir`).
+# - Without --r2r, the assemblies are the IL `bjo build` wrote: portable, and
+#   what a release ships.
+# - With --r2r, OUT has one composite ReadyToRun image of them all, in one
+#   version bubble, so the generic code of the runtime and std that bjoc
+#   instantiates is precompiled too. It starts in about half the time of the
+#   IL (a cold compile of hello: 0.53 s against 0.93 s).
+#   `--codegenopt JitObjectStackAllocation=0`: see compile-speed-plan.org.
+# - OUT must not exist. The bundle is made beside it and moved to OUT when
+#   it is complete, so a failed run leaves nothing at OUT.
+# - The installation is $BJOLANG_HOME, else $BJO_ROOT, else ../Bjolang
+#   (crossgen2 and the .NET runtime are found as precompile.sh finds them).
+set -euo pipefail
+
+usage() { echo "usage: bundle.sh SRC OUT [--r2r]" >&2; exit 2; }
+[ $# -ge 2 ] || usage
+src=$(cd "$1" && pwd)
+out=$2
+r2r=0
+case ${3:-} in
+    --r2r) r2r=1 ;;
+    "") ;;
+    *) usage ;;
+esac
+if [ -e "$out" ]; then
+    echo "bundle.sh: $out exists" >&2
+    exit 1
+fi
+if [ ! -f "$src/main.bjobuild" ] || [ ! -f "$src/main.exe" ]; then
+    echo "bundle.sh: $src has no built main.exe (run bjo build)" >&2
+    exit 1
+fi
+
+parent=$(cd "$(dirname "$out")" && pwd)
+stage=$(mktemp -d "$parent/.bundle-XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+mkdir "$stage/in"
+: > "$stage/in/main.bjolinks"
+while read -r kind name path; do
+    [ "$kind" = link ] || continue
+    case $name in
+        BjoMod.*) file=$name.dll ;;
+        *) file=runtime.$name.dll ;;
+    esac
+    case $path in
+        /*) from=$path ;;
+        *) from=$src/$path ;;
+    esac
+    cp "$from" "$stage/in/$file"
+    printf 'link\t%s\t%s\n' "$name" "$file" >> "$stage/in/main.bjolinks"
+done < "$src/main.bjobuild"
+cp "$src/main.exe" "$src/main.runtimeconfig.json" "$src/main.deps.json" "$stage/in/"
+
+if [ "$r2r" = 0 ]; then
+    mv "$stage/in" "$out"
+    printf 'Made %s: %d assemblies, IL.\n' "$out" "$(grep -c '' "$out/main.bjolinks")"
+    exit 0
+fi
+
+# The runtime main.exe runs on, as its runtimeconfig.json names it.
+version=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$src/main.runtimeconfig.json" | head -1)
+framework=$(dotnet --list-runtimes | sed -n "s/^Microsoft.NETCore.App $version \[\(.*\)\]$/\1/p")/$version
+if [ ! -f "$framework/System.Private.CoreLib.dll" ]; then
+    echo "bundle.sh: no .NET runtime $version (main.runtimeconfig.json)" >&2
+    exit 1
+fi
+packages=${NUGET_PACKAGES:-$HOME/.nuget/packages}
+crossgen2="$packages/microsoft.netcore.app.crossgen2.linux-x64/$version/tools/crossgen2"
+if [ ! -x "$crossgen2" ]; then
+    echo "bundle.sh: no crossgen2 $version at $crossgen2" >&2
+    exit 1
+fi
+
+start=$(date +%s.%N)
+mkdir "$stage/out"
+if ! "$crossgen2" -O --targetos linux --targetarch x64 --codegenopt JitObjectStackAllocation=0 \
+        -r "$framework/*.dll" --composite --inputbubble "$stage/in"/*.dll "$stage/in/main.exe" \
+        -o "$stage/out/main.r2r.dll" > "$stage/crossgen2.log" 2>&1; then
+    echo "bundle.sh: crossgen2 failed: $(grep -m1 -v '^\s*$' "$stage/crossgen2.log")" >&2
+    exit 1
+fi
+cp "$stage/in/main.bjolinks" "$stage/in/main.runtimeconfig.json" "$stage/in/main.deps.json" "$stage/out/"
+mv "$stage/out" "$out"
+printf 'Made %s: one composite image of %d assemblies, in %.1f s.\n' \
+    "$out" "$(grep -c '' "$out/main.bjolinks")" "$(echo "$(date +%s.%N) - $start" | bc)"

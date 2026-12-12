@@ -7,9 +7,8 @@
 # - src/: each assembly is compiled on its own, in place, as the F#
 #   compiler does for the standard library (`Build.fs`, "ReadyToRun"), so
 #   that `bjo build` can rebuild one of them: it then runs as IL.
-# - bin/: a copy of bjoc with one composite image, which starts in about
-#   half the time (a cold compile of hello: 0.53 s against 0.93 s). Use
-#   bin/main.exe as BJOLANG_COMPILER. See the end of this file.
+# - It does not touch bin/, the installed bjoc: only install.sh replaces
+#   that, after it has checked the new bjoc (bundle.sh makes the copy).
 # - Needs tiered compilation on (manifest.bjodat): precompiled code is not
 #   optimized as fully, and only tiering compiles the hot methods again.
 # - Running it again gives the same files: crossgen2 compiles the IL a
@@ -86,48 +85,3 @@ done
 printf 'Precompiled %d assemblies in %.1f s' "$count" "$(echo "$(date +%s.%N) - $start" | bc)"
 if [ "$failed" -gt 0 ]; then printf ', %d left as IL' "$failed"; fi
 echo .
-
-# bin/: an installed copy of bjoc, which starts in about half the time.
-# - main.exe with every assembly its build record links (`link` lines of
-#   main.bjobuild): bjoc's modules, the standard library's and the
-#   runtime's. main.bjolinks names the file of each assembly, so main.exe
-#   loads only these copies (the published-program resolver).
-# - A module's file is named after its assembly. The runtime's are named
-#   runtime.NAME.dll: bjo takes a compiler with BjolangRuntime.dll beside
-#   it for the F# compiler, and runs Bjolang.dll from there (`compiler-dir`).
-# - One composite ReadyToRun image of them all, in one version bubble: the
-#   generic code of the runtime and std that bjoc instantiates is then
-#   precompiled too, where each assembly on its own leaves it to the JIT.
-# - A rebuilt std or runtime does not change bin/, and the runtime rejects
-#   a composite one of whose assemblies changed, so bin/ is made again
-#   whole, here, and replaces the old one at the end.
-# - `--codegenopt JitObjectStackAllocation=0`: see compile-speed-plan.org.
-# - BJOC_NO_COMPOSITE=1 skips it.
-if [ "${BJOC_NO_COMPOSITE:-}" = "1" ]; then exit 0; fi
-start=$(date +%s.%N)
-bundle="$stage/bundle"
-mkdir "$bundle" "$bundle/in" "$bundle/out"
-: > "$bundle/in/main.bjolinks"
-while read -r kind name path; do
-    [ "$kind" = link ] || continue
-    case $name in
-        BjoMod.*) file=$name.dll ;;
-        *) file=runtime.$name.dll ;;
-    esac
-    cp "$src/$path" "$bundle/in/$file"
-    printf 'link\t%s\t%s\n' "$name" "$file" >> "$bundle/in/main.bjolinks"
-done < "$src/main.bjobuild"
-cp "$src/main.exe" "$src/main.runtimeconfig.json" "$src/main.deps.json" "$bundle/in/"
-if ! "$crossgen2" -O --targetos linux --targetarch x64 --codegenopt JitObjectStackAllocation=0 \
-        -r "$framework/*.dll" --composite --inputbubble "$bundle/in"/*.dll "$bundle/in/main.exe" \
-        -o "$bundle/out/main.r2r.dll" > "$bundle/crossgen2.log" 2>&1; then
-    echo "precompile.sh: bin/ is left as it was: $(grep -m1 -v '^\s*$' "$bundle/crossgen2.log")" >&2
-    exit 1
-fi
-cp "$bundle/in/main.bjolinks" "$bundle/in/main.runtimeconfig.json" "$bundle/in/main.deps.json" "$bundle/out/"
-rm -rf "$here/bin.old"
-if [ -d "$here/bin" ]; then mv "$here/bin" "$here/bin.old"; fi
-mv "$bundle/out" "$here/bin"
-rm -rf "$here/bin.old"
-printf 'Made bin/main.exe, one composite image of %d assemblies, in %.1f s.\n' \
-    "$(grep -c '' "$bundle/in/main.bjolinks")" "$(echo "$(date +%s.%N) - $start" | bc)"
