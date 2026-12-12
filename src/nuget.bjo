@@ -1,0 +1,304 @@
+;; (bjoc nuget) — the NuGet package assemblies a build uses, from
+;; `--nuget DIR`: the F# compiler's `NuGetRefs`.
+;;
+;; `bjo` restores the packages with the .NET SDK and leaves these lists in
+;; the directory:
+;; - `compile.txt`: what a compile references. These can be reference
+;;   assemblies, which cannot be loaded.
+;; - `runtime.txt`: the implementation assemblies. The type checker loads
+;;   these, and a program's assembly resolver maps each one's name to its
+;;   path.
+;; - `native.txt`: runtime-specific assets for every runtime identifier the
+;;   packages have files for, as `package TAB asset-type TAB rid TAB path`.
+;;   The ones for this machine are picked (`select-assets`): a native
+;;   library goes to the program's native resolver, and a managed `runtime`
+;;   asset replaces the package's portable assembly of the same name.
+;; - `r2r.txt`: the ReadyToRun copies of the runtime assemblies, as
+;;   `original TAB copy`, loaded instead of the originals.
+;;
+;; The lists are build inputs (`list-files`): `bjo` rewrites them only when
+;; the restore result changes.
+
+(export load-nuget!
+        forget-nuget!
+        nuget-directory
+        compile-references
+        package-runtime-assemblies
+        package-runtime-by-name
+        implementation-assemblies
+        native-libraries
+        list-files
+        nuget-applies-to?
+        native-key
+        rid-chain)
+
+(import (std prelude))
+(import (only (bjoc fail) fail))
+(import (only (bjoc ready-to-run) ready-to-run?))
+
+(import/class
+  (Architecture (: System.Runtime.InteropServices.Architecture)))
+
+(import/extern
+  (full-path (: System.IO.Path.GetFullPath (-> string string)))
+  (path-combine (: System.IO.Path.Combine (-> string string string)))
+  (file-name-of (: System.IO.Path.GetFileName (-> string string)))
+  (assembly-name-at (: System.Reflection.AssemblyName.GetAssemblyName (-> string System.Reflection.AssemblyName)))
+  (process-architecture (: System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture Architecture #:get))
+  (runtime-identifier (: System.Runtime.InteropServices.RuntimeInformation.RuntimeIdentifier string #:get))
+  (windows? (: System.OperatingSystem.IsWindows (-> bool)))
+  (mac-os? (: System.OperatingSystem.IsMacOS (-> bool)))
+  (linux? (: System.OperatingSystem.IsLinux (-> bool)))
+  (free-bsd? (: System.OperatingSystem.IsFreeBSD (-> bool))))
+
+;; What `load-nuget!` installed.
+;; - `dir`: the directory, as a full path.
+;; - `compile`: the paths of `compile.txt`.
+;; - `runtime`: each runtime assembly's name and the path it is loaded
+;;   from: its ReadyToRun copy when there is one.
+;; - `implementation`: the same assemblies' own files.
+;; - `native`: each native library for this machine, by `native-key`.
+(type (: Resolved (Record (: dir string)
+                          (: compile (List string))
+                          (: runtime (List (Tuple string string)))
+                          (: implementation (List string))
+                          (: native (List (Tuple string string))))))
+
+(def/mutable resolved (: None (Option Resolved)))
+
+(: (-> string string))
+(defun (compile-list dir) (path-combine dir "compile.txt"))
+(: (-> string string))
+(defun (runtime-list dir) (path-combine dir "runtime.txt"))
+(: (-> string string))
+(defun (native-list dir) (path-combine dir "native.txt"))
+(: (-> string string))
+(defun (ready-to-run-list dir) (path-combine dir "r2r.txt"))
+
+;; The lines of the file at `path` that are not blank, trimmed.
+(: (-> string (List string)))
+(defun (lines-of path)
+  (match (file-read-text path)
+    ((Ok text) {listing (string-trim l) (:for l (vec->list (string-split text "\n"))) (:when (not (string-empty? (string-trim l))))})
+    ((Err e) (fail (str "--nuget: cannot read '" path "': " (fs-error-message e))))))
+
+;; The copy to load in place of each original (`readyToRunCopies`).
+;; - Empty when there is no `r2r.txt`, or `BJOLANG_NO_R2R` turns
+;;   ReadyToRun off. A copy that is not there is left out.
+(: (-> string (List (Tuple string string))))
+(defun (ready-to-run-copies dir)
+  (def file (ready-to-run-list dir))
+  (if (or (not (ready-to-run?)) (not (file-exists? file)))
+      '()
+      (loop (:for line (lines-of file))
+            (:when-let (List original copy) (vec->list (string-split line "\t")))
+            (:when (file-exists? copy))
+            (:acc out (listing (Tuple original copy)))
+        => out)))
+
+;; The runtime identifiers whose assets this machine can use, best first
+;; (`ridChain`): the one .NET reports, then the portable ones packages are
+;; published for. A distribution's own build of .NET reports one such as
+;; `fedora.43-x64`, which no package ships files for.
+(: (-> (List string)))
+(defun (rid-chain)
+  (def arch
+    (cond
+      ((= process-architecture Architecture.X64) "x64")
+      ((= process-architecture Architecture.X86) "x86")
+      ((= process-architecture Architecture.Arm64) "arm64")
+      ((= process-architecture Architecture.Arm) "arm")
+      (else (string-downcase (.ToString process-architecture)))))
+  (def os
+    (cond
+      ((windows?) "win")
+      ((mac-os?) "osx")
+      ((linux?) "linux")
+      ((free-bsd?) "freebsd")
+      (else "unix")))
+  (def exact runtime-identifier)
+  (def musl? (or (string-contains? exact "musl") (string-starts-with? exact "alpine")))
+  (def chain
+    (list-append (Cons exact (if musl? (list (str "linux-musl-" arch) "linux-musl") '()))
+                 (list-append (list (str os "-" arch) os)
+                              (list-append (if (= os "win") '() (list "unix")) (list "any")))))
+  (loop (:for r chain)
+        (:acc out (folding '() (if (list-contains? out r) out (list-append out (list r)))))
+    => out))
+
+;; What a native library is looked up by (`nativeKey`): its file name
+;; without `lib` in front and without `.dll`, `.dylib` or `.so[.N...]` at
+;; the end. A `DllImport` may name the library any of those ways.
+(: (-> string string))
+(defun (native-key name)
+  (def file (file-name-of name))
+  (: (-> string string))
+  (defun (without-numbers s)
+    (match (string-search-backward s ".")
+      ((Some at)
+       (def tail (substring s (string-cursor-forward s at 1) (string-cursor-end s)))
+       (if (and (not (string-empty? tail)) (all? char-numeric? (->list tail)))
+           (without-numbers (substring s (string-cursor-start s) at))
+           s))
+      (None s)))
+  (def stem
+    (cond
+      ((string-ends-with? file ".dll") (string-drop-right file 4))
+      ((string-ends-with? file ".dylib") (string-drop-right file 6))
+      (:def bare (without-numbers file))
+      ((string-ends-with? bare ".so") (string-drop-right bare 3))
+      (else file)))
+  (if (string-starts-with? stem "lib") (string-drop stem 3) stem))
+
+;; A line of `native.txt`.
+(type (: Asset (Record (: package string)
+                       (: kind string)
+                       (: rid string)
+                       (: path string))))
+
+;; The assets of `native.txt` at `file`; none when there is no such file.
+;; - Raises for a line that is not four fields.
+(: (-> string (List Asset)))
+(defun (read-assets file)
+  (if (not (file-exists? file))
+      '()
+      (loop (:for line (lines-of file))
+            (:acc out
+                  (listing
+                   (match (vec->list (string-split line "\t"))
+                     ((List package kind rid path) (Asset (package package) (kind kind) (rid rid) (path (full-path path))))
+                     (_ (fail (str "--nuget: '" file "' has a line that is not package, asset type, RID and path: " line))))))
+        => out)))
+
+;; The assets for this machine (`selectAssets`): for each package and kind
+;; of asset, those with no RID, and those of the first RID of `rid-chain`
+;; the package has files for.
+(: (-> (List Asset) (List Asset)))
+(defun (select-assets assets)
+  (def chain (rid-chain))
+  (def groups
+    (loop (:for a assets)
+          (:let k (Tuple (record-ref a package) (record-ref a kind)))
+          (:acc out (folding '() (if (list-contains? out k) out (list-append out (list k)))))
+      => out))
+  (loop (:for (Tuple package kind) groups)
+        (:let group {listing a (:for a assets) (:when (and (= (record-ref a package) package) (= (record-ref a kind) kind)))})
+        (:let everywhere {listing a (:for a group) (:when (string-empty? (record-ref a rid)))})
+        (:let specific (loop (:for rid chain)
+                             (:let found {listing a (:for a group) (:when (= (record-ref a rid) rid))})
+                             (:finish (not (list-empty? found)) found)
+                         => '()))
+        (:acc out (folding '() (list-append out (list-append everywhere specific))))
+    => out))
+
+;; The paths of the list `file`, full (`readList`).
+;; - Raises when the file is missing, or names a file that is not there:
+;;   the NuGet cache may have been cleared since the restore.
+(: (-> string (List string)))
+(defun (read-list file)
+  (unless (file-exists? file)
+    (fail (str "--nuget: there is no '" file "'. Run 'bjo build' to restore the packages.")))
+  (loop (:for path (lines-of file))
+        (:do (unless (file-exists? path)
+               (fail (str "--nuget: '" file "' names '" path "', which is not there. The NuGet cache may have been cleared; run 'bjo build' to restore the packages again."))))
+        (:acc out (listing (full-path path)))
+    => out))
+
+;; Installs the lists in `dir` (`NuGetRefs.load`).
+;; - Raises for a list that is missing or names a missing file, and for two
+;;   runtime assemblies of one name, which the restore should have
+;;   resolved.
+(: (-> string void))
+(defun (load-nuget! dir)
+  (def full (full-path dir))
+  (def compile (read-list (compile-list full)))
+  (def assets (select-assets (read-assets (native-list full))))
+  (loop (:for a assets)
+        (:do (unless (file-exists? (record-ref a path))
+               (fail (str "--nuget: '" (native-list full) "' names '" (record-ref a path)
+                          "', which is not there. The NuGet cache may have been cleared; run 'bjo build' to restore the packages again.")))))
+  ;; A package's managed assembly for this RID replaces its portable one.
+  (def specific
+    {listing (Tuple (.-Name (assembly-name-at (record-ref a path))) (record-ref a path))
+             (:for a assets)
+             (:when (and (= (record-ref a kind) "runtime") (string-ends-with? (string-downcase (record-ref a path)) ".dll")))})
+  (def copies (ready-to-run-copies full))
+  (: (-> string string))
+  (defun (loaded path)
+    (loop (:for (Tuple original copy) copies) (:finish (= original path) copy) => path))
+  (def portable
+    {listing (Tuple name path)
+             (:for path (read-list (runtime-list full)))
+             (:let name (.-Name (assembly-name-at path)))
+             (:when (not (any? #(= (fst &) name) specific)))})
+  (def runtime (list-append portable specific))
+  (loop (:for (Tuple name _) runtime)
+        (:let paths {listing p (:for (Tuple n p) runtime) (:when (= n name))})
+        (:do (when (> (list-length paths) 1)
+               (fail (str "--nuget: the assembly " name " was resolved from more than one package file:\n  "
+                          (string-join (list->vec paths) "\n  ")
+                          "\nThis is a bug in the package resolution, not in the program.")))))
+  (set! resolved
+        (Some (Resolved (dir full)
+                        (compile compile)
+                        (runtime {listing (Tuple name (loaded path)) (:for (Tuple name path) runtime)})
+                        (implementation {listing path (:for (Tuple _ path) runtime)})
+                        (native {listing (Tuple (native-key (record-ref a path)) (record-ref a path))
+                                         (:for a assets)
+                                         (:when (= (record-ref a kind) "native"))})))))
+
+;; Installs no packages, for a request without `--nuget`.
+(: (-> void))
+(defun (forget-nuget!)
+  (set! resolved None))
+
+;; The `--nuget` directory, as a full path.
+(: (-> (Option string)))
+(defun (nuget-directory)
+  (option-map #(record-ref & dir) resolved))
+
+;; What a compile references.
+(: (-> (List string)))
+(defun (compile-references)
+  (match resolved ((Some r) (record-ref r compile)) (None '())))
+
+;; The runtime assemblies, each its ReadyToRun copy when there is one.
+(: (-> (List string)))
+(defun (package-runtime-assemblies)
+  {listing p (:for (Tuple _ p) (package-runtime-by-name))})
+
+;; Each runtime assembly's name and the path it is loaded from.
+(: (-> (List (Tuple string string))))
+(defun (package-runtime-by-name)
+  (match resolved ((Some r) (record-ref r runtime)) (None '())))
+
+;; The runtime assemblies' own files: never a reference assembly, and not a
+;; ReadyToRun copy. What Native AOT compiles.
+(: (-> (List string)))
+(defun (implementation-assemblies)
+  (match resolved ((Some r) (record-ref r implementation)) (None '())))
+
+;; Each native library this machine uses, by `native-key`, and its path.
+(: (-> (List (Tuple string string))))
+(defun (native-libraries)
+  (match resolved ((Some r) (record-ref r native)) (None '())))
+
+;; The list files, which are inputs of every build that used them.
+(: (-> (List string)))
+(defun (list-files)
+  (match resolved
+    ((Some r)
+     (def dir (record-ref r dir))
+     (list-append (list (compile-list dir) (runtime-list dir))
+                  (list-append (if (file-exists? (native-list dir)) (list (native-list dir)) '())
+                               (if (file-exists? (ready-to-run-list dir)) (list (ready-to-run-list dir)) '()))))
+    (None '())))
+
+;; Whether the packages are an input of the module at `source`
+;; (`NuGetRefs.appliesTo`): of any module but one of the standard library,
+;; which every program shares.
+(: (-> string bool))
+(defun (nuget-applies-to? source)
+  (match (get-environment-variable "BJOLANG_HOME")
+    ((Some home) (not (string-starts-with? (full-path source) (str (path-combine (full-path home) "lib") "/"))))
+    (None #t)))
