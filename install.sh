@@ -248,44 +248,10 @@ before=$(library)
 start=$SECONDS
 (cd "$tree" && BJOLANG_HOME="$staged" BJOLANG_COMPILER="$candidate/main.exe" PYTHONUNBUFFERED=1 \
      timeout 1200 ./run_tests.py > "$logs/run_tests.log" 2>&1) || true
-python3 - "$logs/run_tests.log" "$work/stage1/install-known-failures.txt" <<'EOF' || die "run_tests.py: see $logs/run_tests.log"
-import re, sys
-text = re.sub(r'\x1b\[[0-9;]*m', '', open(sys.argv[1], errors='replace').read())
-if '=== Summary ===' not in text:
-    print('install.sh: run_tests.py did not finish')
-    sys.exit(1)
-summary = text[text.index('=== Summary ==='):]
-if not re.search(r'^Skipped:\s+0$', summary, re.M):
-    print('install.sh: run_tests.py skipped groups')
-    sys.exit(1)
-known = set()
-for line in open(sys.argv[2]):
-    line = line.strip()
-    if line and not line.startswith('#'):
-        known.add(line)
-found, section = [], None
-for line in summary.splitlines():
-    m = re.match(r'=== (.*) ===$', line)
-    if m:
-        f = re.match(r'(.*) Failures$', m.group(1))
-        section = f.group(1) if f else None
-    elif section and line.startswith('  ') and not line.startswith('   '):
-        found.append(f'{section}: {line.strip().split(": ")[0]}')
-# The numbered tests that failed are under "Failure Details", one
-# FAIL_COMPILE, FAIL_RUN or FAIL_LOGIC line each.
-programs = []
-for kind, name in re.findall(r'^FAIL_(COMPILE|RUN|LOGIC): (\S+)', summary, re.M):
-    programs.append(f'{"Compile" if kind == "COMPILE" else "Run"}: {name}')
-found += sorted(set(programs))
-counts = [int(x) for x in re.findall(r'^(?:Compile|Execution) failures:\s+(\d+)$', summary, re.M)]
-if len(counts) != 2 or sum(counts) != len(set(programs)):
-    print(f'install.sh: run_tests.py reports {sum(counts)} failed numbered tests, and names {len(set(programs))}')
-    sys.exit(1)
-new = [f for f in found if f not in known]
-for f in new:
-    print(f'install.sh: a failure not in install-known-failures.txt: {f}')
-sys.exit(1 if new else 0)
-EOF
+gate=$(python3 "$work/stage1/check-failures.py" "$logs/run_tests.log" "$work/stage1/install-known-failures.txt") || {
+    printf '%s\n' "$gate" | sed 's/^/install.sh: /'
+    die "run_tests.py: see $logs/run_tests.log"
+}
 say "run_tests.py passed in $((SECONDS - start)) s"
 start=$SECONDS
 (cd "$tree" && BJOLANG_HOME="$staged" BJOLANG_COMPILER="$candidate/main.exe" timeout 1200 ./run_bjo_tests.py > "$logs/run_bjo_tests.log" 2>&1) \
