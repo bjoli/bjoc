@@ -5,6 +5,7 @@
 # Usage:
 #   install.sh [--rev REV] [--force] [--keep N]
 #   install.sh --rollback
+#   install.sh --use ID
 #   install.sh --status
 #
 # - --rev REV: the commit to install, HEAD by default. Uncommitted changes are
@@ -14,6 +15,7 @@
 # - --keep N: how many installs to keep, 3 by default. The installed one is
 #   always kept.
 # - --rollback: makes bin/ the install it replaced again. Nothing is built.
+# - --use ID: makes bin/ the kept install installs/ID, as after --rollback.
 # - --status: prints what bin/ is.
 #
 # The steps. Any that fails leaves bin/ as it was.
@@ -50,6 +52,7 @@ bjo="$home/bjo/bjo"
 installs="$here/installs"
 bin="$here/bin"
 
+args=("$@")
 rev=HEAD
 force=0
 keep=3
@@ -60,8 +63,9 @@ while [ $# -gt 0 ]; do
         --force) force=1; shift ;;
         --keep) keep=$2; shift 2 ;;
         --rollback) mode=rollback; shift ;;
+        --use) mode=use; target=$2; shift 2 ;;
         --status) mode=status; shift ;;
-        *) echo "usage: install.sh [--rev REV] [--force] [--keep N] | --rollback | --status" >&2; exit 2 ;;
+        *) echo "usage: install.sh [--rev REV] [--force] [--keep N] | --rollback | --use ID | --status" >&2; exit 2 ;;
     esac
 done
 
@@ -77,9 +81,16 @@ switch_to() {
     mv -T "$here/.bin-next" "$bin"
 }
 
+# The lock is held by flock(1), which runs this script again with
+# INSTALL_SH_LOCKED set. `-o` keeps the lock's descriptor from the script's
+# children: a compile server that a build starts outlives the install.
 mkdir -p "$installs"
-exec 9> "$installs/.lock"
-flock -n 9 || die "another install is running"
+if [ -z "${INSTALL_SH_LOCKED:-}" ]; then
+    status=0
+    INSTALL_SH_LOCKED=1 flock -n -E 75 -o "$installs/.lock" "$0" "${args[@]}" || status=$?
+    if [ "$status" = 75 ]; then die "another install is running"; fi
+    exit "$status"
+fi
 
 # A bin/ that install.sh did not make becomes an install without a commit.
 if [ -d "$bin" ] && [ ! -L "$bin" ]; then
@@ -99,6 +110,7 @@ case $mode in
         if [ -z "$current" ]; then say "nothing is installed"; exit 0; fi
         echo "bin -> installs/$current"
         cat "$installs/$current/INSTALL-INFO"
+        echo "kept: $(find "$installs" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%f ' | tr ' ' '\n' | sort | tr '\n' ' ')"
         exit 0 ;;
     rollback)
         [ -n "$current" ] || die "nothing is installed"
@@ -107,6 +119,11 @@ case $mode in
         [ -f "$installs/$previous/main.exe" ] || die "installs/$previous is gone"
         switch_to "$previous"
         say "bin -> installs/$previous (was installs/$current)"
+        exit 0 ;;
+    use)
+        [ -f "$installs/$target/main.exe" ] || die "installs/$target is not an install"
+        switch_to "$target"
+        say "bin -> installs/$target${current:+ (was installs/$current)}"
         exit 0 ;;
 esac
 
