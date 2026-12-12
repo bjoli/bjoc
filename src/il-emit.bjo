@@ -51,7 +51,7 @@
   (PropertyInfo (: System.Reflection.PropertyInfo))
   (ParamInfo (: System.Reflection.ParameterInfo))
   (Assembly (: System.Reflection.Assembly))
-  (AssemblyName (: System.Reflection.AssemblyName))
+  (AssemblyName (: System.Reflection.AssemblyName (-> string AssemblyName)))
   (Version (: System.Version (-> int int int int Version)))
   (Guid (: System.Guid))
   (Stream (: System.IO.Stream))
@@ -131,6 +131,11 @@
   (path-combine (: System.IO.Path.Combine (-> string string string)))
   (file-exists? (: System.IO.File.Exists (-> string bool)))
   (file-move (: System.IO.File.Move (-> string string bool void)))
+  (read-all-lines (: System.IO.File.ReadAllLines (-> string (Array ClrString))))
+  (temp-directory (: System.IO.Path.GetTempPath (-> string)))
+  (user-name (: System.Environment.UserName (-> string) #:get))
+  (process-id (: System.Environment.ProcessId (-> int) #:get))
+  (create-directory (: System.IO.Directory.CreateDirectory (-> string System.IO.DirectoryInfo)))
   (metadata-reader (: System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader (-> PEReader MetadataReader)))
   (table-rows (: System.Reflection.Metadata.Ecma335.MetadataReaderExtensions.GetTableRowCount (-> MetadataReader TableIndex int)))
   (open-read (: System.IO.File.OpenRead (-> string FileStream)))
@@ -356,8 +361,97 @@
 (defun (runtime-dir)
   (directory-of (.-Location (.-Assembly (clr-type "System.Object")))))
 
+;; The full name of the assembly at `path`, and the public types it
+;; declares.
+(: (-> string (Tuple string (Vec string))))
+(defun (assembly-types path)
+  (def an (assembly-name-of path))
+  (def fs (open-read path))
+  (def pe (PEReader. (cast Stream fs)))
+  (def r (metadata-reader pe))
+  (def names
+    (loop (:for i (range 1 (+ 1 (table-rows r TableIndex.TypeDef))))
+          (:let td (.GetTypeDefinition r (type-def-handle i)))
+          (:when (= (bitwise-and (cast int (.-Attributes td)) 7) 1))
+          (:let ns (.GetString r (.-Namespace td)))
+          (:let n (.GetString r (.-Name td)))
+          (:acc names (vecing (if (string-empty? ns) n (str ns "." n))))
+      => names))
+  (.Dispose pe)
+  (.Dispose fs)
+  (Tuple (.-FullName an) names))
+
+;; The public types each assembly of the reference pack at `tfm` declares
+;; (`assembly-types`).
+(: (-> string (List (Tuple string (Vec string)))))
+(defun (reference-types tfm)
+  {listing (assembly-types (from-clr f)) (:for f (array-list (files-in tfm "*.dll")))})
+
+;; The file that caches `reference-types` of the pack at `tfm`, for the
+;; framework `version`.
+;; - The file's first line is `tfm`, and its last is `@end`.
+;; - Each line that starts with `@` is followed by the full name of an
+;;   assembly, and each line after it, up to the next, is a type that
+;;   assembly declares.
+(: (-> string string string))
+(defun (reference-cache-file version tfm)
+  (path-combine (path-combine (temp-directory) (str "bjoc-cache-" user-name))
+                (str "references-" version "-" (file-name-of tfm) ".txt")))
+
+;; The index the cache file at `file` holds for the pack at `tfm`.
+;; - Returns `None` when there is no such file, or it is for another pack,
+;;   or it is not whole.
+(: (-> string string (Option (MutableMap string AssemblyName))))
+(defun (read-reference-cache file tfm)
+  (def lines
+    (match (try (read-all-lines file) #:catch (System.IO.IOException System.UnauthorizedAccessException))
+      ((Ok a) (array-list a))
+      ((Err _) Nil)))
+  (def whole? (match (list-reverse lines) ((Cons l _) (= (from-clr l) "@end")) (Nil #f)))
+  (match lines
+    ((Cons first rest)
+     #:when (and whole? (= (from-clr first) tfm))
+     (def index (mutablemap))
+     (ignore
+      (loop (:for l rest)
+            (:let line (from-clr l))
+            (:acc current
+                  (folding (: None (Option AssemblyName))
+                           (cond
+                             ((string-starts-with? line "@") (Some (AssemblyName. (string-drop line 1))))
+                             (else
+                              (match current
+                                ((Some an) (mutablemap-set! index line an))
+                                (None unit))
+                              current))))
+        => current))
+     (Some index))
+    (_ None)))
+
+;; Writes `types` of the pack at `tfm` to the cache file at `file`.
+;; - Writes a file beside it, then moves it in place, so that a process
+;;   that reads the file at the same time reads a whole one.
+;; - Leaves the cache unwritten when the directory can not be written.
+(: (-> string string (List (Tuple string (Vec string))) void))
+(defun (write-reference-cache file tfm types)
+  (def text
+    (str tfm "\n"
+         (string-join (loop (:for (Tuple an names) types)
+                            (:acc out (vecing (str "@" an "\n" (string-join names "\n") "\n")))
+                        => out)
+                      "")
+         "@end\n"))
+  (def temp (str file "." (int->string process-id) ".tmp"))
+  (ignore
+   (try (begin (ignore (create-directory (directory-of file)))
+               (write-all-text temp text)
+               (file-move temp file #t))
+        #:catch (System.IO.IOException System.UnauthorizedAccessException))))
+
 ;; The public types of the reference pack that matches the running
 ;; framework, by full name, with the assembly that declares each.
+;; - Reads them from the cache file (`reference-cache-file`) when it holds
+;;   them, else from the pack's files, and writes them to the cache file.
 (def/mutable reference-cache (: None (Option (MutableMap string AssemblyName))))
 
 (: (-> (MutableMap string AssemblyName)))
@@ -372,21 +466,18 @@
      (def tfm (match (array-list (directories-in packs))
                 ((Cons d _) (from-clr d))
                 (Nil (fail (str "no reference pack in " packs)))))
-     (def index (mutablemap))
-     (loop (:for f (array-list (files-in tfm "*.dll")))
-           (:let path (from-clr f))
-           (:do (def an (assembly-name-of path))
-                (def fs (open-read path))
-                (def pe (PEReader. (cast Stream fs)))
-                (def r (metadata-reader pe))
-                (loop (:for i (range 1 (+ 1 (table-rows r TableIndex.TypeDef))))
-                      (:let td (.GetTypeDefinition r (type-def-handle i)))
-                      (:when (= (bitwise-and (cast int (.-Attributes td)) 7) 1))
-                      (:let ns (.GetString r (.-Namespace td)))
-                      (:let n (.GetString r (.-Name td)))
-                      (:do (mutablemap-set! index (if (string-empty? ns) n (str ns "." n)) an)))
-                (.Dispose pe)
-                (.Dispose fs)))
+     (def file (reference-cache-file version tfm))
+     (def index
+       (match (read-reference-cache file tfm)
+         ((Some index) index)
+         (None
+          (def types (reference-types tfm))
+          (write-reference-cache file tfm types)
+          (def index (mutablemap))
+          (loop (:for (Tuple an names) types)
+                (:let name (AssemblyName. an))
+                (:do (loop (:for n names) (:do (mutablemap-set! index n name)))))
+          index)))
      (set! reference-cache (Some index))
      index)))
 
