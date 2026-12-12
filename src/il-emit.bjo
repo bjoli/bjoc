@@ -2839,18 +2839,187 @@
       => ps))
   (list-reverse out))
 
+;; The branch that jumps exactly when `code` does not, for the codes whose
+;; inverse does not depend on the operands' type. `blt` and the like are
+;; left out: on floating point numbers their inverse is the `.un` form, on
+;; integers it is not.
+(: (-> ILOpCode (Option ILOpCode)))
+(defun (inverted code)
+  (cond
+    ((= code ILOpCode.Brtrue) (Some ILOpCode.Brfalse))
+    ((= code ILOpCode.Brfalse) (Some ILOpCode.Brtrue))
+    ((= code ILOpCode.Beq) (Some ILOpCode.Bne_un))
+    ((= code ILOpCode.Bne_un) (Some ILOpCode.Beq))
+    (else None)))
+
+;; The branches of `flow` that `relaxed` changes, by offset, each the
+;; opcode and label it is written with, or none for a branch that is left
+;; out. `placed` is the offset of each label.
+;; - Empty: a `br` forward to the code that follows it, once the branches
+;;   between are left out, is left out too.
+;; - Inversion: a conditional branch over a `br` (`brtrue L; br M; L:`)
+;;   becomes the inverse branch to `M`, and the `br` is left out. Not when a
+;;   label that is still jumped to is placed at the `br` or before it: a
+;;   jump there would then fall through to `L`.
+;; - Threading: a branch to a label where a `br` stands goes to that
+;;   `br`'s label instead, through at most 8 of them, unless the branch
+;;   then needs the long form where it did not. Not through a label at an
+;;   offset where an exception region's label is placed, which a `br` from
+;;   outside the region may only jump to.
+;; - Each change can make another possible, as a chain of branches over
+;;   branches, so the rules are applied again, up to 4 times, until none
+;;   applies.
+;; - Each label's count of the branches, switches and regions that use it
+;;   is kept up to date as branches change. It is never lower than the
+;;   true count, so no `br` that is still jumped to is left out.
+;; - The offsets stay those of the code as first written, where every
+;;   branch is 5 bytes. The new distances there are no shorter than after
+;;   the rewrite, so `branch-size` stays safe.
+(: (-> (List Flow) (MutableMap int int) (List Region) (MutableMap int (Option (Tuple ILOpCode int)))))
+(defun (branch-plan flow placed regions)
+  (def written (: (mutablemap) (MutableMap int (Tuple ILOpCode int))))
+  (def labels-at (: (mutablemap) (MutableMap int (List int))))
+  (def users (: (mutablemap) (MutableMap int int)))
+  (def fixed (: (mutablemap) (MutableMap int bool)))
+  (def plan (: (mutablemap) (MutableMap int (Option (Tuple ILOpCode int)))))
+  (: (-> int int))
+  (defun (users-of id) (match (mutablemap-try-ref users id) ((Some n) n) (None 0)))
+  (: (-> int int Unit))
+  (defun (use! id n) (mutablemap-set! users id (+ (users-of id) n)))
+  (: (-> int (List int)))
+  (defun (labels-of at) (match (mutablemap-try-ref labels-at at) ((Some ids) ids) (None '())))
+  (loop (:for f flow)
+        (:do (match f
+               ((FMark at id) (mutablemap-set! labels-at at (Cons id (labels-of at))))
+               ((FBranch at code id)
+                (mutablemap-set! written at (Tuple code id))
+                (use! id 1))
+               ((FSwitch _ ids) (loop (:for id ids) (:do (use! id 1)))))))
+  (loop (:for r regions)
+        (:subloop)
+        (:for id (match r
+                   ((RFinally a b c d) (list a b c d))
+                   ((RFault a b c d) (list a b c d))
+                   ((RCatch a b c d _) (list a b c d))
+                   ((RFilter a b c d f) (list a b c d f))))
+        (:do (use! id 1)
+             (mutablemap-set! fixed (mutablemap-ref placed id) #t)))
+  ;; The branch at `at` as the plan has it, or none when it is left out or
+  ;; no branch is there.
+  (: (-> int (Option (Tuple ILOpCode int))))
+  (defun (branch-at at)
+    (match (mutablemap-try-ref plan at)
+      ((Some p) p)
+      (None (mutablemap-try-ref written at))))
+  ;; The offset of the first code from `at` on that is not an empty branch.
+  (: (-> int int))
+  (defun (skip at)
+    (if (not (mutablemap-contains? written at))
+        at
+        (match (branch-at at)
+          (None (skip (+ at 5)))
+          ((Some (Tuple code id))
+           (def next (skip (+ at 5)))
+           (def to (mutablemap-ref placed id))
+           (if (and (= code ILOpCode.Br) (> to at) (>= next to)) next at)))))
+  ;; Whether no label that is still used is placed at `from`, `from + 5`,
+  ;; and so on up to `to`.
+  (: (-> int int bool))
+  (defun (free? from to)
+    (or (> from to)
+        (and (all? #(= (users-of &) 0) (labels-of from)) (free? (+ from 5) to))))
+  ;; Whether an exception region's label is placed at `from`, `from + 5`,
+  ;; and so on up to `to`.
+  (: (-> int int bool))
+  (defun (fixed? from to)
+    (and (<= from to)
+         (or (mutablemap-contains? fixed from) (fixed? (+ from 5) to))))
+  ;; The label a jump to `id` can go to instead: the label of the `br` that
+  ;; the code at `id` is, past empty branches.
+  (: (-> int int int))
+  (defun (through id n)
+    (def from (mutablemap-ref placed id))
+    (def at (skip from))
+    (match (Tuple (mutablemap-contains? written at) (branch-at at))
+      ((Tuple #t (Some (Tuple code next)))
+       #:when (and (= code ILOpCode.Br) (< n 8) (not (fixed? from at)) (not (= next id)))
+       (through next (+ n 1)))
+      (_ id)))
+  (: (-> int ILOpCode int int Unit))
+  (defun (retarget! at code old new)
+    (use! old -1)
+    (use! new 1)
+    (mutablemap-set! plan at (Some (Tuple code new))))
+  ;; Leaves out each branch that writes nothing, so that the labels it
+  ;; jumps to count one user less. Nothing makes a left out branch needed
+  ;; again: the rules only leave out more and keep branches branches.
+  (: (-> Unit))
+  (defun (drop-empty!)
+    (loop (:for f flow)
+          (:when-let (FBranch at _ _) f)
+          (:when-let (Some (Tuple _ id)) (branch-at at))
+          (:when (> (skip at) at))
+          (:do (use! id -1)
+               (mutablemap-set! plan at None))))
+  ;; Applies the rules once to every branch; returns whether any changed.
+  (: (-> bool))
+  (defun (pass)
+    (drop-empty!)
+    (def/mutable changed #f)
+    (loop (:for f flow)
+          (:when-let (FBranch at _ _) f)
+          (:when-let (Some (Tuple code id)) (branch-at at))
+          ;; An empty branch is already written as nothing.
+          (:when (= (skip at) at))
+          (:do
+           (def over (skip (+ at 5)))
+           (match (Tuple (inverted code) (if (mutablemap-contains? written over) (branch-at over) None))
+             ((Tuple (Some code*) (Some (Tuple c m)))
+              #:when (and (= c ILOpCode.Br)
+                          (> (mutablemap-ref placed id) over)
+                          (>= (skip (+ over 5)) (mutablemap-ref placed id))
+                          (free? (+ at 5) over))
+              (use! m -1)
+              (mutablemap-set! plan over None)
+              (retarget! at code* id (through m 0))
+              (set! changed #t))
+             (_
+              (def id* (through id 0))
+              (when (and (not (= id* id))
+                         (<= (branch-size code at (mutablemap-ref placed id*))
+                             (branch-size code at (mutablemap-ref placed id))))
+                (retarget! at code id id*)
+                (set! changed #t))))))
+    changed)
+  (: (-> int Unit))
+  (defun (passes n)
+    (when (and (> n 0) (pass)) (passes (- n 1))))
+  (passes 4)
+  (drop-empty!)
+  plan)
+
 ;; The code of `bx` rewritten with each branch at its size (`branch-size`),
 ;; in a new encoder with the same labels and exception regions, and the
 ;; cuts that give an old offset's new one (`moved-offset`). The code is
 ;; written with every branch the long form first, as which form fits is
-;; known only once the labels are placed.
+;; known only once the labels are placed. Branches are first changed as
+;; `branch-plan` says.
 (: (-> Bx (Tuple InstructionEncoder (Vec (Tuple int int)))))
 (defun (relaxed bx)
   (def flow (list-reverse (record-ref bx b-flow)))
   (def placed (: (mutablemap) (MutableMap int int)))
   (loop (:for f flow) (:do (match f ((FMark at id) (mutablemap-set! placed id at)) (_ (ignore 0)))))
+  (def plan (branch-plan flow placed (record-ref bx b-regions)))
+  ;; The opcode, label and size of the branch at `at`: a size of 0 leaves
+  ;; it out.
+  (: (-> int ILOpCode int (Tuple ILOpCode int int)))
+  (defun (branch-at at code id)
+    (match (mutablemap-try-ref plan at)
+      ((Some None) (Tuple code id 0))
+      ((Some (Some (Tuple code* id*))) (Tuple code* id* (branch-size code* at (mutablemap-ref placed id*))))
+      (None (Tuple code id (branch-size code at (mutablemap-ref placed id))))))
   (: (-> int ILOpCode int int))
-  (defun (size-at at code id) (branch-size code at (mutablemap-ref placed id)))
+  (defun (size-at at code id) (match (branch-at at code id) ((Tuple _ _ s) s)))
   (def cuts
     (loop (:for f flow)
           (:when-let (FBranch at code id) f)
@@ -2882,10 +3051,10 @@
                 (.MarkLabel il (label id)))
                ((FBranch at code id)
                 (copy-to! at)
-                (match (size-at at code id)
-                  (0 (ignore 0))
-                  (2 (.Branch il (short-branch code) (label id)))
-                  (_ (.Branch il code (label id))))
+                (match (branch-at at code id)
+                  ((Tuple _ _ 0) (ignore 0))
+                  ((Tuple code* id* 2) (.Branch il (short-branch code*) (label id*)))
+                  ((Tuple code* id* _) (.Branch il code* (label id*))))
                 (set! cursor (+ at 5)))
                ((FSwitch at ids)
                 (copy-to! at)
