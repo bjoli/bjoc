@@ -1067,14 +1067,18 @@
 ;; them in this process, in graph order.
 ;; - `BJOC_GRAPH_WORKERS`, when it is set: that many, for 2 or more stale
 ;;   modules.
-;; - Else the processor count, at most 8, for 6 or more stale modules. A
-;;   new worker takes about 1.3 s over its first module, so a few modules
-;;   are built sooner by this process alone.
+;; - Else a quarter of the processor count, from 2 to 5, for 6 or more
+;;   stale modules. A new worker takes about 1.3 s over its first module,
+;;   so a few modules are built sooner by this process alone.
+;; - A worker keeps more than one hardware thread busy: its background JIT
+;;   recompiles about 7,000 methods, for about 5 s. With more workers each
+;;   module is built slower. The bjoc self-build on 12 cores with 24
+;;   threads: 4 to 6 workers 9.1-9.5 s, 8 workers 10.1 s, 12 workers 11.2 s.
 (: (-> int int))
 (defun (graph-workers stale)
   (match (option-bind-string->int (get-environment-variable "BJOC_GRAPH_WORKERS"))
     ((Some n) #:when (> n 0) (if (>= stale 2) n 1))
-    (_ (if (>= stale 6) (min processor-count 8) 1))))
+    (_ (if (>= stale 6) (max 2 (min 5 (quotient processor-count 4))) 1))))
 
 (: (-> (Option string) (Option int)))
 (defun (option-bind-string->int o)
@@ -1082,12 +1086,42 @@
     ((Some t) (string->int t))
     (None None)))
 
+;; Each module's priority in a graph build (`build-on-workers`): its
+;; estimated build time plus the highest priority among the modules of the
+;; graph that import it, so the estimated time of the longest chain of
+;; imports it starts.
+;; - The estimate is 22 plus the source's length in thousands of
+;;   characters, in units of about 4 ms: the jobs of the bjoc self-build
+;;   took about 90 ms plus 4 ms per KB. A source that cannot be read counts
+;;   as empty.
+(: (-> (List string) (MutableMap string (List string)) (MutableMap string bool) (MutableMap string int)))
+(defun (chain-priorities order imports in-graph)
+  (def importers (: (mutablemap) (MutableMap string (List string))))
+  (loop (:for m order)
+        (:do (loop (:for d (mutablemap-ref-or imports m '()))
+                   (:when (mutablemap-contains? in-graph d))
+                   (:do (mutablemap-set! importers d (Cons m (mutablemap-ref-or importers d '())))))))
+  (def priority (: (mutablemap) (MutableMap string int)))
+  (: (-> string int))
+  (defun (own m)
+    (+ 22 (match (file-read-text m) ((Ok t) (quotient (string-length t) 1000)) ((Err _) 0))))
+  (: (-> string int))
+  (defun (after m)
+    (loop (:for i (mutablemap-ref-or importers m '()))
+          (:acc best (folding 0 (max best (mutablemap-ref-or priority i 0))))
+      => best))
+  (loop (:for m (list-reverse order))
+        (:do (mutablemap-set! priority m (+ (own m) (after m)))))
+  priority)
+
 ;; Builds the modules of a graph on `count` worker processes
 ;; (`(bjoc graph-workers)`).
-;; - A module is taken in graph order once every module it imports has an
-;;   outcome. `settled` gives the outcome of one that need not be built; any
-;;   other is built by a worker, as `build-in-process` builds it in a new
-;;   process.
+;; - A module is ready once every module it imports has an outcome.
+;;   `settled` gives the outcome of one that need not be built; any other
+;;   is built by a worker, as `build-in-process` builds it in a new process.
+;; - A free worker takes the ready module with the highest priority
+;;   (`chain-priorities`), the earlier in graph order on a tie: the modules
+;;   that start the longest chains of imports go first.
 ;; - `report` is called for each module in graph order, after the modules
 ;;   before it: the output is the same as a build on one thread.
 ;; - Fills `outcomes`.
@@ -1109,7 +1143,16 @@
     (when trace?
       (writeln (parameter-ref current-error-port)
                (str "graph " (long->string (quotient (- (clr-ticks utc-now) started-at) 10000L)) " ms " what " " (file-name-of m)))))
+  (def priority (chain-priorities order imports in-graph))
+  (def position (: (mutablemap) (MutableMap string int)))
+  (loop (:for m order) (:do (mutablemap-set! position m (mutablemap-length position))))
+  (: (-> string string bool))
+  (defun (before? a b)
+    (def pa (mutablemap-ref priority a))
+    (def pb (mutablemap-ref priority b))
+    (or (> pa pb) (and (= pa pb) (< (mutablemap-ref position a) (mutablemap-ref position b)))))
   (def/mutable pending order)
+  (def/mutable ready '())
   (def/mutable unreported order)
   (def/mutable next-id 0)
   (defun (ready? m)
@@ -1125,7 +1168,8 @@
          (next))
         (_ unit))))
   (let step ()
-    ;; Takes each pending module whose imports have outcomes, in graph order.
+    ;; Settles or queues each pending module whose imports have outcomes,
+    ;; then gives free workers the queued modules with the highest priority.
     (def/mutable progress #f)
     (set! pending
           (loop (:for m pending)
@@ -1136,21 +1180,24 @@
                                  (else
                                   (match (settled m)
                                     ((Some o) (mutablemap-set! outcomes m o) (set! progress #t) kept)
-                                    (None
-                                     (cond
-                                       ((>= (mutablemap-length running) count) (Cons m kept))
-                                       (else
-                                        (def (Tuple args report-file) (batch-job flags (list m)))
-                                        (mutablemap-set! running next-id (Tuple m report-file))
-                                        (trace m "start")
-                                        (submit! ws next-id args)
-                                        (set! next-id (+ next-id 1))
-                                        (set! progress #t)
-                                        kept))))))))
+                                    (None (set! ready (Cons m ready)) kept))))))
             => (list-reverse kept)))
+    (set! ready (vec->list (vec-sort-by (fun (a b) (cond ((before? a b) -1) ((before? b a) 1) (else 0))) (list->vec ready))))
+    (let give ()
+      (match ready
+        ((Cons m rest) #:when (< (mutablemap-length running) count)
+         (def (Tuple args report-file) (batch-job flags (list m)))
+         (mutablemap-set! running next-id (Tuple m report-file))
+         (trace m "start")
+         (submit! ws next-id args)
+         (set! next-id (+ next-id 1))
+         (set! progress #t)
+         (set! ready rest)
+         (give))
+        (_ unit)))
     (report-ready!)
     (cond
-      ((and (= pending '()) (= (mutablemap-length running) 0)) unit)
+      ((and (= pending '()) (= ready '()) (= (mutablemap-length running) 0)) unit)
       (progress (step))
       ((> (mutablemap-length running) 0)
        (def id (next-done ws))
