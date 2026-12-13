@@ -29,12 +29,17 @@
 ;;   job given to the first worker free took a cold worker for each module
 ;;   of the chain of imports the standard library starts with.
 ;; - `submit!` and `next-done` are called from one thread.
-;; - The workers end with the graph build (`stop-workers`).
+;; - The workers end with the graph build (`release-workers`), but in a
+;;   compile server: there they wait for its next graph build
+;;   (`acquire-workers`), which keeps their JIT-compiled code. A kept
+;;   worker forgets every module assembly it read before it takes a job of
+;;   another build (`reset-line`).
 
 (export Workers
         graph-worker?
-        start-workers
-        stop-workers
+        set-pool-key!
+        acquire-workers
+        release-workers
         submit!
         next-done
         graph-worker-main)
@@ -86,6 +91,7 @@
   (queue-take (: System.Collections.Concurrent.BlockingCollection.Take (-> (Queue %a) %a) #:blocking))
   (thread-start! (: System.Threading.Thread.Start (-> Thread void)))
   (set-background! (: System.Threading.Thread.IsBackground (-> Thread bool void) #:set))
+  (working-set (: System.Environment.WorkingSet (-> long) #:get))
   (jit-count (: System.Runtime.JitInfo.GetCompiledMethodCount (-> bool long)))
   (jit-ms (: System.Runtime.JitInfo.GetCompilationTime (-> bool TimeSpan))))
 
@@ -98,6 +104,16 @@
 (def ready-line "\u{1}ready")
 (: string)
 (def done-line "\u{1}done")
+
+;; The line a worker reads before the first job of a later graph build: it
+;; forgets the module assemblies it read (`graph-worker-main`), and writes
+;; `done`.
+(: string)
+(def reset-line "\u{1}reset")
+
+;; The memory above which a worker exits instead of starting another build.
+(: long)
+(def worker-memory-limit 1610612736L)
 
 ;; Whether this process is a worker (`graph-worker-main`).
 (def/mutable worker? #f)
@@ -176,6 +192,13 @@
        (queue-add! done (record-ref job id))
        (next)))))
 
+;; Starts a thread that feeds `p` the jobs of `jobs` (`feed`).
+(: (-> (Queue Job) (Queue int) Process void))
+(defun (start-feeding jobs done p)
+  (def t (Thread. (: (as-delegate (fun () (feed jobs done p))) ThreadStart)))
+  (set-background! t #t)
+  (thread-start! t))
+
 ;; Starts `n` worker processes, waits until each is ready, and starts a
 ;; thread to feed each.
 ;; - A worker that exits before it is ready is fed all the same: each job
@@ -186,15 +209,88 @@
   (loop (:for p processes)
         (:do (ignore (try (await-line (process-output p) ready-line) #:catch (System.Exception)))))
   (def queues (list->vec {listing (: (Queue.) (Queue Job)) (:for _ processes)}))
-  (def ws (Workers (queues queues) (done (Queue.)) (processes processes)
-                   (given (mutablemap)) (busy (mutablemap)) (owners (mutablemap))))
+  (def done (: (Queue.) (Queue int)))
   (loop (:for p processes)
         (:for i (range 0 n))
-        (:do (def jobs (vec-ref queues i))
-             (def t (Thread. (: (as-delegate (fun () (feed jobs (record-ref ws done) p))) ThreadStart)))
-             (set-background! t #t)
-             (thread-start! t)))
-  ws)
+        (:do (start-feeding (vec-ref queues i) done p)))
+  (Workers (queues queues) (done done) (processes processes)
+           (given (mutablemap)) (busy (mutablemap)) (owners (mutablemap))))
+
+;; The key of the requests of the compile server this process runs: its
+;; working directory and environment (`set-pool-key!`). None outside one.
+(def/mutable pool-key (: None (Option string)))
+
+;; The workers the last graph build left, and the key it ran under.
+(def/mutable kept (: None (Option (Tuple string Workers))))
+
+;; Notes the key of the request a compile server runs: a graph build of a
+;; request with the same key may take the workers of an earlier one.
+(: (-> string void))
+(defun (set-pool-key! key)
+  (set! pool-key (Some key)))
+
+;; Whether the idle worker `p` forgot what it read and answered: it is
+;; alive, and below `worker-memory-limit`.
+(: (-> Process bool) #:sync)
+(defun (reset? p)
+  (match (try (let ()
+                (def input (process-input p))
+                (write-line input reset-line)
+                (writer-flush input)
+                (await-line (process-output p) done-line))
+              #:catch (System.Exception))
+    ((Ok answered) answered)
+    ((Err _) #f)))
+
+;; `ws`, the kept workers, ready for another build: each is reset
+;; (`reset?`), and one that does not answer is replaced by a new worker.
+(: (-> Workers Workers))
+(defun (refreshed ws)
+  (def done (record-ref ws done))
+  (def pairs
+    (loop (:for p (record-ref ws processes))
+          (:for jobs (vec->list (record-ref ws queues)))
+          (:acc out
+                (listing
+                 (if (reset? p)
+                     (Tuple p jobs)
+                     (let ()
+                       (queue-add! jobs (Job (id -1) (args '())))
+                       (ignore (try (process-wait p) #:catch (System.Exception)))
+                       (def fresh (start-process))
+                       (ignore (try (await-line (process-output fresh) ready-line) #:catch (System.Exception)))
+                       (def fresh-jobs (: (Queue.) (Queue Job)))
+                       (start-feeding fresh-jobs done fresh)
+                       (Tuple fresh fresh-jobs)))))
+      => out))
+  (Workers (queues (list->vec {listing q (:for (Tuple _ q) pairs)}))
+           (done done)
+           (processes {listing p (:for (Tuple p _) pairs)})
+           (given (mutablemap)) (busy (mutablemap)) (owners (mutablemap))))
+
+;; `n` workers for a graph build: those the last build of a request with
+;; this key left (`release-workers`), reset, if there were `n`; else new
+;; ones (`start-workers`).
+(: (-> int Workers))
+(defun (acquire-workers n)
+  (def found kept)
+  (set! kept None)
+  (match (Tuple found pool-key)
+    ((Tuple (Some (Tuple key ws)) (Some current))
+     #:when (and (= key current) (= (vec-length (record-ref ws queues)) n))
+     (refreshed ws))
+    ((Tuple (Some (Tuple _ ws)) _)
+     (stop-workers ws)
+     (start-workers n))
+    (_ (start-workers n))))
+
+;; Ends a graph build's use of `ws`: a compile server keeps them for its
+;; next graph build; any other process stops them.
+(: (-> Workers void))
+(defun (release-workers ws)
+  (match pool-key
+    ((Some key) (set! kept (Some (Tuple key ws))))
+    (None (stop-workers ws))))
 
 ;; Stops the workers of `ws`, and waits for their processes to exit.
 (: (-> Workers void))
@@ -254,12 +350,14 @@
 ;; input with `run`, and writes `done` to standard output after it.
 ;; - Writes `ready` first, once it has loaded bjoc's module assemblies
 ;;   (`load-module-assemblies`).
+;; - On `reset-line`, calls `reset` and writes `done`; above
+;;   `worker-memory-limit` it exits instead.
 ;; - What a command line writes to standard output goes to standard error,
 ;;   which the worker shares with the graph build.
 ;; - Returns 0 at the end of the input. With `BJOC_GRAPH_TRACE` set, first
 ;;   writes to standard error how many methods it compiled with the JIT.
-(: (-> (-> (List string) int) int))
-(defun (graph-worker-main run)
+(: (-> (-> (List string) int) (-> void) int))
+(defun (graph-worker-main run reset)
   (def out (parameter-ref current-output-port))
   (def err (parameter-ref current-error-port))
   (set! worker? #t)
@@ -270,6 +368,14 @@
   (def/mutable jobs-run 0)
   (let next ()
     (match (read-line/opt (parameter-ref current-input-port))
+      ((Some line) #:when (= line reset-line)
+       (cond
+         ((> working-set worker-memory-limit) 0)
+         (else
+          (reset)
+          (write-string out (str done-line "\n"))
+          (flush-port out)
+          (next))))
       ((Some line)
        (set! jobs-run (+ jobs-run 1))
        (parameterize ((current-output-port err))
