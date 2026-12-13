@@ -1,0 +1,985 @@
+;; (bjoc vector-loop) — the loops that get a vector part, found before the
+;; IR is written (`vectorLoopOf` and `findVectorLoops` in Codegen.fs).
+;;
+;; - `find-vector-loops`: each flat loop of a module that a vector part can
+;;   run, by its loop name. `(bjoc to-ir)` writes the vector part before the
+;;   scalar loop (`emitVectorLoop`).
+;; - A vector part does whole vectors while a full vector of elements
+;;   remains, and the scalar loop then does the rest. It runs only where the
+;;   hardware accelerates `Vector256`, so the results are the scalar loop's.
+;; - BJOLANG_NO_VECTORS set finds no loops, as it does in the F# compiler.
+
+(export VectorExpr
+        VectorMask
+        VectorReduction
+        VectorLimit
+        VectorDriver
+        VectorSink
+        VectorStore
+        VectorLoop
+        find-vector-loops
+        all-mask?
+        vector-lane-type)
+
+(import (std prelude))
+(import (std hashset))
+(import (bjoc types))
+(import (bjoc typed-ast))
+(import (bjoc registry))
+(import (only (bjoc typed-visit) typed-fold-decl))
+(import (only (bjoc unify) Checker prune associated-type-at AssocResolution))
+(import (only (bjoc loop-lowering) flat-loop-entry))
+(import (only (bjoc simplify) strict-and strict-or strict-not))
+(import (only (bjoc literals) int-type long-type double-type single-type))
+
+;; ---------------------------------------------------------------------------
+;; Types
+;; ---------------------------------------------------------------------------
+
+;; The element of a vector loop's lane, as vector operations:
+;; - `VLoad`: the elements of an array at a cursor.
+;; - `VLoadSpan`: the values of a `Contiguous` driver, by its index, at a
+;;   cursor.
+;; - `VSplat`: a value the loop does not change, in all lanes.
+;; - `VBinary`: `+`, `-`, `*` or `/` of two vectors.
+;; - `VConvert`: `Vector256.ConvertToDouble` or `Vector256.ConvertToSingle`.
+;; - `VIndex`: the values of a cursor, which are ints: the cursor in lane 0,
+;;   the cursor plus 1 in lane 1, and so on.
+(type-rec
+  (: VectorExpr
+     (Union (: VLoad TypedExpr Symbol)
+            (: VLoadSpan int Symbol)
+            (: VSplat TypedExpr)
+            (: VBinary string VectorExpr VectorExpr)
+            (: VConvert string VectorExpr)
+            (: VIndex Symbol))))
+
+;; A set of lanes: those of an Option value that are Some, or those for
+;; which a test is true.
+;; - `MValid`: the valid bits of a `Contiguous` driver, by its index.
+;; - `MCompare`: `<`, `>`, `<=` or `>=` of two vectors.
+(type-rec
+  (: VectorMask
+     (Union MAll
+            MNone
+            (: MValid int)
+            (: MAnd VectorMask VectorMask)
+            (: MOr VectorMask VectorMask)
+            (: MNot VectorMask)
+            (: MCompare string VectorExpr VectorExpr))))
+
+;; An accumulator that a vector loop adds lanes to:
+;; - `RCount`: `(counting x)`, the number of lanes.
+;; - `RSum`: `(summing x)` of integers, the sum of the lanes, of the type.
+(type (: VectorReduction
+         (Union RCount
+                (: RSum VectorExpr HMType))))
+
+;; Where a cursor of a vector loop stops:
+;; - `LimitInt`: an int the loop does not change, such as a range's end.
+;; - `LimitArray`: the length of an array.
+;; - `LimitDriver`: the length of the values of a `Contiguous` driver, by
+;;   its index.
+(type (: VectorLimit
+         (Union (: LimitInt TypedExpr)
+                (: LimitArray TypedExpr)
+                (: LimitDriver int))))
+
+;; A driver whose type implements `Contiguous`: the sequence, its cursor,
+;; the `Contiguous` dictionary of its type, and the type of a value.
+(type (: VectorDriver
+         (Record (: seq TypedExpr)
+                 (: cursor Symbol)
+                 (: dictionary TypedExpr)
+                 (: value HMType))))
+
+;; Where a vector loop puts its lanes:
+;; - `SinkArray`: `(array-set! out i x)`, with `i` a cursor.
+;; - `SinkBlock`: the step of a `BlockCollector`: the collector, the
+;;   accumulator slot, and the collector's `BlockCollector` dictionary.
+(type (: VectorSink
+         (Union (: SinkArray TypedExpr Symbol)
+                (: SinkBlock TypedExpr Symbol TypedExpr))))
+
+;; The values a vector loop puts in an array or a collector:
+;; - `present`: the lanes whose values are Some. The others are None.
+;; - `keep`: the lanes a `:when` keeps. The others are left out, and the
+;;   lanes that are kept are put next to each other.
+;; - `type`: the type of a value.
+(type (: VectorStore
+         (Record (: kind VectorSink)
+                 (: value VectorExpr)
+                 (: present VectorMask)
+                 (: keep VectorMask)
+                 (: type HMType))))
+
+;; A loop that gets a vector part:
+;; - `cursors`: each cursor with where it stops.
+;; - `arrays`: the arrays read or written, each with the cursor it is
+;;   indexed by.
+;; - `sink`: where the values go.
+;; - `reductions`: the accumulator slots lanes are added to, each with the
+;;   lanes it takes.
+;; - `alias-checks`: arrays that must not be the array written: each read
+;;   array, the written array, and the two cursors when the read array may
+;;   be the written one if the cursors are equal when the loop starts.
+;; - `lane`: the type of a lane, which decides the number of lanes.
+(type (: VectorLoop
+         (Record (: cursors (List (Tuple Symbol VectorLimit)))
+                 (: drivers (List VectorDriver))
+                 (: arrays (List (Tuple TypedExpr Symbol)))
+                 (: sink (Option VectorStore))
+                 (: reductions (List (Tuple Symbol VectorReduction VectorMask)))
+                 (: alias-checks (List (Tuple TypedExpr TypedExpr (Option (Tuple Symbol Symbol)))))
+                 (: lane HMType))))
+
+;; What a name in the body of a vector loop stands for:
+;; - `Plain`: a vector of values of the type.
+;; - `Optional`: a vector of Options: the values, the lanes that are Some,
+;;   and the type of a value. The values in the lanes that are None are
+;;   unspecified.
+;; - `Index`: a cursor, by its slot.
+(type (: Lane
+         (Union (: Plain VectorExpr HMType)
+                (: Optional VectorExpr VectorMask HMType)
+                (: Index Symbol))))
+
+;; The state of the analysis of one loop member:
+;; - `cells`, `ch`, `reg`: to follow and prune types.
+;; - `builtin`: the runtime builtin a name calls, or None.
+;; - `evidence`: the dictionary of a trait at the type of an expression, or
+;;   None.
+;; - `slots`: the member's slots with their types; `cursors`: the slots its
+;;   test ends the loop on.
+;; - `drivers`, `arrays`, `reductions`: found so far, newest first.
+;; - `bound`: the names the body binds. Such a name has a value for each
+;;   element, also one that is not a lane.
+(type (: Vx
+         (Record (: cells Cells)
+                 (: ch Checker)
+                 (: reg Registry)
+                 (: builtin (-> Symbol (Option Symbol)))
+                 (: evidence (-> string TypedExpr (Option TypedExpr)))
+                 (: slots (List (Tuple Symbol HMType)))
+                 (: cursors (List Symbol))
+                 (: drivers (List VectorDriver) #:mutable)
+                 (: arrays (List (Tuple TypedExpr Symbol)) #:mutable)
+                 (: reductions (List (Tuple Symbol VectorReduction VectorMask)) #:mutable)
+                 (: sink (Option VectorStore) #:mutable)
+                 (: bound (HashSet Symbol) #:mutable))))
+
+;; ---------------------------------------------------------------------------
+;; Types of lanes
+;; ---------------------------------------------------------------------------
+
+(: (-> Vx HMType HMType))
+(defun (settle vx t)
+  (followed (record-ref vx cells) t))
+
+(: (-> Vx HMType HMType bool))
+(defun (same-type? vx a b)
+  (= (settle vx a) (settle vx b)))
+
+;; The size in bytes of a lane of type `t`, for the types a vector loop
+;; supports. All lanes of one loop have one size, so that each vector has
+;; the same number of lanes.
+(: (-> Vx HMType (Option int)))
+(defun (lane-width vx t)
+  (def s (settle vx t))
+  (cond
+    ((or (= s double-type) (= s long-type)) (Some 8))
+    ((or (= s single-type) (= s int-type)) (Some 4))
+    (else None)))
+
+(: (-> Vx HMType bool))
+(defun (floating? vx t)
+  (def s (settle vx t))
+  (or (= s double-type) (= s single-type)))
+
+;; The argument of `t` when `t` is the one-argument type named `name`.
+(: (-> Vx string HMType (Option HMType)))
+(defun (type-arg vx name t)
+  (match (settle vx t)
+    ((TCon n (Cons e Nil) _) #:when (= (symbol->string n) name) (Some (settle vx e)))
+    (_ None)))
+
+;; The element type of an array type.
+(: (-> Vx HMType (Option HMType)))
+(defun (array-element vx t)
+  (type-arg vx "Array" t))
+
+;; `a` in `(Option a)`.
+(: (-> Vx HMType (Option HMType)))
+(defun (option-value vx t)
+  (type-arg vx "Option" t))
+
+;; The associated type `name` of the implementation of `trait` at `t`, such
+;; as the `%value` of a `Contiguous` driver.
+(: (-> Vx string string HMType (Option HMType)))
+(defun (associated-type vx trait name t)
+  (def ch (record-ref vx ch))
+  (def reg (record-ref vx reg))
+  (: (-> string (Option HMType)))
+  (defun (at n)
+    (match (try (associated-type-at ch reg (string->symbol trait) (string->symbol n) (prune ch reg t))
+                #:catch (System.Exception))
+      ((Ok (Resolved r)) (Some (settle vx (prune ch reg r))))
+      (_ None)))
+  (match (at name)
+    ((Some r) (Some r))
+    (None (at (str "%" name)))))
+
+;; Whether a mask is all lanes.
+(: (-> VectorMask bool))
+(defun (all-mask? m)
+  (match m
+    (MAll #t)
+    ((MAnd a b) (and (all-mask? a) (all-mask? b)))
+    (_ #f)))
+
+;; `a` and `b`, with no `MAnd` for a mask that is all lanes.
+(: (-> VectorMask VectorMask VectorMask))
+(defun (and-mask a b)
+  (cond
+    ((all-mask? a) b)
+    ((all-mask? b) a)
+    (else (MAnd a b))))
+
+;; ---------------------------------------------------------------------------
+;; Names
+;; ---------------------------------------------------------------------------
+
+(: (-> Vx Symbol bool))
+(defun (slot? vx n)
+  (loop (:for (Tuple s _) (record-ref vx slots)) (:finish (= s n) #t) => #f))
+
+(: (-> Vx Symbol (Option HMType)))
+(defun (slot-type vx n)
+  (loop (:for (Tuple s t) (record-ref vx slots)) (:finish (= s n) (Some t)) => None))
+
+(: (-> Vx Symbol bool))
+(defun (int-slot? vx n)
+  (match (slot-type vx n)
+    ((Some t) (same-type? vx t int-type))
+    (None #f)))
+
+(: (-> Vx Symbol bool))
+(defun (cursor? vx n)
+  (list-contains? (record-ref vx cursors) n))
+
+;; Whether `f` names the runtime builtin `name`.
+(: (-> Vx TypedExpr string bool))
+(defun (builtin? vx f name)
+  (match (record-ref f node)
+    ((TIdent n _) (= ((record-ref vx builtin) n) (Some (string->symbol name))))
+    (_ #f)))
+
+;; The name `e` is, with or without type arguments.
+(: (-> TypedExpr (Option Symbol)))
+(defun (ident e)
+  (match (record-ref e node)
+    ((TIdent n _) (Some n))
+    (_ None)))
+
+;; The name `e` is, where it has no type arguments: a local or a slot.
+(: (-> TypedExpr (Option Symbol)))
+(defun (local e)
+  (match (record-ref e node)
+    ((TIdent n Nil) (Some n))
+    (_ None)))
+
+;; Whether `e` is the name `text`.
+(: (-> TypedExpr string bool))
+(defun (named? e text)
+  (match (ident e)
+    ((Some n) (= (symbol->string n) text))
+    (None #f)))
+
+;; Whether `e` is the boolean literal `b`.
+(: (-> TypedExpr bool bool))
+(defun (bool-lit? e b)
+  (match (record-ref e node)
+    ((TBool x) (= x b))
+    (_ #f)))
+
+;; Whether `e` is the integer literal written `text`.
+(: (-> TypedExpr string bool))
+(defun (int-lit? e text)
+  (match (record-ref e node)
+    ((TInt x) (= x text))
+    (_ #f)))
+
+;; Whether `op` names the builtin of its own name.
+(: (-> Vx Symbol bool))
+(defun (own-builtin? vx op)
+  (= ((record-ref vx builtin) op) (Some op)))
+
+;; Whether `e` is a name or a literal that the loop does not change. The
+;; body assigns no name, so a name it does not bind keeps its value.
+(: (-> Vx (Map Symbol Lane) TypedExpr bool))
+(defun (invariant? vx env e)
+  (match (record-ref e node)
+    ((TInt _) #t)
+    ((TIdent n Nil)
+     (and (not (slot? vx n))
+          (none? (map-try-ref env n))
+          (not (hashset-contains? (record-ref vx bound) n))
+          (none? ((record-ref vx builtin) n))))
+    (_ #f)))
+
+;; The cursor `e` reads: a cursor, or a name bound to one.
+(: (-> Vx (Map Symbol Lane) TypedExpr (Option Symbol)))
+(defun (cursor-of vx env e)
+  (match (record-ref e node)
+    ((TIdent n Nil) #:when (cursor? vx n) (Some n))
+    ((TIdent n Nil)
+     (match (map-try-ref env n)
+       ((Some (Index cur)) (Some cur))
+       (_ None)))
+    (_ None)))
+
+;; `(Some (Some x))` for the pattern `(Some x)`, `(Some None)` for
+;; `(Some _)`, and None for any other pattern.
+(: (-> TypedPattern (Option (Option Symbol))))
+(defun (some-pattern p)
+  (match (record-ref p node)
+    ((TPConstruct n (Cons x Nil)) #:when (= (symbol->string n) "Some")
+     (match (record-ref x node)
+       ((TPIdent v) (Some (Some v)))
+       (TPWildcard (Some None))
+       (_ None)))
+    (_ None)))
+
+;; Whether `p` is the pattern `None`.
+(: (-> TypedPattern bool))
+(defun (none-pattern? p)
+  (match (record-ref p node)
+    ((TPConstruct n Nil) (= (symbol->string n) "None"))
+    (_ #f)))
+
+;; The arithmetic operators a lane may apply, and the comparisons a mask may.
+(: (-> Symbol bool))
+(defun (arithmetic? op)
+  (list-contains? (list "+" "-" "*" "/") (symbol->string op)))
+
+(: (-> Symbol bool))
+(defun (comparison? op)
+  (list-contains? (list "<" ">" "<=" ">=") (symbol->string op)))
+
+;; ---------------------------------------------------------------------------
+;; Lanes and masks
+;; ---------------------------------------------------------------------------
+
+;; The lane `e` is, where it is one.
+(: (-> Vx (Map Symbol Lane) TypedExpr (Option Lane)))
+(defun (lane vx env e)
+  (def t (settle vx (record-ref e type)))
+  (match (record-ref e node)
+    ((TIdent n Nil) #:when (some? (map-try-ref env n))
+     (match (map-try-ref env n)
+       ((Some (Index cur)) (Some (Plain (VIndex cur) int-type)))
+       ((Some l) (Some l))
+       (None None)))
+    ;; The cursor itself, read where `Simplify` has removed the local that
+    ;; was a copy of it: the same lane as that local.
+    ((TIdent n Nil) #:when (cursor? vx n) (Some (Plain (VIndex n) int-type)))
+    ((TIdent n _) #:when (= (symbol->string n) "None")
+     (match (option-value vx t)
+       ((Some v) (Some (Optional (VSplat (typed v (record-ref e range) (TInt "0"))) MNone v)))
+       (None None)))
+    ((or (TIdent _ _) (TInt _)) #:when (and (invariant? vx env e) (some? (lane-width vx t)))
+     (Some (Plain (VSplat e) t)))
+    ((TApply f (Cons arr (Cons index Nil)) Nil) #:when (and (builtin? vx f "array-ref") (invariant? vx env arr))
+     (match (Tuple (cursor-of vx env index) (array-element vx (record-ref arr type)))
+       ((Tuple (Some cur) (Some element)) #:when (some? (lane-width vx element))
+        (record-set! vx (arrays (Cons (Tuple arr cur) (record-ref vx arrays))))
+        (Some (Plain (VLoad arr cur) element)))
+       (_ None)))
+    ((TApply f (Cons x Nil) Nil) #:when (named? f "Some")
+     (match (lane vx env x)
+       ((Some (Plain v vt)) (Some (Optional v MAll vt)))
+       (_ None)))
+    ((TApply f (Cons a (Cons b Nil)) Nil)
+     #:when (match (ident f)
+              ((Some op) (and (arithmetic? op)
+                              (or (not (= (symbol->string op) "/")) (floating? vx t))
+                              (own-builtin? vx op)
+                              (same-type? vx (record-ref a type) t)
+                              (same-type? vx (record-ref b type) t)))
+              (None #f))
+     (match (Tuple (lane vx env a) (lane vx env b))
+       ((Tuple (Some (Plain va _)) (Some (Plain vb _)))
+        (Some (Plain (VBinary (symbol->string (option-ref (ident f))) va vb) t)))
+       (_ None)))
+    ((TCast inner target)
+     (def source (settle vx (record-ref inner type)))
+     (def target* (settle vx target))
+     (: (-> (-> VectorExpr VectorExpr) (Option Lane)))
+     (defun (converted f)
+       (match (lane vx env inner)
+         ((Some (Plain v _)) (Some (Plain (f v) target*)))
+         (_ None)))
+     (cond
+       ((= source target*) (lane vx env inner))
+       ((and (= target* double-type) (= source long-type)) (converted #(VConvert "ConvertToDouble" &)))
+       ((and (= target* single-type) (= source int-type)) (converted #(VConvert "ConvertToSingle" &)))
+       (else None)))
+    ((TMatch scrutinee clauses)
+     (: (-> TMatchClause bool))
+     (defun (none-arm? c)
+       (match (lane vx env (record-ref c body))
+         ((Some (Optional _ MNone _)) #t)
+         (_ #f)))
+     (match (some-arm vx env scrutinee clauses none-arm?)
+       ((Some (Tuple env* masks body))
+        (match (lane vx env* body)
+          ((Some (Optional bv bm bt))
+           (Some (Optional bv (loop (:for m masks) (:acc a (folding bm (MAnd a m)))) bt)))
+          (_ None)))
+       (None None)))
+    (_ None)))
+
+;; A match on Options with an arm for Some values and an other arm that
+;; `other-ok?` accepts: the names the Some arm binds, the lanes that are
+;; Some, and the body of the Some arm.
+(: (-> Vx (Map Symbol Lane) TypedExpr (List TMatchClause) (-> TMatchClause bool)
+       (Option (Tuple (Map Symbol Lane) (List VectorMask) TypedExpr))))
+(defun (some-arm vx env scrutinee clauses other-ok?)
+  (: (-> TMatchClause bool))
+  (defun (other? c)
+    (and (none? (record-ref c guard))
+         (match (record-ref (record-ref c pattern) node)
+           (TPWildcard #t)
+           (_ (none-pattern? (record-ref c pattern))))
+         (other-ok? c)))
+  (def scrutinees
+    (match (record-ref scrutinee node)
+      ((TTupleMake items) items)
+      (_ (list scrutinee))))
+  (: (-> TypedPattern (Option (List TypedPattern))))
+  (defun (patterns-of p)
+    (match (record-ref scrutinee node)
+      ((TTupleMake items)
+       (match (record-ref p node)
+         ((TPTuple ps) #:when (= (list-length ps) (list-length items)) (Some ps))
+         (_ None)))
+      (_ (Some (list p)))))
+  (def optionals
+    {listing (match (lane vx env s)
+               ((Some (Optional v m vt)) (Some (Tuple v m vt)))
+               (_ None))
+             (:for s scrutinees)})
+  ;; A wildcard first would match each value, so only a None pattern may
+  ;; come before the Some arm.
+  (def arm
+    (match clauses
+      ((Cons a (Cons b Nil)) #:when (other? b) (Some a))
+      ((Cons a (Cons b Nil)) #:when (and (other? a) (none-pattern? (record-ref a pattern))) (Some b))
+      (_ None)))
+  (match arm
+    ((Some a) #:when (and (none? (record-ref a guard)) (loop (:for o optionals) (:finish (none? o) #f) => #t))
+     (def opts {listing o (:for x optionals) (:when-let (Some o) x)})
+     (match (patterns-of (record-ref a pattern))
+       ((Some ps)
+        (def binders {listing (some-pattern p) (:for p ps)})
+        (if (loop (:for b binders) (:finish (none? b) #f) => #t)
+            (let ()
+              (def env*
+                (loop (:for b binders)
+                      (:for (Tuple v _ vt) opts)
+                      (:acc acc (folding env (match b
+                                               ((Some (Some x)) (map-set acc x (Plain v vt)))
+                                               (_ acc))))))
+              (Some (Tuple env* {listing m (:for (Tuple _ m _) opts)} (record-ref a body))))
+            None))
+       (None None)))
+    (_ None)))
+
+;; The lanes for which the test `e` is true.
+(: (-> Vx (Map Symbol Lane) TypedExpr (Option VectorMask)))
+(defun (mask vx env e)
+  (: (-> TypedExpr TypedExpr (-> VectorMask VectorMask VectorMask) (Option VectorMask)))
+  (defun (both a b f)
+    (match (Tuple (mask vx env a) (mask vx env b))
+      ((Tuple (Some x) (Some y)) (Some (f x y)))
+      (_ None)))
+  (match (record-ref e node)
+    ((TApply f (Cons a (Cons b Nil)) Nil)
+     #:when (match (ident f)
+              ((Some op) (and (comparison? op) (own-builtin? vx op) (same-type? vx (record-ref a type) (record-ref b type))))
+              (None #f))
+     (match (Tuple (lane vx env a) (lane vx env b))
+       ((Tuple (Some (Plain va _)) (Some (Plain vb _))) (Some (MCompare (symbol->string (option-ref (ident f))) va vb)))
+       (_ None)))
+    ((TApply f (Cons a (Cons b Nil)) Nil) #:when (= (ident f) (Some strict-and)) (both a b #(MAnd &1 &2)))
+    ((TApply f (Cons a (Cons b Nil)) Nil) #:when (= (ident f) (Some strict-or)) (both a b #(MOr &1 &2)))
+    ((TIf a b c) #:when (bool-lit? c #f) (both a b #(MAnd &1 &2)))
+    ((TIf a b c) #:when (bool-lit? b #t) (both a c #(MOr &1 &2)))
+    ((TApply f (Cons a Nil) Nil) #:when (= (ident f) (Some strict-not))
+     (match (mask vx env a) ((Some m) (Some (MNot m))) (None None)))
+    (_ None)))
+
+;; ---------------------------------------------------------------------------
+;; The body
+;; ---------------------------------------------------------------------------
+
+;; Whether `arg` is `(+ slot 1)`.
+(: (-> Vx Symbol TypedExpr bool))
+(defun (next? vx slot arg)
+  (match (record-ref arg node)
+    ((TApply f (Cons c (Cons one Nil)) Nil)
+     (and (= (local c) (Some slot)) (int-lit? one "1") (builtin? vx f "+")))
+    (_ #f)))
+
+;; Whether `e` is a jump back that leaves out the element: each cursor plus
+;; 1, and each other slot as it was.
+(: (-> Vx TypedExpr bool))
+(defun (skip? vx e)
+  (match (record-ref e node)
+    ((TRecur 0 0 args) #:when (= (list-length args) (list-length (record-ref vx slots)))
+     (loop (:for (Tuple slot _) (record-ref vx slots))
+           (:for arg args)
+           (:finish (not (if (cursor? vx slot)
+                             (next? vx slot arg)
+                             (match (record-ref arg node)
+                               ((TIdent a Nil) (= a slot))
+                               (_ #f))))
+                    #f)
+       => #t))
+    (_ #f)))
+
+;; The accumulator slot `e` names, if this path has not yet given it a new
+;; value.
+(: (-> Vx (Map Symbol Symbol) TypedExpr (Option Symbol)))
+(defun (fresh-acc vx updated e)
+  (match (record-ref e node)
+    ((TIdent a Nil) #:when (and (slot? vx a) (not (cursor? vx a)) (none? (map-try-ref updated a))) (Some a))
+    (_ None)))
+
+;; Whether the body `e`, from where `env` binds the lanes, `guard` holds the
+;; lanes kept and `updated` maps each accumulator given a new value to that
+;; value's name, is one a vector part can run. Records the drivers, arrays,
+;; reductions and sink it finds.
+(: (-> Vx (Map Symbol Lane) VectorMask (Map Symbol Symbol) TypedExpr bool))
+(defun (walk vx env guard updated e)
+  (match (record-ref e node)
+    ((TLet n #f p v rest) #:when (match (record-ref v node) ((TLet _ #f _ _ _) #t) (_ #f))
+     (match (record-ref v node)
+       ((TLet n2 _ p2 v2 inner)
+        (walk vx env guard updated (record-set e (node (TLet n2 #f p2 v2 (record-set e (node (TLet n #f p inner rest))))))))
+       (_ #f)))
+    ((TLet n #f _ v rest)
+     (record-set! vx (bound (hashset-add (record-ref vx bound) n)))
+     (walk-let vx env guard updated n v rest))
+    ;; `(:when-let (Some x) x*)`, and the match a `:when` makes of it.
+    ((TMatch scrutinee clauses) #:when (map-empty? updated)
+     (match (some-arm vx env scrutinee clauses #(skip? vx (record-ref & body)))
+       ((Some (Tuple env* masks body))
+        (walk vx env* (loop (:for m masks) (:acc g (folding guard (and-mask g m)))) updated body))
+       (None #f)))
+    ;; `(:when test)`.
+    ((TIf test a b) #:when (and (map-empty? updated) (skip? vx b))
+     (match (mask vx env test)
+       ((Some m) (walk vx env (and-mask guard m) updated a))
+       (None #f)))
+    ((TIf test a b) #:when (and (map-empty? updated) (skip? vx a))
+     (match (mask vx env test)
+       ((Some m) (walk vx env (and-mask guard (MNot m)) updated b))
+       (None #f)))
+    ((TRecur 0 0 args) #:when (= (list-length args) (list-length (record-ref vx slots)))
+     (loop (:for (Tuple slot _) (record-ref vx slots))
+           (:for arg args)
+           (:finish (not (if (cursor? vx slot)
+                             (next? vx slot arg)
+                             (match (Tuple (record-ref arg node) (map-try-ref updated slot))
+                               ((Tuple (TIdent a Nil) (Some fresh)) (= a fresh))
+                               (_ #f))))
+                    #f)
+       => #t))
+    (_ #f)))
+
+;; `walk` of a `let` of `n` to `v`, then `rest`.
+(: (-> Vx (Map Symbol Lane) VectorMask (Map Symbol Symbol) Symbol TypedExpr TypedExpr bool))
+(defun (walk-let vx env guard updated n v rest)
+  (match (record-ref v node)
+    ;; The element of a `Contiguous` driver: the value, or an Option of it
+    ;; whose None elements the valid bitmap says.
+    ((TApply f (Cons sq (Cons ce (Cons _ Nil))) Nil)
+     #:when (and (named? f "%vector-element")
+                 (match (local ce) ((Some cur) (and (cursor? vx cur) (none? (driver-of vx cur)))) (None #f))
+                 (invariant? vx env sq))
+     (def cur (option-ref (local ce)))
+     (def element (settle vx (record-ref v type)))
+     (def value (associated-type vx "Contiguous" "value" (record-ref sq type)))
+     (def optional
+       (match (Tuple value (option-value vx element))
+         ((Tuple (Some vt) (Some inner)) #:when (same-type? vx vt inner) (Some (Some vt)))
+         ((Tuple (Some vt) _) #:when (same-type? vx vt element) (Some None))
+         (_ None)))
+     (match (Tuple ((record-ref vx evidence) "Contiguous" sq) value optional)
+       ((Tuple (Some dictionary) (Some value) (Some opt)) #:when (some? (lane-width vx value))
+        (def k (list-length (record-ref vx drivers)))
+        (record-set! vx (drivers (list-append (record-ref vx drivers)
+                                              (list (VectorDriver (seq sq) (cursor cur) (dictionary dictionary) (value value))))))
+        (def l
+          (match opt
+            ((Some vt) (Optional (VLoadSpan k cur) (MValid k) vt))
+            (None (Plain (VLoadSpan k cur) value))))
+        (walk vx (map-set env n l) guard updated rest))
+       (_ #f)))
+    ((TIdent cur Nil) #:when (cursor? vx cur) (walk vx (map-set env n (Index cur)) guard updated rest))
+    ((TApply f (Cons out (Cons index (Cons value Nil))) Nil)
+     #:when (and (= (symbol->string n) "_") (builtin? vx f "array-set!") (invariant? vx env out)
+                 (none? (record-ref vx sink)) (all-mask? guard))
+     (match (Tuple (cursor-of vx env index) (lane vx env value) (array-element vx (record-ref out type)))
+       ((Tuple (Some cur) (Some (Plain lv vt)) (Some element)) #:when (same-type? vx vt element)
+        (record-set! vx (arrays (Cons (Tuple out cur) (record-ref vx arrays))))
+        (record-set! vx (sink (Some (VectorStore (kind (SinkArray out cur)) (value lv) (present MAll) (keep MAll) (type vt)))))
+        (walk vx env guard updated rest))
+       (_ #f)))
+    ;; A step under a mask keeps the lanes of the mask: they are put next to
+    ;; each other before they go to the collector. The values the collector
+    ;; takes must be the lanes: an Option lane is a value and a mask, and
+    ;; goes to a collector of values only.
+    ((TApply f (Cons c (Cons acc (Cons x (Cons _ Nil)))) Nil)
+     #:when (and (named? f "%vector-step") (none? (record-ref vx sink)) (invariant? vx env c))
+     (def value (associated-type vx "BlockCollector" "value" (record-ref c type)))
+     (: (-> HMType bool))
+     (defun (fits? vt) (match value ((Some w) (same-type? vx vt w)) (None #f)))
+     (: (-> Symbol TypedExpr VectorExpr VectorMask HMType bool))
+     (defun (store slot dictionary lv present vt)
+       (record-set! vx (sink (Some (VectorStore (kind (SinkBlock c slot dictionary)) (value lv) (present present) (keep guard) (type vt)))))
+       (walk vx env guard (map-set updated slot n) rest))
+     (match (Tuple (fresh-acc vx updated acc) ((record-ref vx evidence) "BlockCollector" c) (lane vx env x))
+       ((Tuple (Some slot) (Some dictionary) (Some (Plain lv vt))) #:when (fits? vt) (store slot dictionary lv MAll vt))
+       ((Tuple (Some slot) (Some dictionary) (Some (Optional lv m vt))) #:when (fits? vt) (store slot dictionary lv m vt))
+       (_ #f)))
+    ;; `(+ acc x)`: a count when x is 1, and otherwise a sum of integers. An
+    ;; integer sum wraps, so the order the lanes are added in does not
+    ;; change it.
+    ((TApply f (Cons a (Cons b Nil)) Nil)
+     #:when (and (builtin? vx f "+") (or (some? (fresh-acc vx updated a)) (some? (fresh-acc vx updated b))))
+     (def (Tuple slot x)
+       (match (fresh-acc vx updated a)
+         ((Some s) (Tuple s b))
+         (None (Tuple (option-ref (fresh-acc vx updated b)) a))))
+     (def acc-type (settle vx (option-ref (slot-type vx slot))))
+     (def integer? (or (= acc-type int-type) (= acc-type long-type)))
+     (def reduction
+       (cond
+         ((not integer?) None)
+         ((int-lit? x "1") (Some RCount))
+         (else
+          (match (lane vx env x)
+            ((Some (Plain vx* vt)) #:when (same-type? vx vt acc-type) (Some (RSum vx* vt)))
+            (_ None)))))
+     (match reduction
+       ((Some r)
+        (record-set! vx (reductions (Cons (Tuple slot r guard) (record-ref vx reductions))))
+        (walk vx env guard (map-set updated slot n) rest))
+       (None #f)))
+    (_
+     (match (lane vx env v)
+       ((Some l) (walk vx (map-set env n l) guard updated rest))
+       (None #f)))))
+
+;; The index of the driver whose cursor is `cur`.
+(: (-> Vx Symbol (Option int)))
+(defun (driver-of vx cur)
+  (loop (:for d (record-ref vx drivers))
+        (:with i 0 (+ i 1))
+        (:finish (= (record-ref d cursor) cur) (Some i))
+    => None))
+
+;; ---------------------------------------------------------------------------
+;; The loop
+;; ---------------------------------------------------------------------------
+
+;; The tests that end the loop: `cursor >= limit`, joined by `or`.
+(: (-> Vx TypedExpr (Option (List (Tuple Symbol TypedExpr)))))
+(defun (end-tests vx e)
+  (: (-> TypedExpr TypedExpr (Option (List (Tuple Symbol TypedExpr)))))
+  (defun (both a b)
+    (match (Tuple (end-tests vx a) (end-tests vx b))
+      ((Tuple (Some x) (Some y)) (Some (list-append x y)))
+      (_ None)))
+  (match (record-ref e node)
+    ((TIf a b c) #:when (bool-lit? b #t) (both a c))
+    ((TApply f (Cons a (Cons b Nil)) Nil) #:when (= (ident f) (Some strict-or)) (both a b))
+    ((TApply f (Cons ce (Cons limit Nil)) Nil)
+     #:when (and (match (local ce) ((Some cur) (int-slot? vx cur)) (None #f)) (builtin? vx f ">="))
+     (Some (list (Tuple (option-ref (local ce)) limit))))
+    (_ None)))
+
+;; The parts of a vector expression, itself first.
+(: (-> VectorExpr (List VectorExpr)))
+(defun (sub-exprs v)
+  (Cons v (match v
+            ((VBinary _ a b) (list-append (sub-exprs a) (sub-exprs b)))
+            ((VConvert _ a) (sub-exprs a))
+            (_ '()))))
+
+;; The vector expressions a mask compares.
+(: (-> VectorMask (List VectorExpr)))
+(defun (mask-exprs m)
+  (match m
+    ((MCompare _ a b) (list a b))
+    ((MAnd a b) (list-append (mask-exprs a) (mask-exprs b)))
+    ((MOr a b) (list-append (mask-exprs a) (mask-exprs b)))
+    ((MNot a) (mask-exprs a))
+    (_ '())))
+
+;; The drivers whose valid bits a mask reads.
+(: (-> VectorMask (List int)))
+(defun (mask-drivers m)
+  (match m
+    ((MValid k) (list k))
+    ((MAnd a b) (list-append (mask-drivers a) (mask-drivers b)))
+    ((MOr a b) (list-append (mask-drivers a) (mask-drivers b)))
+    ((MNot a) (mask-drivers a))
+    (_ '())))
+
+;; The type of a lane of `v`, given the loop's drivers.
+(: (-> Vx (List VectorDriver) VectorExpr (Option HMType)))
+(defun (expr-type vx drivers v)
+  (match v
+    ((VLoad a _) (array-element vx (record-ref a type)))
+    ((VLoadSpan k _) (Some (record-ref (list-ref drivers k) value)))
+    ((VSplat s) (Some (settle vx (record-ref s type))))
+    ((VBinary _ a _) (expr-type vx drivers a))
+    ((VConvert "ConvertToDouble" _) (Some double-type))
+    ((VConvert _ _) (Some single-type))
+    ((VIndex _) (Some int-type))))
+
+;; The type of a lane of `v` in `loop`, for the emitter.
+(: (-> Cells VectorLoop VectorExpr HMType))
+(defun (vector-lane-type c lp v)
+  (match v
+    ((VLoad a _)
+     (match (followed c (record-ref a type))
+       ((TCon _ (Cons e Nil) _) (followed c e))
+       (t t)))
+    ((VLoadSpan k _) (record-ref (list-ref (record-ref lp drivers) k) value))
+    ((VSplat s) (followed c (record-ref s type)))
+    ((VBinary _ a _) (vector-lane-type c lp a))
+    ((VConvert "ConvertToDouble" _) double-type)
+    ((VConvert _ _) single-type)
+    ((VIndex _) int-type)))
+
+;; The name an expression is, if it is one.
+(: (-> TypedExpr (Option Symbol)))
+(defun (name-of e)
+  (match (record-ref e node)
+    ((TIdent n _) (Some n))
+    (_ None)))
+
+;; The vector loop the flat loop member `m` is, if it is one.
+;;
+;; The member must be the lowered form of a loop whose drivers step an int
+;; cursor by 1: a `range`, an `Array`, or a type implementing `Contiguous`.
+;; Its test is `cursor >= limit` for each cursor, joined by `or`. Its body
+;; binds names with `let`, and puts the values in one `(array-set! out i
+;; x)`, with `i` a cursor, or in one step of a `BlockCollector`, or in
+;; accumulators that count or sum integers. Then it jumps back with each
+;; cursor plus 1.
+;; - Before the accumulators, a `:when` and a `:when-let` leave out
+;;   elements: a match on Options, or an `if`, whose other arm jumps back
+;;   with the accumulators as they were. They make a mask of the lanes the
+;;   accumulators take. A test is a comparison of lanes, joined by `and`,
+;;   `or` and `not`.
+;; - The values may read arrays at a cursor, use names and literals the loop
+;;   does not change, and apply `+`, `-`, `*`, and `/` on floating types. A
+;;   cast from `long` to `double` or from `int` to `float` is permitted.
+;;   Integer division is not, because it can throw. A value may be an
+;;   Option: `Some`, `None`, and a `match` whose arm for Some values gives
+;;   an Option and whose other arm gives None. The lanes that are None are
+;;   then a mask.
+;; - Each element is written from elements at the same position only, so
+;;   the vector part gives the scalar loop's result, also when `out` is one
+;;   of the arrays read.
+(: (-> Cells Checker Registry (-> Symbol (Option Symbol)) (-> string TypedExpr (Option TypedExpr)) TLoopMember
+       (Option VectorLoop)))
+(defun (vector-loop-of c ch reg builtin evidence m)
+  (def slots (record-ref m slots))
+  (def slot-names {listing s (:for (Tuple s _) slots)})
+  (def vx0 (Vx (cells c) (ch ch) (reg reg) (builtin builtin) (evidence evidence) (slots slots) (cursors '())
+               (drivers '()) (arrays '()) (reductions '()) (sink None) (bound (hashset-empty))))
+  (def (Tuple ends rest)
+    (match (Tuple (= (record-ref m locals) slot-names) (record-ref (record-ref m body) node))
+      ((Tuple #t (TIf condition _ rest))
+       (match (end-tests vx0 condition)
+         ((Some ends) (Tuple ends (Some rest)))
+         (None (Tuple '() None))))
+      (_ (Tuple '() None))))
+  (def cursor-set (list-dedupe {listing cur (:for (Tuple cur _) ends)}))
+  (def vx (record-set vx0 (cursors cursor-set)))
+  (match rest
+    ((Some body) #:when (walk vx (map-empty) MAll (map-empty) body)
+     (finish-vector-loop vx ends cursor-set))
+    (_ None)))
+
+;; The checks after the body was walked: each cursor's limit, the type of a
+;; lane, and the arrays that must not alias the one written.
+(: (-> Vx (List (Tuple Symbol TypedExpr)) (List Symbol) (Option VectorLoop)))
+(defun (finish-vector-loop vx ends cursor-set)
+  (def drivers (record-ref vx drivers))
+  (def sink (record-ref vx sink))
+  (def reductions (list-reverse (record-ref vx reductions)))
+  (def arrays (list-reverse (record-ref vx arrays)))
+  (def slot-names {listing s (:for (Tuple s _) (record-ref vx slots))})
+  (: (-> (Tuple Symbol TypedExpr) (Option (Tuple Symbol VectorLimit))))
+  (defun (limit-of end)
+    (def (Tuple cur limit) end)
+    (match (driver-of vx cur)
+      ((Some k) (Some (Tuple cur (LimitDriver k))))
+      (None
+       (match (record-ref limit node)
+         ((TApply f (Cons arr Nil) Nil) #:when (and (builtin? vx f "array-length") (invariant? vx (map-empty) arr))
+          (Some (Tuple cur (LimitArray arr))))
+         ((or (TInt _) (TIdent _ Nil)) #:when (invariant? vx (map-empty) limit) (Some (Tuple cur (LimitInt limit))))
+         ;; A field of a name: a range's end. The loop does not assign the
+         ;; name, and a range does not change.
+         ((TGetField x _) #:when (match (local x) ((Some n) (not (slot? vx n))) (None #f)) (Some (Tuple cur (LimitInt limit))))
+         (_ None)))))
+  (def cursors {listing (limit-of e) (:for e ends)})
+  (def accs
+    (list-append {listing slot (:for (Tuple slot _ _) reductions)}
+                 (match (match sink ((Some store) (Some (record-ref store kind))) (None None))
+                   ((Some (SinkBlock _ acc _)) (list acc))
+                   (_ '()))))
+  ;; The values of a cursor that a mask keeps are written one lane at a
+  ;; time, so they need not have the size of the other lanes.
+  (def scalar-index?
+    (match sink
+      ((Some store) #:when (match (record-ref store value) ((VIndex _) #t) (_ #f))
+       (not (all-mask? (record-ref store keep))))
+      (_ #f)))
+  (def masks
+    (list-append (match sink
+                   ((Some store) (list (record-ref store present) (record-ref store keep)))
+                   (None '()))
+                 {listing m (:for (Tuple _ _ m) reductions)}))
+  (def exprs
+    {listing s
+             (:for v (list-append (match sink
+                                    ((Some store) #:when (not scalar-index?) (list (record-ref store value)))
+                                    (_ '()))
+                                  (list-append {listing v (:for (Tuple _ r _) reductions) (:when-let (RSum v _) r)}
+                                               {listing x (:for m masks) (:subloop) (:for x (mask-exprs m))})))
+             (:subloop)
+             (:for s (sub-exprs v))})
+  (def lane-type
+    (match sink
+      ((Some store) #:when (not scalar-index?) (Some (record-ref store type)))
+      (_
+       (def from-drivers
+         (match {listing k (:for m masks) (:subloop) (:for k (mask-drivers m))}
+           ((Cons k _) (Some (record-ref (list-ref drivers k) value)))
+           (Nil None)))
+       (match (loop (:for v exprs) (:finish (some? (expr-type vx drivers v)) (expr-type vx drivers v)) => None)
+         ((Some t) (Some t))
+         (None from-drivers)))))
+  (: (-> HMType bool))
+  (defun (lanes-match? t)
+    (def width (lane-width vx t))
+    (and (some? width)
+         (loop (:for v exprs)
+               (:finish (not (match v
+                               ((VBinary _ _ _) #t)
+                               (_ (= (match (expr-type vx drivers v) ((Some x) (lane-width vx x)) (None None)) width))))
+                        #f)
+           => #t)
+         (loop (:for d drivers) (:finish (not (= (lane-width vx (record-ref d value)) width)) #f) => #t)))
+  ;; An array that is written must be read only at the cursor it is written
+  ;; at, so that each element is read before it is written, as in the
+  ;; scalar loop. Two names can be one array, so the vector part tests that
+  ;; an array read at another cursor is not the one written, or that the
+  ;; two cursors are at the same place when the loop starts; they then step
+  ;; together. The reductions and masks are computed after the store, so the
+  ;; arrays they read must not be the one written.
+  (: (-> (List VectorExpr) (List (Tuple TypedExpr Symbol))))
+  (defun (loads es)
+    {listing (Tuple a cur) (:for e es) (:subloop) (:for s (sub-exprs e)) (:when-let (VLoad a cur) s)})
+  (def after-store
+    (list-append {listing x
+                          (:for (Tuple _ r m) reductions)
+                          (:subloop)
+                          (:for x (list-append (match r ((RSum v _) (list v)) (RCount '())) (mask-exprs m)))}
+                 (match sink
+                   ((Some store) (list-append (mask-exprs (record-ref store present)) (mask-exprs (record-ref store keep))))
+                   (None '()))))
+  (def (Tuple alias-checks alias-ok?)
+    (match (match sink ((Some store) (Some (Tuple (record-ref store kind) (record-ref store value)))) (None None))
+      ((Some (Tuple (SinkArray out cur) sv))
+       (: (-> TypedExpr bool))
+       (defun (same-name? a) (= (name-of a) (name-of out)))
+       (def early {listing (Tuple a out (Some (Tuple c cur)))
+                           (:for (Tuple a c) (loads (list sv)))
+                           (:when (not (= c cur)))})
+       (def late {listing (Tuple a out None) (:for (Tuple a _) (loads after-store))})
+       (: (-> (Tuple TypedExpr TypedExpr (Option (Tuple Symbol Symbol))) (Tuple (Option Symbol) (Option Symbol) (Option (Tuple Symbol Symbol)))))
+       (defun (key-of x)
+         (def (Tuple a o cs) x)
+         (Tuple (name-of a) (name-of o) cs))
+       (def distinct
+         (loop (:for x (list-append early late))
+               (:acc out (folding '() (if (loop (:for y out) (:finish (= (key-of y) (key-of x)) #t) => #f)
+                                          out
+                                          (Cons x out))))
+           => (list-reverse out)))
+       (Tuple distinct (loop (:for (Tuple a _ _) late) (:finish (same-name? a) #f) => #t)))
+      (_ (Tuple '() #t))))
+  (if (and alias-ok?
+           (loop (:for c cursors) (:finish (none? c) #f) => #t)
+           (= (list-length cursor-set) (list-length ends))
+           (or (some? sink) (not (list-empty? reductions)))
+           (loop (:for s slot-names) (:finish (not (or (list-contains? cursor-set s) (list-contains? accs s))) #f) => #t)
+           (= (list-dedupe accs) accs)
+           (loop (:for d drivers) (:finish (not (list-contains? cursor-set (record-ref d cursor))) #f) => #t))
+      (match lane-type
+        ((Some t) #:when (lanes-match? t)
+         (Some (VectorLoop (cursors {listing x (:for c cursors) (:when-let (Some x) c)})
+                           (drivers drivers)
+                           (arrays arrays)
+                           (sink sink)
+                           (reductions reductions)
+                           (alias-checks alias-checks)
+                           (lane t))))
+        (_ None))
+      None))
+
+;; `xs` with each element after its first occurrence left out.
+(: (-> (List %a) (List %a)) (where (Eq %a)))
+(defun (list-dedupe xs)
+  (loop (:for x xs)
+        (:acc out (folding '() (if (list-contains? out x) out (Cons x out))))
+    => (list-reverse out)))
+
+;; The loops of `decls` that get a vector part, by loop name
+;; (`findVectorLoops`).
+;; - `builtin`: the runtime builtin a name calls, or None.
+;; - `evidence`: the dictionary of a trait at the type of an expression, or
+;;   None where none can be built.
+;; - BJOLANG_NO_VECTORS set finds none, which is the baseline a benchmark of
+;;   the vector parts needs.
+(: (-> Cells Checker Registry (-> Symbol (Option Symbol)) (-> string TypedExpr (Option TypedExpr)) (List TDecl)
+       (Map Symbol VectorLoop)))
+(defun (find-vector-loops c ch reg builtin evidence decls)
+  (if (some? (get-environment-variable "BJOLANG_NO_VECTORS"))
+      (map-empty)
+      (loop (:for d decls)
+            (:acc found
+                  (folding (map-empty)
+                           (typed-fold-decl
+                            (fun (acc e)
+                              (match (record-ref e node)
+                                ((TLoop members (Some body))
+                                 (match (flat-loop-entry members body)
+                                   ((Some (Tuple m _))
+                                    (match (vector-loop-of c ch reg builtin evidence m)
+                                      ((Some v) (map-set acc (record-ref m loop-name) v))
+                                      (None acc)))
+                                   (None acc)))
+                                (_ acc)))
+                            found
+                            d))))))

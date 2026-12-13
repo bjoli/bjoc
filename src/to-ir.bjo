@@ -32,7 +32,10 @@
               access-key literal-key))
 (import (only (bjoc ast) SrcRange TypeDef TypeDefKind SpawnKind))
 (import (only (bjoc fail) fail format-pos))
-(import (only (bjoc literals) unit-type bool-type int-type uint-type obj-type literal-digits real-literal?))
+(import (only (bjoc literals) unit-type bool-type int-type uint-type obj-type long-type double-type literal-digits real-literal?))
+(import (only (bjoc vector-loop) VectorExpr VectorMask VectorReduction VectorLimit VectorDriver VectorSink VectorStore VectorLoop
+              all-mask? vector-lane-type))
+(import (only (bjoc loop-lowering) flat-loop-entry))
 (import (rename (only (bjoc literals) literal-value) (literal-value number-value)))
 (import (only (bjoc unit-table) exact-values))
 (import (only (bjoc naming) sanitize trim-at))
@@ -105,8 +108,10 @@
 ;; What a module's lowering adds to it besides its functions: the closures
 ;; its functions make, newest first, and how many there are (iterator
 ;; classes are counted with them); the iterator classes, newest first; and
-;; each hoisted form's field and method, newest first.
+;; each hoisted form's field and method, newest first; and the flat loops
+;; that get a vector part, by loop name.
 (type (: Out (Record (: key string)
+                     (: vectors (Map Symbol VectorLoop))
                      (: closures (List IrClosure) #:mutable)
                      (: count int #:mutable)
                      (: iterators (List IrClass) #:mutable)
@@ -958,8 +963,19 @@
 (defun (interface-call fx env e method mtype dict args)
   (def t (irt fx (record-ref e type)))
   (def r (record-ref e range))
+  (def member (dictionary-member fx dict method {listing (irt fx (record-ref a type)) (:for a args)}))
+  (def made (with-member fx e member #(call t r & (Cons (lower fx env dict) {listing (lower fx env a) (:for a args)}))))
+  (if (call-suspends? (record-ref fx cells) mtype)
+      (awaited fx e made)
+      made))
+
+;; The method `method` of the dictionary `dict` that a call with arguments
+;; of the types `arg-types` binds: the impl class's method where `dict` is
+;; an impl's singleton or what its factory makes, else the trait
+;; interface's.
+(: (-> Fx TypedExpr Symbol (List IrType) (Result string IrMember)))
+(defun (dictionary-member fx dict method arg-types)
   (def cx (record-ref fx cx))
-  (def arg-types {listing (irt fx (record-ref a type)) (:for a args)})
   (: (-> TypedExpr (Option (Tuple string (List HMType)))))
   (defun (impl-named x)
     (match (record-ref x node)
@@ -969,19 +985,14 @@
     (match (record-ref dict node)
       ((TApply f _ _) (impl-named f))
       (_ (impl-named dict))))
-  (def member
-    (match impl
-      ((Some (Tuple text targs))
-       (def class
-         (match (string-search-backward text "::")
-           ((Some at) (substring text (string-cursor-start text) at))
-           (None text)))
-       (resolve-impl-member cx (str class "::" (symbol->string method)) {listing (value-type fx x) (:for x targs)} arg-types))
-      (None (resolve-interface-member cx (irt fx (record-ref dict type)) (symbol->string method) arg-types))))
-  (def made (with-member fx e member #(call t r & (Cons (lower fx env dict) {listing (lower fx env a) (:for a args)}))))
-  (if (call-suspends? (record-ref fx cells) mtype)
-      (awaited fx e made)
-      made))
+  (match impl
+    ((Some (Tuple text targs))
+     (def class
+       (match (string-search-backward text "::")
+         ((Some at) (substring text (string-cursor-start text) at))
+         (None text)))
+     (resolve-impl-member cx (str class "::" (symbol->string method)) {listing (value-type fx x) (:for x targs)} arg-types))
+    (None (resolve-interface-member cx (irt fx (record-ref dict type)) (symbol->string method) arg-types))))
 
 ;; `x`, whose value, if any, is dropped.
 (: (-> IrExpr IrExpr))
@@ -1665,7 +1676,15 @@
   (match body
     ;; The body names the members, but its `TRecur`s count only the loops
     ;; around this one.
-    ((Some b) (mk t r (IJoin (lower fx (record-set outer (loops (record-ref env loops))) b) blocks)))
+    ;; A flat loop with a vector part sets its slots, runs the vector part,
+    ;; then enters the scalar loop. A vector part with a member that does
+    ;; not resolve is left out.
+    ((Some b)
+     (def benv (record-set outer (loops (record-ref env loops))))
+     (mk t r (IJoin (match (vector-entry fx benv r members b slots labels)
+                      ((Some entry) entry)
+                      (None (lower fx benv b)))
+                    blocks)))
     ;; The first member's slots that are not the parameters themselves
     ;; take, on entry, the values their names have: a parameter's, or a
     ;; keyword parameter's local.
@@ -1679,6 +1698,33 @@
                 (:with i 0 (+ i 1))
                 (:when-let (BLocal n) b)})
      (mk t r (IJoin (in-order r (list-append entry (list (mk t r (IGoto (list-head labels)))))) blocks)))))
+
+;; The entry of a flat loop with a vector part: its slots set to the
+;; initial values, the vector part, and a jump to the scalar loop. None
+;; for another loop, or where the vector part raises.
+;; - BJOC_VECTOR_TRACE set prints why a vector part was left out.
+(: (-> Fx Env SrcRange (List TLoopMember) TypedExpr (List (List Bound)) (List int) (Option IrExpr)))
+(defun (vector-entry fx env r members body slots labels)
+  (match (Tuple (flat-loop-entry members body) slots labels)
+    ((Tuple (Some (Tuple m init-args)) (Cons own Nil) (Cons label Nil))
+     (match (map-try-ref (record-ref (record-ref fx out) vectors) (record-ref m loop-name))
+       ((Some lp)
+        (def locals
+          {listing (Tuple name n) (:for (Tuple name _) (record-ref m slots)) (:for b own) (:when-let (BLocal n) b)})
+        (: (-> Symbol int))
+        (defun (slot-local s)
+          (loop (:for (Tuple name n) locals) (:finish (= name s) n) => (fail (str "vector loop: no slot " (symbol->string s)))))
+        (def venv (loop (:for (Tuple name n) locals) (:acc en (folding env (bind en name (BLocal n)))) => en))
+        (match (try (vector-part fx venv r lp slot-local) #:catch (System.Exception))
+          ((Ok part)
+           (def sets {listing (mk void-type r (ISetLocal n (lower fx env a))) (:for (Tuple _ n) locals) (:for a init-args)})
+           (Some (in-order r (list-append sets (list part (mk (irt fx (record-ref body type)) r (IGoto label)))))))
+          ((Err ex)
+           (when (some? (get-environment-variable "BJOC_VECTOR_TRACE"))
+             (println (str "vector loop " (symbol->string (record-ref m loop-name)) " left out: " (.-Message ex))))
+           None)))
+       (None None)))
+    (_ None)))
 
 ;; A loop of the one member `m` as a local function: a closure whose method
 ;; is the member, which `body` calls, or which is called with the values of
@@ -5003,11 +5049,547 @@
            (:let n (type-param-name (string->symbol (str (symbol->string v) "_" (symbol->string an)))))
            (:when (not (= (canonical-type (ir-type c reg a)) n)))})
 
+;; ---------------------------------------------------------------------------
+;; Vector loops
+;; ---------------------------------------------------------------------------
+
+(: string)
+(def vector-class "System.Runtime.Intrinsics.Vector256")
+
+;; The member `r` holds. Raises where there is none: the loop then gets no
+;; vector part.
+(: (-> (Result string IrMember) IrMember))
+(defun (needed r)
+  (match r
+    ((Ok m) m)
+    ((Err why) (fail (str "vector loop: " why)))))
+
+;; The .NET generic type `name` at `args`. Raises where there is none.
+(: (-> string (List IrType) IrType))
+(defun (needed-generic name args)
+  (match (generic-clr name args)
+    ((Some t) t)
+    (None (fail (str "vector loop: no .NET type " name)))))
+
+;; `Vector256<t>`.
+(: (-> IrType IrType))
+(defun (vector-of t)
+  (needed-generic "System.Runtime.Intrinsics.Vector256`1" (list t)))
+
+;; The static method `name` of the generic .NET type `on`, such as an
+;; operator of `Vector256<T>`, whose parameters' types have the names
+;; `params`.
+(: (-> IrType string (List string) IrMember))
+(defun (generic-static on name params)
+  (match on
+    ((IrClr d _)
+     (match {listing m
+                     (:for m (.GetMethods d))
+                     (:when (and (.-IsStatic m)
+                                 (= (.-Name m) name)
+                                 (= {listing (.-Name (.-ParameterType p)) (:for p (.GetParameters m))} params)))}
+       ((Cons m _) (IrMethod (cast MethodBase m) on '()))
+       (Nil (fail (str "vector loop: " (canonical-type on) " has no static " name)))))
+    (_ (fail (str "vector loop: a static " name " of " (canonical-type on))))))
+
+;; `Vector256.ConvertToDouble` or `Vector256.ConvertToSingle` of a vector
+;; whose lanes are the .NET type named `source`, such as `Int64`. The
+;; overloads differ only in their parameter's type argument.
+(: (-> string string IrMember))
+(defun (convert-method name source)
+  (match (try-resolve-type vector-class)
+    ((Some u)
+     (match {listing m
+                     (:for m (.GetMethods u))
+                     (:let ps (.GetParameters m))
+                     (:when (and (= (.-Name m) name) (= (array-length ps) 1)))
+                     (:let args (.GetGenericArguments (.-ParameterType (array-ref ps 0))))
+                     (:when (and (= (array-length args) 1) (= (.-Name (array-ref args 0)) source)))}
+       ((Cons m _) (IrMethod (cast MethodBase m) (IrClr u '()) '()))
+       (Nil (fail (str "vector loop: no " name " of " source)))))
+    (None (fail "vector loop: no Vector256"))))
+
+;; The .NET name of the type `t`, such as `Int64`.
+(: (-> IrType string))
+(defun (clr-short-name t)
+  (match t
+    ((IrClr d _) (.-Name d))
+    (_ (canonical-type t))))
+
+;; The drivers whose valid bits a mask reads.
+(: (-> VectorMask (List int)))
+(defun (mask-valid-drivers m)
+  (match m
+    ((MValid k) (list k))
+    ((MAnd a b) (list-append (mask-valid-drivers a) (mask-valid-drivers b)))
+    ((MOr a b) (list-append (mask-valid-drivers a) (mask-valid-drivers b)))
+    ((MNot a) (mask-valid-drivers a))
+    (_ '())))
+
+;; The metadata name of an arithmetic operator of a vector.
+(: (-> string string))
+(defun (vector-operator op)
+  (case op
+    ("+" "op_Addition")
+    ("-" "op_Subtraction")
+    ("*" "op_Multiply")
+    (else "op_Division")))
+
+;; The `Vector256` comparison that returns a mask for `op`.
+(: (-> string string))
+(defun (vector-comparison op)
+  (case op
+    ("<" "LessThan")
+    (">" "GreaterThan")
+    ("<=" "LessThanOrEqual")
+    (else "GreaterThanOrEqual")))
+
+;; The vector part of the flat loop `lp`, which runs before the scalar loop
+;; (`emitVectorLoop`).
+;; - It runs only where `Vector256` is accelerated, the cursors are not
+;;   negative, no array read may be the one written at another position,
+;;   and each driver is contiguous.
+;; - It does whole vectors while a full vector of elements remains, then
+;;   moves each cursor past them. The scalar loop does the rest.
+;; - `env` binds the loop's slots to their locals, and `slot-local` returns
+;;   a slot's local.
+;; - Raises where a member does not resolve.
+(: (-> Fx Env SrcRange VectorLoop (-> Symbol int) IrExpr))
+(defun (vector-part fx env r lp slot-local)
+  (def c (record-ref fx cells))
+  (def int-t (clr-named "System.Int32"))
+  (def long-t (clr-named "System.Int64"))
+  (def uint-t (clr-named "System.UInt32"))
+  (def bool-t (clr-named "System.Boolean"))
+  (def byte-t (clr-named "System.Byte"))
+  (def nuint-t (clr-named "System.UIntPtr"))
+  (def obj-t (clr-named "System.Object"))
+  (def unit-t (irt fx unit-type))
+  (def lane (followed c (record-ref lp lane)))
+  (def count (if (or (= lane double-type) (= lane long-type)) 4 8))
+  (def drivers (record-ref lp drivers))
+  (def sink (record-ref lp sink))
+  (def pre (make-box '()))
+  (: (-> IrExpr Unit))
+  (defun (before! x) (box-set! pre (Cons x (box-ref pre))))
+  (: (-> IrType int IrExpr))
+  (defun (number t n) (mk t r (ILit (CNumber (int->string n) t))))
+  (: (-> int IrExpr))
+  (defun (int-lit n) (number int-t n))
+  (def full (int-lit (if (= count 4) 15 255)))
+  (: (-> string IrType IrType IrExpr IrExpr IrExpr))
+  (defun (op2 name on t a b) (mk t r (ICall (IrOperator name on) (list a b))))
+  (: (-> IrExpr IrExpr IrExpr))
+  (defun (iadd a b) (op2 "op_Addition" int-t int-t a b))
+  (: (-> int IrExpr IrExpr))
+  (defun (set-local n v) (mk void-type r (ISetLocal n v)))
+  (: (-> int IrType IrExpr))
+  (defun (local n t) (mk t r (ILocal n)))
+  (: (-> string IrType int))
+  (defun (fresh name t) (new-local fx name t #t))
+  (: (-> TypedExpr IrExpr))
+  (defun (lowered e) (lower fx env e))
+  (: (-> (List IrExpr) IrExpr))
+  (defun (stmts xs) (mk void-type r (ISeq {listing (discard x) (:for x xs)})))
+  (: (-> IrExpr (List IrExpr) IrExpr))
+  (defun (when-do test body) (mk void-type r (IIf test (stmts body) (stmts '()))))
+  (: (-> (List IrExpr) IrExpr))
+  (defun (all-of tests)
+    (match (list-reverse tests)
+      (Nil (mk bool-t r (ILit (CBool #t))))
+      ((Cons last earlier)
+       (loop (:for t earlier)
+             (:acc acc (folding last (mk bool-t r (IIf t acc (mk bool-t r (ILit (CBool #f)))))))
+         => acc))))
+  ;; `while (test) body`.
+  (: (-> IrExpr (List IrExpr) IrExpr))
+  (defun (while-do test body)
+    (def l (new-label fx))
+    (def again (mk void-type r (IGoto l)))
+    (mk void-type r (IJoin again (list (Tuple l (mk void-type r (IIf test (stmts (list-append body (list again))) (stmts '()))))))))
+  ;; `for (i = 0; i < limit; i += step) body`, with `i` the local `i`.
+  (: (-> int IrExpr int (List IrExpr) IrExpr))
+  (defun (counted i limit step body)
+    (def at (local i int-t))
+    (stmts (list (set-local i (int-lit 0))
+               (while-do (op2 "op_LessThan" int-t bool-t at limit)
+                         (list-append body (list (set-local i (iadd at (int-lit step)))))))))
+  (: (-> Symbol IrExpr))
+  (defun (cursor s) (local (slot-local s) int-t))
+  (: (-> Symbol IrType))
+  (defun (slot-type s)
+    (match (bound-type fx (BLocal (slot-local s)))
+      ((Some t) t)
+      (None (fail "vector loop: a slot of no type"))))
+  (: (-> string (List string) (List IrType) IrMember))
+  (defun (vmethod name params targs) (needed (resolve-static-method vector-class name params targs)))
+  (def marshal "System.Runtime.InteropServices.MemoryMarshal")
+  (: (-> IrType IrExpr IrExpr))
+  (defun (array-start elt arr)
+    (mk (IrByRef elt) r (ICall (needed (resolve-static-method marshal "GetArrayDataReference" (list "T[]") (list elt))) (list arr))))
+  (: (-> string IrType IrExpr IrExpr))
+  (defun (span-start span-name elt span)
+    (mk (IrByRef elt) r (ICall (needed (resolve-static-method marshal "GetReference" (list span-name) (list elt))) (list span))))
+  (: (-> IrExpr IrExpr))
+  (defun (offset x) (mk nuint-t r (ICast nuint-t x)))
+  (: (-> IrType IrExpr IrExpr IrExpr))
+  (defun (load elt at index)
+    (mk (vector-of elt) r (ICall (vmethod "LoadUnsafe" (list "T&" "UIntPtr") (list elt)) (list at (offset index)))))
+  (: (-> IrType IrExpr IrExpr IrExpr IrExpr))
+  (defun (store-vector elt value at index)
+    (mk void-type r (ICall (vmethod "StoreUnsafe" (list "Vector256`1" "T&" "UIntPtr") (list elt)) (list value at (offset index)))))
+  (: (-> IrType IrExpr IrExpr))
+  (defun (array-length-of elt arr)
+    (call int-t r (needed (resolve-static-method "BjolangRuntime" "arraysublength" (list "T[]") (list elt))) (list arr)))
+  (: (-> IrType IrExpr IrExpr IrExpr))
+  (defun (array-get elt arr index)
+    (call elt r (needed (resolve-static-method "BjolangRuntime" "arraysubref" (list "T[]" "Int32") (list elt))) (list arr index)))
+  (: (-> IrType IrExpr IrExpr IrExpr IrExpr))
+  (defun (array-put elt arr index value)
+    (call unit-t r (needed (resolve-static-method "BjolangRuntime" "arraysubset_BANG" (list "T[]" "Int32" "T") (list elt)))
+          (list arr index value)))
+  (: (-> IrType IrExpr IrExpr))
+  (defun (span-length t span)
+    (mk int-t r (IRead (needed (resolve-data-member #f "Length" t)) (list span))))
+  (: (-> TypedExpr string (List IrExpr) IrType IrExpr))
+  (defun (dict-call dictionary method args t)
+    (def m (needed (dictionary-member fx dictionary (string->symbol method) {listing (record-ref a type) (:for a args)})))
+    (call t r m (Cons (lowered dictionary) args)))
+  (def k (fresh "vk" int-t))
+  (def at-k (local k int-t))
+  (def n (fresh "vn" int-t))
+  (def finished (fresh "vdone" int-t))
+  (def done (local finished int-t))
+  (def masks
+    (list-append (match sink
+                   ((Some store) (list (record-ref store present) (record-ref store keep)))
+                   (None '()))
+                 {listing m (:for (Tuple _ _ m) (record-ref lp reductions))}))
+  (def masked
+    (loop (:for m masks)
+          (:subloop)
+          (:for i (mask-valid-drivers m))
+          (:acc out (folding '() (if (list-contains? out i) out (Cons i out))))
+      => (list-reverse out)))
+  (: (-> VectorDriver IrType))
+  (defun (values-type d) (needed-generic "System.ReadOnlySpan`1" (list (irt fx (record-ref d value)))))
+  (def valid-type (needed-generic "System.ReadOnlySpan`1" (list byte-t)))
+  (def values {listing (fresh "vvalues" (values-type d)) (:for d drivers)})
+  (def valid {listing (fresh "vvalid" valid-type) (:for _ drivers)})
+  (def bits {listing (fresh "vbits" int-t) (:for _ drivers)})
+  (: (-> int IrExpr))
+  (defun (values-of i) (local (list-ref values i) (values-type (list-ref drivers i))))
+  (: (-> int IrExpr))
+  (defun (valid-of i) (local (list-ref valid i) valid-type))
+  ;; The test that the vector part may run.
+  (def tests
+    (list-append
+     (list (mk bool-t r (IRead (needed (resolve-data-member #f "IsHardwareAccelerated" (clr-named vector-class))) '())))
+     (list-append
+      {listing (op2 "op_GreaterThanOrEqual" int-t bool-t (cursor slot) (int-lit 0)) (:for (Tuple slot _) (record-ref lp cursors))}
+      (list-append
+       {listing (match cursors
+                  ((Some (Tuple a b))
+                   (mk bool-t r (IIf different (mk bool-t r (ILit (CBool #t))) (op2 "op_Equality" int-t bool-t (cursor a) (cursor b)))))
+                  (None different))
+                (:for (Tuple read out cursors) (record-ref lp alias-checks))
+                (:let different (op2 "op_Inequality" obj-t bool-t (lowered read) (lowered out)))}
+       {listing (dict-call (record-ref d dictionary) "contiguous?" (list (lowered (record-ref d seq))) bool-t) (:for d drivers)}))))
+  (def spans
+    (loop (:for d drivers)
+          (:with i 0 (+ i 1))
+          (:subloop)
+          (:for x (Cons (set-local (list-ref values i)
+                                   (dict-call (record-ref d dictionary) "contiguous-values" (list (lowered (record-ref d seq))) (values-type d)))
+                        (if (list-contains? masked i)
+                            (list (set-local (list-ref valid i)
+                                             (dict-call (record-ref d dictionary) "contiguous-valid" (list (lowered (record-ref d seq))) valid-type)))
+                            '())))
+          (:acc out (listing x))
+      => out))
+  ;; `n` is the number of elements that remain for each cursor and array.
+  (: (-> IrExpr Symbol IrExpr))
+  (defun (bound limit slot)
+    (set-local n (call int-t r (needed (resolve-static-method "System.Math" "Min" (list "Int32" "Int32") '()))
+                       (list (local n int-t) (op2 "op_Subtraction" int-t int-t limit (cursor slot))))))
+  (: (-> TypedExpr IrExpr))
+  (defun (length-of a) (array-length-of (match (irt fx (record-ref a type)) ((IrArray e) e) (t t)) (lowered a)))
+  (: (-> TypedExpr string))
+  (defun (array-key a) (match (record-ref a node) ((TIdent x _) (symbol->string x)) (_ "")))
+  (def bounds
+    (list-append
+     {listing (match limit
+                ((LimitInt e) (bound (lowered e) slot))
+                ((LimitArray a) (bound (length-of a) slot))
+                ((LimitDriver i) (bound (span-length (values-type (list-ref drivers i)) (values-of i)) slot)))
+              (:for (Tuple slot limit) (record-ref lp cursors))}
+     (loop (:for (Tuple a slot) (record-ref lp arrays))
+           (:acc out (folding '() (if (and (not (= (array-key a) ""))
+                                           (loop (:for (Tuple b s) out) (:finish (and (= (array-key b) (array-key a)) (= s slot)) #t) => #f))
+                                      out
+                                      (Cons (Tuple a slot) out))))
+       => {listing (bound (length-of a) slot) (:for (Tuple a slot) (list-reverse out))})))
+  ;; A bitmap must hold a bit for each value.
+  (def bitmap-checks
+    {listing (when-do (all-of (list (op2 "op_Inequality" int-t bool-t (span-length valid-type (valid-of i)) (int-lit 0))
+                                    (op2 "op_LessThan" long-t bool-t
+                                         (op2 "op_Multiply" long-t long-t (mk long-t r (ICast long-t (span-length valid-type (valid-of i)))) (number long-t 8))
+                                         (mk long-t r (ICast long-t (span-length (values-type (list-ref drivers i)) (values-of i)))))))
+                      (list (set-local n (int-lit 0))))
+             (:for i masked)})
+  (: (-> VectorExpr IrType))
+  (defun (lane-of v) (irt fx (vector-lane-type c lp v)))
+  ;; A vector expression. A value the loop does not change is put in all
+  ;; lanes once, before the loop.
+  (: (-> VectorExpr IrExpr))
+  (defun (vexpr v)
+    (def elt (lane-of v))
+    (def vt (vector-of elt))
+    (match v
+      ((VLoad a slot) (load elt (array-start elt (lowered a)) (iadd (cursor slot) at-k)))
+      ((VLoadSpan i slot) (load elt (span-start "ReadOnlySpan`1" elt (values-of i)) (iadd (cursor slot) at-k)))
+      ((VSplat s)
+       (def x (fresh "vsplat" vt))
+       (before! (set-local x (call vt r (vmethod "Create" (list "T") (list elt)) (list (lowered s)))))
+       (local x vt))
+      ((VBinary op a b)
+       (mk vt r (ICall (generic-static vt (vector-operator op) (list "Vector256`1" "Vector256`1")) (list (vexpr a) (vexpr b)))))
+      ((VConvert f a) (mk vt r (ICall (convert-method f (clr-short-name (lane-of a))) (list (vexpr a)))))
+      ((VIndex slot)
+       (mk vt r (ICall (generic-static vt "op_Addition" (list "Vector256`1" "Vector256`1"))
+                       (list (call vt r (vmethod "Create" (list "T") (list int-t)) (list (iadd (cursor slot) at-k)))
+                             (mk vt r (IRead (needed (resolve-data-member #f "Indices" vt)) '()))))))))
+  ;; The lanes of a mask as the bits of an int: bit 0 for lane 0.
+  (: (-> VectorMask IrExpr))
+  (defun (mask-ir m)
+    (match m
+      (MAll full)
+      (MNone (int-lit 0))
+      ((MValid i) (local (list-ref bits i) int-t))
+      ((MAnd a b) #:when (all-mask? a) (mask-ir b))
+      ((MAnd a b) #:when (all-mask? b) (mask-ir a))
+      ((MAnd a b) (op2 "op_BitwiseAnd" int-t int-t (mask-ir a) (mask-ir b)))
+      ((MOr a b) (op2 "op_BitwiseOr" int-t int-t (mask-ir a) (mask-ir b)))
+      ((MNot a) (op2 "op_BitwiseAnd" int-t int-t (mk int-t r (ICall (IrOperator "op_OnesComplement" int-t) (list (mask-ir a)))) full))
+      ((MCompare op a b)
+       (def elt (lane-of a))
+       (def vt (vector-of elt))
+       (def compared (call vt r (vmethod (vector-comparison op) (list "Vector256`1" "Vector256`1") (list elt)) (list (vexpr a) (vexpr b))))
+       (mk int-t r (ICast int-t (call uint-t r (vmethod "ExtractMostSignificantBits" (list "Vector256`1") (list elt)) (list compared)))))))
+  (: (-> VectorMask (Option IrExpr)))
+  (defun (mask-of m) (if (all-mask? m) None (Some (mask-ir m))))
+  ;; The reductions: each slot, its sum vector and the vector added to it,
+  ;; and its mask.
+  (def reductions
+    {listing (match red
+               (RCount (Tuple slot None (mask-of m)))
+               ((RSum value t)
+                (def tt (irt fx t))
+                (def vt (vector-of tt))
+                (def s (fresh "vsum" vt))
+                (before! (set-local s (mk vt r (IRead (needed (resolve-data-member #f "Zero" vt)) '()))))
+                (Tuple slot (Some (Tuple s (vexpr value) tt)) (mask-of m))))
+             (:for (Tuple slot red m) (record-ref lp reductions))})
+  (def lane-bits
+    {listing (set-local (list-ref bits i)
+                        (call int-t r (needed (resolve-static-method "Bjolang.Runtime.BjoVectors" "Bits" (list "ReadOnlySpan`1" "Int32" "Int32") '()))
+                              (list (valid-of i) (iadd (cursor (record-ref (list-ref drivers i) cursor)) at-k) (int-lit count))))
+             (:for i masked)})
+  ;; The statements of the sink for one vector, and those after the loop.
+  (def (Tuple sink-body sink-after)
+    (match sink
+      (None (Tuple '() '()))
+      ((Some store)
+       (match (record-ref store kind)
+         ((SinkArray out slot)
+          (def elt (lane-of (record-ref store value)))
+          (Tuple (list (store-vector elt (vexpr (record-ref store value)) (array-start elt (lowered out)) (iadd (cursor slot) at-k))) '()))
+         ((SinkBlock collector acc dictionary)
+          (def acc-t (slot-type acc))
+          (def acc-local (slot-local acc))
+          (def at-acc (local acc-local acc-t))
+          (def value-t (irt fx (record-ref store type)))
+          (def span-t (needed-generic "System.Span`1" (list value-t)))
+          (: (-> int IrExpr))
+          (defun (block-count start) (set-local start (dict-call dictionary "block-count" (list (lowered collector) at-acc) int-t)))
+          (: (-> IrExpr IrExpr))
+          (defun (block-grow by) (set-local acc-local (dict-call dictionary "block-grow" (list (lowered collector) at-acc by) acc-t)))
+          (: (-> IrExpr IrExpr IrExpr))
+          (defun (block-span start by) (dict-call dictionary "block-span" (list (lowered collector) at-acc start by) span-t))
+          ;; A trait method's `void` is `Unit` at run time.
+          (: (-> IrExpr IrExpr))
+          (defun (block-none at) (dict-call dictionary "block-none!" (list (lowered collector) at-acc at) unit-t))
+          (: (-> IrExpr IrExpr IrExpr))
+          (defun (bit-clear? m i)
+            (op2 "op_Equality" int-t bool-t
+                 (op2 "op_BitwiseAnd" int-t int-t (op2 "op_RightShift" int-t int-t m i) (int-lit 1))
+                 (int-lit 0)))
+          (if (all-mask? (record-ref store keep))
+              (let ()
+                (def value (vexpr (record-ref store value)))
+                (def present (mask-of (record-ref store present)))
+                (def start (fresh "vstart" int-t))
+                (def span (fresh "vspan" span-t))
+                (before! (block-count start))
+                (before! (block-grow done))
+                (before! (set-local span (block-span (local start int-t) done)))
+                (def elt (lane-of (record-ref store value)))
+                (def put (store-vector elt value (span-start "Span`1" elt (local span span-t)) at-k))
+                (Tuple (match present
+                         ((Some m)
+                          (def mask (fresh "vmask" int-t))
+                          (def lane-i (fresh "vlane" int-t))
+                          (list put
+                                (set-local mask m)
+                                (when-do (op2 "op_Inequality" int-t bool-t (local mask int-t) full)
+                                         (list (counted lane-i (int-lit count) 1
+                                                        (list (when-do (bit-clear? (local mask int-t) (local lane-i int-t))
+                                                                       (list (block-none (iadd (iadd (local start int-t) at-k) (local lane-i int-t)))))))))))
+                         (None (list put)))
+                       '()))
+              ;; The lanes that are kept go to a buffer, next to each other.
+              ;; A vector is stored at the end of the buffer, and then each
+              ;; lane is copied to the end of the kept ones, which is never
+              ;; after it. The count of kept lanes grows by 1 only for a lane
+              ;; that is kept, so no branch depends on the mask.
+              (let ()
+                (def pool-t (needed-generic "System.Buffers.ArrayPool`1" (list value-t)))
+                (def bool-pool-t (needed-generic "System.Buffers.ArrayPool`1" (list bool-t)))
+                (: (-> IrType IrExpr))
+                (defun (shared t) (mk t r (IRead (needed (resolve-data-member #f "Shared" t)) '())))
+                (: (-> IrType IrType IrExpr IrExpr))
+                (defun (rent t at size) (call at r (needed (resolve-exact-method t "Rent" (list "Int32"))) (list (shared t) size)))
+                (: (-> IrType IrExpr IrExpr))
+                (defun (give-back t arr)
+                  (call void-type r (needed (resolve-exact-method t "Return" (list "T[]" "Boolean"))) (list (shared t) arr (mk bool-t r (ILit (CBool #f))))))
+                (def present (mask-of (record-ref store present)))
+                (def buffer-t (IrArray value-t))
+                (def buffer (fresh "vbuffer" buffer-t))
+                (def at-buffer (local buffer buffer-t))
+                (def none-t (IrArray bool-t))
+                (def none (fresh "vnone" none-t))
+                (def at-none (local none none-t))
+                (def kept (fresh "vkept" int-t))
+                (def at-kept (local kept int-t))
+                (def keep (fresh "vkeep" int-t))
+                (def some (fresh "vsome" int-t))
+                (def at (fresh "vat" int-t))
+                (def lane-i (fresh "vlane" int-t))
+                (def at-lane (local lane-i int-t))
+                (def value
+                  (match (record-ref store value)
+                    ((VIndex _) None)
+                    (other (Some (vexpr other)))))
+                (before! (set-local buffer (rent pool-t buffer-t (int-lit 1024))))
+                (when (some? present)
+                  (before! (set-local none (rent bool-pool-t none-t (array-length-of value-t at-buffer)))))
+                (before! (set-local kept (int-lit 0)))
+                (: (-> IrExpr))
+                (defun (flush)
+                  (def start (fresh "vstart" int-t))
+                  (def i (fresh "vi" int-t))
+                  (def copied (fresh "vcopied" span-t))
+                  (when-do (op2 "op_GreaterThan" int-t bool-t at-kept (int-lit 0))
+                           (list-append
+                            (list (block-count start)
+                                  (block-grow at-kept)
+                                  (set-local copied (call span-t r (needed (resolve-static-method "System.MemoryExtensions" "AsSpan" (list "T[]" "Int32" "Int32") (list value-t)))
+                                                          (list at-buffer (int-lit 0) at-kept)))
+                                  (call void-type r (needed (resolve-exact-method span-t "CopyTo" (list "Span`1")))
+                                        (list (local copied span-t) (block-span (local start int-t) at-kept))))
+                            (list-append
+                             (if (some? present)
+                                 (list (counted i at-kept 1
+                                                (list (when-do (array-get bool-t at-none (local i int-t))
+                                                               (list (block-none (iadd (local start int-t) (local i int-t))))))))
+                                 '())
+                             (list (set-local kept (int-lit 0)))))))
+                (def lane-value
+                  (match (record-ref store value)
+                    ((VIndex slot) (iadd (iadd (cursor slot) at-k) at-lane))
+                    (_ (array-get value-t at-buffer (iadd (local at int-t) at-lane)))))
+                (def body
+                  (list-append
+                   (list (set-local keep (mask-ir (record-ref store keep))))
+                   (list-append
+                    (match present ((Some m) (list (set-local some m))) (None '()))
+                    (list-append
+                     (list (when-do (op2 "op_GreaterThan" int-t bool-t at-kept
+                                         (op2 "op_Subtraction" int-t int-t (array-length-of value-t at-buffer) (int-lit count)))
+                                    (list (flush)))
+                           (set-local at at-kept))
+                     (list-append
+                      (match value
+                        ((Some v) (list (store-vector value-t v (array-start value-t at-buffer) (local at int-t))))
+                        (None '()))
+                      (list (counted lane-i (int-lit count) 1
+                                     (list-append
+                                      (list (array-put value-t at-buffer at-kept lane-value))
+                                      (list-append
+                                       (if (some? present)
+                                           (list (array-put bool-t at-none at-kept (bit-clear? (local some int-t) at-lane)))
+                                           '())
+                                       (list (set-local kept
+                                                        (iadd at-kept (op2 "op_BitwiseAnd" int-t int-t
+                                                                           (op2 "op_RightShift" int-t int-t (local keep int-t) at-lane)
+                                                                           (int-lit 1))))))))))))))
+                (def after
+                  (list-append (list (flush) (give-back pool-t at-buffer))
+                               (if (some? present) (list (give-back bool-pool-t at-none)) '())))
+                (Tuple body after))))))))
+  (def reduction-body
+    {listing (match (Tuple sum m)
+               ((Tuple None None) (set-local (slot-local slot) (op2 "op_Addition" t t (local (slot-local slot) t) (number t count))))
+               ((Tuple None (Some m))
+                (def pop (call int-t r (needed (resolve-static-method "System.Numerics.BitOperations" "PopCount" (list "UInt32") '()))
+                               (list (mk uint-t r (ICast uint-t m)))))
+                (set-local (slot-local slot) (op2 "op_Addition" t t (local (slot-local slot) t) (if (= t int-t) pop (mk t r (ICast t pop))))))
+               ((Tuple (Some (Tuple s value tt)) m)
+                (def vt (vector-of tt))
+                (def added
+                  (match m
+                    (None value)
+                    ((Some m)
+                     (mk vt r (ICall (generic-static vt "op_BitwiseAnd" (list "Vector256`1" "Vector256`1"))
+                                     (list value (call vt r (needed (resolve-static-method "Bjolang.Runtime.BjoVectors" "Lanes" (list "Int32") (list tt))) (list m))))))))
+                (set-local s (mk vt r (ICall (generic-static vt "op_Addition" (list "Vector256`1" "Vector256`1")) (list (local s vt) added))))))
+             (:for (Tuple slot sum m) reductions)
+             (:let t (slot-type slot))})
+  (def reduction-after
+    {listing (set-local (slot-local slot)
+                        (op2 "op_Addition" t t (local (slot-local slot) t)
+                             (call tt r (vmethod "Sum" (list "Vector256`1") (list tt)) (list (local s (vector-of tt))))))
+             (:for (Tuple slot sum _) reductions)
+             (:when-let (Some (Tuple s _ tt)) sum)
+             (:let t (slot-type slot))})
+  (def body (list-append lane-bits (list-append sink-body reduction-body)))
+  (def vectors
+    (list-append
+     (list (set-local finished (op2 "op_Subtraction" int-t int-t (local n int-t) (op2 "op_Modulus" int-t int-t (local n int-t) (int-lit count)))))
+     (list-append
+      (list-reverse (box-ref pre))
+      (list-append
+       (list (counted k done count body))
+       (list-append
+        (list-append sink-after reduction-after)
+        {listing (set-local (slot-local slot) (iadd (cursor slot) done)) (:for (Tuple slot _) (record-ref lp cursors))})))))
+  (when-do (all-of tests)
+           (list-append
+            spans
+            (list-append
+             (list (set-local n (int-lit 2147483647)))
+             (list-append
+              bounds
+              (list-append
+               bitmap-checks
+               (list (when-do (op2 "op_GreaterThanOrEqual" int-t bool-t (local n int-t) (int-lit count)) vectors))))))))
+
 ;; The module `key` of the program `decls`: its values' fields and static
 ;; constructor, its functions lowered, and a line per declaration not
-;; lowered.
-(: (-> Cells Registry (List TDecl) string (Tuple IrModule (List string))))
-(defun (module-ir c reg decls key)
+;; lowered. `vectors` are the flat loops that get a vector part, by loop
+;; name (`find-vector-loops`).
+(: (-> Cells Registry (List TDecl) string (Map Symbol VectorLoop) (Tuple IrModule (List string))))
+(defun (module-ir c reg decls key vectors)
   (set-lowering-module! key)
   (def cx (call-context c reg decls))
   (def inner
@@ -5018,7 +5600,7 @@
           (:for x ds)
           (:acc out (listing x))
       => out))
-  (def out (Out (key key) (closures '()) (count 0) (iterators '()) (hoists '()) (lifted '())))
+  (def out (Out (key key) (vectors vectors) (closures '()) (count 0) (iterators '()) (hoists '()) (lifted '())))
   (def functions {listing f (:for d inner) (:subloop) (:for f (lower-function c reg cx out d))})
   (def init (module-init c reg cx out key inner))
   (def properties (module-properties c reg cx out key inner))
