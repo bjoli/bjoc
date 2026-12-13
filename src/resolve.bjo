@@ -23,6 +23,8 @@
 ;;   its parameters' type names, or by its arguments' types.
 
 (export ir-type
+        declared-type-name
+        value-type?
         forget-missing-classes!
         forget-resolved-types!
         method-result
@@ -93,7 +95,7 @@
 (import (std prelude))
 (import (only (std lazy) Lazy delay make-lazy force))
 (import (under (bjoc) fail types clr-reflect ir))
-(import (only (bjoc registry) Registry procedure-ctor TraitKind ClrMemberBinding ClrConstraintInfo))
+(import (only (bjoc registry) Registry procedure-ctor TraitKind ClrMemberBinding ClrConstraintInfo in-set?))
 (import (only (bjoc unify) erase-newtypes prune make-checker))
 (import (only (bjoc naming) sanitize))
 (import (only (bjoc type-show) dyn-type? dyn-trait-of module-key? namespace-of-key emitted-type-name))
@@ -107,7 +109,6 @@
 (import (std hashset))
 (import (only (bjoc references) reference-assemblies))
 (import (std mutable map))
-(import (std mutable set))
 (import/extern
   (current-domain (: System.AppDomain.CurrentDomain (-> AppDomain) #:get #:no-raise)))
 
@@ -254,12 +255,6 @@
 (: (-> string void))
 (defun (set-lowering-module! key) (set! lowering-module key))
 
-;; The places in `loaded-assemblies` of the assemblies not in the index of
-;; loaded types that do not declare a name `loaded-type` looked for, by the
-;; name.
-(: (MutableMap string (MutableSet int)))
-(def loaded-misses (mutablemap))
-
 ;; A loaded assembly: the assembly, its name, and whether all its types are
 ;; in the index of loaded types (`indexed-whole?`).
 (type (: LoadedAssembly (Tuple Assembly string bool)))
@@ -272,7 +267,6 @@
 ;; The loaded assemblies, in the order `GetAssemblies` gives them.
 ;; - Reads only the assemblies loaded since the last call, while the
 ;;   earlier ones keep their places.
-;; - Clears `loaded-misses` when they do not: its entries are by place.
 ;; - Indexes the types of those assemblies (`index-loaded!`), which
 ;;   `declarers-of` reads.
 (: (-> (List LoadedAssembly)))
@@ -281,19 +275,16 @@
   (when (not (= (list-length assemblies) named-count))
     (index-loaded!)
     ;; `out` with the rest of `as`, reusing the entries `old` has in the
-    ;; same places; whether `old` was all reused.
-    (: (-> (List LoadedAssembly) (List Assembly) bool (List LoadedAssembly) (Tuple (List LoadedAssembly) bool)))
-    (defun (go old as same out)
+    ;; same places.
+    (: (-> (List LoadedAssembly) (List Assembly) (List LoadedAssembly) (List LoadedAssembly)))
+    (defun (go old as out)
       (match as
-        (Nil (Tuple (list-reverse out) (and same (list-empty? old))))
+        (Nil (list-reverse out))
         ((Cons a rest)
          (match old
-           ((Cons (Tuple o n w) older) #:when (eq? o a) (go older rest same (Cons (Tuple a n w) out)))
-           (_ (go '() rest (and same (list-empty? old))
-                  (Cons (Tuple a (.-Name (.GetName a)) (indexed-whole? a)) out)))))))
-    (def (Tuple named kept) (go named-assemblies assemblies #t '()))
-    (when (not kept) (mutablemap-clear! loaded-misses))
-    (set! named-assemblies named)
+           ((Cons (Tuple o n w) older) #:when (eq? o a) (go older rest (Cons (Tuple a n w) out)))
+           (_ (go '() rest (Cons (Tuple a (.-Name (.GetName a)) (indexed-whole? a)) out)))))))
+    (set! named-assemblies (go named-assemblies assemblies '()))
     (set! named-count (list-length assemblies)))
   named-assemblies)
 
@@ -363,6 +354,76 @@
        ((Some ns) (IrOwn ns name args))
        (None (IrOwn "" name args))))))
 
+;; The namespace and the C# name of the type a Bjolang module declares under
+;; `key`, or None for a .NET type and for a type of the runtime. Only the key
+;; and the registry decide, never what assemblies are loaded:
+;; - a record, or a union but the runtime's (`builtin-union?`): the
+;;   namespace of the key and the rest of it;
+;; - a trait with no .NET interface (`clr-constraint`): the namespace of the
+;;   module that declares it (`trait-origins`) when its key has none;
+;; - a dyn type, `(dyn Trait ...)`: its trait's namespace and `Trait_Dyn`.
+(: (-> Registry Symbol (Option (Tuple string string))))
+(defun (declared-type-name reg key)
+  (def text (symbol->string key))
+  ;; `name` as C# spells it, split at its last `.`, else in the namespace of
+  ;; the module `trait` comes from.
+  (: (-> string Symbol (Tuple string string)))
+  (defun (placed name trait)
+    (def spelled (sanitize name))
+    (match (string-search-backward spelled ".")
+      ((Some at)
+       (Tuple (substring spelled (string-cursor-start spelled) at)
+              (substring spelled (string-cursor-forward spelled at 1) (string-cursor-end spelled))))
+      (None
+       (Tuple (match (map-try-ref (record-ref reg trait-origins) trait) ((Some m) (namespace-of-key m)) (None ""))
+              spelled))))
+  (cond
+    ((dyn-type? text)
+     (def trait (dyn-trait-of text))
+     (Some (placed (str trait "_Dyn") (string->symbol trait))))
+    ((map-has-key? (record-ref reg records) key) (Some (placed text key)))
+    ((and (map-has-key? (record-ref reg unions) key) (not (builtin-union? key))) (Some (placed text key)))
+    ((match (map-try-ref (record-ref reg traits) key) ((Some i) (none? (record-ref i clr-constraint))) (None #f))
+     (Some (placed text key)))
+    (else None)))
+
+;; The keys of the records and unions of the registry's maps in
+;; `declared-names-of`, by the namespace and name `declared-type-name`
+;; gives each. A registry with other maps clears them.
+(: (MutableMap (Tuple string string) Symbol))
+(def declared-names (mutablemap))
+(def/mutable declared-names-of (: None (Option (Tuple ClrObject ClrObject))))
+
+;; The key of the record or union `IrOwn ns name` stands for, if any.
+(: (-> Registry string string (Option Symbol)))
+(defun (declared-key reg ns name)
+  (def records (cast ClrObject (record-ref reg records)))
+  (def unions (cast ClrObject (record-ref reg unions)))
+  (when (match declared-names-of
+          ((Some (Tuple r u)) (not (and (eq? r records) (eq? u unions))))
+          (None #t))
+    (mutablemap-clear! declared-names)
+    (loop (:for key (list-append {listing k (:for (Tuple k _) (map->list (record-ref reg records)))}
+                                 {listing k (:for (Tuple k _) (map->list (record-ref reg unions)))}))
+          (:when-let (Some place) (declared-type-name reg key))
+          (:do (mutablemap-set! declared-names place key)))
+    (set! declared-names-of (Some (Tuple records unions))))
+  (mutablemap-try-ref declared-names (Tuple ns name)))
+
+;; Whether values of `t` are .NET value types: a .NET struct, or a struct
+;; record or struct union a Bjolang module declares (`struct-records`,
+;; `struct-union?`). A Bjolang type is never looked up among the loaded
+;; assemblies, so the answer is the same in every process.
+(: (-> Registry IrType bool))
+(defun (value-type? reg t)
+  (match t
+    ((IrClr def _) (.-IsValueType def))
+    ((IrOwn ns name _)
+     (match (declared-key reg ns name)
+       ((Some key) (or (in-set? (record-ref reg struct-records) key) (struct-union? reg key)))
+       (None #f)))
+    (_ #f)))
+
 ;; The `ValueTuple` of `items` (`CSharpTuple.typeName`): the non-generic one
 ;; for none, the items past seven nested in an eighth.
 (: (-> (List IrType) IrType))
@@ -388,8 +449,9 @@
 ;; `t` as the .NET type C# emits it as (`Codegen.typeToString`).
 ;; - `c` solves its metavariables, and `reg` names the newtypes, which are
 ;;   erased to the types they wrap.
-;; - A type parameter is `IrParam` with its C# name; a type no .NET assembly
-;;   loaded here defines is `IrOwn`, by its C# name.
+;; - A type parameter is `IrParam` with its C# name. A type a Bjolang module
+;;   declares is `IrOwn` (`declared-type-name`), whether or not an assembly
+;;   loaded here defines it; so is a type no loaded assembly defines.
 ;; - The interop void is `System.Void`; as a type argument or a tuple item
 ;;   it is the unit.
 ;; - An associated type that is not reduced is `IrParam "?"`.
@@ -411,19 +473,19 @@
         (match (clr-definition "Bjoml.Promise" 1)
           ((Some d) (IrClr d (list (clr-named "BjolangRuntime.CancelReason"))))
           (None (fail "no Bjoml.Promise"))))
-       ((dyn-type? text)
-        (own-type (sanitize (str (dyn-trait-of text) "_Dyn")) {listing (element a) (:for a args)}))
        (else
         (def items {listing (element a) (:for a args)})
-        (def csharp (csharp-type-name text))
-        (match (clr-definition csharp (list-length args))
-          ((Some d) (IrClr d items))
+        (match (declared-type-name reg name)
+          ((Some (Tuple ns n)) (IrOwn ns n items))
           (None
-           ;; A nested type of a generic one, `Dictionary`2+KeyCollection`,
-           ;; whose name holds its arity.
-           (match (if (some? (string-search text "`")) (try-resolve-type text) None)
+           (match (clr-definition (csharp-type-name text) (list-length args))
              ((Some d) (IrClr d items))
-             (None (own-type (sanitize text) items))))))))
+             (None
+              ;; A nested type of a generic one, `Dictionary`2+KeyCollection`,
+              ;; whose name holds its arity.
+              (match (if (some? (string-search text "`")) (try-resolve-type text) None)
+                ((Some d) (IrClr d items))
+                (None (own-type (sanitize text) items))))))))))
     ((TNum carrier _ _) (go carrier))
     ((TVar name) (IrParam (type-param-name name)))
     ((TFun args ret eff _)
@@ -865,7 +927,8 @@
                              (: own (MutableMap string OwnFunction))
                              (: values (MutableMap string IrType))
                              (: modules (List string))
-                             (: classes (MutableMap string OwnClass)))))
+                             (: classes (MutableMap string OwnClass))
+                             (: class-origins (Map string string)))))
 
 (: (-> string Symbol string))
 (defun (own-key module name)
@@ -981,7 +1044,59 @@
                (own own)
                (values values)
                (modules {listing (symbol->string m) (:for (Tuple _ d) all) (:when-let (TModule m _ _) d)})
-               (classes classes)))
+               (classes classes)
+               (class-origins (class-origins reg))))
+
+;; The key of the module that declares each impl class and each helper
+;; class of a .NET trait, by the class's C# name, and each trait interface,
+;; by its namespace and name (`declared-type-name`), from the registry
+;; (`impl-origins`, `trait-origins`).
+(: (-> Registry (Map string string)))
+(defun (class-origins reg)
+  (def helpers
+    (loop (:for (Tuple trait info) (map->list (record-ref reg traits)))
+          (:when (some? (record-ref info clr-constraint)))
+          (:when-let (Some origin) (map-try-ref (record-ref reg trait-origins) trait))
+          (:acc out (listing (Tuple (str (trim-at (sanitize (symbol->string trait))) "_Clr") origin)))
+      => out))
+  (def impls
+    (loop (:for (Tuple impl origin) (map->list (record-ref reg impl-origins)))
+          (:let (Tuple trait key) impl)
+          (:acc out (listing (Tuple (trim-at (sanitize (impl-class-name (symbol->string trait) key))) origin)))
+      => out))
+  (def interfaces
+    (loop (:for (Tuple trait origin) (map->list (record-ref reg trait-origins)))
+          (:when-let (Some place) (declared-type-name reg trait))
+          (:let (Tuple ns name) place)
+          (:acc out (listing (Tuple (if (string-empty? ns) name (str ns "." name)) origin)))
+      => out))
+  (list->map (list-append helpers (list-append impls interfaces))))
+
+;; The generic definition of the class `name`, with its nested parts and its
+;; arity, that the module `key` declares, read from that module's own
+;; assembly (`key-assembly`). `name` is in the key's namespace unless it
+;; holds a `.`. None for the module being lowered, whose classes
+;; `own-class-member` reads.
+(: (-> string string (List string) int (Option ClrType)))
+(defun (declared-class key name nested arity)
+  (if (= key lowering-module)
+      None
+      (match (key-assembly key)
+        ((Some asm)
+         (def ns (namespace-of-key key))
+         (def generic (if (= arity 0) "" (str "`" (int->string arity))))
+         (def top (str (if (or (string-empty? ns) (string-contains? name ".")) "" (str ns ".")) name generic))
+         (def t (.GetType asm (string-join (list->vec (Cons top nested)) "+")))
+         (if (eq? (cast ClrObject t) (clr-default)) None (Some t)))
+        (None None))))
+
+;; The class `name` declares in the module `class-origins` says declares it
+;; (`declared-class`).
+(: (-> CallContext string (List string) int (Option ClrType)))
+(defun (origin-class cx name nested arity)
+  (match (map-try-ref (record-ref cx class-origins) name)
+    ((Some key) (declared-class key name nested arity))
+    (None None)))
 
 ;; What `call-context` takes from the declarations of one top-level
 ;; declaration (`pairs`, from `all-decls`), in their order:
@@ -1322,8 +1437,8 @@
 ;;   unboxing, a reference conversion.
 ;; - `Some (Err ...)` where neither type is primitive or a reference type
 ;;   and no operator fits.
-(: (-> IrType IrType (Option (Result string IrMember))))
-(defun (resolve-conversion from to)
+(: (-> Registry IrType IrType (Option (Result string IrMember))))
+(defun (resolve-conversion reg from to)
   (def from-name (canonical-type from))
   (def to-name (canonical-type to))
   (: (-> IrType (List MethodInfo)))
@@ -1339,9 +1454,6 @@
                               ((Cons p Nil) (= (canonical-type (ir-of-clr (.-ParameterType p))) from-name))
                               (_ #f))))})
       (_ '())))
-  (: (-> IrType bool))
-  (defun (value-type? t)
-    (match t ((IrClr def _) (.-IsValueType def)) (_ #f)))
   ;; Whether `t` is a primitive number type, or an enum, whose values are
   ;; its underlying type's.
   (: (-> IrType bool))
@@ -1360,7 +1472,7 @@
      (cond
        ((= from-name to-name) None)
        ((and (numeric? from) (numeric? to)) None)
-       ((and (value-type? from) (value-type? to))
+       ((and (value-type? reg from) (value-type? reg to))
         (Some (Err (str "no conversion from " from-name " to " to-name))))
        (else None)))))
 
@@ -1513,10 +1625,6 @@
      (not (or (string-ends-with? qualifier "_Module") (= qualifier "BjolangRuntime"))))
     (None #f)))
 
-;; The types `loaded-type` found, by name, with their assembly's name.
-(: (MutableMap string (Tuple string ClrType)))
-(def loaded-types (mutablemap))
-
 ;; Whether each assembly, by its full name, is a build of the module
 ;; being lowered, the key first (`lowered-build?`).
 (: (MutableMap (Tuple string string) bool))
@@ -1537,76 +1645,6 @@
                  (not (eq? (cast ClrObject (.GetType a (str lowering-module "_Module"))) (clr-default)))))
      (mutablemap-set! lowered-builds key b)
      b)))
-
-;; The type of a module assembly loaded here named `full`, as
-;; `Assembly.GetType` names it, but the module being lowered's.
-;; - None for a type of an earlier build of the module being lowered
-;;   (`lowered-build?`).
-;; - Looks in the index of loaded types (`declarers-of`) for the
-;;   assemblies whose types are all in it; asks each other assembly.
-;; - A type found is kept (`loaded-types`), and so is each other assembly
-;;   that does not declare it (`loaded-misses`): only assemblies loaded since
-;;   are asked again.
-(: (-> string (Option ClrType)))
-(defun (loaded-type full)
-  (match (mutablemap-try-ref loaded-types full)
-    ((Some (Tuple owner t)) #:when (not (= owner lowering-module)) (if (lowered-build? (.-Assembly t)) None (Some t)))
-    (_
-     (def assemblies (loaded-assemblies))
-     (def misses
-       (match (mutablemap-try-ref loaded-misses full)
-         ((Some m) m)
-         (None
-          (def m (: (mutableset) (MutableSet int)))
-          (mutablemap-set! loaded-misses full m)
-          m)))
-     (def plain (plain-type-name? full))
-     ;; The first declarer in the index, in load order, but the lowered
-     ;; module's.
-     (def indexed
-       (if plain
-           (loop (:for (Tuple d owner t) (list-reverse (declarers-of full)))
-                 (:finish (not (= owner lowering-module)) (Some (Tuple d owner t)))
-             => None)
-           None))
-     (: (-> Assembly bool))
-     (defun (indexed-at? a) (match indexed ((Some (Tuple d _ _)) (eq? d a)) (None #f)))
-     (: (-> string ClrType (Option ClrType)))
-     (defun (found owner t) (mutablemap-set! loaded-types full (Tuple owner t)) (Some t))
-     ;; The other assemblies before it are asked in turn.
-     (loop (:for (place . entry) (enumerate assemblies))
-           (:let (Tuple a owner whole) entry)
-           (:finish (indexed-at? a) (match indexed ((Some (Tuple _ o t)) (found o t)) (None None)))
-           (:when (not (= owner lowering-module)))
-           (:when (not (lowered-build? a)))
-           (:when (not (and whole plain)))
-           (:when (not (mutableset-contains? misses place)))
-           (:let t (.GetType a full))
-           (:finish (not (eq? (cast ClrObject t) (clr-default))) (found owner t))
-           (:do (mutableset-add! misses place))
-       => None))))
-
-;; The generic definition of the class or interface a module assembly
-;; declares, by its bare C# name, its nested parts and its arity, found as C#
-;; finds it (`bare-namespace`).
-(: (-> string (List string) int (Option ClrType)))
-(defun (bare-type name nested arity)
-  (def generic (if (= arity 0) "" (str "`" (int->string arity))))
-  (match (bare-namespace name arity)
-    ((Some ns)
-     (def full (string-join (list->vec (Cons (str ns "." name generic) nested)) "+"))
-     (match (loaded-type full)
-       ((Some t) (Some t))
-       ;; A module of the program not loaded yet, but the one lowered.
-       (None
-        (match (loop (:for m own-modules) (:finish (string-starts-with? name (flat-prefix m)) (Some m)) => None)
-          ((Some key)
-           #:when (not (= key lowering-module))
-           (match (assembly-of key full)
-             ((Some _) (loaded-type full))
-             (None None)))
-          (_ None)))))
-    (None None)))
 
 ;; The method `name` of the definition `def`, called on `on`, that takes
 ;; arguments of the types `args`, at the type arguments `given` and those C#
@@ -2012,7 +2050,7 @@
      (def class (trim-at (sanitize (list-head portions))))
      (def nested {listing (trim-at (sanitize p)) (:for p (list-tail portions))})
      (def member (trim-at (sanitize (substring text (string-cursor-forward text at 2) (string-cursor-end text)))))
-     (match (bare-type class nested (list-length class-args))
+     (match (origin-class cx class nested (list-length class-args))
        ((Some def) (method-on def (if (list-empty? class-args) (IrClr def '()) (IrClr def class-args)) member '() args))
        (None
         (match (own-class-member cx class class-args member args)
@@ -2034,7 +2072,7 @@
            (_ all))))
      (def class (trim-at (sanitize (list-head portions))))
      (def nested {listing (trim-at (sanitize p)) (:for p (list-tail portions))})
-     (match (bare-type class nested (list-length class-args))
+     (match (origin-class cx class nested (list-length class-args))
        ((Some def) (resolve-data-member #t "Instance" (IrClr def class-args)))
        (None
         (match (mutablemap-try-ref (record-ref cx classes) class)
@@ -2049,8 +2087,7 @@
   (match iface
     ((IrClr def _) (method-on def iface member '() args))
     ((IrOwn ns bare targs)
-     (def generic (if (list-empty? targs) "" (str "`" (int->string (list-length targs)))))
-     (match (loaded-type (str ns "." bare generic))
+     (match (origin-class cx (if (string-empty? ns) bare (str ns "." bare)) '() (list-length targs))
        ((Some def) (method-on def iface member '() args))
        (None
         (match (own-class-member cx bare targs member args)
@@ -2066,7 +2103,7 @@
 (defun (resolve-clr-helper cx trait name implementor args)
   (def class (str (trim-at (sanitize trait)) "_Clr"))
   (def member (trim-at (sanitize name)))
-  (match (bare-type class '() 0)
+  (match (origin-class cx class '() 0)
     ((Some def) (method-on def (IrClr def '()) member (list implementor) args))
     (None
      (match (own-class-member cx class (list implementor) member args)
@@ -2284,20 +2321,14 @@
          (Err (str (.-FullName def) " has no member " name))
          (let ((m (array-ref found 0)))
            (Ok (if field? (IrField m on) (IrProperty m on))))))
-    ((IrOwn ns bare args)
-     (def generic (if (list-empty? args) "" (str "`" (int->string (list-length args)))))
-     (match (loaded-type (str ns "." bare generic))
-       ((Some def) (resolve-data-member field? name (IrClr def args)))
-       (None
-        (def id (str (if field? "F:" "P:") (if (string-empty? ns) "" (str ns ".")) bare generic "." name))
-        (Ok (if field? (IrOwnField on id) (IrOwnProperty on id))))))
-    ;; A union's case class, nested in the union's.
+    ;; A record's or a union's class, or a union's case class nested in the
+    ;; union's, by its ID, whether this module or an import declares it.
+    ((IrOwn _ _ _)
+     (def id (str (if field? "F:" "P:") (own-class-name on) "." name))
+     (Ok (if field? (IrOwnField on id) (IrOwnProperty on id))))
     ((IrNested _ _ _)
-     (match (loaded-class on)
-       ((Some clr) (resolve-data-member field? name clr))
-       (None
-        (def id (str (if field? "F:" "P:") (own-class-name on) "." name))
-        (Ok (if field? (IrOwnField on id) (IrOwnProperty on id))))))
+     (def id (str (if field? "F:" "P:") (own-class-name on) "." name))
+     (Ok (if field? (IrOwnField on id) (IrOwnProperty on id))))
     (_ (Err (str "a member " name " of " (canonical-type on))))))
 
 ;; The number of types `t` derives from, itself included.
@@ -2382,32 +2413,6 @@
     ((IrNested outer name args) (str (own-class-name outer) "." name (arity args)))
     (_ (canonical-type t))))
 
-;; The .NET class `t` names, if an assembly loaded here defines it.
-(: (-> IrType (Option IrType)))
-(defun (loaded-class t)
-  (match t
-    ((IrOwn _ _ args) (match (loaded-type (own-class-name t)) ((Some def) (Some (IrClr def args))) (None None)))
-    ((IrNested _ _ _) (match (loaded-type (string-replace-last-dot (own-class-name t))) ((Some def) (Some (IrClr def (all-type-args t)))) (None None)))
-    (_ None)))
-
-;; The type arguments of `t`, those of its enclosing types first, as a .NET
-;; nested type takes them.
-(: (-> IrType (List IrType)))
-(defun (all-type-args t)
-  (match t
-    ((IrOwn _ _ args) args)
-    ((IrNested outer _ args) (list-append (all-type-args outer) args))
-    ((IrClr _ args) args)
-    (_ '())))
-
-;; `name` with its last `.` a `+`, as reflection names a nested type.
-(: (-> string string))
-(defun (string-replace-last-dot name)
-  (match (string-search-backward name ".")
-    ((Some at) (str (substring name (string-cursor-start name) at) "+"
-                    (substring name (string-cursor-forward name at 1) (string-cursor-end name))))
-    (None name)))
-
 ;; What `clr-data-methods` found, by the metadata token of the class, the
 ;; name and the number of parameters. Each entry holds a class with that
 ;; token, and its members: classes of different assemblies can share one.
@@ -2450,8 +2455,8 @@
 (: (-> IrType string (List string) (List IrType) (Result string IrMember)))
 (defun (data-method on name type-params params)
   (def n (list-length params))
-  (match (match on ((IrClr _ _) (Some on)) (_ (loaded-class on)))
-    ((Some (IrClr def args))
+  (match on
+    ((IrClr def args)
      (def on* (IrClr def args))
      (def found (clr-data-methods def name n))
      ;; A parameter's type, at the class's type arguments.
@@ -2668,11 +2673,9 @@
 (defun (forget-resolved-types!)
   (mutablemap-clear! bare-namespaces)
   (mutablemap-clear! bare-misses)
-  (mutablemap-clear! loaded-misses)
   (set! named-assemblies '())
   (set! named-count -1)
   (mutablemap-clear! module-parts-cache)
   (mutablemap-clear! module-class-types)
   (mutablemap-clear! module-statics-by-key)
-  (mutablemap-clear! loaded-types)
   (mutablemap-clear! lowered-builds))

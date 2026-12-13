@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+# check-determinism.py COMPILER TREE: checks that a graph build gives the same
+# bytes in one process as on worker processes.
+#
+# - Copies src/*.bjo and manifest.bjodat to a new temporary directory, and
+#   builds the dependencies of src/main.bjo there with COMPILER twice:
+#   BJOC_GRAPH_WORKERS=1 (one process, graph order) and BJOC_GRAPH_WORKERS=4
+#   (worker processes, each building the modules it is given).
+# - TREE is the Bjolang tree, whose standard library the builds link
+#   (BJOLANG_HOME). The builds start no compile server (BJOLANG_SERVE=0).
+# - A module's output must not depend on what else the process that built
+#   it built before. Compares every .dll and .bjoi of the two builds.
+# - Prints each file that differs, or is missing from one build, and exits
+#   with 1. Exits with 2 when a build fails, and with 0 otherwise.
+#
+# Used by the `test` task (tasks.bjo).
+import glob
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+if len(sys.argv) != 3:
+    print("usage: check-determinism.py COMPILER TREE", file=sys.stderr)
+    sys.exit(2)
+
+compiler = os.path.abspath(sys.argv[1])
+tree = os.path.abspath(sys.argv[2])
+here = os.path.dirname(os.path.abspath(__file__))
+
+
+def build(work, workers):
+    """Builds the copy in `work` from scratch; returns its outputs by name."""
+    src = os.path.join(work, "src")
+    for f in os.listdir(src):
+        if not f.endswith(".bjo"):
+            os.remove(os.path.join(src, f))
+    env = dict(os.environ, BJOLANG_HOME=tree, BJOLANG_SERVE="0", BJOC_GRAPH_WORKERS=str(workers))
+    env.pop("BJOLANG_LIB", None)
+    run = subprocess.run(
+        ["dotnet", compiler, "--build-graph", "--quiet", "--deps-only", "--roots", os.path.join(work, ".bjo", "roots"),
+         os.path.join(src, "main.bjo")],
+        cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if run.returncode != 0:
+        print(f"the build with {workers} worker(s) failed:\n{run.stdout[-4000:]}")
+        sys.exit(2)
+    out = {}
+    for path in glob.glob(os.path.join(src, "*.dll")) + glob.glob(os.path.join(src, "*.bjoi")):
+        with open(path, "rb") as f:
+            out[os.path.basename(path)] = f.read()
+    return out
+
+
+work = tempfile.mkdtemp(prefix="bjoc-determinism-")
+try:
+    os.makedirs(os.path.join(work, "src"))
+    os.makedirs(os.path.join(work, ".bjo"))
+    for f in glob.glob(os.path.join(here, "src", "*.bjo")):
+        shutil.copy(f, os.path.join(work, "src"))
+    shutil.copy(os.path.join(here, "manifest.bjodat"), work)
+    with open(os.path.join(work, ".bjo", "roots"), "w") as f:
+        f.write(f'(roots\n  (root (bjoc) "{os.path.join(work, "src")}"))\n')
+    one = build(work, 1)
+    many = build(work, 4)
+    differing = sorted(n for n in set(one) | set(many) if one.get(n) != many.get(n))
+    for n in differing:
+        print(f"differs between one process and workers: {n}")
+    if differing:
+        sys.exit(1)
+    print(f"{len(one)} files are the same in one process and on workers")
+finally:
+    shutil.rmtree(work, ignore_errors=True)
