@@ -1,44 +1,50 @@
-;; (bjoc graph-workers) — bjoc processes that build modules of a graph at
-;; the same time.
+;; (bjoc graph-workers) — workers that build modules of a graph at the same
+;; time: threads of this process, or bjoc processes.
 ;;
-;; - Each worker is a bjoc process (`--graph-worker`, `graph-worker-main`)
-;;   that runs command lines from its standard input, one per line, and
-;;   writes `done` to its standard output after each. It runs each command
-;;   line as a new bjoc process would run it, but stays warm between them.
-;; - Processes and not threads: bjoc's state is module-level, so one copy
-;;   of bjoc cannot run two compiles at once. A copy loaded into another
-;;   load context of the same process does not use bjoc's precompiled code
-;;   and compiles about 25,000 methods with the JIT, which made each module
-;;   about 3 times slower than in a warm process.
+;; - Threads by default (`on-threads?`); `BJOC_GRAPH_THREADS=0` gives
+;;   processes. Either runs each command line as a new bjoc process would
+;;   run it.
+;; - A worker thread runs a command line in a compilation of its own and a
+;;   scope of its own (`set-thread-runner!`, `run-jobs`). The compilations
+;;   share the caches that are safe for threads, the load context of
+;;   `(bjoc references)`, which holds a lock, and the name table
+;;   (`share-names!`). They share one JIT: a self-build on threads takes
+;;   about 40% less CPU than on processes.
+;; - A worker process (`--graph-worker`, `graph-worker-main`) runs command
+;;   lines from its standard input, one per line, and writes `done` to its
+;;   standard output after each, and stays warm between them.
 ;; - A worker reads assemblies as the graph's own process does: a module's
 ;;   assembly is first read after it is built (`(bjoc driver)`,
 ;;   `build-in-graph`).
-;; - A worker loads bjoc's own module assemblies before it reports that it
-;;   is ready, and the graph build waits for each worker to be ready before
-;;   it gives out jobs. A module assembly is found under `BJOLANG_LIB` first
-;;   (`(bjoc ir-entry)`, `Resolve`), so a worker that loaded one later could
-;;   load a library the graph build has just written, or is writing.
-;; - A worker's standard output carries only its `ready` and `done` lines,
-;;   each after a `\u{1}`. `Console.Out` writes to standard error in a
-;;   worker, and a process it starts has its output captured
+;; - bjoc's own module assemblies are loaded before the first job, by each
+;;   worker process before it reports that it is ready, and by this process
+;;   before it starts worker threads. A module assembly is found under
+;;   `BJOLANG_LIB` first (`(bjoc ir-entry)`, `Resolve`), so one loaded later
+;;   could be a library the graph build has just written, or is writing.
+;; - A worker process's standard output carries only its `ready` and `done`
+;;   lines, each after a `\u{1}`. `Console.Out` writes to standard error in
+;;   a worker process, and a process it starts has its output captured
 ;;   (`graph-worker?`, `(bjoc driver)`, `exec`). Any other line is copied to
 ;;   standard error.
-;; - A thread of this process feeds each worker from the worker's own queue.
-;;   A job goes to the idle worker that has been given the most jobs
-;;   (`submit!`): a worker's first module takes about 1.3 s longer, and a
-;;   job given to the first worker free took a cold worker for each module
-;;   of the chain of imports the standard library starts with.
+;; - A thread of this process feeds each worker process from the worker's
+;;   own queue; a worker thread takes its jobs from its queue itself. A job
+;;   goes to the idle worker that has been given the most jobs (`submit!`):
+;;   a worker process's first module takes about 1.3 s longer, and a job
+;;   given to the first worker free took a cold worker for each module of
+;;   the chain of imports the standard library starts with.
 ;; - `submit!` and `next-done` are called from one thread.
 ;; - The workers end with the graph build (`release-workers`), but in a
 ;;   compile server: there they wait for its next graph build
 ;;   (`acquire-workers`), which keeps their JIT-compiled code, and are
 ;;   stopped when none comes within `kept-workers-idle`
-;;   (`stop-idle-workers!`). A kept worker forgets every module assembly it
-;;   read, and returns the memory to the system, as soon as the build ends
-;;   (`reset-line`).
+;;   (`stop-idle-workers!`). A kept worker process forgets every module
+;;   assembly it read, and returns the memory to the system, as soon as the
+;;   build ends (`reset-line`).
 
 (export Workers
         graph-worker?
+        set-thread-runner!
+        on-threads?
         set-pool-key!
         acquire-workers
         release-workers
@@ -51,6 +57,7 @@
 (import (std mutable set))
 (import (std mutable map))
 (import (only (std interop) as-delegate clr-default))
+(import (only (bjoc name) share-names!))
 
 (import/class
   (Assembly (: System.Reflection.Assembly))
@@ -130,6 +137,23 @@
 ;; Whether this process is a worker (`graph-worker-main`).
 (def/mutable worker? #f)
 
+;; What a worker thread runs for each command line (`set-thread-runner!`):
+;; what a worker process runs, in a compilation of its own.
+(def/mutable thread-runner (: None (Option (-> (List string) int))))
+
+;; Sets what a worker thread runs for each command line. Set once, at the
+;; start of the process.
+(: (-> (-> (List string) int) void))
+(defun (set-thread-runner! run)
+  (set! thread-runner (Some run)))
+
+;; Whether the workers of a graph build are threads of this process rather
+;; than processes: once a runner is set, unless `BJOC_GRAPH_THREADS=0`.
+(: (-> bool))
+(defun (on-threads?)
+  (and (some? thread-runner)
+       (not (= (get-environment-variable "BJOC_GRAPH_THREADS") (Some "0")))))
+
 ;; Whether this process is a worker of a graph build.
 (: (-> bool))
 (defun (graph-worker?) worker?)
@@ -154,7 +178,8 @@
 ;; The workers of a graph build:
 ;; - `queues`: each worker's queue of jobs, by worker number;
 ;; - `done`: the ids of finished jobs;
-;; - `processes`: the worker processes;
+;; - `processes`: the worker processes; none for worker threads
+;;   (`start-threads`);
 ;; - `given`: how many jobs each worker has been given;
 ;; - `busy`: the workers running a job;
 ;; - `owners`: the worker of each running job, by job id.
@@ -211,12 +236,54 @@
   (set-background! t #t)
   (thread-start! t))
 
+;; Runs the jobs of `jobs` with `run` until a stop job, and adds the id of
+;; each job it finishes to `done`.
+;; - Each job runs in a scope of its own (`with-scope`): a new thread has
+;;   none, and the job's files are released when it ends. A job that raises finishes all the same,
+;; and what it raised is written to standard error: its report is then
+;; missing, and the caller reports a failure.
+(: (-> (Queue Job) (Queue int) (-> (List string) int) void))
+(defun (run-jobs jobs done run)
+  (let next ()
+    (def job (queue-take jobs))
+    (unless (= (record-ref job id) -1)
+      (match (try (with-scope (run (record-ref job args))) #:catch (System.Exception))
+        ((Err e) (writeln (parameter-ref current-error-port) (str "bjoc: a graph job raised: " (.ToString e))))
+        (_ unit))
+      (queue-add! done (record-ref job id))
+      (next))))
+
+;; Starts `n` worker threads that run jobs with `run` (`run-jobs`).
+;; - First loads bjoc's own module assemblies, as a worker process does
+;;   (`load-module-assemblies`), and makes the name table safe for threads
+;;   (`share-names!`).
+(: (-> int (-> (List string) int) Workers))
+(defun (start-threads n run)
+  (load-module-assemblies)
+  (share-names!)
+  (def queues (list->vec {listing (: (Queue.) (Queue Job)) (:for _ (range 0 n))}))
+  (def done (: (Queue.) (Queue int)))
+  (loop (:for i (range 0 n))
+        (:do (def t (Thread. (: (as-delegate (fun () (run-jobs (vec-ref queues i) done run))) ThreadStart)))
+             (set-background! t #t)
+             (thread-start! t)))
+  (Workers (queues queues) (done done) (processes '())
+           (given (mutablemap)) (busy (mutablemap)) (owners (mutablemap))))
+
+;; Starts `n` workers: threads when `on-threads?` (`start-threads`), else
+;; processes (`start-processes`).
+(: (-> int Workers))
+(defun (start-workers n)
+  (match thread-runner
+    ((Some run) #:when (on-threads?) (start-threads n run))
+    (_ (start-processes n))))
+
 ;; Starts `n` worker processes, waits until each is ready, and starts a
 ;; thread to feed each.
 ;; - A worker that exits before it is ready is fed all the same: each job
 ;;   it is given then fails (`feed`).
 (: (-> int Workers))
-(defun (start-workers n)
+(defun (start-processes n)
   (def processes {listing (start-process) (:for _ (range 0 n))})
   (loop (:for p processes)
         (:do (ignore (try (await-line (process-output p) ready-line) #:catch (System.Exception)))))
@@ -267,6 +334,13 @@
 ;; (`reset?`), or is replaced by a new worker.
 (: (-> Workers Workers))
 (defun (refreshed ws)
+  (if (list-empty? (record-ref ws processes))
+      (record-set ws (given (mutablemap)) (busy (mutablemap)) (owners (mutablemap)))
+      (refreshed-processes ws)))
+
+;; `refreshed` for workers that are processes.
+(: (-> Workers Workers))
+(defun (refreshed-processes ws)
   (def done (record-ref ws done))
   (def pairs
     (loop (:for p (record-ref ws processes))
