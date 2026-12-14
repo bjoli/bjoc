@@ -26,6 +26,7 @@
         forget-loaded-types!)
 
 (import (std prelude))
+(import (bjoc shared-map))
 (import (std mutable map))
 (import (only (std interop) clr-default))
 (import (bjoc fail))
@@ -70,17 +71,23 @@
 ;; type's full name: the first assembly's for a name two declare
 ;; (`index-loaded!`). The type is loaded when it is first looked up
 ;; (`index-types`).
-(: (MutableMap string ClrAssembly))
-(def type-index (mutablemap))
+(: (SharedMap string ClrAssembly))
+(def type-index (shared-map))
 
 ;; The types `type-index` has returned, by full name.
-(: (MutableMap string (Option ClrType)))
-(def index-types (mutablemap))
+(: (SharedMap string (Option ClrType)))
+(def index-types (shared-map))
 
 ;; The assemblies `index-loaded!` has indexed, by full name.
-(: (MutableMap string bool))
-(def indexed (mutablemap))
+(: (SharedMap string bool))
+(def indexed (shared-map))
 (def/mutable indexed-count 0)
+
+;; Held by each update of the index (`index-loaded!`), by each search of
+;; `unindexed`, and by `forget-loaded-types!`. `indexed-count`, `unindexed`
+;; and `unindexed-misses` change together under it.
+(: Lock)
+(def index-lock (make-lock))
 
 ;; The loaded assemblies not indexed: the framework's, whose many types are
 ;; looked up seldom. `search-loaded` asks each in turn.
@@ -88,18 +95,18 @@
 
 ;; The names `search-loaded` found in no assembly of `unindexed`, kept until
 ;; another is added to it.
-(: (MutableMap string bool))
-(def unindexed-misses (mutablemap))
+(: (SharedMap string bool))
+(def unindexed-misses (shared-map))
 
 ;; Each module assembly (named `BjoMod.`) whose types all went into the
 ;; index, by full name (`indexed-whole?`).
-(: (MutableMap string ClrAssembly))
-(def whole-assemblies (mutablemap))
+(: (SharedMap string ClrAssembly))
+(def whole-assemblies (shared-map))
 
 ;; The module assemblies indexed whole that declare each type, by the
 ;; type's full name, with each assembly's name (`declarers-of`).
-(: (MutableMap string (List (Tuple ClrAssembly string))))
-(def declarers (mutablemap))
+(: (SharedMap string (List (Tuple ClrAssembly string))))
+(def declarers (shared-map))
 
 ;; Whether all the types of `asm` are in the index, so that `declarers-of`
 ;; answers for it.
@@ -108,7 +115,7 @@
 ;;   since `index-loaded!` last ran: the caller runs it.
 (: (-> ClrAssembly bool))
 (defun (indexed-whole? asm)
-  (match (mutablemap-try-ref whole-assemblies (.-FullName asm))
+  (match (shared-map-try-ref whole-assemblies (.-FullName asm))
     ((Some a) (eq? a asm))
     (None #f)))
 
@@ -120,7 +127,7 @@
 (: (-> string (List (Tuple ClrAssembly string ClrType))))
 (defun (declarers-of name)
   {listing (Tuple asm asm-name t)
-           (:for (Tuple asm asm-name) (match (mutablemap-try-ref declarers name) ((Some as) as) (None '())))
+           (:for (Tuple asm asm-name) (match (shared-map-try-ref declarers name) ((Some as) as) (None '())))
            (:when-let (Some t) (type-in asm name))})
 
 ;; The type `asm` declares under the full name `name`, if it loads.
@@ -181,29 +188,33 @@
 ;; - A type that does not load is not found.
 (: (-> void))
 (defun (index-loaded!)
+  (with-lock index-lock #(index-loaded-locked!)))
+
+(: (-> void))
+(defun (index-loaded-locked!)
   (def assemblies (reference-assemblies))
   (when (not (= (list-length assemblies) indexed-count))
     (set! indexed-count (list-length assemblies))
     (loop (:for asm assemblies)
           (:let id (.-FullName asm))
-          (:when (not (mutablemap-contains? indexed id)))
-          (:do (mutablemap-set! indexed id #t))
+          (:when (not (shared-map-contains? indexed id)))
+          (:do (shared-map-set! indexed id #t))
           (:do (if (not (indexed-assembly? asm))
                    (let ()
                      (set! unindexed (list-append unindexed (list asm)))
-                     (mutablemap-clear! unindexed-misses))
+                     (shared-map-clear! unindexed-misses))
                (match (try (declared-type-names asm) #:catch (System.Exception))
                  ((Ok names)
                   (def asm-name (.-Name (.GetName asm)))
                   (def module? (string-starts-with? asm-name "BjoMod."))
-                  (when module? (mutablemap-set! whole-assemblies id asm))
+                  (when module? (shared-map-set! whole-assemblies id asm))
                   (loop (:for n names)
                         (:do (when module?
-                               (mutablemap-set! declarers n
+                               (shared-map-set! declarers n
                                                 (Cons (Tuple asm asm-name)
-                                                      (match (mutablemap-try-ref declarers n) ((Some as) as) (None '()))))))
-                        (:when (not (mutablemap-contains? type-index n)))
-                        (:do (mutablemap-set! type-index n asm))))
+                                                      (match (shared-map-try-ref declarers n) ((Some as) as) (None '()))))))
+                        (:when (not (shared-map-contains? type-index n)))
+                        (:do (shared-map-set! type-index n asm))))
                  ((Err _) unit)))))))
 
 (: (-> string (Option ClrType)))
@@ -212,23 +223,29 @@
       (scan-loaded name)
       (let ()
         (index-loaded!)
-        (match (mutablemap-try-ref type-index name)
+        (match (shared-map-try-ref type-index name)
           ((Some asm)
-           (match (mutablemap-try-ref index-types name)
+           (match (shared-map-try-ref index-types name)
              ((Some found) found)
              (None
               (def found (type-in asm name))
-              (mutablemap-set! index-types name found)
+              (shared-map-set! index-types name found)
               found)))
           (None
-           (if (mutablemap-contains? unindexed-misses name)
-               None
-               (loop (:for asm unindexed)
-                     (:let found (match (try (.GetType asm (clr-string name)) #:catch (System.Exception))
-                                   ((Ok t) (non-null t))
-                                   ((Err _) None)))
-                     (:finish (some? found) found)
-                 => (let () (mutablemap-set! unindexed-misses name #t) None))))))))
+           (with-lock index-lock #(search-unindexed name)))))))
+
+;; `name` in the assemblies of `unindexed`, each asked in turn, or `None`,
+;; which is kept in `unindexed-misses`. Runs holding `index-lock`.
+(: (-> string (Option ClrType)))
+(defun (search-unindexed name)
+  (if (shared-map-contains? unindexed-misses name)
+      None
+      (loop (:for asm unindexed)
+            (:let found (match (try (.GetType asm (clr-string name)) #:catch (System.Exception))
+                          ((Ok t) (non-null t))
+                          ((Err _) None)))
+            (:finish (some? found) found)
+        => (let () (shared-map-set! unindexed-misses name #t) None))))
 
 ;; `search-loaded` by asking each assembly in turn.
 (: (-> string (Option ClrType)))
@@ -249,13 +266,13 @@
         (:acc out (listing (string-join-list (list-take-n parts i) ".")))
     => out))
 
-(def tried-loads (mutablemap))
+(def tried-loads (shared-map))
 
 ;; Loads the assembly `name` once (`tryLoad`).
 (: (-> string void))
 (defun (try-load name)
-  (unless (mutablemap-contains? tried-loads name)
-    (mutablemap-set! tried-loads name #t)
+  (unless (shared-map-contains? tried-loads name)
+    (shared-map-set! tried-loads name #t)
     (ignore (try (assembly-load (clr-string name)) #:catch (System.Exception)))))
 
 (: (-> string (Option ClrType)))
@@ -275,8 +292,8 @@
 ;; The names not found in the frameworks a module was compiled against, by
 ;; the frameworks and the name. A miss for one set of frameworks is no miss
 ;; for another.
-(: (MutableMap string bool))
-(def framework-misses (mutablemap))
+(: (SharedMap string bool))
+(def framework-misses (shared-map))
 
 ;; The type `name` in the shared frameworks the module being compiled is
 ;; compiled against (`searchFrameworks`): loads the framework assembly that
@@ -287,7 +304,7 @@
   (def key (if (list-empty? frameworks) "" (str (string-join-list frameworks ";") "|" name)))
   (cond
     ((list-empty? frameworks) None)
-    ((mutablemap-contains? framework-misses key) None)
+    ((shared-map-contains? framework-misses key) None)
     (else
      (def found
        (match (try-locate frameworks name)
@@ -295,12 +312,12 @@
           (ignore (load-reference file))
           (search-loaded name))
          (None None)))
-     (when (none? found) (mutablemap-set! framework-misses key #t))
+     (when (none? found) (shared-map-set! framework-misses key #t))
      found)))
 
 ;; The shared framework each assembly a type was found in belongs to.
-(: (MutableMap ClrAssembly (Option string)))
-(def assembly-frameworks (mutablemap))
+(: (SharedMap ClrAssembly (Option string)))
+(def assembly-frameworks (shared-map))
 
 ;; Notes that the module being compiled uses the shared framework of `t`,
 ;; if any (`noteFramework`).
@@ -308,12 +325,12 @@
 (defun (note-framework t)
   (def asm (.-Assembly t))
   (def framework
-    (match (mutablemap-try-ref assembly-frameworks asm)
+    (match (shared-map-try-ref assembly-frameworks asm)
       ((Some f) f)
       (None
        (def location (match (try (.-Location asm) #:catch (System.Exception)) ((Ok l) l) ((Err _) "")))
        (def f (framework-of-assembly-file location))
-       (mutablemap-set! assembly-frameworks asm f)
+       (shared-map-set! assembly-frameworks asm f)
        f)))
   (match framework
     ((Some f) (note-used! f))
@@ -340,18 +357,18 @@
          None
          (try-nested name)))))
 
-(def resolved-types (mutablemap))
+(def resolved-types (shared-map))
 
 ;; Forgets the types and assemblies that were looked for and not found, so
 ;; that a later build in this process finds a module an earlier one
 ;; looked for before it was built.
 (: (-> void))
 (defun (forget-misses!)
-  (loop (:for (Tuple k v) (mutablemap->list resolved-types))
+  (loop (:for (Tuple k v) (shared-map->list resolved-types))
         (:when (none? v))
-        (:do (ignore (mutablemap-remove! resolved-types k))))
-  (mutablemap-clear! unindexed-misses)
-  (mutablemap-clear! tried-loads))
+        (:do (ignore (shared-map-remove! resolved-types k))))
+  (shared-map-clear! unindexed-misses)
+  (shared-map-clear! tried-loads))
 
 ;; The type `name` is the full name of, as reflection spells it
 ;; (`tryResolveType`).
@@ -361,15 +378,15 @@
 (: (-> string (Option ClrType)))
 (defun (try-resolve-type name)
   (def found
-    (match (mutablemap-try-ref resolved-types name)
+    (match (shared-map-try-ref resolved-types name)
       ((Some (Some t)) (Some t))
       ((Some None)
        (match (search-frameworks name)
-         ((Some t) (mutablemap-set! resolved-types name (Some t)) (Some t))
+         ((Some t) (shared-map-set! resolved-types name (Some t)) (Some t))
          (None None)))
       (None
        (def answer (search name))
-       (mutablemap-set! resolved-types name answer)
+       (shared-map-set! resolved-types name answer)
        answer)))
   (match found
     ((Some t) (note-framework t))
@@ -535,8 +552,8 @@
 
 ;; Each definition's constructions so far, by its assembly-qualified name:
 ;; the arguments, compared by identity, and the answer.
-(: (MutableMap string (List (Tuple (List ClrType) (Option ClrType)))))
-(def constructed (mutablemap))
+(: (SharedMap string (List (Tuple (List ClrType) (Option ClrType)))))
+(def constructed (shared-map))
 
 ;; Forgets the types found so far and the index of the loaded assemblies
 ;; (`index-loaded!`): the module assemblies are loaded into a new context
@@ -544,16 +561,20 @@
 ;; found there.
 (: (-> void))
 (defun (forget-loaded-types!)
-  (mutablemap-clear! type-index)
-  (mutablemap-clear! index-types)
-  (mutablemap-clear! indexed)
+  (with-lock index-lock #(forget-loaded-types-locked!)))
+
+(: (-> void))
+(defun (forget-loaded-types-locked!)
+  (shared-map-clear! type-index)
+  (shared-map-clear! index-types)
+  (shared-map-clear! indexed)
   (set! indexed-count 0)
   (set! unindexed '())
-  (mutablemap-clear! unindexed-misses)
-  (mutablemap-clear! whole-assemblies)
-  (mutablemap-clear! declarers)
-  (mutablemap-clear! resolved-types)
-  (mutablemap-clear! constructed))
+  (shared-map-clear! unindexed-misses)
+  (shared-map-clear! whole-assemblies)
+  (shared-map-clear! declarers)
+  (shared-map-clear! resolved-types)
+  (shared-map-clear! constructed))
 
 ;; The interface definition applied to `args`, or `None` when they do not fit
 ;; its constraints: `INumber<string>` is no type at all, and that is the
@@ -561,7 +582,7 @@
 (: (-> ClrType (List ClrType) (Option ClrType)))
 (defun (try-construct-interface definition args)
   (def key (.-AssemblyQualifiedName definition))
-  (def seen (mutablemap-ref-or constructed key Nil))
+  (def seen (shared-map-ref-or constructed key Nil))
   (: (-> (List ClrType) (List ClrType) bool))
   (defun (same? xs ys)
     (match (Tuple xs ys)
@@ -575,7 +596,7 @@
        (if (not (.-IsGenericTypeDefinition definition))
            (if (list-empty? args) (Some definition) None)
            (make-generic definition args)))
-     (mutablemap-set! constructed key (Cons (Tuple args answer) seen))
+     (shared-map-set! constructed key (Cons (Tuple args answer) seen))
      answer)))
 
 ;; Whether `t` implements `iface`: at any arguments when it is a definition,

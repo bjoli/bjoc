@@ -26,9 +26,12 @@
         program-module?
         program-links
         set-search-roots!
+        assembly-index-state new-assembly-index
+        search-roots-state new-search-roots
         forget-unloaded-misses!)
 
 (import (std prelude))
+(import (bjoc shared-map))
 (import (std mutable map))
 (import (only (std interop) clr-default))
 (import (only (std maths) quotient))
@@ -462,8 +465,18 @@
 ;;   them, else from the pack's files, and writes them to the cache file.
 (def/mutable reference-cache (: None (Option (MutableMap string AssemblyName))))
 
+;; Held while a reference index is read or made, so that one thread at a
+;; time writes a cache file (`reference-index`, `framework-reference-index`).
+;; Each index is filled before it is stored, and only read after.
+(: Lock)
+(def reference-lock (make-lock))
+
 (: (-> (MutableMap string AssemblyName)))
 (defun (reference-index)
+  (with-lock reference-lock #(reference-index-locked)))
+
+(: (-> (MutableMap string AssemblyName)))
+(defun (reference-index-locked)
   (match reference-cache
     ((Some m) m)
     (None
@@ -491,8 +504,8 @@
 
 ;; The public types of the reference pack of each shared framework, by
 ;; framework, as `reference-index` keeps the core one's.
-(: (MutableMap string (MutableMap string AssemblyName)))
-(def framework-reference-indexes (mutablemap))
+(: (SharedMap string (MutableMap string AssemblyName)))
+(def framework-reference-indexes (shared-map))
 
 ;; The public types of the reference pack of the shared framework
 ;; `framework` (`reference-dir`), by full name, with the assembly that
@@ -502,7 +515,13 @@
 ;; - Raises when the framework has no reference pack.
 (: (-> string (MutableMap string AssemblyName)))
 (defun (framework-reference-index framework)
-  (match (mutablemap-try-ref framework-reference-indexes framework)
+  (match (shared-map-try-ref framework-reference-indexes framework)
+    ((Some m) m)
+    (None (with-lock reference-lock #(framework-reference-index-locked framework)))))
+
+(: (-> string (MutableMap string AssemblyName)))
+(defun (framework-reference-index-locked framework)
+  (match (shared-map-try-ref framework-reference-indexes framework)
     ((Some m) m)
     (None
      (def tfm (match (reference-dir framework)
@@ -520,7 +539,7 @@
                 (:let name (AssemblyName. an))
                 (:do (loop (:for n names) (:do (mutablemap-set! index n name)))))
           index)))
-     (mutablemap-set! framework-reference-indexes framework index)
+     (shared-map-set! framework-reference-indexes framework index)
      index)))
 
 ;; The outermost type `t` is nested in, or `t`.
@@ -598,8 +617,32 @@
 
 ;; The directories searched for the assemblies of other modules, and those
 ;; assemblies by name, read when first needed.
-(def/mutable search-roots (: '() (List string)))
-(def/mutable assembly-index (: None (Option (MutableMap string string))))
+;; - Held per compilation: `search-roots-state` is unbound outside a compilation on a
+;;   thread of its own (`(bjoc compilation)`).
+(: (-> (Box (List string))))
+(defun (new-search-roots) (make-box '()))
+
+(: (Param (Box (List string))))
+(def search-roots-state (make-cold-parameter (new-search-roots)))
+
+(: (-> (List string)))
+(defun (search-roots) (box-ref (parameter-ref search-roots-state)))
+
+(: (-> (List string) void))
+(defun (set-search-root-list! v) (box-set! (parameter-ref search-roots-state) v))
+;; - Held per compilation: `assembly-index-state` is unbound outside a compilation on a
+;;   thread of its own (`(bjoc compilation)`).
+(: (-> (Box (Option (MutableMap string string)))))
+(defun (new-assembly-index) (make-box None))
+
+(: (Param (Box (Option (MutableMap string string)))))
+(def assembly-index-state (make-cold-parameter (new-assembly-index)))
+
+(: (-> (Option (MutableMap string string))))
+(defun (assembly-index) (box-ref (parameter-ref assembly-index-state)))
+
+(: (-> (Option (MutableMap string string)) void))
+(defun (set-assembly-index! v) (box-set! (parameter-ref assembly-index-state) v))
 
 ;; Sets where the assembly of a module this compilation imports is found
 ;; when the process has not loaded it: under `home`'s `lib`, and under the
@@ -607,37 +650,37 @@
 (: (-> string (List string) Unit))
 (defun (set-search-roots! home paths)
   (def dirs {listing (directory-of (full-path-of p)) (:for p paths)})
-  (set! search-roots (Cons (str home "/lib")
-                           (loop (:for d dirs) (:acc out (folding '() (if (list-contains? out d) out (Cons d out)))) => out)))
-  (set! assembly-index None))
+  (set-search-root-list! (Cons (str home "/lib")
+                               (loop (:for d dirs) (:acc out (folding '() (if (list-contains? out d) out (Cons d out)))) => out)))
+  (set-assembly-index! None))
 
 (: (-> (MutableMap string string)))
 (defun (assembly-paths)
-  (match assembly-index
+  (match (assembly-index)
     ((Some m) m)
     (None
      (def index (mutablemap))
-     (loop (:for root search-roots)
+     (loop (:for root (search-roots))
            (:subloop)
            (:for f (array-list (files-under root "*.dll" SearchOption.AllDirectories)))
            (:let path (from-clr f))
            (:do (match (try (assembly-name-of path) #:catch (System.Exception))
                   ((Ok an) (when (not (mutablemap-contains? index (.-Name an))) (mutablemap-set! index (.-Name an) path)))
                   ((Err _) (ignore 0)))))
-     (set! assembly-index (Some index))
+     (set-assembly-index! (Some index))
      index)))
 
 ;; Types found by loading their module's assembly, by full name.
-(def unloaded-types (: (mutablemap) (MutableMap string (Option ClrType))))
+(def unloaded-types (: (shared-map) (SharedMap string (Option ClrType))))
 
 ;; Forgets the types `load-type` did not find, so that a later build in
 ;; this process finds a module an earlier one looked for before it was
 ;; built.
 (: (-> void))
 (defun (forget-unloaded-misses!)
-  (loop (:for (Tuple k v) (mutablemap->list unloaded-types))
+  (loop (:for (Tuple k v) (shared-map->list unloaded-types))
         (:when (none? v))
-        (:do (ignore (mutablemap-remove! unloaded-types k)))))
+        (:do (ignore (shared-map-remove! unloaded-types k)))))
 
 ;; The type `full` of a module in the namespace `ns`, from the assemblies
 ;; the search roots hold: the one its name points to first (`ns.module` for
@@ -646,7 +689,7 @@
 ;;   (`module-dll`), which may be outside the search roots.
 (: (-> string string string (Option ClrType)))
 (defun (load-type ns bare full)
-  (match (mutablemap-try-ref unloaded-types full)
+  (match (shared-map-try-ref unloaded-types full)
     ((Some found) found)
     (None
      (def index (assembly-paths))
@@ -666,7 +709,7 @@
                        (None None)))
              (:finish (some? t) t)
          => None))
-     (mutablemap-set! unloaded-types full found)
+     (shared-map-set! unloaded-types full found)
      found)))
 
 ;; The classes the module being written declares, by path: whether each is
@@ -920,8 +963,20 @@
 ;; - Not by the object's hash code: that is an identity hash, and asking for
 ;;   one changes the identity hashes later objects get, `Symbol`'s among
 ;;   them, and with them the order of each map with keys of `Symbol`.
-(: (-> (MutableMap (Tuple int string) (List (Tuple ClrObject %a))) ClrObject int string (-> %a) %a))
+(: (-> (SharedMap (Tuple int string) (List (Tuple ClrObject %a))) ClrObject int string (-> %a) %a))
 (defun (remembered table obj token name make)
+  (def key (Tuple token name))
+  (def entries (match (shared-map-try-ref table key) ((Some es) es) (None '())))
+  (match (loop (:for (Tuple o v) entries) (:finish (eq? o obj) (Some v)) => None)
+    ((Some v) v)
+    (None
+     (def v (make))
+     (shared-map-set! table key (Cons (Tuple obj v) entries))
+     v)))
+
+;; `remembered`, in a table of one emitter, which one thread uses.
+(: (-> (MutableMap (Tuple int string) (List (Tuple ClrObject %a))) ClrObject int string (-> %a) %a))
+(defun (remembered-in-emitter table obj token name make)
   (def key (Tuple token name))
   (def entries (match (mutablemap-try-ref table key) ((Some es) es) (None '())))
   (match (loop (:for (Tuple o v) entries) (:finish (eq? o obj) (Some v)) => None)
@@ -933,8 +988,8 @@
 
 ;; The names of the type parameters or arguments of each type
 ;; `type-param-names` was asked for.
-(: (MutableMap (Tuple int string) (List (Tuple ClrObject (List string)))))
-(def type-param-names-of (mutablemap))
+(: (SharedMap (Tuple int string) (List (Tuple ClrObject (List string)))))
+(def type-param-names-of (shared-map))
 
 ;; The names of the generic arguments of `t`.
 ;; - Remembers each answer (`type-param-names-of`).
@@ -1015,8 +1070,8 @@
                              (: void bool))))
 
 ;; The shape of each method definition `method-shape` was asked for.
-(: (MutableMap (Tuple int string) (List (Tuple ClrObject MethodShape))))
-(def method-shapes (mutablemap))
+(: (SharedMap (Tuple int string) (List (Tuple ClrObject MethodShape))))
+(def method-shapes (shared-map))
 
 ;; The shape of the definition `m`, read once per definition.
 (: (-> MethodBase MethodShape))
@@ -1055,7 +1110,8 @@
 ;;   blob of one assembly.
 (: (-> Em MethodBase Sig))
 (defun (method-sig em m)
-  (remembered (record-ref em method-sigs) (cast ClrObject m) (.-MetadataToken m) "" (fun () (encoded-method-sig em m))))
+  (remembered-in-emitter (record-ref em method-sigs) (cast ClrObject m) (.-MetadataToken m) ""
+                         (fun () (encoded-method-sig em m))))
 
 (: (-> Em MethodBase Sig))
 (defun (encoded-method-sig em m)
@@ -1143,8 +1199,8 @@
 
 ;; The members of each type `members-by-id` was asked for, by
 ;; documentation ID.
-(: (MutableMap (Tuple int string) (List (Tuple ClrObject (MutableMap string MemberInfo)))))
-(def members-by-id-of (mutablemap))
+(: (SharedMap (Tuple int string) (List (Tuple ClrObject (MutableMap string MemberInfo)))))
+(def members-by-id-of (shared-map))
 
 ;; The members of the .NET type `c` by documentation ID, the first of
 ;; `GetMembers` for an ID, read once per type.
@@ -1199,8 +1255,8 @@
       (record-ref f f-token)))
 
 ;; The methods `string-method` found, by class and name.
-(: (MutableMap (Tuple int string) (List (Tuple ClrObject MethodBase))))
-(def string-methods (mutablemap))
+(: (SharedMap (Tuple int string) (List (Tuple ClrObject MethodBase))))
+(def string-methods (shared-map))
 
 ;; A public static method of `t` named `name` whose one parameter is a .NET
 ;; string.
@@ -3716,12 +3772,12 @@
 
 ;; The `.dll` of each `source` line of the `.bjobuild` beside `path`, by
 ;; assembly name, read once per path.
-(: (MutableMap string (List (Tuple string string))))
-(def recorded-by-path (mutablemap))
+(: (SharedMap string (List (Tuple string string))))
+(def recorded-by-path (shared-map))
 
 (: (-> string (List (Tuple string string))))
 (defun (recorded-sources path)
-  (match (mutablemap-try-ref recorded-by-path path)
+  (match (shared-map-try-ref recorded-by-path path)
     ((Some r) r)
     (None
      (def r
@@ -3733,49 +3789,49 @@
                    (:let dll (full-path-of (path-combine (directory-of path) (change-extension (string-drop line 7) ".dll"))))
                    (:when (file-exists? dll))})
          (_ '())))
-     (mutablemap-set! recorded-by-path path r)
+     (shared-map-set! recorded-by-path path r)
      r)))
 
 ;; Whether the file at `path` exists, checked once per path.
 ;; - Only for assemblies not named `BjoMod.`: a compilation writes no
 ;;   other assembly, so the answer stays the same.
-(: (MutableMap string bool))
-(def exists-by-path (mutablemap))
+(: (SharedMap string bool))
+(def exists-by-path (shared-map))
 
 (: (-> string bool))
 (defun (exists-beside? path)
-  (match (mutablemap-try-ref exists-by-path path)
+  (match (shared-map-try-ref exists-by-path path)
     ((Some r) r)
     (None
      (def r (file-exists? path))
-     (mutablemap-set! exists-by-path path r)
+     (shared-map-set! exists-by-path path r)
      r)))
 
 ;; The name of the assembly at `path`, read once per path.
-(: (MutableMap string string))
-(def names-by-path (mutablemap))
+(: (SharedMap string string))
+(def names-by-path (shared-map))
 
 (: (-> string string))
 (defun (assembly-name-at path)
-  (match (mutablemap-try-ref names-by-path path)
+  (match (shared-map-try-ref names-by-path path)
     ((Some r) r)
     (None
      (def r (.-Name (assembly-name-of path)))
-     (mutablemap-set! names-by-path path r)
+     (shared-map-set! names-by-path path r)
      r)))
 
 ;; The names of the assemblies the one at `path` references, read once per
 ;; path.
-(: (MutableMap string (List string)))
-(def references-by-path (mutablemap))
+(: (SharedMap string (List string)))
+(def references-by-path (shared-map))
 
 (: (-> string (List string)))
 (defun (referenced-names path)
-  (match (mutablemap-try-ref references-by-path path)
+  (match (shared-map-try-ref references-by-path path)
     ((Some r) r)
     (None
      (def r {listing (.-Name ref) (:for ref (.GetReferencedAssemblies (load-reference path)))})
-     (mutablemap-set! references-by-path path r)
+     (shared-map-set! references-by-path path r)
      r)))
 
 ;; The entry point's `Resolve`, its table the module assemblies `em` has
@@ -4346,10 +4402,10 @@
 ;; `referenced-names`): they may have been rebuilt since.
 (: (-> void))
 (defun (forget-emit-types!)
-  (mutablemap-clear! unloaded-types)
-  (mutablemap-clear! type-param-names-of)
-  (mutablemap-clear! method-shapes)
-  (mutablemap-clear! members-by-id-of)
-  (mutablemap-clear! recorded-by-path)
-  (mutablemap-clear! names-by-path)
-  (mutablemap-clear! references-by-path))
+  (shared-map-clear! unloaded-types)
+  (shared-map-clear! type-param-names-of)
+  (shared-map-clear! method-shapes)
+  (shared-map-clear! members-by-id-of)
+  (shared-map-clear! recorded-by-path)
+  (shared-map-clear! names-by-path)
+  (shared-map-clear! references-by-path))

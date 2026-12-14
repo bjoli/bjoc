@@ -33,6 +33,10 @@
         dyn-trio
         without-receiver
         set-lowering-module!
+        declared-names-state new-declared-names
+        declared-names-of-state new-declared-names-of
+        struct-unions-state new-struct-unions
+        struct-unions-of-state new-struct-unions-of
         own-modules-state new-own-modules
         own-traits-state new-own-traits
         own-by-id-state new-own-by-id
@@ -98,6 +102,7 @@
         operator-metadata-name)
 
 (import (std prelude))
+(import (bjoc shared-map))
 (import (only (std lazy) Lazy delay make-lazy force))
 (import (under (bjoc) fail types clr-reflect ir))
 (import (only (bjoc registry) Registry procedure-ctor TraitKind ClrMemberBinding ClrConstraintInfo in-set?))
@@ -255,10 +260,10 @@
 ;; - Remembers each namespace found, and each miss while the assemblies
 ;;   loaded and noted are the same (`search-stamp`): an import of a later
 ;;   file can load the module that declares it.
-(: (MutableMap string string))
-(def bare-namespaces (mutablemap))
-(: (MutableMap string int))
-(def bare-misses (mutablemap))
+(: (SharedMap string string))
+(def bare-namespaces (shared-map))
+(: (SharedMap string int))
+(def bare-misses (shared-map))
 
 ;; A number that changes when an assembly is loaded or a module noted.
 (: (-> int))
@@ -273,13 +278,13 @@
     (None
      (cond
        ((mutablemap-contains? (own-traits) full) (Some (mutablemap-ref (own-traits) full)))
-       ((mutablemap-contains? bare-namespaces full) (Some (mutablemap-ref bare-namespaces full)))
+       ((shared-map-contains? bare-namespaces full) (shared-map-try-ref bare-namespaces full))
        (:def stamp (search-stamp))
-       ((= (mutablemap-ref-or bare-misses full -1) stamp) None)
+       ((= (shared-map-ref-or bare-misses full -1) stamp) None)
        (else
         (match (match (loaded-namespace full) ((Some ns) (Some ns)) (None (searched-namespace full)))
-          ((Some ns) (mutablemap-set! bare-namespaces full ns) (Some ns))
-          (None (mutablemap-set! bare-misses full stamp) None)))))))
+          ((Some ns) (shared-map-set! bare-namespaces full ns) (Some ns))
+          (None (shared-map-set! bare-misses full stamp) None)))))))
 
 ;; The key of the module being lowered, whose own assembly, if a build
 ;; loaded one, does not stand in for the types it declares.
@@ -306,6 +311,11 @@
 (def/mutable named-assemblies (: '() (List LoadedAssembly)))
 (def/mutable named-count -1)
 
+;; Held while `loaded-assemblies` updates `named-assemblies` and
+;; `named-count`, and by `forget-resolved-types!`.
+(: Lock)
+(def named-lock (make-lock))
+
 ;; The loaded assemblies, in the order `GetAssemblies` gives them.
 ;; - Reads only the assemblies loaded since the last call, while the
 ;;   earlier ones keep their places.
@@ -313,6 +323,10 @@
 ;;   `declarers-of` reads.
 (: (-> (List LoadedAssembly)))
 (defun (loaded-assemblies)
+  (with-lock named-lock #(loaded-assemblies-locked)))
+
+(: (-> (List LoadedAssembly)))
+(defun (loaded-assemblies-locked)
   (def assemblies (reference-assemblies))
   (when (not (= (list-length assemblies) named-count))
     (index-loaded!)
@@ -432,25 +446,45 @@
 ;; The keys of the records and unions of the registry's maps in
 ;; `declared-names-of`, by the namespace and name `declared-type-name`
 ;; gives each. A registry with other maps clears them.
-(: (MutableMap (Tuple string string) Symbol))
-(def declared-names (mutablemap))
-(def/mutable declared-names-of (: None (Option (Tuple ClrObject ClrObject))))
+;; - Held per compilation: `declared-names-state` is unbound outside a compilation on a
+;;   thread of its own (`(bjoc compilation)`).
+(: (-> (MutableMap (Tuple string string) Symbol)))
+(defun (new-declared-names) (mutablemap))
+
+(: (Param (MutableMap (Tuple string string) Symbol)))
+(def declared-names-state (make-cold-parameter (new-declared-names)))
+
+(: (-> (MutableMap (Tuple string string) Symbol)))
+(defun (declared-names) (parameter-ref declared-names-state))
+;; - Held per compilation: `declared-names-of-state` is unbound outside a compilation on a
+;;   thread of its own (`(bjoc compilation)`).
+(: (-> (Box (Option (Tuple ClrObject ClrObject)))))
+(defun (new-declared-names-of) (make-box None))
+
+(: (Param (Box (Option (Tuple ClrObject ClrObject)))))
+(def declared-names-of-state (make-cold-parameter (new-declared-names-of)))
+
+(: (-> (Option (Tuple ClrObject ClrObject))))
+(defun (declared-names-of) (box-ref (parameter-ref declared-names-of-state)))
+
+(: (-> (Option (Tuple ClrObject ClrObject)) void))
+(defun (set-declared-names-of! v) (box-set! (parameter-ref declared-names-of-state) v))
 
 ;; The key of the record or union `IrOwn ns name` stands for, if any.
 (: (-> Registry string string (Option Symbol)))
 (defun (declared-key reg ns name)
   (def records (cast ClrObject (record-ref reg records)))
   (def unions (cast ClrObject (record-ref reg unions)))
-  (when (match declared-names-of
+  (when (match (declared-names-of)
           ((Some (Tuple r u)) (not (and (eq? r records) (eq? u unions))))
           (None #t))
-    (mutablemap-clear! declared-names)
+    (mutablemap-clear! (declared-names))
     (loop (:for key (list-append {listing k (:for (Tuple k _) (map->list (record-ref reg records)))}
                                  {listing k (:for (Tuple k _) (map->list (record-ref reg unions)))}))
           (:when-let (Some place) (declared-type-name reg key))
-          (:do (mutablemap-set! declared-names place key)))
-    (set! declared-names-of (Some (Tuple records unions))))
-  (mutablemap-try-ref declared-names (Tuple ns name)))
+          (:do (mutablemap-set! (declared-names) place key)))
+    (set-declared-names-of! (Some (Tuple records unions))))
+  (mutablemap-try-ref (declared-names) (Tuple ns name)))
 
 ;; Whether values of `t` are .NET value types: a .NET struct, or a struct
 ;; record or struct union a Bjolang module declares (`struct-records`,
@@ -1189,8 +1223,8 @@
 
 ;; The parts of each module `cached-module-parts` was asked for, by its key
 ;; and the labels of its declarations (`decl-label`).
-(: (MutableMap string ModuleParts))
-(def module-parts-cache (mutablemap))
+(: (SharedMap string ModuleParts))
+(def module-parts-cache (shared-map))
 
 ;; The parts of the module `key`, not the one being lowered, whose
 ;; declarations are `pairs`, made once per key and set of declarations.
@@ -1204,11 +1238,11 @@
 (: (-> Cells Registry string (List (Tuple string TDecl)) ModuleParts))
 (defun (cached-module-parts c reg key pairs)
   (def id (string-join-list (Cons key {listing (str module " " (decl-label d)) (:for (Tuple module d) pairs)}) "\n"))
-  (match (mutablemap-try-ref module-parts-cache id)
+  (match (shared-map-try-ref module-parts-cache id)
     ((Some parts) parts)
     (None
      (def parts (module-parts c reg pairs))
-     (mutablemap-set! module-parts-cache id parts)
+     (shared-map-set! module-parts-cache id parts)
      parts)))
 
 ;; A declaration's kind and name, for `cached-module-parts`.
@@ -1225,23 +1259,23 @@
     (_ "")))
 
 ;; The class of each module `module-class-type` found, by key.
-(: (MutableMap string (Result string ClrType)))
-(def module-class-types (mutablemap))
+(: (SharedMap string (Result string ClrType)))
+(def module-class-types (shared-map))
 
 ;; Forgets the modules `module-class-type` found no class for, so that a
 ;; later build in this process finds a module an earlier one looked for
 ;; before it was built.
 (: (-> void))
 (defun (forget-missing-classes!)
-  (loop (:for (Tuple k v) (mutablemap->list module-class-types))
+  (loop (:for (Tuple k v) (shared-map->list module-class-types))
         (:when (match v ((Err _) #t) (_ #f)))
-        (:do (ignore (mutablemap-remove! module-class-types k)))))
+        (:do (ignore (shared-map-remove! module-class-types k)))))
 
 ;; The class a module's bindings are emitted into, from its assembly.
 ;; - Remembers each answer.
 (: (-> string (Result string ClrType)))
 (defun (module-class-type key)
-  (match (mutablemap-try-ref module-class-types key)
+  (match (shared-map-try-ref module-class-types key)
     ((Some r) r)
     (None
      (def cls (module-class key))
@@ -1253,13 +1287,13 @@
           (if (eq? (cast ClrObject t) (clr-default))
               (Err (str "module " key " has no class " cls))
               (Ok t)))))
-     (mutablemap-set! module-class-types key r)
+     (shared-map-set! module-class-types key r)
      r)))
 
 ;; The static methods of each module class `module-statics` listed, by the
 ;; module's key.
-(: (MutableMap string (MutableMap string (List MethodInfo))))
-(def module-statics-by-key (mutablemap))
+(: (SharedMap string (MutableMap string (List MethodInfo))))
+(def module-statics-by-key (shared-map))
 
 ;; The static methods of the class `t` of the module `key`, by name, in the
 ;; order `.GetMethods` gives them.
@@ -1269,7 +1303,7 @@
 ;;   methods of the name it looks up.
 (: (-> string ClrType (MutableMap string (List MethodInfo))))
 (defun (module-statics key t)
-  (match (mutablemap-try-ref module-statics-by-key key)
+  (match (shared-map-try-ref module-statics-by-key key)
     ((Some table) table)
     (None
      (def table (: (mutablemap) (MutableMap string (List MethodInfo))))
@@ -1278,7 +1312,7 @@
            (:let name (.-Name m))
            (:let earlier (match (mutablemap-try-ref table name) ((Some ms) ms) (None '())))
            (:do (mutablemap-set! table name (Cons m earlier))))
-     (mutablemap-set! module-statics-by-key key table)
+     (shared-map-set! module-statics-by-key key table)
      table)))
 
 ;; The method of an imported module function (`resolveModuleFunction`).
@@ -2273,9 +2307,29 @@
 
 ;; The answers of `struct-union?`, by union, for the unions map in
 ;; `struct-unions-of`. A registry with another unions map clears them.
-(: (MutableMap Symbol bool))
-(def struct-unions (mutablemap))
-(def/mutable struct-unions-of (: None (Option (Map Symbol (Tuple (List Symbol) (List (Tuple Symbol (List HMType))))))))
+;; - Held per compilation: `struct-unions-state` is unbound outside a compilation on a
+;;   thread of its own (`(bjoc compilation)`).
+(: (-> (MutableMap Symbol bool)))
+(defun (new-struct-unions) (mutablemap))
+
+(: (Param (MutableMap Symbol bool)))
+(def struct-unions-state (make-cold-parameter (new-struct-unions)))
+
+(: (-> (MutableMap Symbol bool)))
+(defun (struct-unions) (parameter-ref struct-unions-state))
+;; - Held per compilation: `struct-unions-of-state` is unbound outside a compilation on a
+;;   thread of its own (`(bjoc compilation)`).
+(: (-> (Box (Option (Map Symbol (Tuple (List Symbol) (List (Tuple Symbol (List HMType)))))))))
+(defun (new-struct-unions-of) (make-box None))
+
+(: (Param (Box (Option (Map Symbol (Tuple (List Symbol) (List (Tuple Symbol (List HMType)))))))))
+(def struct-unions-of-state (make-cold-parameter (new-struct-unions-of)))
+
+(: (-> (Option (Map Symbol (Tuple (List Symbol) (List (Tuple Symbol (List HMType))))))))
+(defun (struct-unions-of) (box-ref (parameter-ref struct-unions-of-state)))
+
+(: (-> (Option (Map Symbol (Tuple (List Symbol) (List (Tuple Symbol (List HMType)))))) void))
+(defun (set-struct-unions-of! v) (box-set! (parameter-ref struct-unions-of-state) v))
 
 ;; Whether the union `key` is a struct at run time, as `struct-union-layout?`
 ;; finds it.
@@ -2283,16 +2337,16 @@
 (: (-> Registry Symbol bool))
 (defun (struct-union? reg key)
   (def unions (record-ref reg unions))
-  (when (match struct-unions-of
+  (when (match (struct-unions-of)
           ((Some u) (not (eq? (cast ClrObject u) (cast ClrObject unions))))
           (None #t))
-    (mutablemap-clear! struct-unions)
-    (set! struct-unions-of (Some unions)))
-  (match (mutablemap-try-ref struct-unions key)
+    (mutablemap-clear! (struct-unions))
+    (set-struct-unions-of! (Some unions)))
+  (match (mutablemap-try-ref (struct-unions) key)
     ((Some b) b)
     (None
      (def b (struct-union-layout? reg key))
-     (mutablemap-set! struct-unions key b)
+     (mutablemap-set! (struct-unions) key b)
      b)))
 
 ;; Whether the union `key` is a struct at run time (`TypedAST.structUnionLayout`):
@@ -2481,8 +2535,8 @@
 ;; - Not by the class's hash code: that is an identity hash, and asking for
 ;;   one changes the identity hashes later objects get, `Symbol`'s among
 ;;   them, and with them the order of each map with keys of `Symbol`.
-(: (MutableMap (Tuple int string int) (List (Tuple ClrType (List MethodBase)))))
-(def data-methods (mutablemap))
+(: (SharedMap (Tuple int string int) (List (Tuple ClrType (List MethodBase)))))
+(def data-methods (shared-map))
 
 ;; The public constructors of the .NET class `def` with `n` parameters, when
 ;; `name` is `.ctor`, or else its public methods named `name` with `n`
@@ -2491,7 +2545,7 @@
 (: (-> ClrType string int (List MethodBase)))
 (defun (clr-data-methods def name n)
   (def key (Tuple (.-MetadataToken def) name n))
-  (def entries (match (mutablemap-try-ref data-methods key) ((Some es) es) (None '())))
+  (def entries (match (shared-map-try-ref data-methods key) ((Some es) es) (None '())))
   (match (loop (:for (Tuple d found) entries)
                (:finish (eq? (cast ClrObject d) (cast ClrObject def)) (Some found))
            => None)
@@ -2503,7 +2557,7 @@
            {listing (cast MethodBase m)
                     (:for m (.GetMethods def))
                     (:when (and (= (.-Name m) name) (= (array-length (.GetParameters m)) n)))}))
-     (mutablemap-set! data-methods key (Cons (Tuple def found) entries))
+     (shared-map-set! data-methods key (Cons (Tuple def found) entries))
      found)))
 
 ;; The method named `name` of the class `on` with `n` parameters that a
@@ -2733,11 +2787,13 @@
 ;; loaded so far (`forget-loaded-references!`).
 (: (-> void))
 (defun (forget-resolved-types!)
-  (mutablemap-clear! bare-namespaces)
-  (mutablemap-clear! bare-misses)
-  (set! named-assemblies '())
-  (set! named-count -1)
-  (mutablemap-clear! module-parts-cache)
-  (mutablemap-clear! module-class-types)
-  (mutablemap-clear! module-statics-by-key)
+  (shared-map-clear! bare-namespaces)
+  (shared-map-clear! bare-misses)
+  (with-lock named-lock
+             (fun ()
+               (set! named-assemblies '())
+               (set! named-count -1)))
+  (shared-map-clear! module-parts-cache)
+  (shared-map-clear! module-class-types)
+  (shared-map-clear! module-statics-by-key)
   (mutablemap-clear! (lowered-builds)))
