@@ -1,0 +1,352 @@
+;; This Source Code Form is subject to the terms of the Mozilla Public
+;; License, v. 2.0. If a copy of the MPL was not distributed with this
+;; file, You can obtain one at http://mozilla.org/MPL/2.0/.
+;;
+;; As a special exception to the Mozilla Public License, version 2.0, if you
+;; compile your application source code and portions of this software are
+;; embedded into the generated object code or executable form as a normal
+;; consequence of the compilation process (such as inline functions,
+;; templates, generics, or macros), you may redistribute such embedded portions
+;; in such object code or executable form without complying with the source code
+;; availability requirements or notice obligations of Section 3 of the MPL 2.0.
+
+;; std/mutable/vec.bjo — the growable array, written in place.
+;;
+;; A `MutableVec` *is* a .NET `List<T>`: a contiguous array that doubles when it
+;; fills. Indexing and appending are O(1), inserting and removing at an index
+;; are O(n) in what follows the index.
+;;
+;; **This is the mutable one.** `(mutablevec-add! v x)` writes `v`; it answers
+;; nothing, and everyone holding `v` sees the change. `Vec` is the persistent
+;; structure of the same shape, and a program that wants to keep old versions
+;; should use that.
+;;
+;; **What the existing builders are not.** `VecBuilder` and `ListBuilder` are
+;; append-only: an element goes in and nothing comes out until the collection is
+;; finished. This is the one that can be written at an index, sorted, and had
+;; elements removed from the middle — a scratch buffer rather than a funnel.
+;;
+;; **Not a key.** The `Eq` implementation at the bottom is structural, and
+;; `eq-hash` refuses: there is no honest number for a value whose elements move.
+(import (std prelude))
+(import (only (std interop) as-delegate))
+
+(:doc #:file "vec.bjodoc")
+
+(export
+  MutableVec
+  mutablevec mutablevec-with-capacity
+  mutablevec-length mutablevec-empty?
+  mutablevec-ref mutablevec-try-ref mutablevec-set!
+  mutablevec-add! mutablevec-add-all! mutablevec-insert!
+  mutablevec-remove-at! mutablevec-remove! mutablevec-remove-where!
+  mutablevec-pop! mutablevec-try-pop! mutablevec-clear!
+  mutablevec-contains? mutablevec-index-of
+  mutablevec-reverse! mutablevec-sort! mutablevec-sort-unstable! mutablevec-sort-by!
+  mutablevec-copy
+  mutablevec-grow! mutablevec-span
+  list->mutablevec mutablevec->list vec->mutablevec mutablevec->vec
+  mutablevec->iarray
+  seq->mutablevec mutablevec->seq mutablevec->array
+  mutablevec->str)
+
+;; The type is .NET's, not an alias for a record of our own: a `MutableVec`
+;; handed to any other `import/extern` that takes a `List<T>` is accepted as it
+;; stands, with nothing to unwrap.
+(import/class
+  ((MutableVec %a) (: System.Collections.Generic.List))
+  ((Predicate %a) (: System.Predicate)))
+
+;; ---------------------------------------------------------------------------
+;; The vector
+;; ---------------------------------------------------------------------------
+
+;; `List<T>`'s own members. `get_Item` and `set_Item` are its indexer.
+(import/extern
+  (mutablevec-length        (: System.Collections.Generic.List.Count     (-> (MutableVec %a) int) #:get #:no-raise))
+  ;; Throws when the index is out of range, which is what `Refable` asks of an
+  ;; indexed collection. `mutablevec-try-ref` is the checked one.
+  (mutablevec-ref           (: System.Collections.Generic.List.get_Item  (-> (MutableVec %a) int %a) #:no-raise))
+  (mutablevec-set!          (: System.Collections.Generic.List.set_Item  (-> (MutableVec %a) int %a void) #:no-raise))
+  (mutablevec-add!          (: System.Collections.Generic.List.Add       (-> (MutableVec %a) %a void) #:no-raise))
+  (mutablevec-add-all!      (: System.Collections.Generic.List.AddRange  (-> (MutableVec %a) (Seq %a) void) #:no-raise))
+  (mutablevec-insert!       (: System.Collections.Generic.List.Insert    (-> (MutableVec %a) int %a void) #:no-raise))
+  (mutablevec-remove-at!    (: System.Collections.Generic.List.RemoveAt  (-> (MutableVec %a) int void) #:no-raise))
+  ;; Removes the first element equal to `x`, and answers whether there was one.
+  (mutablevec-remove!       (: System.Collections.Generic.List.Remove    (-> (MutableVec %a) %a bool) #:no-raise))
+  (mutablevec-clear!        (: System.Collections.Generic.List.Clear     (-> (MutableVec %a) void) #:no-raise))
+  (mutablevec-contains?     (: System.Collections.Generic.List.Contains  (-> (MutableVec %a) %a bool) #:no-raise))
+  ;; -1 when there is none, which is what .NET answers and what an `Option`
+  ;; would cost an allocation to say.
+  (mutablevec-index-of      (: System.Collections.Generic.List.IndexOf   (-> (MutableVec %a) %a int) #:no-raise))
+  (mutablevec-reverse!      (: System.Collections.Generic.List.Reverse   (-> (MutableVec %a) void) #:no-raise))
+  (mutablevec->array        (: System.Collections.Generic.List.ToArray   (-> (MutableVec %a) (Array %a)) #:no-raise))
+  (clr-remove-all           (: System.Collections.Generic.List.RemoveAll (-> (MutableVec %a) (Predicate %a) int) #:no-raise))
+  ;; The way to build an `IArray` one element at a time: add to a vector, then
+  ;; copy it once. `iarray-add` copies the whole array each time.
+  (mutablevec->iarray       (: Bjolang.Runtime.IArrayModule.FromList (-> (MutableVec %a) (IArray %a)) #:no-raise))
+  ;; Copies the elements once, from the backing array straight into leaves.
+  (mutablevec->vec          (: Bjolang.Runtime.MutableVecModule.ToVec (-> (MutableVec %a) (Vec %a)) #:no-raise))
+  ;; The elements where the vector keeps them. Valid until the vector grows.
+  (clr-as-span              (: System.Runtime.InteropServices.CollectionsMarshal.AsSpan (-> (MutableVec %a) (Span %a)) #:no-raise))
+  (clr-set-count            (: System.Runtime.InteropServices.CollectionsMarshal.SetCount (-> (MutableVec %a) int void) #:no-raise)))
+
+(: (-> (MutableVec %a)))
+(defun (mutablevec)
+  (MutableVec.))
+
+;; Room for `capacity` elements before the first regrow. The length is still 0.
+(: (-> int (MutableVec %a)))
+(defun (mutablevec-with-capacity capacity)
+  (MutableVec. capacity))
+
+(: (-> (Seq %a) (MutableVec %a)))
+(defun (seq->mutablevec xs)
+  (MutableVec. xs))
+
+;; The vector itself, seen as a sequence: nothing is copied.
+(: (-> (MutableVec %a) (Seq %a)) #:inline)
+(defun (mutablevec->seq v)
+  (cast (Seq %a) v))
+
+(: (-> (MutableVec %a) (MutableVec %a)))
+(defun (mutablevec-copy v)
+  (MutableVec. (mutablevec->seq v)))
+
+(: (-> (MutableVec %a) bool) #:inline)
+(defun (mutablevec-empty? v)
+  (= (mutablevec-length v) 0))
+
+(: (-> (MutableVec %a) int (Option %a)) #:inline)
+(defun (mutablevec-try-ref v i)
+  (if (and (>= i 0) (< i (mutablevec-length v)))
+      (Some (mutablevec-ref v i))
+      None))
+
+;; The last element, removed. `None` leaves the vector as it was, so a
+;; stack-shaped loop can pop until it stops.
+(: (-> (MutableVec %a) (Option %a)))
+(defun (mutablevec-try-pop! v)
+  (def last (- (mutablevec-length v) 1))
+  (if (< last 0)
+      None
+      (let ((x (mutablevec-ref v last)))
+        (mutablevec-remove-at! v last)
+        (Some x))))
+
+(import/class
+  (EmptyVec (: System.InvalidOperationException (-> string EmptyVec) #:no-raise)))
+
+;; The last element, removed.
+;; Raises InvalidOperationException when the vector is empty.
+(: (-> (MutableVec %a) %a))
+(defun (mutablevec-pop! v)
+  (match (mutablevec-try-pop! v)
+    ((Some x) x)
+    (None (raise (cast Exception (EmptyVec. "mutablevec-pop!: the vector is empty."))))))
+
+;; Removes every element that `pred` accepts, and returns how many it removed.
+(: (-> (MutableVec %a) (-> %a bool) int))
+(defun (mutablevec-remove-where! v pred)
+  (clr-remove-all v (: (as-delegate pred) (Predicate %a))))
+
+(import/class
+  (ArgumentOutOfRangeException (: System.ArgumentOutOfRangeException
+                                  (-> string string ArgumentOutOfRangeException) #:no-raise)))
+
+;; The elements of `sorted`, which has the vector's length, into the vector.
+(: (-> (MutableVec %a) (Array %a) void))
+(defun (write-back! xs sorted)
+  (def items (clr-as-span xs))
+  (loop (:for i (range 0 (array-length sorted)))
+        (:do (span-set! items i (array-ref sorted i)))))
+
+;; Sorted by the element's own `Ord`. `mutablevec-sort-by!` takes the comparison
+;; directly, for an order that is not the type's. Both are stable, as
+;; `list-sort` is: equal elements keep their order. A copy is sorted with
+;; `array-sort!` and written back once the sort is done, so when a comparison
+;; raises, the vector is as it was.
+(: (-> (MutableVec %a) void) (where (Ord %a)))
+(defun (mutablevec-sort! xs)
+  (def sorted (mutablevec->array xs))
+  (array-sort! sorted)
+  (write-back! xs sorted))
+
+;; As `mutablevec-sort!`, with `array-sort-unstable!`: equal elements can
+;; change places. When a comparison raises, the vector is as it was.
+(: (-> (MutableVec %a) void) (where (Ord %a)))
+(defun (mutablevec-sort-unstable! xs)
+  (def sorted (mutablevec->array xs))
+  (array-sort-unstable! sorted)
+  (write-back! xs sorted))
+
+;; As `mutablevec-sort!`, in the order of `cmp`, with `array-sort-by!`.
+;; Stable. When `cmp` raises, the vector is as it was.
+(: (-> (MutableVec %a) (-> %a %a int) void))
+(defun (mutablevec-sort-by! v cmp)
+  (def sorted (mutablevec->array v))
+  (array-sort-by! cmp sorted)
+  (write-back! v sorted))
+
+;; ---------------------------------------------------------------------------
+;; Blocks
+;; ---------------------------------------------------------------------------
+;;
+;; A loop that fills a vector a block at a time grows the vector, and then
+;; writes the new elements through a span.
+
+;; Adds `n` elements at the end. Their values are unspecified: the storage
+;; can keep values from before. Write each one before you read it.
+;; Raises ArgumentOutOfRangeException when `n` is less than 0.
+(: (-> (MutableVec %a) int void))
+(defun (mutablevec-grow! xs n)
+  (when (< n 0)
+    (raise (cast Exception
+                 (ArgumentOutOfRangeException. "n"
+                                               (str "mutablevec-grow!: the count is "
+                                                    (int->string n)
+                                                    ", and it must be 0 or more.")))))
+  (clr-set-count xs (+ (mutablevec-length xs) n)))
+
+;; The `n` elements from index `start`, as a span over the storage of the
+;; vector. A write through the span writes the vector. The span is valid
+;; until the vector changes its length.
+;; Raises ArgumentOutOfRangeException when the range is not in the vector.
+(: (-> (MutableVec %a) int int (Span %a)))
+(defun (mutablevec-span xs start n)
+  (span-slice (clr-as-span xs) #:from start #:to (+ start n)))
+
+;; ---------------------------------------------------------------------------
+;; Conversions
+;; ---------------------------------------------------------------------------
+
+(: (-> (List %a) (MutableVec %a)))
+(defun (list->mutablevec xs)
+  (def out (mutablevec))
+  (loop (:for x xs)
+        (:do (mutablevec-add! out x)))
+  out)
+
+;; Conses from the last element back, so each element is one cell and nothing
+;; else is allocated.
+(: (-> (MutableVec %a) (List %a)))
+(defun (mutablevec->list xs)
+  (def last (- (mutablevec-length xs) 1))
+  (loop (:for i (up-from 0 #:to (mutablevec-length xs)))
+        (:acc out (folding '() (cons (mutablevec-ref xs (- last i)) out)))))
+
+;; Allocates the backing array once, at the vec's length.
+(: (-> (Vec %a) (MutableVec %a)))
+(defun (vec->mutablevec v)
+  (def out (mutablevec-with-capacity (vec-length v)))
+  (loop (:for x v)
+        (:do (mutablevec-add! out x)))
+  out)
+
+;; ---------------------------------------------------------------------------
+;; The traits
+;; ---------------------------------------------------------------------------
+
+(impl (Refable (MutableVec %a))
+  (type %index int)
+  (type %out %a)
+  (defun (ref xs index)
+    (mutablevec-ref xs index))
+  (defun (try-ref xs index)
+    (mutablevec-try-ref xs index)))
+
+;; Written in place, so `(set! v i x)` writes `v`. An index out of range throws.
+(impl (Settable! (MutableVec %a))
+  (type %index int)
+  (type %in %a)
+  (defun (ref-set! v i x)
+    (mutablevec-set! v i x)))
+
+;; An `int` cursor, as `Array` has: an index and an array read is what this
+;; collection makes cheap, so there is nothing a cursor object would save.
+;;
+;; A walk reads the length at every step rather than once, so a vector written
+;; *during* its own walk is walked as it now stands. Adding an element inside a
+;; `for-each` over the same vector therefore does not end the loop early — nor
+;; does it end at all, which is the usual hazard of writing a collection you
+;; are reading. Shrinking it past the cursor ends the walk.
+(impl (Iterable (MutableVec %a))
+  (type %elem %a)
+  (type %cursor int)
+  (defun (iterable-start xs)
+    0)
+  (defun (iterable-done? xs index)
+    (>= index (mutablevec-length xs)))
+  (defun (iterable-current xs index)
+    (mutablevec-ref xs index))
+  (defun (iterable-next xs index)
+    (+ index 1))
+  (defun (->vec xs)
+    (mutablevec->vec xs))
+  (defun (->list xs)
+    (mutablevec->list xs))
+  (defun (count xs)
+    (mutablevec-length xs)))
+
+;; The elements are one .NET array, so a loop over them can be a vector loop.
+;; Such a loop does not add to the vector, so the span stays valid.
+(impl (Contiguous (MutableVec %a))
+  (type %value %a)
+  (defun (contiguous? xs)
+    #t)
+  (defun (contiguous-values xs)
+    (span->ro-span (clr-as-span xs)))
+  (defun (contiguous-valid xs)
+    (array->ro-span (make-array 0))))
+
+(impl (Collection (MutableVec %a))
+  (type %content %a)
+  (defun (length xs)
+    (mutablevec-length xs))
+  (defun (empty? xs)
+    (mutablevec-empty? xs)))
+
+(impl (Addable! (MutableVec %a))
+  (type %elem %a)
+  (defun (add! xs elem)
+    (mutablevec-add! xs elem)))
+
+;; Two vectors are equal when they hold the same elements in the same order.
+;;
+;; Without this they would fall to the blanket, which is .NET's equality, which
+;; for a `List<T>` is reference identity — two vectors built the same way from
+;; the same elements would have compared unequal.
+;;
+;; `eq-hash` refuses, exactly as `Deque`'s does: there is no honest number for a
+;; value whose elements move, and a `Map` keyed on one would ask .NET rather
+;; than asking this.
+(impl (Eq (MutableVec %a))
+  (where (Eq %a))
+  (defun (= a b)
+    (def len (mutablevec-length a))
+    (if (= len (mutablevec-length b))
+        (let lp ((i 0))
+          (cond
+            ((= i len) #t)
+            ((= (mutablevec-ref a i) (mutablevec-ref b i)) (lp (+ i 1)))
+            (else #f)))
+        #f))
+  (defun (eq-hash xs)
+    (unhashable "MutableVec")))
+
+;; `#mvec(a b c)`, in order.
+(impl (Written (MutableVec %a))
+  (where (Written %a))
+  (defun (write-into xs b)
+    (elements-print-into "#mvec(" xs ")" b (fun (x b) (write-into x b)))))
+
+(impl (Displayed (MutableVec %a))
+  (where (Displayed %a))
+  (defun (display-into xs b)
+    (elements-print-into "#mvec(" xs ")" b (fun (x b) (display-into x b)))))
+
+(: (-> (MutableVec %a) string) (where (Displayed %a)))
+(defun (mutablevec->str xs)
+  (displayed xs))
+
+(:deprecated mutablevec->str "use `displayed`")

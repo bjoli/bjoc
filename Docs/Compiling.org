@@ -1,0 +1,612 @@
+* Compiling and running
+
+** Building the repository
+
+From a fresh checkout, in this order:
+
+#+BEGIN_SRC sh
+git submodule update --init --recursive          # SchemeList, Bjoml
+dotnet build BjolangRuntime/BjolangRuntime.csproj -c Release
+./build_compiler.sh                              # the compiler, in bin/compiler
+./build_std.sh                                   # everything under lib/, in parallel
+./run_tests.py
+#+END_SRC
+
+*** Where the compiler is
+
+~build_compiler.sh~ is the one place that knows. Everything that runs the
+compiler — ~bjo~, ~build_std.sh~, ~run_tests.py~, ~run_bjo_tests.py~ —
+asks it, for the path or to have the compiler built:
+
+#+BEGIN_SRC sh
+./build_compiler.sh           # build it if anything it is made of is newer
+./build_compiler.sh --force   # build it, and let MSBuild decide what is current
+./build_compiler.sh --path    # print where it is: bin/compiler/Bjolang.dll
+#+END_SRC
+
+It is a ReadyToRun ~dotnet publish~ for this machine's platform, so the compiler
+does not spend the first half second of every start JIT-compiling itself. That
+matters because a compiler is started for every compile and for every worker
+in a graph build:
+
+| Compiling                       | JIT (~dotnet build~) | ReadyToRun |
+|---------------------------------+----------------------+------------|
+| ~std/eq~                        | 0.86 s               | 0.39 s     |
+| ~std/fmt~, ~text/json~          | 1.3 s                | 0.7 s      |
+| ~std/prelude~                   | 2.7 s                | 2.0 s      |
+| the standard library, graph     | 9.3 s                | 6.1 s      |
+
+The two produce the same bytes. The platform is worked out from ~uname~ rather
+than asked of the SDK, because a distribution's own SDK reports an identifier of
+its own — Fedora's says ~fedora.43-x64~ — and ReadyToRun only has crossgen
+packages for the portable ones (~linux-x64~, ~osx-arm64~, …). Where there is
+none, the compiler is published without ReadyToRun.
+
+~dotnet build -c Release~ still works and still writes ~bin/Release/net11.0~,
+which is what an editor or a debugger uses. No tool runs that build.
+
+A module records the compiler that built it, and ~bjo~ treats a record naming
+another compiler as stale, so moving the compiler rebuilds everything once.
+
+The runtime assemblies come first because everything a compiled program links
+against lives in ~BjolangRuntime/bin/Release/net11.0~ — see "Runtime assemblies"
+below — and the standard library comes before the tests because a missing
+~lib/std/*.dll~ is not an error, merely a silent fallback to compiling the whole
+library into every program that imports it.
+
+*** Moving the repository
+
+A compiled Bjolang module records the *absolute paths* of its dependencies, so
+every ~.dll~ built in the old location is stale the moment the directory moves —
+it links against files that are no longer there, and the failure names a missing
+module class rather than the cause. After a move, delete the build output under
+~lib/std~ and run the sequence above.
+
+~TestFiles~ needs nothing done by hand. Every test binary is rebuilt each run,
+and the fixture libraries in ~TestFiles/inc~ — which are *not* — record the
+directory they were built from, so a move rebuilds them for the same reason a
+changed source does.
+
+** What ~run_tests.sh~ rebuilds
+
+Three things, in this order, and only what is out of date:
+
+- *the compiler*, through ~build_compiler.sh~;
+- *the standard library*, when any ~lib/std/*.dll~ is older than its source,
+  than the compiler or than the runtime assemblies. It has to happen here rather than fall out of the first
+  test that notices: an import of a ~.bjo~ rebuilds a stale dependency
+  (~ensureLibrary~), so 200 compilations running at once would each rebuild the
+  prelude into the same files;
+- *the fixture libraries* in ~TestFiles/inc~, with ~--build-graph~ like the
+  standard library. A fixture is rebuilt when its ~.dll~ is older than a source
+  it names, than the compiler or the runtime, or than what it imports — unless what it imports
+  came out with the interface it was built against (see [[*Early cutoff][Early cutoff]]).
+
+The tests themselves are always compiled afresh, in parallel, one job per
+three-digit group.
+
+** Graph builds
+
+~--build-graph~ builds a set of libraries and everything they import, in
+parallel, in the order their imports give. It is what ~build_std.sh~ is now:
+
+#+BEGIN_SRC sh
+dotnet bin/compiler/Bjolang.dll --build-graph lib            # the standard library
+dotnet bin/compiler/Bjolang.dll --build-graph lib -j 4       # at most four compilers
+dotnet bin/compiler/Bjolang.dll --build-graph --dry-run lib  # what would be built, and why
+#+END_SRC
+
+~--deps-only~ leaves the given files out and builds what they import, which is
+what ~bjo~ runs before it compiles a program's entry as a program. ~--quiet~
+says nothing about modules that were current, and gives the summary only when
+something failed. ~bjo build~ builds a library's modules, and what a program's
+entry imports, this way.
+
+An input is a ~.bjo~, or a directory, which means every ~.bjo~ below it except
+in directories whose names start with a dot. What the inputs import is built
+too, wherever it is, as an import would build it.
+
+It goes like this:
+
+1. *Read the graph.* Each module's imports are read off its S-expressions, the
+   implicit prelude included, and resolved the way the compiler resolves them —
+   ~Pipeline.importedSources~, which shares its path rules with the import walk
+   and builds nothing.
+2. *Plan.* The modules are sorted so that each comes after what it imports. A
+   cycle is refused, and named as a chain. A module is to be built when its
+   ~.dll~ is out of date by the rule an import uses (~Pipeline.isCurrent~). A
+   module that imports one of those /may/ have to be, and is decided when its
+   imports are done.
+3. *Build.* Each module goes to a worker process when everything it imports is
+   built — the one with the longest chain of importers waiting on it first —
+   unless it is current by then, because its imports kept their interfaces. A
+   module that fails skips everything above it, and nothing else.
+
+One line per module: ~Up to date:~ first, then ~Built library:~ or
+~Failed to build~ as each finishes, with what the compiler said, and
+~Up to date:~ for a module decided after its imports. ~--dry-run~ says
+~Would build:~ for the first kind and ~Might build:~ for the second. The summary
+goes to stderr, and the exit code is 0 only when everything is current at the
+end. With nothing to do it starts no workers and answers in about 0.3 s.
+
+*** Early cutoff
+
+A module whose import was rebuilt is still current if the import's /interface/
+is the one it was built against. An edit to a function body rebuilds that
+module and nothing above it.
+
+The interface is a digest a library's build record carries (~interface~), of
+everything an importer is compiled against:
+
+- the metadata the compiler publishes in the ~.dll~ — types, signatures, inline
+  bodies, what it re-exports;
+- the keyword defaults emitted as C# constants. The C# compiler copies those
+  into each call site, so a changed default has to rebuild the callers although
+  no signature changed.
+
+An importer's record says what it saw: an ~interface-of~ line per linked module,
+every one it linked and not just what it imports. A module may stay as it was
+while one below it changes, and the importer read that one's metadata too.
+
+Some modules are judged by timestamp as before:
+
+- a module that publishes macros has no digest. Its macros run while the
+  importer compiles, so its code — and the code of everything it links — is
+  part of what the importer was built from, and no digest of declarations
+  covers that;
+- a module whose record is missing, or older than its ~.dll~ (the ~written~
+  line), says nothing an importer can trust. When an importer was built with
+  one of those linked, its record has no ~interface-of~ lines at all.
+
+A compiler update still rebuilds everything, and so does a runtime rebuilt on
+its own: a library is compiled against the runtime's API. Both are inputs of
+each module on its own, not something an import passes on, and a new compiler can
+change the C# it emits without changing a single interface.
+
+*** Why processes
+
+A compilation keeps its state in module-level variables that
+~Session.isolated~ saves and restores. That is right for compilations nested on
+one thread — an import built in the middle of the module importing it — and for
+nothing running side by side. ~Diagnostics.captured~ swaps the console for the
+whole process as well. So each module is built in a ~--worker~ process.
+
+A worker is long-lived: it reads source paths on stdin and answers a JSON line
+per module, because a cold compiler costs about half a second before it does
+anything. Building one module at a time keeps it as correct as a batch. What
+makes several workers at once safe is the order alone: a module is sent only
+when everything it imports is built, so a worker's own import walk finds each
+dependency current and never builds one. No two workers write the same ~.dll~,
+and none loads an assembly another is still writing.
+
+A worker emits through the same C# backend as a single ~--lib~ compile — the
+SDK's ~csc~, not in-process Roslyn, which produces different bytes — so a module
+is the same file whichever worker built it, and the same as it would be built
+alone. The test suite checks that.
+
+On this machine (24 cores), the standard library:
+
+| Situation                     | One compiler per module, in order | ~--build-graph~, JIT | ~--build-graph~, ReadyToRun |
+|-------------------------------+---------------------------------+----------------------+-----------------------------|
+| Everything (35 modules)       | 44 s                            | 9.5 s                | 6.1 s                       |
+| ~prelude~ edited (31 modules) | about 38 s                      | 6.7 s                | 4.8 s                       |
+| Nothing to do                 | 1.3 s                           | 0.3 s                | 0.25 s                      |
+
+Most of what remains is the chain at the bottom — ~eq~, ~syntax-match~,
+~core-macros~, ~effect~, ~prelude~ — which cannot be built side by side.
+
+*** The compiler itself
+
+~--build-graph~ cannot tell that the compiler's own sources have moved on, only
+that its assembly is newer than a module. ~build_std.sh~ runs
+~build_compiler.sh~ first, which rebuilds the compiler when any ~*.fs~ or
+runtime ~*.cs~ is newer than it. The runtime counts because the modules that
+bind names out of it have to be compiled against the runtime they will link.
+
+** ~bjo~
+
+The command that runs Bjolang. It is written in Bjolang; ~bjo/bjo~ is a
+bootstrap script that compiles ~bjo/bjo.bjo~ if it is not there and hands over.
+
+#+BEGIN_SRC sh
+bjo run Playground/test.bjo          # compile if needed, then run
+bjo run Playground/test.bjo a b c    # arguments after the file go to the program
+bjo build --lib lib/std/list.bjo     # compile to a .dll, do not run
+bjo check src/*.bjo                  # errors only; builds nothing
+bjo raises src/config.bjo            # what each function can raise, and from where
+bjo test tests/parse.bjo adds        # one test file, only the tests named "...adds..."
+bjo fmt --check                      # is every file of the project laid out?
+bjo repl                             # with completion on Tab and history
+bjo rebjo                            # rebuild the compiler, and bjo with it
+#+END_SRC
+
+Inside a *project* — a directory with a ~manifest.bjodat~, found by looking
+upward — the commands work on the project rather than on a file, and compile
+against the packages it names. Outside one, each works on the file it is
+given. See [[file:Projects.org][~Docs/Projects.org~]].
+
+*** Usage
+
+#+BEGIN_SRC text
+bjo [-q] COMMAND [FLAGS...] [FILE] [ARGS...]
+#+END_SRC
+
+- *The command comes first*, and is never a flag. ~bjo~ with no command
+  prints the usage and exits with 1.
+- *Flags come after the command and before the file.* The first argument
+  that is not a flag ends them, and ~--~ ends them for a file whose name
+  begins with a dash.
+- *Everything after the file belongs to the program*, so ~bjo run prog.bjo -d~
+  passes ~-d~ to ~prog~. In a project, ~bjo run . ARGS...~ passes ~ARGS~ to the
+  project's program: ~.~ stands for the file.
+- *~-q~ / ~--quiet~ goes before the command.* It silences what ~bjo~ says about
+  rebuilding itself, unless that fails: for an editor that runs
+  ~bjo -q fmt -~ and reads what it writes.
+- *An unknown flag is an error*, except after ~test~, ~bench~, ~fmt~, ~task~,
+  ~sz~ and ~completions~. There it ends ~bjo~'s flags, and it and what follows
+  go to the program that the command runs: ~bjo test --seed 7~ gives
+  ~--seed 7~ to each test file.
+- *A flag that a command has no use for is an error*, not ignored: ~bjo check -d~,
+  ~-o~ to anything but ~publish~, ~--android~ to anything but ~publish~ and ~run~.
+  The one exception is ~bjo bench -d~, which says that benchmarks are always
+  built in Release, and goes on.
+
+*** Commands
+
+| Command and arguments | What it does | See |
+|-----------------------+--------------+-----|
+| ~init [NAME] [--lib]~ | Makes a project here: a manifest, ~src/~, ~tests/~ and ~.gitignore~. ~NAME~ defaults to the directory's; ~--lib~ makes a library | [[file:Projects.org::*The layout][The layout]] |
+| ~fetch [--locked]~ | Resolves and fetches what the manifest names, restores its NuGet packages, and writes ~.bjo/roots~. Compiles nothing | [[file:Projects.org::*Fetching][Fetching]] |
+| ~dep add NAME --git URL [--version V]~ | Adds a dependency on a repository. Without ~--version~, the newest tag is the least version. ~--dev~ or ~--task~ adds it to ~dev-depends~ or ~task-depends~ instead of ~depends~ | [[file:Projects.org::*Editing the manifest with ~bjo dep~][Editing the manifest]] |
+| ~dep add NAME --path DIR [--version V]~ | Adds a dependency on a directory. Takes ~--dev~ or ~--task~ too | |
+| ~dep add --nuget ID [--version V]~ | Adds a NuGet package, by default the newest | [[file:Projects.org::*NuGet packages][NuGet packages]] |
+| ~dep remove NAME~, ~dep remove --nuget ID~ | Removes a dependency or a NuGet package. ~--dev~ or ~--task~ says which clause, needed only when more than one has the name | |
+| ~dep list~ | The dependencies, the versions they ask for, and the versions the build uses | |
+| ~run [-d] [-c]~ | In a project: builds it, then runs its program | |
+| ~run . [ARGS...]~ | The same, with arguments for the program | |
+| ~run [-d] [-c] FILE [ARGS...]~ | Compiles ~FILE~ if it needs it, then runs it with ~ARGS~ | [[*When ~bjo~ recompiles][When ~bjo~ recompiles]] |
+| ~run --android [-c]~ | Builds the project's app for the connected device, installs and starts it, and shows its log | [[file:Projects.org::*Running on a device][Running on a device]] |
+| ~build [-d] [-c] [--locked]~ | In a project: fetches, then compiles the program, or every module of a library | |
+| ~build [-d] [-c] [--lib] FILE~ | Compiles ~FILE~ if it needs it, and stops | |
+| ~check [FILE...]~ | Reports every error the frontend finds, and writes nothing. With no file, every module of the project. Takes no build flags | |
+| ~raises FILE...~ | As ~check~, and prints the conditions each definition can raise, with the path to where each starts, and the .NET calls that no import declares. Takes no build flags | [[file:Syntax.org::*~bjo raises~ — which functions can raise a condition][~bjo raises~]] |
+| ~test [-d] [-c] [FILE...] [NAME...] [FLAGS...]~ | Builds and runs the test files named, or every file under ~tests/~. A ~NAME~, an argument that is not a file, runs only the tests whose names contain it. ~FLAGS~, such as ~--seed~ and ~--quick~, go to each file | [[file:Testing-design.org][Testing-design.org]], ~(std test)~ |
+| ~bench [-c] [FILE...] [NAME...] [FLAGS...]~ | Builds the benchmark files named, or every file under ~benches/~, in Release, and runs them. At a terminal with nothing named, a menu asks what to run. ~FLAGS~ go to the benchmark programs: ~--all~, ~--quick~, ~--save FILE~ and the others of ~(std bench)~ | |
+| ~publish [-c] [-o DIR] [--whole-stdlib] [FILE]~ | A release build of the project's program, or of ~FILE~, copied with everything it loads into one directory that runs from anywhere. Default: ~publish/~ beside it | [[file:Projects.org::*Publishing][Publishing]] |
+| ~publish --android [-c] [-o DIR]~ | A release build of the project's program as an Android app (an APK). Default: ~publish-android/~ in the project | [[file:Projects.org::*Android][Android]] |
+| ~fmt [--rewrite] [--check] [--diff] [PATH...]~ | Lays out source as ~bjo-mode~ does: the files and directories named, or every file under ~src/~, ~tests/~ and ~benches/~ | [[file:Syntax.org][Syntax.org]] |
+| ~fmt [--rewrite] [--diff] -~ | Lays out standard input, and writes the result, or the diff, to standard output | |
+| ~task [-d] [-c] [TASK] [ARGS...]~ | Runs a task of the project's ~tasks.bjo~ with ~ARGS~. With no task, lists them. ~bjo task TASK --help~ shows a task's help | [[file:Projects.org::*Tasks][Tasks]] |
+| ~sz COMMAND [ARGS...]~ | Reads samizdat documents and writes them as HTML or Markdown, checks them, or shows their outline. ~bjo sz --help~ lists the commands | [[file:Samizdat.org][Samizdat.org]] |
+| ~repl~ | The compiler's REPL. In a project, the project's packages can be imported. Takes no arguments | [[file:Repl.org][Repl.org]] |
+| ~rebjo~ | Builds the compiler and ~bjo.exe~. Takes no arguments | [[*~rebjo~, and what is *not* kept current][~rebjo~]] |
+| ~version~, ~--version~ | The versions of ~bjo~ (from ~git describe~ of its checkout) and .NET, the system, and where ~bjo~ is installed | |
+| ~completions SHELL~ | Prints a completion script for ~SHELL~: ~bash~, ~fish~ or ~zsh~. The script says how to install it | [[file:Projects.org::*Shell completions][Shell completions]] |
+| ~help~, ~-h~, ~--help~ | The usage | |
+
+~fmt~'s flags:
+
+- ~--check~ writes nothing, names each file that is not laid out, and exits
+  with 1 if there is one.
+- ~--diff~ writes nothing, and prints the changes as a unified diff.
+- ~--rewrite~ also rewrites the forms, in a program or in a module that
+  imports ~(std prelude)~:
+  - ~if~ and ~let~ as ~cond~ and ~def~: an ~if~ chain, a branch that is a
+    ~(let () ...)~ or a ~let~ with a ~def~ in its body, and a ~let~ that
+    ends a body.
+  - A two-arm ~match~ that ends a function's body, or an arm or a clause in
+    its return position, as a ~def~ of its ~(Ok ...)~ or ~(Some ...)~ arm.
+    The other arm is ~:propagate~ when it rebuilds its own case, as
+    ~((Err e) (Err e))~ does, ~:leave-with~ when it is one short form that
+    uses none of its names, and ~:leave~ otherwise. A match in a loop or a
+    lambda, with two short arms, a guard or more arms, is kept.
+  - ~(case k ((5) ...))~ as ~(5 ...)~.
+
+*** Flags
+
+| Flag | Taken by | Effect |
+|------+----------+--------|
+| ~-d~, ~--debug~ | ~run~, ~build~, ~test~, ~task~, ~sz~ | Unoptimized, for a debugger. Always recompiles, since the dumps a debug build writes are made by compiling |
+| ~-c~, ~--compile~ | ~run~, ~build~, ~test~, ~bench~, ~publish~, ~task~, ~sz~ | Compiles even when nothing has changed |
+| ~--lib~ | ~build~ | Builds a ~.dll~. A file with no ~main~ builds one anyway |
+| ~--locked~ | the commands that fetch a project's packages | Rejects any change to ~bjo.lock~ or ~packages.lock.json~: a difference from them is an error. For a build that must be the one the locks describe |
+| ~-o DIR~, ~--output DIR~ | ~publish~ | Where it writes. An existing directory is replaced only when an earlier publish made it |
+| ~--whole-stdlib~ | ~publish~ | Copies all of the standard library, sources and documentation included, for a program that reads Bjolang's own modules at run time. Otherwise only what the program links |
+| ~--android~ | ~publish~, ~run~ | The project's Android app, not its program |
+| ~-q~, ~--quiet~ | before any command | Says nothing about building ~bjo~ itself, unless that fails |
+| ~--~ | any command | Ends the flags, for a file whose name begins with a dash |
+
+*** Exit codes
+
+- ~bjo run~ exits with the program's code: ~main~'s return value.
+- ~bjo build~ and ~bjo check~ exit with the compiler's: 0, or 1 when the
+  source has errors.
+- ~bjo test~ exits with 1 when any test file failed, and says which.
+- ~bjo fmt~ exits with 1 when a file could not be laid out, or, with
+  ~--check~, when one is not laid out.
+- A command used wrongly, or an unknown one, prints what was wrong and exits
+  with 1.
+
+*** How ~bjo~ is built
+
+~bjo~ itself is split into modules imported by path — ~project.bjo~,
+~resolve.bjo~, ~git.bjo~, ~lock.bjo~, ~manifest.bjo~ — and the bootstrap script
+rebuilds ~bjo.exe~ when any of them has changed. It reads that out of
+~bjo/bjo.bjobuild~, which names every source the last build read, so nothing in
+the script knows what ~bjo~ imports.
+
+*** ~rebjo~, and what is *not* kept current
+
+The compiler is not something ~bjo~ keeps up to date. Editing ~*.fs~ or the
+runtime's ~*.cs~ changes nothing until ~bjo rebjo~ is run, and then it changes
+everything: a rebuilt ~Bjolang.dll~ is newer than every artefact, and each is
+rebuilt on the next command that wants it, because the compiler is one of the
+inputs the build record names.
+
+Asking on the way to every command would cost a walk of every ~.fs~ and ~.cs~
+in the tree, nearly always to answer "no", and a "yes" would start a compiler
+build in the middle of whatever had been asked for. Without it, an up-to-date
+~bjo build~ answers in about 40 ms. ~build_std.sh~ and ~run_tests.py~ do ask,
+through ~build_compiler.sh~.
+
+~rebjo~ is the one command the bootstrap script answers itself, and it has to
+be: it rebuilds ~bjo.exe~, which ~bjo.bjo~ is running from.
+
+*** The build record
+
+A build writes ~<source>.bjobuild~ beside the source: the mode it produced, the
+artefact, the compiler, every source it read, and every assembly it links —
+the runtime among them, since a program is compiled against that API and only
+resolves it at run time.
+
+#+BEGIN_SRC text
+mode release
+output /home/you/prog.exe
+compiler /home/you/bjolang/bin/compiler/Bjolang.dll
+source /home/you/prog.bjo
+source /home/you/parts/helpers.bjo
+dep /home/you/bjolang/lib/std/prelude.dll
+dep /home/you/bjolang/BjolangRuntime/bin/Release/net11.0/BjolangRuntime.dll
+#+END_SRC
+
+Deciding whether to compile is then a comparison of timestamps against that
+list, which is why ~bjo~ can answer in milliseconds where starting a compiler to
+ask would cost about half a second.
+
+The compiler writes it because the compiler is the only one that knows what is
+in it. An ~include~ is a path inside a form and an import is a module path
+resolved against the installation. A driver that worked those out from the
+text, with ~grep~ and ~awk~, could disagree with the compiler about what a
+module depends on. See ~Build.writeBuildRecord~.
+
+A program's record also has a ~link~ line for every assembly its resolver
+loads — modules, runtime and NuGet assemblies, each under its assembly name —
+and a ~native~ line for every native library. ~bjo publish~ copies those files
+and writes ~<program>.bjolinks~ beside the copy; a program that finds that file
+loads only what it names, by paths relative to itself. See
+[[file:Projects.org][Projects.org]].
+
+A record is written only after a build that succeeded, and never by ~--check~,
+which builds nothing.
+
+*** When ~bjo~ recompiles
+
+Nothing is rebuilt if the binary is newer than everything it was built from.
+That means the source file, every ~.bjo~ or ~.protobjo~ it imports or includes
+transitively, the standard library, and the compiler itself — a program built by
+a different compiler is stale even when nothing you wrote has changed.
+
+When only what it imports changed, ~bjo~ builds that first and then asks again,
+the way the compiler asks about a library (see [[*Early cutoff][Early cutoff]]): the program is
+still current if every newer file is a linked module whose interface is the
+one its record says it was built against, or a source such a module was built
+from. An edit to a function body in a dependency then rebuilds that module and
+runs the program as it is.
+
+Two cases always recompile:
+
+- ~-c~, which is what it is for.
+- ~-d~, because the dumps a debug build produces are a product of compiling, and
+  because the binary sitting there is almost certainly an optimized one.
+
+Which configuration the binary *is* comes from the record's first line. It used
+to be guessed at from a ~.pdb~ beside the binary, which stopped meaning anything
+when the compiler began emitting symbols for both — so every binary looked like
+a debug build, and the standard library was rebuilt on every invocation.
+
+** Compiler flags
+
+The compiler itself (~dotnet bin/compiler/Bjolang.dll~, or wherever
+~./build_compiler.sh --path~ says) takes:
+
+| Flag           | Effect                                                      |
+|----------------+-------------------------------------------------------------|
+| ~--lib~        | Compile to a ~.dll~ instead of an executable                |
+| ~-d~, ~--debug~ | Unoptimized, with symbols, for a debugger; writes nothing else |
+| ~--emit-cs FILE~ | The generated C#, into ~FILE~, in a debug build or not |
+| ~--emit-cs-beside~ | Each input's C# beside it as ~NAME.out.cs~; what a batch takes |
+| ~--dump-ast FILE~ | The typed AST code generation is given, into ~FILE~ |
+| ~--repl~       | Read, evaluate, print, loop. See [[file:Repl.org][Repl.org]] |
+| ~--help~       | Usage                                                       |
+
+A file with no ~main~ compiles to a library whether or not ~--lib~ was passed:
+an executable without an entry point does not link.
+
+A dump goes where its flag says, and nowhere without one: a debug build to step
+through leaves nothing in the working directory.
+
+*** Environment variables
+
+Diagnostic and escape-hatch settings, all off by default.
+
+| Variable                        | Effect                                                    |
+|---------------------------------+-----------------------------------------------------------|
+| ~BJOLANG_TIMING=1~              | Print a phase breakdown to stderr at exit                 |
+| ~BJOLANG_NO_CSC_SERVER=1~       | Do not hand the C# build to a VBCSCompiler server         |
+| ~BJOLANG_OUT_OF_PROCESS_DEPS=1~ | Build each imported module in a compiler process of its own |
+| ~BJOLANG_REPL_DIR=<dir>~        | Keep a REPL session's generated sources there             |
+| ~BJOLANG_NO_R2R=1~              | Do not use precompiled (ReadyToRun) code for std and the runtime |
+
+~BJOLANG_OUT_OF_PROCESS_DEPS~ resolves issues where builds fail only when modules 
+are compiled together. It isolates module-level state by compiling imported modules 
+in separate processes, preventing state leakage between them.
+
+~BJOLANG_NO_CSC_SERVER~ is for a VBCSCompiler server that has gone wrong, which
+is a failure with no good diagnostic. A build takes several times longer
+without it.
+
+~BJOLANG_NO_R2R~ is for work on the compiler or the standard library. See
+"ReadyToRun" below. A change to it makes every module stale, so the first
+build after it rebuilds the standard library.
+
+** The REPL
+
+: ./bjo/bjo repl
+
+At a terminal it edits its own lines: Tab completes, Enter with a bracket still
+open starts a new line, and earlier entries come back with the arrow keys and
+across sessions. An entry is a group of declarations or one expression, compiled by the same pipeline a build
+runs and emitted as an assembly of its own. [[file:Repl.org][Repl.org]] has the semantics: what
+redefinition does, what an ~impl~ written mid-session does and does not reach,
+and the three ways a signature arrives at a prompt.
+
+** ~main~
+
+The entry point takes the arguments, a ~(Vec string)~, and its answer is the
+process's exit code:
+
+#+BEGIN_SRC scheme
+(: main (-> (Vec string) int))
+#+END_SRC
+
+A ~main~ with no signature has its parameter declared ~(Vec string)~, so ~args~
+is a vec of strings by declaration rather than by whatever the body happened to
+constrain — ~(println (vec-ref args 0))~ on its own would otherwise leave the
+element type open, and a generic entry point is one nothing can call. What it
+returns is inferred. An int is the exit code; anything else, such as the unit a
+~println~ gives, exits with 0. A ~main~ with no parameter is given one: the
+arguments exist whether or not the program wants them, so
+
+#+BEGIN_SRC scheme
+(defun (main)
+  (println "hi"))
+#+END_SRC
+
+is a whole program, which prints and exits with 0, and ~(defun (main) ... 1)~
+exits with 1.
+
+A signature or a parameter type that says something else about the arguments
+is rejected:
+
+#+BEGIN_SRC text
+Type Error at prog.bjo:15: 'main' is a program's entry point and takes the
+arguments, a (Vec string). This one is (-> (Array string) int). A main written
+without a parameter is given the arguments anyway, and one that does not
+return an int exits with 0 — so the way to a different type is a signature or
+a parameter type, and there is nothing the entry point could pass it.
+#+END_SRC
+
+~main~ may be a ~defbjo~. That is the only way a program gets into fiber-land
+today, and the entry point drives the fiber to completion on the process's own
+thread; nothing else about its type changes.
+
+The generated ~Main~ builds a ~(Vec string)~ from the process arguments, calls
+~main~ with it, and *exits with what it answered*. A ~main~ ending in ~1~ is a
+program a shell, a test runner or ~bjo run~ sees fail. This implies that the ~main~ function must strictly adhere 
+to the expected signature; unexpected shapes will fail to compile.
+
+** Runtime assemblies
+
+Every compiled program links against a fixed set of support assemblies, named
+once in ~Paths.runtimeAssemblyNames~:
+
+| ~BjolangRuntime~ | the builtins — dynamic environment, conversions, ~Vec~ (RRB tree, in ~Rrb/~) and its cursor |
+| ~SchemeList~     | ~List~                                                   |
+| ~Bjoml~          | the concurrency runtime: fibers, promises, channels, CML events |
+
+Programs link them from ~Paths.runtimeDir~: the compiler's directory,
+~bin/compiler~, whose copies are precompiled, or ~BjolangRuntime/bin/Release~
+under ~BJOLANG_NO_R2R=1~. See "ReadyToRun" below.
+
+Those that carry no builtin type reach Bjolang through ~import/class~ and
+~import/extern~, in a library of their own. ~Map~ is not among them: it is
+written in Bjolang, in =(std prelude)=, over the trie nodes in
+~BjolangRuntime/HashTries~.
+
+Each is a submodule with a project of its own, referenced by
+~BjolangRuntime.csproj~ and *removed from its compile glob* — without the
+removal their sources are compiled a second time into ~BjolangRuntime~, which
+for a project with package references of its own simply fails.
+
+Three things follow from that list, and adding an assembly means doing all
+three:
+
+1. It is referenced when a program is compiled — by both the fast ~csc~ path and
+   the MSBuild fallback, which read the same list.
+2. Its directory is on the probe path of the resolver a compiled program
+   installs. Nothing is ever copied next to the output: an assembly has one home
+   and the program points back at it. A *package* dependency therefore has to be
+   copied into that directory, which is why ~BjolangRuntime.csproj~ restates
+   Bjoml's ~Microsoft.Extensions.ObjectPool~ reference and sets
+   ~CopyLocalLockFileAssemblies~.
+3. It is registered with the interop resolver before type checking, so
+   ~import/class~ and ~import/extern~ can name types in it. ~Type.GetType~
+   searches the core library and the compiler's own assembly and nothing else,
+   so without this a linked assembly is reachable at run time but not nameable
+   at compile time.
+
+** ReadyToRun
+
+The standard library and the runtime are precompiled with crossgen2, so that a
+program JIT-compiles less of them when it starts:
+
+- *A module of the standard library* is precompiled after its C# is compiled,
+  before its build record is written. Not a debug build, and not a module
+  outside ~lib/~. crossgen2 is the package that the compiler's own ReadyToRun
+  publish restores; without it, a module stays IL and runs the same.
+- *The runtime assemblies* need no step of their own. The compiler is
+  published with ReadyToRun, and ~bin/compiler~ has precompiled copies of
+  them, so programs link those (~Paths.runtimeDir~). MSBuild's
+  ~BjolangRuntime/bin/Release~ is left as it wrote it: a precompiled file there
+  would be copied over again by the next ~dotnet build~ of anything that
+  references the project.
+- *NuGet packages* are precompiled after a restore, into a cache outside the
+  NuGet cache, by ~--precompile-packages~. See "NuGet packages" in
+  [[file:Projects.org][Projects.org]] and ~Build.precompilePackages~.
+- *A published program's own modules* are precompiled in the output of
+  ~bjo publish~, by ~--precompile-published~: the program's ~.exe~ and the
+  assemblies under ~app/~ and ~packages/~. The builds stay IL, so that a
+  rebuild after an edit runs no crossgen2. On bjomarks-gui this made the
+  window appear 29 ms sooner, out of 640 ms.
+
+Each assembly is compiled alone. Compiling them as one version bubble lets
+them inline each other, but its code is only valid with the exact assemblies
+it was compiled with, and it was no faster when measured.
+
+Measured on 17 Advent of Code days, with ~call-counting-delay~ 0: the total
+went from 2.53 s to 2.27 s, and each short program started 11 to 20 ms
+sooner. A program that ran for a second ran as fast as before, because tiered
+compilation compiles a hot method again with full optimization. A full
+rebuild of the standard library takes about 0.8 s longer, out of 12 s.
+
+*Without tiered compilation* the precompiled code is never compiled again, so
+a hot loop in the runtime or the standard library runs it for the whole run:
+one program went from 1.1 s to 1.4 s. The compiler warns when a program is
+built with ~(runtime (tiered-compilation #f))~. Such a program is faster with a
+standard library built under ~BJOLANG_NO_R2R=1~. The host can not be told to
+skip only these assemblies' precompiled code: ~DOTNET_ReadyToRun=0~ turns off
+.NET's own as well.
+
+~BJOLANG_NO_R2R=1~ turns both off: modules are not precompiled, and programs
+link MSBuild's runtime assemblies. A change to it changes where the runtime is,
+so every module and program built before it is stale.
+
+** Optimization
+
+Output is optimized unless you pass ~-d~. The difference is not marginal: a
+debug build is marked debuggable, which tells the JIT not to optimize it, and
+the same generated C# then runs several times slower. A counting loop over
+4×10⁹ iterations measured 0.77 s optimized against 6.9 s unoptimized — the
+optimized figure being identical to the same loop written by hand in C#.
+
+Use ~-d~ to read the generated code or to step through it, not to run it.

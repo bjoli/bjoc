@@ -1,0 +1,697 @@
+;; This Source Code Form is subject to the terms of the Mozilla Public
+;; License, v. 2.0. If a copy of the MPL was not distributed with this
+;; file, You can obtain one at http://mozilla.org/MPL/2.0/.
+;;
+;; As a special exception to the Mozilla Public License, version 2.0, if you
+;; compile your application source code and portions of this software are
+;; embedded into the generated object code or executable form as a normal
+;; consequence of the compilation process (such as inline functions,
+;; templates, generics, or macros), you may redistribute such embedded portions
+;; in such object code or executable form without complying with the source code
+;; availability requirements or notice obligations of Section 3 of the MPL 2.0.
+
+;; std/simpletest.bjo — basic test assertion module.
+
+(export
+  expect expect-true fail
+  default-test-deadline overran?
+  FakeFs fake-fs fake-fs-written fake-fs-contents fake-fs-set-modified!
+  ;; The handlers, one per `FS` operation. Exported because the
+  ;; `with-fake-fs` templates name them.
+  fake-fs-reader fake-fs-writer fake-fs-info fake-fs-list
+  fake-fs-create-directory fake-fs-delete-file fake-fs-delete-directory
+  fake-fs-move fake-fs-mode fake-fs-set-mode fake-fs-identity)
+
+(import (std prelude))
+(import (std effect))
+(import (std syntax-match))
+
+(:doc #:file "simpletest.bjodoc")
+
+;; A failure makes the program exit 1 even when `main` answers 0, so that a
+;; test run is a command a shell or CI can check.
+(import/extern
+  (set-exit-code! (: System.Environment.ExitCode (-> int void) #:set #:no-raise)))
+
+(: (-> string void))
+(defun (failed! message)
+  (println message)
+  (set-exit-code! 1))
+
+;; Asserts equality and prints result.
+(: (-> string %a %a void) (where (Eq %a) (Written %a)))
+(defun (expect label actual wanted)
+  (if (= actual wanted)
+      (println #"ok: ${label}")
+      ;; Written, so that "1" and 1 cannot read the same.
+      (failed! #"FAILURE: ${label} gave ${(written actual)} but wanted ${(written wanted)}")))
+
+;; Asserts boolean and prints result.
+(: (-> string bool void))
+(defun (expect-true label ok)
+  (if ok
+      (println #"ok: ${label}")
+      (failed! #"FAILURE: ${label}")))
+
+;; Marks a failing branch.
+(: (-> string void))
+(defun (fail label)
+  (failed! #"FAILURE: ${label}"))
+
+;; ---------------------------------------------------------------------------
+;; A test body, under a scope
+;; ---------------------------------------------------------------------------
+;;
+;; `(with-test "name" body ...)` runs the body under a deadline and asserts that
+;; it did not leave a resource behind:
+;;
+;;     (with-test "reads the fixture"
+;;       (with-fake-fs (("a.txt" "hello"))
+;;         (expect "read it" (call-with-input-file "a.txt" read-all) (Ok "hello"))))
+;;
+;; Four things come from the scope rather than from the harness. A test gets a
+;; timeout, so a leaked fiber is a failure that names the test instead of a
+;; suite that hangs. A fiber the body spawned is waited for, so an assertion
+;; inside one cannot be missed. Resources the body opened are released. And
+;; several failures in one body are reported together rather than only the
+;; first.
+;;
+;; We check if the test left any resources open *before* the scope finishes.
+;; If we checked after, the scope would have already silently cleaned them up!
+;; We want tests to explicitly fail if they forget to close their files.
+;;
+;; You can disable this check using `#:open-ok` (useful if you are specifically
+;; testing that cleanup happens on scope-close).
+;;
+;; `#:within d`, a Duration, overrides the deadline.
+;;
+;; We catch `System.Exception` here to handle `Cancelled` exceptions caused by timeouts.
+;;
+;; Normally, catching and hiding a cancellation is a terrible idea in structured
+;; concurrency. But since this is the top-level test runner, we *want* to catch
+;; it. Doing so lets us report a clean failure with the test's name, instead
+;; of crashing and dumping an unhelpful stack trace.
+
+(: (-> Duration))
+(defun (default-test-deadline)
+  (seconds 5))
+
+(: (-> Syntax Syntax))
+(defun (leak-check name)
+  #'(let ((left (scope-owned-count (current-scope))))
+      (unless (= left 0)
+        (fail (string-append
+               ,name
+               (string-append " left " (string-append (int->string left) " resource(s) open")))))))
+
+;; Whether the deadline was what ended the scope.
+;;
+;; A fiber the body leaked is *cancelled* by the deadline rather than failing,
+;; and a cancelled child is not a failure - so the scope closes cleanly and the
+;; test would otherwise pass, slowly. The token carries the reason, so the
+;; scope is kept in a box and the reason read after it has closed.
+(: (-> (Box (Option Scope)) bool))
+(defun (overran? holder)
+  (def (Some s) (box-ref holder)
+    :leave-with #f)
+  (match (cancel-reason (scope-token s))
+    ((Some Deadline) #t)
+    (_ #f)))
+
+(: (-> Syntax Syntax bool (List Syntax) Syntax))
+(defun (test-expansion name ms check body)
+  (def core
+    (if check
+        #'(let ()
+            ,@body
+            ,(leak-check name)
+            unit)
+        #'(let ()
+            ,@body
+            unit)))
+  #'(let ((holder (make-box None)))
+      (match (try
+               (with-deadline ,ms
+                 (let ()
+                   (box-set! holder (Some (current-scope)))
+                   ,core))
+               #:catch (System.Exception))
+        ((Ok _)
+         (when (overran? holder)
+           (fail (string-append ,name
+                                " ran past its deadline: something it started never finished"))))
+        ((Err e) (fail (string-append ,name (string-append " did not finish: " (.-Message e))))))))
+
+(def/macro (with-test form inject compare)
+  (syntax-match form
+    ((_ name #:within ms #:open-ok first body ...) (test-expansion name ms #f (cons first body)))
+    ((_ name #:within ms first body ...) (test-expansion name ms #t (cons first body)))
+    ((_ name #:open-ok first body ...)
+     (test-expansion name #'(default-test-deadline) #f (cons first body)))
+    ((_ name first body ...) (test-expansion name #'(default-test-deadline) #t (cons first body)))
+    (bad
+     (syntax-error bad
+                   "with-test takes a name and a body: (with-test \"name\" body ...), optionally \
+                    #:within d, a Duration, and #:open-ok."))))
+
+;; ---------------------------------------------------------------------------
+;; A filesystem that is not one
+;; ---------------------------------------------------------------------------
+;;
+;; `with-fake-fs` installs a handler for every operation of the prelude's `FS`
+;; effect, so everything that reaches the disk through it - the text and byte
+;; openers, `file-read-text` and its neighbours, `file-exists?`, `file-delete`,
+;; `file-move` and the directory functions - answers out of a map instead:
+;;
+;;     (with-fake-fs (("notes.txt" "a b c")
+;;                    ("empty.txt" ""))
+;;       (expect "read it back" (call-with-input-file "notes.txt" read-all) (Ok "a b c")))
+;;
+;; A seeded path is a file, and every directory above one exists. A path
+;; written inside it is readable afterwards. `with-fake-fs-of` installs an
+;; existing `FakeFs`, so that `(fake-fs-written fs "out.txt")` can read back
+;; what was written - which works after the port has been closed, because
+;; `MemoryStream.ToArray` does.
+;;
+;; Paths are compared as text after one normalization: backslashes become
+;; slashes, and a leading "./" and a trailing "/" are dropped. "" and "." are
+;; the root. Nothing resolves "..", and a relative path is not made absolute, so
+;; "a.txt" and "/tmp/a.txt" are different files.
+;;
+;; A failure answers the exception type the .NET call would raise, so a test
+;; that matches on the error matches either way.
+;;
+;; The fake has a clock of its own, so that a test about modified times does
+;; not depend on how fast it runs. It starts at 2000-01-01T00:00:00Z, which is
+;; every seed's time, and each write opened and each directory created moves it
+;; one second on and stamps the path: something written later is always newer.
+;; A move keeps the times it moves, as a rename does on a disk.
+;; `(fake-fs-set-modified! fs path ms)` sets one by hand.
+;;
+;; A file's mode is 0o644 and a directory's 0o755 until `file-set-mode!`
+;; sets it. A move keeps the modes it moves, and a delete forgets them.
+;;
+;; A path's identity is device 1 and an inode numbered from 1 in the order
+;; paths are first asked about. A move keeps it, and a delete forgets it. The
+;; fake has no links, so no two paths share one.
+;;
+;; The openers answer a `MemoryStream`, and the ports over it are built and
+;; owned by the same code that builds them over a file - so a fake port is
+;; registered on the scope the open happened in, and a leak test over a fake
+;; filesystem means what it means over a real one.
+;;
+;; `with-fake-fs` is a handler frame, not a scope: it does not wait for a fiber
+;; spawned inside it. The fiber keeps the fake - a spawn takes the environment
+;; as it stood at the spawn - but the body's assertions, and `with-test`'s leak
+;; check, run before the fiber is done. So a fiber that reads or writes the fake
+;; goes inside a `with-scope` of its own, inside `with-fake-fs`. No scope is
+;; opened here, because one would hide from `with-test` what the body left open.
+
+(import/class
+  (ClrStream (: System.IO.Stream))
+  (MemoryStream (: System.IO.MemoryStream (-> MemoryStream) #:no-raise))
+  (Encoding (: System.Text.Encoding))
+  (FileNotFound (: System.IO.FileNotFoundException (-> string FileNotFound) #:no-raise))
+  (DirectoryNotFound (: System.IO.DirectoryNotFoundException (-> string DirectoryNotFound) #:no-raise))
+  (IOException (: System.IO.IOException (-> string IOException) #:no-raise))
+  (AccessDenied (: System.UnauthorizedAccessException (-> string AccessDenied) #:no-raise)))
+
+(import/extern
+  (clr-utf8 (: System.Text.Encoding.UTF8 #:get #:no-raise))
+  ;; Every stream here is a MemoryStream, whose position raises no I/O failure.
+  (memory-position! (: System.IO.MemoryStream.Position (-> MemoryStream long void) #:set #:no-raise)))
+
+;; A seeded file holds its text. A written one holds the stream it was written
+;; through, which is read when the file is: the writer may still be open, and a
+;; read sees what has reached the stream so far, as a read of a real file sees
+;; what has been flushed.
+(type (: FakeEntry (Union (: FakeText string)
+                          (: FakeWritten MemoryStream)
+                          FakeDir)))
+
+;; Mutable because a write has to be visible to a later read. `modified` holds
+;; the time of every path something stamped; any other path has the clock's
+;; start. `modes` holds the mode of every path whose mode was set. `inodes`
+;; holds the inode of every path asked about, and `last-inode` the latest.
+(type (: FakeFs
+         #:opaque
+         (Record (: entries (Map string FakeEntry) #:mutable)
+                 (: modified (Map string long) #:mutable)
+                 (: modes (Map string int) #:mutable)
+                 (: inodes (Map string long) #:mutable)
+                 (: last-inode long #:mutable)
+                 (: clock long #:mutable))))
+
+(: int)
+(def fake-file-mode 0o644)
+(: int)
+(def fake-dir-mode 0o755)
+
+;; 2000-01-01T00:00:00Z, in Unix milliseconds.
+(: long)
+(def fake-epoch-ms 946684800000L)
+
+;; What follows `prefix` in `s`, which starts with it.
+(: (-> string string string))
+(defun (after-prefix s prefix)
+  (let go ((c (string-cursor-start s))
+           (n (string-count prefix)))
+    (if (= n 0)
+        (substring s c (string-cursor-end s))
+        (go (string-cursor-next s c) (- n 1)))))
+
+(: (-> string string))
+(defun (fake-path path)
+  (let loop ((p (string-replace path "\\" "/")))
+    (cond
+      ((= p ".") "")
+      ((string-starts-with? p "./") (loop (after-prefix p "./")))
+      ((and (string-ends-with? p "/") (> (string-length p) 1))
+       (loop (substring p (string-cursor-start p) (string-cursor-prev p (string-cursor-end p)))))
+      (else p))))
+
+(: (-> string string))
+(defun (fake-parent path)
+  (match (string-search-backward path "/")
+    ((Some at) (substring path (string-cursor-start path) at))
+    (None "")))
+
+;; "" for the root, so that a child of the root is its own name.
+(: (-> string string))
+(defun (fake-prefix path)
+  (if (string-empty? path)
+      ""
+      (str path "/")))
+
+;; Every directory above `path` gets an entry of its own, so that it outlives
+;; its contents: emptying a directory does not delete it.
+(: (-> (Map string FakeEntry) string (Map string FakeEntry)))
+(defun (fake-with-ancestors m path)
+  (let loop ((m m)
+             (dir (fake-parent path)))
+    (if (or (string-empty? dir) (map-has-key? m dir))
+        m
+        (loop (map-set m dir FakeDir) (fake-parent dir)))))
+
+(: (-> (List (Tuple string string)) FakeFs))
+(defun (fake-fs seeds)
+  (FakeFs (entries (list-foldl (fun (seed m)
+                                 (def (raw text) seed)
+                                 (def path (fake-path raw))
+                                 (map-set (fake-with-ancestors m path) path (FakeText text)))
+                               (map-empty)
+                               seeds))
+          (modified (map-empty))
+          (modes (map-empty))
+          (inodes (map-empty))
+          (last-inode 0L)
+          (clock fake-epoch-ms)))
+
+(: (-> FakeFs (Map string FakeEntry)))
+(defun (fake-entries fs)
+  (record-ref fs entries))
+
+(: (-> FakeFs (Map string FakeEntry) void))
+(defun (fake-update! fs m)
+  (record-set! fs (entries m)))
+
+;; Moves the clock one second on, and gives `path` the new time.
+(: (-> FakeFs string void))
+(defun (fake-stamp! fs path)
+  (def now (+ (record-ref fs clock) 1000L))
+  (record-set! fs (clock now) (modified (map-set (record-ref fs modified) path now))))
+
+(: (-> FakeFs string void))
+(defun (fake-forget-time! fs path)
+  (record-set! fs
+               (modified (map-remove (record-ref fs modified) path))
+               (modes (map-remove (record-ref fs modes) path))
+               (inodes (map-remove (record-ref fs inodes) path))))
+
+(: (-> FakeFs string long void))
+(defun (fake-fs-set-modified! fs path ms)
+  (record-set! fs (modified (map-set (record-ref fs modified) (fake-path path) ms))))
+
+(: (-> (Array byte) string))
+(defun (fake-bytes->text bytes)
+  (.GetString (cast Encoding clr-utf8) bytes))
+
+(: (-> string (Array byte)))
+(defun (fake-text->bytes text)
+  (.GetBytes (cast Encoding clr-utf8) text))
+
+;; What a file entry holds. `None` for a directory.
+(: (-> FakeEntry (Option string)))
+(defun (fake-entry-text entry)
+  (match entry
+    ((FakeText text) (Some text))
+    ((FakeWritten s) (Some (fake-bytes->text (.ToArray s))))
+    (FakeDir None)))
+
+;; What a file entry holds, as bytes. Reading and appending go through this
+;; rather than through the text, so that bytes that are not UTF-8 come back as
+;; they were written.
+(: (-> FakeEntry (Option (Array byte))))
+(defun (fake-entry-bytes entry)
+  (match entry
+    ((FakeText text) (Some (fake-text->bytes text)))
+    ((FakeWritten s) (Some (.ToArray s)))
+    (FakeDir None)))
+
+(: (-> FakeFs string (Option (Array byte))))
+(defun (fake-bytes-at fs path)
+  (def (Some entry) (map-try-ref (fake-entries fs) path) :propagate)
+  (fake-entry-bytes entry))
+
+;; In bytes, as a file on a disk would be.
+(: (-> FakeEntry long))
+(defun (fake-entry-size entry)
+  (match (fake-entry-bytes entry)
+    ((Some bytes) (cast System.Int64 (array-length bytes)))
+    (None 0L)))
+
+;; A path that is no entry of its own is still a directory when something is
+;; below it.
+(: (-> FakeFs string (Option FsKind)))
+(defun (fake-kind fs path)
+  (if (string-empty? path)
+      (Some FsDirectory)
+      (match (map-try-ref (fake-entries fs) path)
+        ((Some FakeDir) (Some FsDirectory))
+        ((Some _) (Some FsFile))
+        (None
+         (if (map-any? (fun (k v) (string-starts-with? k (fake-prefix path))) (fake-entries fs))
+             (Some FsDirectory)
+             None)))))
+
+(: (-> FakeFs string (Option FsInfo)))
+(defun (fake-info fs path)
+  (option-map (fun (k)
+                (FsInfo (kind k)
+                        (size (match (map-try-ref (fake-entries fs) path)
+                                ((Some entry) (fake-entry-size entry))
+                                (None 0L)))
+                        (modified-ms (map-ref-or (record-ref fs modified) path fake-epoch-ms))
+                        (link? #f)))
+              (fake-kind fs path)))
+
+(: (-> FakeFs string bool))
+(defun (fake-dir? fs path)
+  (match (fake-kind fs path)
+    ((Some FsDirectory) #t)
+    (_ #f)))
+
+;; What a file holds, whether it was seeded or written.
+(: (-> FakeFs string (Option string)))
+(defun (fake-fs-contents fs path)
+  (def (Some entry) (map-try-ref (fake-entries fs) (fake-path path)) :propagate)
+  (fake-entry-text entry))
+
+(: (-> (Array byte) MemoryStream))
+(defun (fake-memory-stream bytes)
+  (def s (MemoryStream.))
+  (.Write s bytes 0 (array-length bytes))
+  (memory-position! s 0L)
+  s)
+
+(: (-> string (Result FsError %a)))
+(defun (not-found path)
+  (Err (NotFound (as-path path)
+                 (cast Exception (FileNotFound. #"the fake filesystem has no file ${path}")))))
+
+(: (-> string (Result FsError %a)))
+(defun (no-directory path)
+  (Err (NotFound (as-path path)
+                 (cast Exception
+                       (DirectoryNotFound. #"the fake filesystem has no directory ${path}")))))
+
+;; `make` is the case, such as `AlreadyExists`.
+(: (-> (-> Path Exception FsError) string string (Result FsError %a)))
+(defun (io-error make path message)
+  (Err (make (as-path path) (cast Exception (IOException. message)))))
+
+(: (-> string (Result FsError %a)))
+(defun (access-denied path)
+  (Err (IsDirectory
+        (as-path path)
+        (cast Exception (AccessDenied. #"the fake filesystem cannot do that to directory ${path}")))))
+
+;; --- The handlers --------------------------------------------------------------
+
+(: (-> FakeFs (-> Path (Result FsError ClrStream))))
+(defun (fake-fs-reader fs)
+  (fun (raw)
+    (def path (fake-path (path->string/lossy raw)))
+    (match (fake-kind fs path)
+      ((Some FsDirectory) (access-denied path))
+      ((Some _)
+       (match (fake-bytes-at fs path)
+         ((Some bytes) (Ok (cast ClrStream (fake-memory-stream bytes))))
+         (None (not-found path))))
+      (None
+       (if (fake-dir? fs (fake-parent path))
+           (not-found path)
+           (no-directory path))))))
+
+;; `Append` starts the new stream with what the path held.
+(: (-> FakeFs (-> Path WriteMode (Result FsError ClrStream))))
+(defun (fake-fs-writer fs)
+  (fun (raw mode)
+    (def path (fake-path (path->string/lossy raw)))
+    (def kind (fake-kind fs path))
+    (cond
+      ((not (fake-dir? fs (fake-parent path))) (no-directory path))
+      (else
+       (match (Tuple mode kind)
+         ((Tuple _ (Some FsDirectory)) (access-denied path))
+         ((Tuple CreateNew (Some FsFile))
+          (io-error AlreadyExists path #"the fake filesystem already has ${path}"))
+         (_
+          (def s
+            (match (Tuple mode (fake-bytes-at fs path))
+              ((Tuple Append (Some bytes))
+               (def m (fake-memory-stream bytes))
+               (memory-position! m (.-Length m))
+               m)
+              (_ (MemoryStream.))))
+          (fake-update! fs (map-set (fake-entries fs) path (FakeWritten s)))
+          (fake-stamp! fs path)
+          (Ok (cast ClrStream s))))))))
+
+(: (-> FakeFs (-> Path (Option FsInfo))))
+(defun (fake-fs-info fs)
+  (fun (raw) (fake-info fs (fake-path (path->string/lossy raw)))))
+
+;; The entries, with whole paths, sorted. The fake has no links.
+(: (-> FakeFs (-> Path (Result FsError (Vec FsEntry)))))
+(defun (fake-fs-list fs)
+  (fun (raw)
+    (def path (fake-path (path->string/lossy raw)))
+    (def prefix (fake-prefix path))
+    (if (not (fake-dir? fs path))
+        (no-directory path)
+        (let ((children (map-fold
+                         (fun (k v found)
+                           (if (and (string-starts-with? k prefix) (not (= k path)))
+                               (let* ((rest (after-prefix k prefix))
+                                      (child (match (string-search rest "/")
+                                               ((Some at)
+                                                (substring rest (string-cursor-start rest) at))
+                                               (None rest))))
+                                 (map-set found (str prefix child) child))
+                               found))
+                         (map-empty)
+                         (fake-entries fs))))
+          (Ok (list->vec (loop (:for whole (list-sort (->list (map-keys children))))
+                               (:acc (listing (FsEntry (entry-path (as-path whole))
+                                                       (entry-name (string->bytestring
+                                                                    (map-ref children whole)))
+                                                       (entry-kind (match (fake-kind fs whole)
+                                                                     ((Some k) k)
+                                                                     (None FsFile)))))))))))))
+
+;; Every missing directory along the path, as `Directory.CreateDirectory`.
+(: (-> FakeFs (-> Path (Result FsError Unit))))
+(defun (fake-fs-create-directory fs)
+  (fun (raw)
+    (def path (fake-path (path->string/lossy raw)))
+    (match (fake-kind fs path)
+      ((Some FsDirectory) (Ok unit))
+      ((Some _) (io-error AlreadyExists path #"the fake filesystem has a file at ${path}"))
+      (None
+       (fake-update! fs (map-set (fake-with-ancestors (fake-entries fs) path) path FakeDir))
+       (fake-stamp! fs path)
+       (Ok unit)))))
+
+;; A missing file is not an error, as with `File.Delete`.
+(: (-> FakeFs (-> Path (Result FsError Unit))))
+(defun (fake-fs-delete-file fs)
+  (fun (raw)
+    (def path (fake-path (path->string/lossy raw)))
+    (match (fake-kind fs path)
+      ((Some FsDirectory) (access-denied path))
+      ((Some _)
+       (fake-update! fs (map-remove (fake-entries fs) path))
+       (fake-forget-time! fs path)
+       (Ok unit))
+      (None (Ok unit)))))
+
+(: (-> FakeFs (-> Path (Result FsError Unit))))
+(defun (fake-fs-delete-directory fs)
+  (fun (raw)
+    (def path (fake-path (path->string/lossy raw)))
+    (def prefix (fake-prefix path))
+    (match (fake-kind fs path)
+      (None (no-directory path))
+      ((Some FsDirectory)
+       (cond
+         ((string-empty? path) (io-error Io path "the fake filesystem's root cannot be deleted"))
+         ((map-any? (fun (k v) (string-starts-with? k prefix)) (fake-entries fs))
+          (io-error NotEmpty path #"the fake directory ${path} is not empty"))
+         (else
+          (fake-update! fs (map-remove (fake-entries fs) path))
+          (fake-forget-time! fs path)
+          (Ok unit))))
+      ((Some _)
+       (io-error NotDirectory path #"the fake filesystem has a file, not a directory, at ${path}")))))
+
+;; `m` with `from`, and everything below it, renamed to `to`. Generic, because
+;; the entries and their times move by the same renaming.
+(: (-> (Map string %v) string string (Map string %v)))
+(defun (fake-renamed m from to)
+  (def from-prefix (fake-prefix from))
+  (map-fold (fun (k v acc)
+              (cond
+                ((= k from) (map-set acc to v))
+                ((string-starts-with? k from-prefix)
+                 (map-set acc (str to "/" (after-prefix k from-prefix)) v))
+                (else (map-set acc k v))))
+            (map-empty)
+            m))
+
+;; A file, or a directory and everything below it. Fails if `to` exists,
+;; unless `MoveReplace` asks to replace a file there with a file. The source is
+;; checked first, as `File.Move` does.
+(: (-> FakeFs (-> Path Path MoveMode (Result FsError Unit))))
+(defun (fake-fs-move fs)
+  (fun (raw-from raw-to mode)
+    (def from (fake-path (path->string/lossy raw-from)))
+    (def to (fake-path (path->string/lossy raw-to)))
+    (def from-kind (fake-kind fs from))
+    (def to-kind (fake-kind fs to))
+    (def replacing
+      (match (Tuple mode from-kind to-kind)
+        ((Tuple MoveReplace (Some FsFile) (Some FsFile)) #t)
+        (_ #f)))
+    (cond
+      ((none? from-kind) (not-found from))
+      ((and (some? to-kind) (not replacing))
+       (io-error AlreadyExists to #"the fake filesystem already has ${to}"))
+      ((not (fake-dir? fs (fake-parent to))) (no-directory to))
+      (else
+       (when replacing
+         (fake-update! fs (map-remove (fake-entries fs) to))
+         (fake-forget-time! fs to))
+       (fake-update! fs (fake-renamed (fake-entries fs) from to))
+       (record-set! fs
+                    (modified (fake-renamed (record-ref fs modified) from to))
+                    (modes (fake-renamed (record-ref fs modes) from to))
+                    (inodes (fake-renamed (record-ref fs inodes) from to)))
+       (Ok unit)))))
+
+;; The mode of a path, 0o644 for a file and 0o755 for a directory until one
+;; is set. `None` when nothing is there.
+(: (-> FakeFs (-> Path (Option int))))
+(defun (fake-fs-mode fs)
+  (fun (raw)
+    (def path (fake-path (path->string/lossy raw)))
+    (option-map (fun (kind)
+                  (map-ref-or (record-ref fs modes)
+                              path
+                              (match kind
+                                (FsDirectory fake-dir-mode)
+                                (_ fake-file-mode))))
+                (fake-kind fs path))))
+
+;; The identity of a path: device 1, and the path's inode, numbered when it
+;; is first asked about. `None` when nothing is there.
+(: (-> FakeFs (-> Path (Option FsIdentity))))
+(defun (fake-fs-identity fs)
+  (fun (raw)
+    (def path (fake-path (path->string/lossy raw)))
+    (option-map (fun (_)
+                  (def inode
+                    (match (map-try-ref (record-ref fs inodes) path)
+                      ((Some n) n)
+                      (None
+                       (def n (+ (record-ref fs last-inode) 1L))
+                       (record-set! fs (last-inode n) (inodes (map-set (record-ref fs inodes) path n)))
+                       n)))
+                  (FsIdentity (device 1L) (inode inode)))
+                (fake-kind fs path))))
+
+;; Sets the mode of a path. A missing path answers
+;; `System.IO.FileNotFoundException`, and a mode outside 0o0 to 0o7777
+;; `System.IO.IOException`.
+(: (-> FakeFs (-> Path int (Result FsError Unit))))
+(defun (fake-fs-set-mode fs)
+  (fun (raw mode)
+    (def path (fake-path (path->string/lossy raw)))
+    (cond
+      ((none? (fake-kind fs path)) (not-found path))
+      ((or (< mode 0) (> mode 0o7777)) (io-error Io path #"${(int->string mode)} is not a Unix file mode"))
+      (else
+       (record-set! fs (modes (map-set (record-ref fs modes) path mode)))
+       (Ok unit)))))
+
+;; What was written to `path`, or `None` if nothing was. A seeded file nobody
+;; wrote is `None`.
+(: (-> FakeFs string (Option string)))
+(defun (fake-fs-written fs path)
+  (match (map-try-ref (fake-entries fs) (fake-path path))
+    ((Some (FakeWritten s)) (Some (fake-bytes->text (.ToArray s))))
+    (_ None)))
+
+;; --- The forms -----------------------------------------------------------------
+;;
+;; The operation names go through `inject`, so they arrive at `with-handler`
+;; unrenamed. `with-handler` derives the cell it binds from the name it is
+;; given, and a renamed `open-read-stream` would derive a cell nothing
+;; declares. Any macro that writes a `with-handler` has to do this.
+
+(: (-> (-> Symbol Syntax) string Syntax))
+(defun (fake-op inject name)
+  (inject (string->symbol name)))
+
+;; `(with-fake-fs-of fs body ...)`: install `fs` for the body.
+(def/macro (with-fake-fs-of form inject compare)
+  (syntax-match form
+    ((_ fs first body ...)
+     #'(let ((the-fs ,fs))
+         (with-handler ((,(fake-op inject "open-read-stream") (fake-fs-reader the-fs))
+                        (,(fake-op inject "open-write-stream") (fake-fs-writer the-fs))
+                        (,(fake-op inject "fs-info") (fake-fs-info the-fs))
+                        (,(fake-op inject "fs-list") (fake-fs-list the-fs))
+                        (,(fake-op inject "fs-create-directory") (fake-fs-create-directory the-fs))
+                        (,(fake-op inject "fs-delete-file") (fake-fs-delete-file the-fs))
+                        (,(fake-op inject "fs-delete-directory") (fake-fs-delete-directory the-fs))
+                        (,(fake-op inject "fs-move") (fake-fs-move the-fs))
+                        (,(fake-op inject "fs-mode") (fake-fs-mode the-fs))
+                        (,(fake-op inject "fs-set-mode") (fake-fs-set-mode the-fs))
+                        (,(fake-op inject "fs-identity") (fake-fs-identity the-fs)))
+           ,first
+           ,@body)))
+    (bad
+     (syntax-error bad "with-fake-fs-of takes a FakeFs and a body: (with-fake-fs-of fs body ...)"))))
+
+;; `(with-fake-fs ((path contents) ...) body ...)`: a fresh one, seeded.
+(def/macro (with-fake-fs form inject compare)
+  (syntax-match form
+    ((_ ((path text) ...) first body ...)
+     #'(with-fake-fs-of (fake-fs (list ,@{listing #'(Tuple ,p ,t) (:for p path) (:for t text)}))
+         ,first
+         ,@body))
+    (bad
+     (syntax-error bad
+                   "with-fake-fs takes a list of (path contents) pairs and a body: \
+                    (with-fake-fs ((\"a.txt\" \"hello\")) body ...)"))))

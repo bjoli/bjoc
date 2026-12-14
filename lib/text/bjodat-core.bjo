@@ -1,0 +1,2095 @@
+;; text/bjodat-core.bjo
+;;
+;; The bjodat value, the reader and the writer. The reader reads the document's
+;; UTF-8 bytes.
+;;
+;; **This is the machinery, not the interface.** `(text bjodat)` is what a
+;; program imports: it declares a record and generates a decoder that reads the
+;; text straight into it, with no `Bjodat` value in between. What is here is
+;; what that decoder is built out of, and what a program reaches for directly
+;; only when the shape of its data is not known until run time.
+;;
+;; A program that declares records with `def/bjodat-type` does not need this
+;; module: `(text bjodat)` re-exports `Bjodat`, `Reader` and the one-pass
+;; driver, so one import covers the generator, the traits and the writer. What
+;; is left here, and the reason to import it by name, is the *tree* —
+;; `parse-bjodat`, `bjodat-ref` and the entry accessors.
+;;
+;; It used to be imported alongside `(text bjodat)` always, and the comment
+;; here said a facade could not spare you the second line. It can; I was wrong
+;; about what `re-export` could be made to do. See `re-export` in
+;; `Docs/MODULES.org`.
+;;
+;; Source's shapes, read as data: a bare identifier is a Symbol rather than a
+;; reference, and `{...}` is a map rather than a comprehension. A file is a
+;; stream of values.
+;;
+;; A map is held as a *flat* vec of alternating key and value, in the order it
+;; was written. Not a trie, for two reasons that a benchmark settled: building
+;; one is about seventy percent of what reading a keyed document costs, and a
+;; record decoded from it reads every field once and then throws it away. A
+;; linear scan of reference comparisons over a handful of interned keywords is
+;; cheaper than hashing them. Keeping the order is what lets a value be written
+;; back out looking like what was read.
+
+(export
+  Bjodat
+  bjodat-max-depth
+  read-bjodat parse-bjodat
+  read-bjodat-all parse-bjodat-all
+  bjodat->string
+  bjodat-entry-count bjodat-entry-key bjodat-entry-value bjodat-ref
+  ;; What a generated one-pass decoder drives. Not an API for people: see the
+  ;; section it is defined in.
+  Reader
+  open-map! next-key! end-entry! key=? field-value skip-value!
+  ;; The same, for a record written as a tagged form: `(tag (field value) ...)`.
+  open-form! next-field! end-clause! clause-value skip-clause! clause-values!
+  read-one-pass parse-one-pass read-one-pass-all parse-one-pass-all)
+
+(import (std prelude))
+(import (only (std ports) read-bytes))
+(import (std maths))
+(import (std simd))
+
+;; Every export is documented there; the module doc is too.
+(:doc #:file "bjodat-core.bjodoc")
+
+;; Each is given text the reader has checked, so a FormatException would be a
+;; mistake of the reader, a defect, and none is declared. A long that does not
+;; fit overflows, and is read again as a double.
+(import/extern
+  (clr-to-long   (: Bjolang.Runtime.BjoNum.ParseLong #:raises (System.OverflowException)))
+  (clr-to-double (: Bjolang.Runtime.BjoNum.ParseDouble #:no-raise)))
+
+(import/extern
+  (clr-nan?               (: System.Double.IsNaN              (-> double bool) #:no-raise))
+  (clr-positive-infinity? (: System.Double.IsPositiveInfinity (-> double bool) #:no-raise))
+  (clr-negative-infinity? (: System.Double.IsNegativeInfinity (-> double bool) #:no-raise)))
+
+;; Hex and binary, which have no reader of their own.
+(import/extern
+  ;; Given checked digits, as `clr-to-long` is.
+  (clr-to-ulong (: System.UInt64.Parse (-> string ulong) #:raises (System.OverflowException)))
+  (clr-radix-ulong (: System.Convert.ToUInt64 (-> string int ulong) #:no-raise)))
+
+;; ---------------------------------------------------------------------------
+;; The value
+;; ---------------------------------------------------------------------------
+
+(type (: Bjodat (Union (: BjoBool bool)
+                       (: BjoInt long)
+                       (: BjoFloat double)
+                       ;; Written with the suffixes of Bjolang's own literals: 12UL,
+                       ;; 1.50M, 123I.
+                       (: BjoULong ulong)
+                       (: BjoDecimal decimal)
+                       (: BjoBigInt bigint)
+                       (: BjoStr string)
+                       (: BjoChar char)
+                       (: BjoSym Symbol)
+                       (: BjoKey Keyword)
+                       (: BjoList (List Bjodat))
+                       (: BjoVec (Vec Bjodat))
+                       ;; key, value, key, value — an even length, in written order.
+                       (: BjoMap (Vec Bjodat)))))
+
+(: int)
+(def bjodat-max-depth 200)
+
+;; --- what a map is, for anyone holding one ---------------------------------
+
+(: (-> (Vec Bjodat) int))
+(defun (bjodat-entry-count entries)
+  (/ (vec-length entries) 2))
+
+(: (-> (Vec Bjodat) int Bjodat))
+(defun (bjodat-entry-key entries i)
+  (vec-ref entries (* i 2)))
+
+(: (-> (Vec Bjodat) int Bjodat))
+(defun (bjodat-entry-value entries i)
+  (vec-ref entries (+ (* i 2) 1)))
+
+;; A keyword key, found by reference. Written order, so the first wins.
+(: (-> (Vec Bjodat) Keyword (Option Bjodat)))
+(defun (bjodat-ref entries k)
+  (def n (vec-length entries))
+  (let go ((i 0))
+    (if (>= i n)
+        None
+        (match (vec-ref entries i)
+          ((BjoKey kk)
+           (if (eq? kk k)
+               (Some (vec-ref entries (+ i 1)))
+               (go (+ i 2))))
+          (_ (go (+ i 2)))))))
+
+;; ---------------------------------------------------------------------------
+;; The name cache
+;; ---------------------------------------------------------------------------
+;; A document repeats its names. A manifest of twenty thousand records writes
+;; the same five keys twenty thousand times, and interning one costs a string
+;; built off the scratch buffer and then a dictionary probe — so almost every
+;; one of those allocations is of a string that already exists.
+;;
+;; This holds the last name seen in each slot and compares the buffer against it
+;; without building a string, which is what `stringbuilder=?` is for. A hit
+;; costs that comparison and nothing else. A miss costs what interning
+;; always cost, plus the failed comparison.
+;;
+;; Direct-mapped rather than associative: a probe is one comparison, and two
+;; names colliding costs a miss rather than a wrong answer. Sized for the number
+;; of distinct names a *record* has, not the number of records.
+;;
+;; This was a class in `BjolangRuntime/BjoText.cs` — a hundred lines of C# that
+;; existed for one library. It is here instead because a library in the standard
+;; library should not need a file in the runtime; what the runtime owes it is
+;; primitives, and `stringbuilder-byte-ref` and `stringbuilder=?` are the two it
+;; was missing.
+
+(: int)
+(def name-slots 64)
+
+;; Empty slots hold `""`. No name of any other length can equal it, and a name
+;; that *is* empty answers `""`, which is the right answer anyway — so there is
+;; no empty case to test for. `make-array` would leave nulls, which
+;; `string-length` would not survive.
+(: (-> (Array string)))
+(defun (new-name-cache)
+  (def a (make-array name-slots))
+  (loop (:for i (range 0 name-slots))
+        (:do (array-set! a i "")))
+  a)
+
+;; The first, middle and last unit and the length: three reads whatever the
+;; length, and enough to part the names of one record. With the first unit and
+;; the length alone, `name` and `note` shared a slot, and so did `name` and
+;; `pinned`, and each made the other a string every time.
+(: (-> StringBuilder int int))
+(defun (name-slot sb n)
+  (if (= n 0)
+      0
+      (bitwise-and (+ (* (+ (* (+ (* (stringbuilder-byte-ref sb 0) 31)
+                                  (stringbuilder-byte-ref sb (shift-right n 1)))
+                               31)
+                            (stringbuilder-byte-ref sb (- n 1)))
+                         31)
+                      n)
+                   (- name-slots 1))))
+
+;; The buffer's contents as a string, reusing the one already handed out for
+;; those same units.
+;;
+;; This stops short of answering the interned `Keyword` itself, which would save
+;; the probe inside `string->keyword` as well. Nothing here can: interning is
+;; the runtime's, and a name read from a port is not known until it is read.
+(: (-> (Array string) StringBuilder string))
+(defun (cached-name cache sb)
+  (def n (stringbuilder-length sb))
+  (def i (name-slot sb n))
+  (def name (array-ref cache i))
+  (cond
+    ((stringbuilder=? sb name) name)
+    (else
+     (def s (stringbuilder->string sb))
+     (array-set! cache i s)
+     s)))
+
+;; ---------------------------------------------------------------------------
+;; The reader
+;; ---------------------------------------------------------------------------
+;; The reader works on bytes: a chunk of the document in `bytes`, the one it is
+;; looking at at `next`, and `limit` where the chunk ends. Looking is an array
+;; load and stepping is an increment. A chunk comes from `refill`, which a
+;; port reader makes to call `read-bytes` (see `ensure!`); the `parse-` readers
+;; hand over the string's own bytes as the one chunk there is, and no refill.
+;;
+;; `refill` is a function value rather than the port, so that what reading a
+;; port raises is counted where a port reader is made, and not in every
+;; function a string reader shares with it (`RaiseGraph` follows calls).
+;; `read-bjodat` can raise an `IOException`; `parse-bjodat` cannot.
+;;
+;; All the format's punctuation is ASCII. A character of several bytes - in a
+;; string, a symbol, a keyword or a character literal - is checked to be UTF-8
+;; and copied whole; one that is not UTF-8 is refused. A column counts
+;; characters: only a byte that starts one moves it.
+;;
+;; The byte is handled as a number, so that the end of the document is a
+;; value, `spent`, rather than a second case.
+
+(: int)
+(def spent -1)
+
+;; How much a read from the port asks for: the first one what `read-some`
+;; gives a file, each one after it twice the one before, up to `read-most`.
+;; Each read costs a sync on the port, a new array and the reader's slow path
+;; at the chunk's end, so a big document is read in big chunks. `read-bytes`
+;; makes the port's buffer as big as what it asks for, so a small one is
+;; still read in a small one.
+(: int)
+(def read-first 16384)
+
+(: int)
+(def read-most 262144)
+
+(type (: Reader (Record (: refill (Option (-> int (Option (Array byte)))) #:mutable)
+                        ;; How many bytes the next read from the port asks for.
+                        (: ask int #:mutable)
+                        (: bytes (Array byte) #:mutable)
+                        (: next int #:mutable)
+                        (: limit int #:mutable)
+                        (: row int #:mutable)
+                        (: col int #:mutable)
+                        ;; One buffer for every string, symbol and number.
+                        (: scratch StringBuilder)
+                        ;; One array for every list, vec and map in the document.
+                        (: stack (Array Bjodat) #:mutable)
+                        (: top int #:mutable)
+                        ;; One cache for every name in the document.
+                        (: names (Array string))
+                        ;; The keywords read, by the slot of their name: the name
+                        ;; in `keys`, and the value made for it in `key-values`.
+                        ;; See `cached-keyword`.
+                        (: keys (Array string))
+                        (: key-values (Array Bjodat)))))
+
+;; A reader over `bytes`, and then whatever `refill` reads after them.
+(: (-> (Option (-> int (Option (Array byte)))) (Array byte) Reader))
+(defun (reader refill bytes)
+  (Reader (refill refill)
+          (ask read-first)
+          (bytes bytes)
+          (next 0)
+          (limit (array-length bytes))
+          (row 1)
+          (col 1)
+          (scratch (stringbuilder-empty))
+          (stack (make-array 16))
+          (top 0)
+          (names (new-name-cache))
+          (keys (new-name-cache))
+          (key-values (make-array name-slots))))
+
+(: (-> Reader Bjodat void))
+(defun (push! rd v)
+  (def a (record-ref rd stack))
+  (def n (record-ref rd top))
+  (cond
+    ((< n (array-length a)) (array-set! a n v))
+    (else
+     (def bigger (array-resize a (* n 2)))
+     (array-set! bigger n v)
+     (record-set! rd (stack bigger))))
+  (record-set! rd (top (+ n 1))))
+
+(: (-> Reader int (Vec Bjodat)))
+(defun (harvest! rd mark)
+  (def v (subarray->vec (record-ref rd stack) mark (- (record-ref rd top) mark)))
+  (record-set! rd (top mark))
+  v)
+
+(: (-> Reader StringBuilder))
+(defun (buffer rd)
+  (def sb (record-ref rd scratch))
+  (stringbuilder-clear! sb)
+  sb)
+
+;; `count` bytes of `old` from `from`, then `more`: what is left of one chunk
+;; and the next. Almost always nothing is left, and `more` is the answer.
+(: (-> (Array byte) int int (Array byte) (Array byte)))
+(defun (join-bytes old from count more)
+  (if (= count 0)
+      more
+      (let ((joined (make-array (+ count (array-length more)))))
+        (array-copy! old from joined 0 count)
+        (array-copy! more 0 joined count (array-length more))
+        joined)))
+
+;; Whether there are at least `n` bytes from `next` on, reading from the port
+;; until there are or it ends. Bytes not yet looked at are kept, so a
+;; character cut in two by the end of a chunk is whole afterwards.
+(: (-> Reader int bool))
+(defun (ensure! rd n)
+  (let go ()
+    (def have (- (record-ref rd limit) (record-ref rd next)))
+    (cond
+      ((>= have n) #t)
+      (else
+       (match (record-ref rd refill)
+         (None #f)
+         ((Some read)
+          (def ask (record-ref rd ask))
+          (match (read (if (> n ask)
+                           n
+                           ask))
+            (None
+             (record-set! rd (refill None))
+             #f)
+            ((Some more)
+             (record-set! rd (bytes (join-bytes (record-ref rd bytes) (record-ref rd next) have more))
+                             (next 0)
+                             (limit (+ have (array-length more)))
+                             (ask (if (< ask read-most)
+                                      (* ask 2)
+                                      read-most)))
+             (go)))))))))
+
+;; The byte the reader is looking at, or `spent` at the end of the document.
+(: (-> Reader int))
+(defun (held-code rd)
+  (def i (record-ref rd next))
+  (cond
+    ((< i (record-ref rd limit)) (cast int (array-ref (record-ref rd bytes) i)))
+    ((ensure! rd 1) (cast int (array-ref (record-ref rd bytes) (record-ref rd next))))
+    (else spent)))
+
+(: (-> Reader bool))
+(defun (at-end? rd)
+  (= (held-code rd) spent))
+
+;; Anything that is not ASCII answers #\nul, because every character this is
+;; asked about is one of the format's own punctuation.
+(: (-> Reader char))
+(defun (peek rd)
+  (def c (held-code rd))
+  (if (and (>= c 0) (< c 128))
+      (int->char c)
+      #\nul))
+
+;; Moves past the byte being looked at, which is a character of its own: every
+;; caller has just looked at it and found it ASCII. A character of several
+;; bytes is taken by `take-character!`.
+(: (-> Reader void))
+(defun (step! rd)
+  (record-set! rd (next (+ (record-ref rd next) 1)) (col (+ (record-ref rd col) 1))))
+
+(: (-> Reader void))
+(defun (newline! rd)
+  (record-set! rd (next (+ (record-ref rd next) 1)) (row (+ (record-ref rd row) 1)) (col 1)))
+
+;; --- characters of several bytes --------------------------------------------
+
+(: string)
+(def not-utf-8 "a byte that is not UTF-8")
+
+;; How many bytes a character starting with `lead` has, by RFC 3629; 0 for a
+;; byte no character starts with: a continuation byte, C0 and C1 (which could
+;; only start an overlong form), and F5 and up.
+(: (-> int int))
+(defun (utf8-length lead)
+  (cond
+    ((< lead 128) 1)
+    ((< lead 194) 0)
+    ((< lead 224) 2)
+    ((< lead 240) 3)
+    ((< lead 245) 4)
+    (else 0)))
+
+(: (-> int bool))
+(defun (continuation? b)
+  (= (bitwise-and b 192) 128))
+
+;; How many bytes the character the reader is looking at has, when they are
+;; UTF-8; 0 when they are not, or the document ends inside them. The second
+;; byte is narrower after E0 and F0, which would otherwise start an overlong
+;; form, after ED, which would start a surrogate, and after F4, which would
+;; go past U+10FFFF.
+(: (-> Reader int))
+(defun (sequence-length rd)
+  (def lead (held-code rd))
+  (def n (utf8-length lead))
+  (cond
+    ((<= n 1) n)
+    ((not (ensure! rd n)) 0)
+    (else (sequence-length-at (record-ref rd bytes) (record-ref rd next) (record-ref rd limit)))))
+
+;; The same for the character at `i` of `b`, whose bytes end at `limit`: 0
+;; also when the character runs past `limit`, where the reader may have more
+;; of it to fetch.
+(: (-> (Array byte) int int int))
+(defun (sequence-length-at b i limit)
+  (def lead (cast int (array-ref b i)))
+  (def n (utf8-length lead))
+  (cond
+    ((<= n 1) n)
+    ((> (+ i n) limit) 0)
+    (else
+     (def second (cast int (array-ref b (+ i 1))))
+     (def low
+       (cond
+         ((= lead 224) 160)
+         ((= lead 240) 144)
+         (else 128)))
+     (def high
+       (cond
+         ((= lead 237) 159)
+         ((= lead 244) 143)
+         (else 191)))
+     (if (and (>= second low)
+              (<= second high)
+              (let check ((k 2))
+                (cond
+                  ((>= k n) #t)
+                  ((continuation? (cast int (array-ref b (+ i k)))) (check (+ k 1)))
+                  (else #f))))
+         n
+         0))))
+
+;; Copies the `n` bytes of the character being looked at into `sb`, and moves
+;; past them: one column.
+(: (-> Reader StringBuilder int void))
+(defun (take-character! rd sb n)
+  (def b (record-ref rd bytes))
+  (def i (record-ref rd next))
+  (loop (:for k (range 0 n))
+        (:do (stringbuilder-add-byte! sb (cast int (array-ref b (+ i k))))))
+  (record-set! rd (next (+ i n)) (col (+ (record-ref rd col) 1))))
+
+;; The character being looked at, of `n` bytes known to be UTF-8.
+(: (-> Reader int char))
+(defun (held-character rd n)
+  (def i (record-ref rd next))
+  (vec-ref (string->vec (bytes->string/lossy (record-ref rd bytes) #:start i #:end (+ i n))) 0))
+
+;; The character being looked at, `c`, copied into `sb` and stepped past: an
+;; ASCII byte as it is, a character of several bytes once it is known to be
+;; UTF-8. False, having taken nothing, when it is not.
+(: (-> Reader StringBuilder int bool))
+(defun (add-held! rd sb c)
+  (cond
+    ((< c 128)
+     (stringbuilder-add-unit! sb c)
+     (step! rd)
+     #t)
+    (else
+     (def n (sequence-length rd))
+     (cond
+       ((= n 0) #f)
+       (else
+        (take-character! rd sb n)
+        #t)))))
+
+;; --- character classes ------------------------------------------------------
+
+;; A `case` rather than a chain of `=`: it is a C# switch, which Roslyn turns
+;; into a jump table, and this is asked about every character of the document.
+(: (-> int bool))
+(defun (space-code? c)
+  (case c
+    ((32 10 9 13) #t)
+    (else #f)))
+
+;; What ends a name: whitespace, the end of the port (`spent`, -1), or one of
+;; the delimiters the lexer refuses inside a symbol — ( ) [ ] { } , : " ; '
+;;
+;; One case rather than three calls and fifteen comparisons, because
+;; `take-name!` asks this per character of every symbol, keyword and number.
+;;
+;; A `.` and a `/` are deliberately absent: they are symbol characters, which
+;; is what makes `net8.0` and `bjolang/http` one symbol each.
+(: (-> int bool))
+(defun (symbol-code? c)
+  (case c
+    ((-1 32 10 9 13 40 41 91 93 123 125 44 58 34 59 39) #f)
+    (else #t)))
+
+(: (-> int bool))
+(defun (digit-code? c)
+  (and (>= c 48) (<= c 57)))
+
+;; White space from `start`, 32 or 16 bytes at a time, to the first byte that
+;; is not white space or the last whole block before `limit`: where it ends,
+;; the line and column there, and whether a byte that is not white space was
+;; found. The line moves by the newlines; after one, the column is counted
+;; from it. 256 bits where the CPU has them, and 128 where it has not, which
+;; is every ARM64 CPU.
+(: (-> (Array byte) int int int int (Tuple int int int bool)))
+(defun (scan-space b start limit row col)
+  (if simd256-accelerated?
+      (scan-space/256 b start limit row col)
+      (scan-space/128 b start limit row col)))
+
+;; The line and column after `n` bytes of white space whose newlines are the
+;; set bits of `nls`.
+(: (-> int int int int (Tuple int int)))
+(defun (after-space nls n row col)
+  (if (= nls 0)
+      (Tuple row (+ col n))
+      ;; The bytes after the last newline are the column, less one.
+      (Tuple (+ row (popcount nls)) (- n (- 31 (leading-zeros nls))))))
+
+(: (-> (Array byte) int int int int (Tuple int int int bool)))
+(defun (scan-space/256 b start limit row col)
+  (let go ((i start)
+           (row row)
+           (col col))
+    (if (> (+ i 32) limit)
+        (Tuple i row col #f)
+        (let ()
+          (def v (simd256-load b i))
+          (def nl (simd-eq v (simd256-splat 10uy)))
+          (def spaces
+            (simd-mask-bits (simd-or (simd-or nl (simd-eq v (simd256-splat 32uy)))
+                                     (simd-or (simd-eq v (simd256-splat 9uy))
+                                              (simd-eq v (simd256-splat 13uy))))))
+          (def nls (simd-mask-bits nl))
+          (cond
+            ((= spaces -1)
+             (def (Tuple r c) (after-space nls 32 row col))
+             (go (+ i 32) r c))
+            (else
+             (def t (trailing-zeros (bitwise-not spaces)))
+             (def (Tuple r c) (after-space (bitwise-and nls (- (shift-left 1 t) 1)) t row col))
+             (Tuple (+ i t) r c #t)))))))
+
+(: (-> (Array byte) int int int int (Tuple int int int bool)))
+(defun (scan-space/128 b start limit row col)
+  (let go ((i start)
+           (row row)
+           (col col))
+    (if (> (+ i 16) limit)
+        (Tuple i row col #f)
+        (let ()
+          (def v (simd128-load b i))
+          (def nl (simd-eq v (simd128-splat 10uy)))
+          (def spaces
+            (simd-mask-bits (simd-or (simd-or nl (simd-eq v (simd128-splat 32uy)))
+                                     (simd-or (simd-eq v (simd128-splat 9uy))
+                                              (simd-eq v (simd128-splat 13uy))))))
+          (def nls (simd-mask-bits nl))
+          (cond
+            ((= spaces 65535)
+             (def (Tuple r c) (after-space nls 16 row col))
+             (go (+ i 16) r c))
+            (else
+             (def t (trailing-zeros (bitwise-xor spaces 65535)))
+             (def (Tuple r c) (after-space (bitwise-and nls (- (shift-left 1 t) 1)) t row col))
+             (Tuple (+ i t) r c #t)))))))
+
+;; White space a chunk at a time: the chunk is scanned with `scan-space` and
+;; then a byte at a time, and the reader is moved once for it. A chunk that
+;; ends in white space is followed by the next.
+(: (-> Reader void))
+(defun (skip-space-run! rd)
+  (def b (record-ref rd bytes))
+  (def limit (record-ref rd limit))
+  (def (Tuple fast-end fast-row fast-col stopped)
+    (scan-space b (record-ref rd next) limit (record-ref rd row) (record-ref rd col)))
+  (def (Tuple end row col)
+    (let go ((i fast-end)
+             (row fast-row)
+             (col fast-col))
+      (cond
+        ((or stopped (>= i limit)) (Tuple i row col))
+        (:def c (cast int (array-ref b i)))
+        ((= c 10) (go (+ i 1) (+ row 1) 1))
+        ((or (= c 32) (= c 9) (= c 13)) (go (+ i 1) row (+ col 1)))
+        (else (Tuple i row col)))))
+  (record-set! rd (next end) (row row) (col col))
+  (when (and (>= end limit) (ensure! rd 1))
+    (skip-space-run! rd)))
+
+;; Whitespace, and `;` to the end of the line.
+(: (-> Reader void))
+(defun (skip-space! rd)
+  (let go ()
+    (def c (held-code rd))
+    (cond
+      ((space-code? c)
+       (skip-space-run! rd)
+       (go))
+      ((= c 59)
+       (let skip ()
+         (def k (held-code rd))
+         (when (and (not (= k spent)) (not (= k 10)))
+           (step! rd)
+           (skip)))
+       (go))
+      (else unit))))
+
+;; ---------------------------------------------------------------------------
+;; Refusals
+;; ---------------------------------------------------------------------------
+
+(: (-> Reader string string))
+(defun (at rd what)
+  (str "line "
+       (int->string (record-ref rd row))
+       ", column "
+       (int->string (record-ref rd col))
+       ": "
+       what))
+
+(: (-> Reader string))
+(defun (found rd)
+  (def c (held-code rd))
+  (cond
+    ((= c spent) "the document ended")
+    ((< c 128) (str "'" (list->string (list (int->char c))) "'"))
+    (else
+     (def n (sequence-length rd))
+     (if (= n 0)
+         not-utf-8
+         (str "'" (list->string (list (held-character rd n))) "'")))))
+
+;; The refusal of a string or a name with bytes in it that are not UTF-8.
+(: (-> Reader string))
+(defun (not-utf-8-here rd)
+  (at rd "text has to be UTF-8, and this byte is not"))
+
+(: (-> Reader string string))
+(defun (too-deep rd what)
+  (at rd
+      (str "this "
+           what
+           " nests deeper than "
+           (int->string bjodat-max-depth)
+           ", which is as far as reading goes")))
+
+;; ---------------------------------------------------------------------------
+;; Strings
+;; ---------------------------------------------------------------------------
+
+(: (-> char int))
+(defun (hex-digit c)
+  (cond
+    ((and (char>=? c #\0) (char<=? c #\9)) (- (char->int c) 48))
+    ((and (char>=? c #\a) (char<=? c #\f)) (- (char->int c) 87))
+    ((and (char>=? c #\A) (char<=? c #\F)) (- (char->int c) 55))
+    (else -1)))
+
+;; The escapes of a Bjolang string, read by the rules `readEscape` in the
+;; compiler's Lexer.fs reads them by:
+;;
+;; - `\n`, `\t`, `\r`, `\"` and `\\`.
+;; - `\u{H}`: the character of 1 to 6 hex digits, a Unicode scalar value.
+;; - A backslash that ends its line, spaces and tabs after it aside, continues
+;;   the string on the next line. That line's spaces and tabs up to
+;;   `text-col`, the column the string's text starts at, stand for nothing.
+;; - Any other escape is refused, at its backslash.
+(: (-> Reader StringBuilder int (Result string bool)))
+(defun (read-escape! rd sb text-col)
+  (def row (record-ref rd row))
+  (def col (record-ref rd col))
+  (def refuse
+    (fun (what) (Err (str "line " (int->string row) ", column " (int->string col) ": " what))))
+  (step! rd)
+  (def c (held-code rd))
+  (def add
+    (fun (code)
+      (stringbuilder-add-byte! sb code)
+      (step! rd)
+      (Ok #t)))
+  (cond
+    ((= c spent) (Err (at rd "the document ended inside a string")))
+    ((= c 110) (add 10))
+    ((= c 116) (add 9))
+    ((= c 114) (add 13))
+    ((= c 34) (add 34))
+    ((= c 92) (add 92))
+    ((= c 117) (read-code-point! rd sb refuse))
+    ((or (= c 32) (= c 9) (= c 10) (= c 13)) (read-continuation! rd refuse text-col))
+    (else
+     (refuse (str (if (< c 128)
+                      (str "\\" (list->string (list (int->char c))))
+                      (str "a backslash before " (found rd)))
+                  " is not an escape. A string's escapes are \\n, \\t, \\r, \\\", \\\\ and \\u{...}. "
+                  "For a backslash, write \\\\, or write the text as a raw string")))))
+
+;; `\u{H}`, at its `u`.
+(: (-> Reader StringBuilder (-> string (Result string bool)) (Result string bool)))
+(defun (read-code-point! rd sb refuse)
+  (def shape
+    "\\u is written \\u{...}, with 1 to 6 hex digits between the braces, as in \\u{E9} or \\u{1F600}")
+  (step! rd)
+  (cond
+    ((not (= (held-code rd) 123)) (refuse shape))
+    (else
+     (step! rd)
+     (let go ((digits "")
+              (n 0))
+       (def d (hex-digit (peek rd)))
+       (cond
+         ((and (= (held-code rd) 125) (> (string-length digits) 0))
+          (step! rd)
+          (cond
+            ((or (> n 1114111) (and (>= n 55296) (<= n 57343)))
+             (refuse (str "\\u{"
+                          digits
+                          "} is not a Unicode scalar value. A surrogate, D800 to DFFF, "
+                          "is half of a UTF-16 pair, and nothing is above 10FFFF")))
+            (else
+             (stringbuilder-add! sb (int->char n))
+             (Ok #t))))
+         ((and (>= d 0) (< (string-length digits) 6))
+          (def digit (peek rd))
+          (step! rd)
+          (go (str digits (list->string (list digit))) (+ (* n 16) d)))
+         (else (refuse shape)))))))
+
+;; A backslash before a space, a tab or a line break, at that character: the
+;; end of the line, and the margin of the next, stand for nothing.
+(: (-> Reader (-> string (Result string bool)) int (Result string bool)))
+(defun (read-continuation! rd refuse text-col)
+  (let blanks ()
+    (def c (held-code rd))
+    (when (or (= c 32) (= c 9))
+      (step! rd)
+      (blanks)))
+  (def broke
+    (cond
+      ((= (held-code rd) 10)
+       (newline! rd)
+       #t)
+      ((= (held-code rd) 13)
+       (step! rd)
+       (cond
+         ((= (held-code rd) 10)
+          (newline! rd)
+          #t)
+         (else #f)))
+      (else #f)))
+  (cond
+    ((not broke)
+     (refuse (str "a backslash before a space is an escape only at the end of a line, where it "
+                  "continues the string on the next. For a backslash, write \\\\")))
+    (else
+     (let margin ()
+       (def c (held-code rd))
+       (when (and (< (record-ref rd col) text-col) (or (= c 32) (= c 9)))
+         (step! rd)
+         (margin)))
+     (Ok #t))))
+
+;; A string, raw or escaped. `""` is the empty string, and a third quote after
+;; it opens a raw one.
+(: (-> Reader (Result string string)))
+(defun (read-text rd)
+  (step! rd)
+  (cond
+    ((not (= (held-code rd) 34)) (read-escaped-text rd))
+    (else
+     (step! rd)
+     (if (= (held-code rd) 34)
+         (read-raw-text rd)
+         (Ok "")))))
+
+;; ---------------------------------------------------------------------------
+;; Raw strings
+;; ---------------------------------------------------------------------------
+;; `"""..."""`, read by the rules `readRawString` in the compiler's Lexer.fs
+;; reads it by, which Docs/Syntax.org describes. The two have to agree, and
+;; TestFiles/263_raw_strings.bjo reads one file with both to show that they do.
+
+;; Steps over a run of quotes, and answers how long it was.
+(: (-> Reader int))
+(defun (skip-quotes! rd)
+  (let go ((k 0))
+    (cond
+      ((= (held-code rd) 34)
+       (step! rd)
+       (go (+ k 1)))
+      (else k))))
+
+(: (-> StringBuilder int void))
+(defun (add-quotes! sb k)
+  (loop (:for _ (range 0 k))
+        (:do (stringbuilder-add-byte! sb 34))))
+
+(: (-> Reader int int string))
+(defun (too-many-quotes rd n k)
+  (at rd
+      (str "a raw string opened with "
+           (int->string n)
+           " quotes has "
+           (int->string k)
+           " in a row. Open and close it with more quotes than it holds in a row")))
+
+;; The held quote is the third of the opening ones.
+(: (-> Reader (Result string string)))
+(defun (read-raw-text rd)
+  (def n (+ 2 (skip-quotes! rd)))
+  (def sb (buffer rd))
+  (let spaces ()
+    (def c (held-code rd))
+    (when (or (= c 32) (= c 9))
+      (stringbuilder-add-unit! sb c)
+      (step! rd)
+      (spaces)))
+  (cond
+    ((= (held-code rd) 10)
+     (newline! rd)
+     (read-raw-lines rd n))
+    ((= (held-code rd) 13)
+     (step! rd)
+     (cond
+       ((= (held-code rd) 10)
+        (newline! rd)
+        (read-raw-lines rd n))
+       (else
+        (stringbuilder-add-byte! sb 13)
+        (read-raw-line rd n sb))))
+    (else (read-raw-line rd n sb))))
+
+;; A raw string on the line of its opening quotes, which ends on that line.
+(: (-> Reader int StringBuilder (Result string string)))
+(defun (read-raw-line rd n sb)
+  (let go ()
+    (def c (held-code rd))
+    (cond
+      ((= c spent) (Err (at rd "the document ended inside a string")))
+      ((= c 10)
+       (Err (at rd
+                (str "a raw string that begins on the line of its opening quotes ends on that line. "
+                     "One over several lines begins on the line after them"))))
+      ((= c 34)
+       (def k (skip-quotes! rd))
+       (cond
+         ((= k n) (Ok (stringbuilder->string sb)))
+         ((> k n) (Err (too-many-quotes rd n k)))
+         (else
+          (add-quotes! sb k)
+          (go))))
+      ((add-held! rd sb c) (go))
+      (else (Err (not-utf-8-here rd))))))
+
+;; A raw string over several lines. Each line is kept as it was written, with
+;; the row it is on, until the closing quotes say what the margin is.
+(: (-> Reader int (Result string string)))
+(defun (read-raw-lines rd n)
+  (let next-line ((lines Nil))
+    (def row (record-ref rd row))
+    (def sb (stringbuilder-empty))
+    (let spaces ()
+      (def c (held-code rd))
+      (when (or (= c 32) (= c 9))
+        (stringbuilder-add-unit! sb c)
+        (step! rd)
+        (spaces)))
+    (def lead (skip-quotes! rd))
+    (cond
+      ((= lead n) (strip-margin (stringbuilder->string sb) (list-reverse lines)))
+      ((> lead n) (Err (too-many-quotes rd n lead)))
+      (else
+       (add-quotes! sb lead)
+       (let go ()
+         (def c (held-code rd))
+         (cond
+           ((= c spent)
+            (Err (at rd
+                     (str "the document ended inside a raw string, which closes with "
+                          (int->string n)
+                          " quotes on a line of their own"))))
+           ((= c 10)
+            (newline! rd)
+            (next-line (Cons (Tuple row (stringbuilder->string sb)) lines)))
+           ((= c 13)
+            (step! rd)
+            (cond
+              ((= (held-code rd) 10)
+               (newline! rd)
+               (next-line (Cons (Tuple row (stringbuilder->string sb)) lines)))
+              (else
+               (stringbuilder-add-byte! sb 13)
+               (go))))
+           ((= c 34)
+            (def k (skip-quotes! rd))
+            (cond
+              ((> k n) (Err (too-many-quotes rd n k)))
+              ((= k n)
+               (Err (at rd
+                        (str "a raw string closes only on a line of its own. For "
+                             (int->string n)
+                             " quotes in the text, open and close it with more"))))
+              (else
+               (add-quotes! sb k)
+               (go))))
+           ((add-held! rd sb c) (go))
+           (else (Err (not-utf-8-here rd)))))))))
+
+(: (-> string bool))
+(defun (blank? s)
+  (none? (string-find #(not (or (char=? &1 #\space) (char=? &1 #\tab))) s)))
+
+;; What follows `prefix` in `s`, which starts with it.
+(: (-> string string string))
+(defun (after-prefix s prefix)
+  (let go ((c (string-cursor-start s))
+           (n (string-count prefix)))
+    (if (= n 0)
+        (substring s c (string-cursor-end s))
+        (go (string-cursor-next s c) (- n 1)))))
+
+;; The margin is the whitespace before the closing quotes. It comes off every
+;; line, and a line with text that does not begin with it is refused, since
+;; cutting it anyway would cut text.
+(: (-> string (List (Tuple int string)) (Result string string)))
+(defun (strip-margin margin lines)
+  (def out (stringbuilder-empty))
+  (let go ((left lines)
+           (first #t))
+    (match left
+      (Nil (Ok (stringbuilder->string out)))
+      ((Cons (Tuple row s) more)
+       (unless first
+         (stringbuilder-add-byte! out 10))
+       (cond
+         ((string-starts-with? s margin)
+          (stringbuilder-add-string! out (after-prefix s margin))
+          (go more #f))
+         ((blank? s) (go more #f))
+         (else
+          (Err (str
+                "line "
+                (int->string row)
+                ", column 1: this line of a raw string does not "
+                "begin with its margin. The whitespace before the closing quotes is removed "
+                "from every line, so every line with text in it begins with that whitespace"))))))))
+
+;; Where a run of a string from `start` stops, 32 or 16 bytes at a time: at
+;; the first `"`, `\` or newline, or at the last whole block before `limit`.
+;; Also how many characters are before it, which is the bytes that are not a
+;; continuation byte (10xxxxxx), whether one of them is 128 or more, and
+;; whether a stop was found. The count is the characters' count only when the
+;; bytes are UTF-8, which `take-run!` checks when one is 128 or more.
+(: (-> (Array byte) int int (Tuple int int bool bool)))
+(defun (scan-run b start limit)
+  (if simd256-accelerated?
+      (scan-run/256 b start limit)
+      (scan-run/128 b start limit)))
+
+(: (-> (Array byte) int int (Tuple int int bool bool)))
+(defun (scan-run/256 b start limit)
+  (let go ((i start)
+           (chars 0)
+           (high #f))
+    (if (> (+ i 32) limit)
+        (Tuple i chars high #f)
+        (let ()
+          (def v (simd256-load b i))
+          (def stops
+            (simd-mask-bits (simd-or (simd-or (simd-eq v (simd256-splat 34uy))
+                                              (simd-eq v (simd256-splat 92uy)))
+                                     (simd-eq v (simd256-splat 10uy)))))
+          (def conts
+            (simd-mask-bits (simd-eq (simd-and v (simd256-splat 192uy)) (simd256-splat 128uy))))
+          (def highs (simd-mask-bits (simd-ge v (simd256-splat 128uy))))
+          (if (= stops 0)
+              (go (+ i 32) (+ chars (- 32 (popcount conts))) (or high (not (= highs 0))))
+              (let ()
+                ;; The lanes before the first stop.
+                (def t (trailing-zeros stops))
+                (def before (- (shift-left 1 t) 1))
+                (Tuple (+ i t)
+                       (+ chars (- t (popcount (bitwise-and conts before))))
+                       (or high (not (= (bitwise-and highs before) 0)))
+                       #t)))))))
+
+(: (-> (Array byte) int int (Tuple int int bool bool)))
+(defun (scan-run/128 b start limit)
+  (let go ((i start)
+           (chars 0)
+           (high #f))
+    (if (> (+ i 16) limit)
+        (Tuple i chars high #f)
+        (let ()
+          (def v (simd128-load b i))
+          (def stops
+            (simd-mask-bits (simd-or (simd-or (simd-eq v (simd128-splat 34uy))
+                                              (simd-eq v (simd128-splat 92uy)))
+                                     (simd-eq v (simd128-splat 10uy)))))
+          (def conts
+            (simd-mask-bits (simd-eq (simd-and v (simd128-splat 192uy)) (simd128-splat 128uy))))
+          (def highs (simd-mask-bits (simd-ge v (simd128-splat 128uy))))
+          (if (= stops 0)
+              (go (+ i 16) (+ chars (- 16 (popcount conts))) (or high (not (= highs 0))))
+              (let ()
+                (def t (trailing-zeros stops))
+                (def before (- (shift-left 1 t) 1))
+                (Tuple (+ i t)
+                       (+ chars (- t (popcount (bitwise-and conts before))))
+                       (or high (not (= (bitwise-and highs before) 0)))
+                       #t)))))))
+
+;; Copies the run of a string that needs no attention, from where the reader
+;; is to the first `"`, `\`, newline, byte that is not UTF-8 or end of the
+;; chunk, into `sb` in one piece, and moves past it. Whatever stopped the run
+;; is left for `read-escaped-text` to look at.
+;;
+;; The run is found a block at a time by `scan-run`, and the bytes left
+;; before `limit` one at a time. A run with a byte of 128 or more is checked
+;; as UTF-8 in one call. A run that is not UTF-8, or that the end of the chunk
+;; cuts inside a character, is read again by `take-run/checked!`, which stops
+;; before the byte at fault, so that the error and its column are where they
+;; were.
+(: (-> Reader StringBuilder void))
+(defun (take-run! rd sb)
+  (def b (record-ref rd bytes))
+  (def start (record-ref rd next))
+  (def limit (record-ref rd limit))
+  (def (Tuple fast-end fast-chars fast-high stopped) (scan-run b start limit))
+  (def (Tuple end chars high)
+    (if stopped
+        (Tuple fast-end fast-chars fast-high)
+        (let go ((i fast-end)
+                 (chars fast-chars)
+                 (high fast-high))
+          (cond
+            ((>= i limit) (Tuple i chars high))
+            (:def c (cast int (array-ref b i)))
+            ((or (= c 34) (= c 92) (= c 10)) (Tuple i chars high))
+            ((< c 128) (go (+ i 1) (+ chars 1) high))
+            ((continuation? c) (go (+ i 1) chars #t))
+            (else (go (+ i 1) (+ chars 1) #t))))))
+  (cond
+    ((and high (not (bytes-utf-8? b start end))) (take-run/checked! rd sb))
+    ((> end start)
+     (stringbuilder-add-bytes! sb b start end)
+     (record-set! rd (next end) (col (+ (record-ref rd col) chars))))
+    (else unit)))
+
+;; `take-run!` a byte at a time, each character checked as UTF-8: the run
+;; stops before a byte that is not, and before a character the end of the
+;; chunk cuts.
+(: (-> Reader StringBuilder void))
+(defun (take-run/checked! rd sb)
+  (def b (record-ref rd bytes))
+  (def start (record-ref rd next))
+  (def limit (record-ref rd limit))
+  (def (Tuple end chars)
+    (let go ((i start)
+             (chars 0))
+      (cond
+        ((>= i limit) (Tuple i chars))
+        (:def c (cast int (array-ref b i)))
+        ((or (= c 34) (= c 92) (= c 10)) (Tuple i chars))
+        ((< c 128) (go (+ i 1) (+ chars 1)))
+        (else
+         (def n (sequence-length-at b i limit))
+         (if (= n 0)
+             (Tuple i chars)
+             (go (+ i n) (+ chars 1)))))))
+  (when (> end start)
+    (stringbuilder-add-bytes! sb b start end)
+    (record-set! rd (next end) (col (+ (record-ref rd col) chars)))))
+
+;; An escaped string, after its opening quote. The bytes between the ones
+;; that need a look are copied in runs by `take-run!`.
+(: (-> Reader (Result string string)))
+(defun (read-escaped-text rd)
+  (def sb (buffer rd))
+  ;; The column after the opening quote, which a continued line lines up with.
+  (def text-col (record-ref rd col))
+  (let go ()
+    (take-run! rd sb)
+    (cond
+      ((at-end? rd) (Err (at rd "the document ended inside a string")))
+      (else
+       (def c (held-code rd))
+       (cond
+         ((= c 34)
+          (step! rd)
+          (Ok (stringbuilder->string sb)))
+         ((= c 92)
+          (match (read-escape! rd sb text-col)
+            ((Err e) (Err e))
+            ((Ok _) (go))))
+         ((= c 10)
+          (stringbuilder-add-unit! sb c)
+          (newline! rd)
+          (go))
+         ((add-held! rd sb c) (go))
+         (else (Err (not-utf-8-here rd))))))))
+
+;; ---------------------------------------------------------------------------
+;; Numbers
+;; ---------------------------------------------------------------------------
+
+(: (-> Reader StringBuilder int))
+(defun (take-digits! rd sb)
+  (let go ((n 0))
+    (if (digit-code? (held-code rd))
+        (begin
+          (stringbuilder-add-unit! sb (held-code rd))
+          (step! rd)
+          (go (+ n 1)))
+        n)))
+
+;; The largest magnitude a long holds, and the one a negative long holds.
+(: ulong)
+(def long-max-magnitude 9223372036854775807UL)
+
+(: ulong)
+(def long-min-magnitude 9223372036854775808UL)
+
+;; A digit of `radix`, or -1.
+(: (-> int char int))
+(defun (radix-digit radix c)
+  (def d (hex-digit c))
+  (if (< d radix)
+      d
+      -1))
+
+;; `0x` and `0b`. The `0` has been stepped over and the marker is held.
+;;
+;; The digits are a magnitude, read as a ulong. `Convert.ToInt64` reads 16 hex
+;; digits as a bit pattern, so `0xFFFFFFFFFFFFFFFF` was -1. Here a magnitude
+;; above `long-max-magnitude` does not fit in a long, except as the magnitude
+;; of `-0x8000000000000000`.
+(: (-> Reader bool int (Result string Bjodat)))
+(defun (read-radix rd neg radix)
+  (step! rd)
+  (def sb (buffer rd))
+  (let go ((n 0))
+    (cond
+      ((and (not (at-end? rd)) (>= (radix-digit radix (peek rd)) 0))
+       (stringbuilder-add-unit! sb (held-code rd))
+       (step! rd)
+       (go (+ n 1)))
+      ((= n 0)
+       (Err (at rd (str "this number has no digits after its radix, and there is " (found rd)))))
+      ((and (= radix 2) (digit-code? (held-code rd)))
+       (Err (at rd (str "a binary number has the digits 0 and 1, and this is " (found rd)))))
+      (else
+       (def unsigned? (ulong-suffix? rd))
+       (match (try
+                (clr-radix-ulong (stringbuilder->string sb) radix)
+                #:catch (System.OverflowException))
+         ((Err _)
+          (Err (at rd
+                   (if unsigned?
+                       "this number does not fit in a ulong"
+                       "this number does not fit in a long"))))
+         ((Ok v)
+          (cond
+            ((and unsigned? neg) (Err (at rd "a ulong is not negative")))
+            (unsigned? (Ok (BjoULong v)))
+            ((and neg (= v long-min-magnitude)) (Ok (BjoInt (- -9223372036854775807L 1L))))
+            ((> v long-max-magnitude) (Err (at rd "this number does not fit in a long")))
+            (neg (Ok (BjoInt (- 0L (cast long v)))))
+            (else (Ok (BjoInt (cast long v)))))))))))
+
+;; Steps over `UL` when it is held. A `U` without the `L` is refused by what
+;; reads next, as any other character after a number is.
+(: (-> Reader bool))
+(defun (ulong-suffix? rd)
+  (cond
+    ((and (= (held-code rd) 85)
+          (ensure! rd 2)
+          (= (cast int (array-ref (record-ref rd bytes) (+ (record-ref rd next) 1))) 76))
+     (step! rd)
+     (step! rd)
+     #t)
+    (else #f)))
+
+(: (-> Reader StringBuilder (Result string bool)))
+(defun (scan-fraction! rd sb)
+  (if (not (= (held-code rd) 46))
+      (Ok #f)
+      (begin
+        (stringbuilder-add-byte! sb 46)
+        (step! rd)
+        (if (= (take-digits! rd sb) 0)
+            (Err (at rd
+                     (str "a number needs a digit after its decimal point, and this is " (found rd))))
+            (Ok #t)))))
+
+(: (-> Reader StringBuilder (Result string bool)))
+(defun (scan-exponent! rd sb)
+  (def c (held-code rd))
+  (cond
+    ((not (or (= c 101) (= c 69))) (Ok #f))
+    (else
+     (stringbuilder-add-byte! sb 101)
+     (step! rd)
+     ;; `s` is bound rather than read three times, and it is not only the
+     ;; calls: with a name, `(or (= s 43) (= s 45))` is emitted as a
+     ;; ternary, and with the calls inlined the operands stop being simple
+     ;; and it becomes an if/else over a temporary, to keep the short
+     ;; circuit in the right order.
+     (def s (held-code rd))
+     (when (or (= s 43) (= s 45))
+       (stringbuilder-add-unit! sb s)
+       (step! rd))
+     (if (= (take-digits! rd sb) 0)
+         (Err (at rd (str "a number needs a digit after its exponent, and this is " (found rd))))
+         (Ok #t)))))
+
+;; A digit is held. The sign, if there was one, has been stepped over already —
+;; which is what tells `-` the symbol apart from `-1` the number, since deciding
+;; needs a character of lookahead the reader does not have until it has moved.
+;;
+;; A number ends at whitespace, at a delimiter or at the end, as source
+;; tokenises it. `1abc`, `1.2.3` and `0x1g` are refused. Before, each was read
+;; as two values.
+(: (-> Reader bool (Result string Bjodat)))
+(defun (read-magnitude rd neg)
+  (def (Ok v) (read-number rd neg) :propagate)
+  (if (symbol-code? (held-code rd))
+      (Err (at rd (str "a number ends at a space or a delimiter, and this is " (found rd))))
+      (Ok v)))
+
+(: (-> Reader bool (Result string Bjodat)))
+(defun (read-number rd neg)
+  (cond
+    ((= (held-code rd) 48)
+     (step! rd)
+     (def c (held-code rd))
+     (cond
+       ((or (= c 120) (= c 88)) (read-radix rd neg 16))
+       ((or (= c 98) (= c 66)) (read-radix rd neg 2))
+       (else
+        (def sb (signed-buffer rd neg))
+        (stringbuilder-add-byte! sb 48)
+        (finish-number rd neg sb))))
+    (else (finish-number rd neg (signed-buffer rd neg)))))
+
+;; The buffer, with the `-` in it for a negative number. The sign is parsed
+;; with the digits: `-9223372036854775808` fits in a long and its magnitude
+;; does not, and `-0.0` is a zero with a sign, which subtracting from 0.0 loses.
+(: (-> Reader bool StringBuilder))
+(defun (signed-buffer rd neg)
+  (def sb (buffer rd))
+  (when neg
+    (stringbuilder-add-byte! sb 45))
+  sb)
+
+(: (-> Reader bool StringBuilder (Result string Bjodat)))
+(defun (finish-number rd neg sb)
+  (ignore (take-digits! rd sb))
+  (def (Ok frac?) (scan-fraction! rd sb) :propagate)
+  (def (Ok exp?) (scan-exponent! rd sb) :propagate)
+  (cond
+    ;; 1.50M: a decimal keeps the scale it was written with.
+    ((= (held-code rd) 77)
+     (step! rd)
+     (if exp?
+         (Err (at rd "a decimal is written without an exponent"))
+         (match (string->decimal (stringbuilder->string sb))
+           ((Some d) (Ok (BjoDecimal d)))
+           (None (Err (at rd "this number does not fit in a decimal"))))))
+    ((= (held-code rd) 73)
+     (step! rd)
+     (if (or frac? exp?)
+         (Err (at rd "a bigint is a whole number: it has no decimal point and no exponent"))
+         (match (string->bigint (stringbuilder->string sb))
+           ((Some n) (Ok (BjoBigInt n)))
+           (None (Err (at rd "this is not a bigint"))))))
+    ((ulong-suffix? rd)
+     (cond
+       ((or frac? exp?)
+        (Err (at rd "a ulong is a whole number: it has no decimal point and no exponent")))
+       (neg (Err (at rd "a ulong is not negative")))
+       (else
+        (match (try (clr-to-ulong (stringbuilder->string sb)) #:catch (System.OverflowException))
+          ((Ok n) (Ok (BjoULong n)))
+          ((Err _) (Err (at rd "this number does not fit in a ulong")))))))
+    ((or frac? exp?) (Ok (BjoFloat (clr-to-double sb))))
+    ;; Wider than a long is still a number.
+    (else
+     (match (try (clr-to-long sb) #:catch (System.OverflowException))
+       ((Ok n) (Ok (BjoInt n)))
+       ((Err _) (Ok (BjoFloat (clr-to-double sb))))))))
+
+;; ---------------------------------------------------------------------------
+;; Symbols, keywords, and what a `#` begins
+;; ---------------------------------------------------------------------------
+
+(: (-> Reader StringBuilder int))
+;; A byte that is not UTF-8 ends the name, and is refused by what reads next.
+(defun (take-name! rd sb)
+  (let go ((n 0))
+    (def c (held-code rd))
+    (if (and (symbol-code? c) (add-held! rd sb c))
+        (go (+ n 1))
+        n)))
+
+;; NaN and the infinities, spelled as Scheme spells them. They read as names
+;; do, so a name is checked for them before it becomes a symbol.
+(: (-> string (Option double)))
+(defun (special-double name)
+  (cond
+    ((= name "+inf.0") (Some (/ 1.0 0.0)))
+    ((= name "-inf.0") (Some (/ -1.0 0.0)))
+    ((or (= name "+nan.0") (= name "-nan.0")) (Some (/ 0.0 0.0)))
+    (else None)))
+
+;; A name as a symbol, unless it is one of the doubles above.
+(: (-> Reader StringBuilder Bjodat))
+(defun (name-value rd sb)
+  (def name (cached-name (record-ref rd names) sb))
+  (match (special-double name)
+    ((Some d) (BjoFloat d))
+    (None (BjoSym (string->symbol name)))))
+
+(: (-> Reader (Result string Bjodat)))
+(defun (read-symbol rd)
+  (def sb (buffer rd))
+  (if (= (take-name! rd sb) 0)
+      (Err (at rd (str (found rd) " does not begin a value")))
+      (Ok (name-value rd sb))))
+
+;; `:name`. The colon is held.
+(: (-> Reader (Result string Bjodat)))
+(defun (read-keyword rd)
+  (step! rd)
+  (def sb (buffer rd))
+  (if (= (take-name! rd sb) 0)
+      (Err (at rd (str "a keyword needs a name after its colon, and this is " (found rd))))
+      (Ok (cached-keyword rd sb))))
+
+;; The keyword in the buffer, as a value. A map repeats its keys, and a key read
+;; before is the value already made for it: no string, no lookup in the table
+;; of interned keywords, and no allocation. `string->keyword` makes a .NET
+;; string of the name and looks that up, each time it is called. Two keywords
+;; that share a slot take turns in it and are made each time.
+(: (-> Reader StringBuilder Bjodat))
+(defun (cached-keyword rd sb)
+  (def keys (record-ref rd keys))
+  (def i (name-slot sb (stringbuilder-length sb)))
+  (cond
+    ((stringbuilder=? sb (array-ref keys i)) (array-ref (record-ref rd key-values) i))
+    (else
+     (def name (stringbuilder->string sb))
+     (def v (BjoKey (string->keyword name)))
+     (array-set! keys i name)
+     (array-set! (record-ref rd key-values) i v)
+     v)))
+
+;; The characters source spells with a word.
+(: (-> string int))
+(defun (named-char name)
+  (cond
+    ((= name "newline") 10)
+    ((= name "space") 32)
+    ((= name "tab") 9)
+    ((= name "return") 13)
+    ((= name "nul") 0)
+    (else -1)))
+
+;; `#\c`, `#\newline`. The backslash is held.
+(: (-> Reader (Result string Bjodat)))
+(defun (read-char-literal rd)
+  (step! rd)
+  (cond
+    ((at-end? rd) (Err (at rd "the document ended inside a character")))
+    ((= (sequence-length rd) 0) (Err (not-utf-8-here rd)))
+    (else
+     (def lead (held-code rd))
+     (def first
+       (if (< lead 128)
+           (int->char lead)
+           (held-character rd (sequence-length rd))))
+     (def sb (buffer rd))
+     ;; `#\` and a line feed is the line feed, and the next line begins.
+     (if (= lead 10)
+         (begin
+           (stringbuilder-add-unit! sb lead)
+           (newline! rd))
+         (ignore (add-held! rd sb lead)))
+     ;; A name is a run of symbol characters, as in the compiler's lexer. After
+     ;; `#\(`, `#\ ` or `#\` and a line feed the literal is that one
+     ;; character, and what follows is the next value.
+     ;; `n` is bound rather than inlined into the test: a name compares
+     ;; straight into the `if`, where the call needs a temporary for its
+     ;; result and then a second one for the comparison.
+     (def n
+       (if (symbol-code? lead)
+           (take-name! rd sb)
+           0))
+     (cond
+       ((= n 0) (Ok (BjoChar first)))
+       (else
+        (def name (stringbuilder->string sb))
+        (def code (named-char name))
+        (if (< code 0)
+            (Err (at rd (str "#\\" name " is not a character")))
+            (Ok (BjoChar (int->char code)))))))))
+
+;; `#t`, `#f`, `#\c`, `#:keyword`. The `#` is held.
+(: (-> Reader (Result string Bjodat)))
+(defun (read-hash rd)
+  (step! rd)
+  (cond
+    ((at-end? rd) (Err (at rd "the document ended after '#'")))
+    (else
+     (def c (peek rd))
+     (cond
+       ((char=? c #\t)
+        (step! rd)
+        (Ok (BjoBool #t)))
+       ((char=? c #\f)
+        (step! rd)
+        (Ok (BjoBool #f)))
+       ((char=? c #\\) (read-char-literal rd))
+       ((char=? c #\:) (read-keyword rd))
+       (else (Err (at rd (str "'#' begins #t, #f, #\\c or #:keyword, and this is " (found rd)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Lists, vecs and maps
+;; ---------------------------------------------------------------------------
+
+(: (-> Reader int int char string (Result string (Vec Bjodat))))
+(defun (read-sequence rd depth closer-code closer what)
+  (step! rd)
+  (def mark (record-ref rd top))
+  (let go ()
+    (skip-space! rd)
+    (cond
+      ((at-end? rd) (Err (at rd (str "the document ended inside a " what))))
+      ((= (held-code rd) closer-code)
+       (step! rd)
+       (Ok (harvest! rd mark)))
+      (else
+       (match (read-value rd (+ depth 1))
+         ((Err e) (Err e))
+         ((Ok v)
+          (push! rd v)
+          (go)))))))
+
+;; A key is any value but a list. Refusing one is what makes `{(` unambiguous:
+;; a `(` where a key would go means the map is written in the parenthesised
+;; form, and nothing else.
+(: (-> Reader int (Result string Bjodat)))
+(defun (read-key rd depth)
+  (match (read-value rd depth)
+    ((Err e) (Err e))
+    ((Ok (BjoList _)) (Err (at rd "a list is not a key")))
+    ((Ok v) (Ok v))))
+
+;; `{(k v) (k v)}`. The opening brace has been stepped over and a `(` is held.
+(: (-> Reader int int (Result string Bjodat)))
+(defun (read-paired-map rd depth mark)
+  (let go ()
+    (skip-space! rd)
+    (cond
+      ((at-end? rd) (Err (at rd "the document ended inside a map")))
+      ((= (held-code rd) 125)
+       (step! rd)
+       (Ok (BjoMap (harvest! rd mark))))
+      ((not (= (held-code rd) 40))
+       (Err (at rd
+                (str "this map is written (key value), so its entries all are, "
+                     "and here there is "
+                     (found rd)))))
+      (else
+       (step! rd)
+       (def (Ok k) (read-key rd (+ depth 1)) :propagate)
+       (push! rd k)
+       (def (Ok v) (read-value rd (+ depth 1)) :propagate)
+       (push! rd v)
+       (skip-space! rd)
+       (if (= (held-code rd) 41)
+           (begin
+             (step! rd)
+             (go))
+           (Err (at rd (str "an entry holds a key and a value, and then there is " (found rd)))))))))
+
+;; `{k v k v}`. The opening brace has been stepped over before reaching this fun.
+(: (-> Reader int int (Result string Bjodat)))
+(defun (read-flat-map rd depth mark)
+  (let go ()
+    (skip-space! rd)
+    (cond
+      ((at-end? rd) (Err (at rd "the document ended inside a map")))
+      ((= (held-code rd) 125)
+       (step! rd)
+       (Ok (BjoMap (harvest! rd mark))))
+      ((= (held-code rd) 40)
+       (Err (at rd "this map is written flat, so a '(' here is an entry of the other form")))
+      (else
+       (def (Ok k) (read-key rd (+ depth 1)) :propagate)
+       (push! rd k)
+       (skip-space! rd)
+       (if (or (at-end? rd) (= (held-code rd) 125))
+           (Err (at rd "this map has a key with no value"))
+           (match (read-value rd (+ depth 1))
+             ((Err e) (Err e))
+             ((Ok v)
+              (push! rd v)
+              (go))))))))
+
+;; Which form a map is written in is decided by the first thing inside it, and
+;; then every entry has to agree.
+(: (-> Reader int (Result string Bjodat)))
+(defun (read-map rd depth)
+  (step! rd)
+  (def mark (record-ref rd top))
+  (skip-space! rd)
+  (cond
+    ((at-end? rd) (Err (at rd "the document ended inside a map")))
+    ((= (held-code rd) 125)
+     (step! rd)
+     (Ok (BjoMap (harvest! rd mark))))
+    ((= (held-code rd) 40) (read-paired-map rd depth mark))
+    (else (read-flat-map rd depth mark))))
+
+;; ---------------------------------------------------------------------------
+;; A value
+;; ---------------------------------------------------------------------------
+
+(: (-> Reader int (Result string Bjodat)))
+(defun (read-value rd depth)
+  (skip-space! rd)
+  (cond
+    ((> depth bjodat-max-depth) (Err (too-deep rd "value")))
+    ((at-end? rd) (Err (at rd "the document ended where a value was expected")))
+    (else
+     (def c (peek rd))
+     (cond
+       ((char=? c #\()
+        (def (Ok v) (read-sequence rd depth 41 #\) "list") :propagate)
+        (Ok (BjoList (vec->list v))))
+       ((char=? c #\[)
+        (def (Ok v) (read-sequence rd depth 93 #\] "vec") :propagate)
+        (Ok (BjoVec v)))
+       ((char=? c #\{) (read-map rd depth))
+       ((char=? c #\")
+        (def (Ok s) (read-text rd) :propagate)
+        (Ok (BjoStr s)))
+       ((char=? c #\#) (read-hash rd))
+       ((char=? c #\:) (read-keyword rd))
+       ((char=? c #\)) (Err (at rd "')' closes nothing here")))
+       ((char=? c #\]) (Err (at rd "']' closes nothing here")))
+       ((char=? c #\}) (Err (at rd "'}' closes nothing here")))
+       ((char=? c #\,) (Err (at rd "a comma is not a separator here")))
+       ((char=? c #\') (Err (at rd "a symbol in bjodat is written without a quote")))
+       ((digit-code? (held-code rd)) (read-magnitude rd #f))
+       ;; `-` is a symbol of its own, and the start of a number when a digit
+       ;; follows it. Stepping over it first is what makes the difference
+       ;; visible; if no digit came, what was stepped over is the first
+       ;; character of a symbol.
+       ((char=? c #\-)
+        (step! rd)
+        (cond
+          ((digit-code? (held-code rd)) (read-magnitude rd #t))
+          (else
+           (def sb (buffer rd))
+           (stringbuilder-add-byte! sb 45)
+           (ignore (take-name! rd sb))
+           (Ok (name-value rd sb)))))
+       (else (read-symbol rd))))))
+
+;; ---------------------------------------------------------------------------
+;; Reading a document
+;; ---------------------------------------------------------------------------
+
+;; A byte order mark, EF BB BF, is skipped and is not a column.
+(: (-> Reader void))
+(defun (skip-bom! rd)
+  (when (and (ensure! rd 3)
+             (let ((b (record-ref rd bytes))
+                   (i (record-ref rd next)))
+               (and (= (cast int (array-ref b i)) 239)
+                    (= (cast int (array-ref b (+ i 1))) 187)
+                    (= (cast int (array-ref b (+ i 2))) 191))))
+    (record-set! rd (next (+ (record-ref rd next) 3)))))
+
+(: (Array byte))
+(def no-bytes (make-array 0))
+
+;; A reader for a port, and one for a string's own bytes.
+(: (-> InputPort Reader))
+(defun (port-reader port)
+  (reader (Some (fun (n) (read-bytes port n))) no-bytes))
+
+(: (-> string Reader))
+(defun (string-reader text)
+  (reader None (string->bytes text)))
+
+;; Exactly one value, and then the end.
+(: (-> InputPort (Result string Bjodat)))
+(defun (read-bjodat port)
+  (one-value (port-reader port)))
+
+(: (-> Reader (Result string Bjodat)))
+(defun (one-value rd)
+  (skip-bom! rd)
+  (def (Ok v) (read-value rd 1) :propagate)
+  (skip-space! rd)
+  (if (at-end? rd)
+      (Ok v)
+      (Err (at rd (str "the value ended here, and then there is " (found rd))))))
+
+;; A reader of a string has no port, and thus does not wait.
+(: (-> string (Result string Bjodat)) #:non-blocking)
+(defun (parse-bjodat text)
+  (one-value (string-reader text)))
+
+;; Every value in the file, in order. A file is a stream, so an empty one is an
+;; empty list rather than a refusal.
+(: (-> InputPort (Result string (List Bjodat))))
+(defun (read-bjodat-all port)
+  (all-values (port-reader port)))
+
+(: (-> Reader (Result string (List Bjodat))))
+(defun (all-values rd)
+  (skip-bom! rd)
+  ;; Built front to back, so a value is one cons and there is no reverse.
+  (def out (listbuilder-empty))
+  (let go ()
+    (skip-space! rd)
+    (if (at-end? rd)
+        (Ok (listbuilder->list out))
+        (match (read-value rd 1)
+          ((Err e) (Err e))
+          ((Ok v)
+           (listbuilder-add! out v)
+           (go))))))
+
+(: (-> string (Result string (List Bjodat))) #:non-blocking)
+(defun (parse-bjodat-all text)
+  (all-values (string-reader text)))
+
+;; ---------------------------------------------------------------------------
+;; Reading a record in one pass
+;; ---------------------------------------------------------------------------
+;; What `(text bjodat-codec)`'s generated decoders drive, so that a record can be
+;; read without a `Bjodat` tree standing between the text and the fields.
+;;
+;; The tree is not free. A map costs, per entry, a name string built off the
+;; buffer, an interned `Keyword`, a `BjoKey` node and two slots in a vec — and
+;; then the decoder scans that vec once per field, and the whole of it is thrown
+;; away the moment the record exists. A generated decoder knows its field names
+;; when it is *compiled*, so it can compare the key against them in the buffer
+;; and build none of it.
+;;
+;; The caller drives the loop rather than handing in a table, because the caller
+;; is generated code that already knows what it is looking for, and a table
+;; would be the thing this is trying not to build. So these are small and
+;; awkward on purpose: they are not an API for people.
+;;
+;; What is *not* here is a typed value reader. A field's value still goes
+;; through `read-value` and the field type's own `bjodat->` instance, which is
+;; what keeps every instance — including one a user wrote — working, and every
+;; error message identical to the tree decoder's. The entry is what this saves,
+;; not the value.
+
+;; Steps over `{`, and answers whether this map's entries are parenthesised.
+;; Which form it is in is decided by the first thing inside it, exactly as
+;; `read-map` decides it, and then every entry has to agree.
+(: (-> Reader string (Result string bool)))
+(defun (open-map! rd owner)
+  (skip-space! rd)
+  (cond
+    ((at-end? rd) (Err (at rd (str owner ": the document ended where a map was expected"))))
+    ((not (= (held-code rd) 123))
+     (Err (at rd (str owner ": expected a map, and here there is " (found rd)))))
+    (else
+     (step! rd)
+     (skip-space! rd)
+     (Ok (= (held-code rd) 40)))))
+
+;; A key's name, taken into the buffer without being interned.
+;;
+;; A key that is not a keyword is read and dropped, and leaves the buffer empty
+;; — which no field name can equal, so it takes the same path an unknown key
+;; does. That matches the tree decoder, where `bjodat-ref` only ever matches a
+;; `BjoKey` and a key of any other shape is simply never found.
+;;
+;; A key written `#:name` is the same keyword as `:name`, as `read-keyword`
+;; reads it, so it takes the same path.
+(: (-> Reader string (Result string bool)))
+(defun (take-key! rd owner)
+  (skip-space! rd)
+  (when (and (= (held-code rd) 35)
+             (ensure! rd 2)
+             (= (cast int (array-ref (record-ref rd bytes) (+ (record-ref rd next) 1))) 58))
+    (step! rd))
+  (cond
+    ((= (held-code rd) 58)
+     (step! rd)
+     (def sb (buffer rd))
+     (if (= (take-name! rd sb) 0)
+         (Err (at rd (str owner ": a keyword needs a name after its colon, and this is " (found rd))))
+         (Ok #t)))
+    (else
+     (def (Ok _) (read-key rd 1) :propagate)
+     (stringbuilder-clear! (record-ref rd scratch))
+     (Ok #t))))
+
+;; `#t` when a key is in the buffer and the reader stands at its value; `#f`
+;; when the map closed.
+(: (-> Reader string bool (Result string bool)))
+(defun (next-key! rd owner paired)
+  (skip-space! rd)
+  (cond
+    ((at-end? rd) (Err (at rd (str owner ": the document ended inside a map"))))
+    ((= (held-code rd) 125)
+     (step! rd)
+     (Ok #f))
+    ((and paired (not (= (held-code rd) 40)))
+     (Err (at rd
+              (str owner
+                   ": this map is written (key value), so its entries all are, "
+                   "and here there is "
+                   (found rd)))))
+    ((and (not paired) (= (held-code rd) 40))
+     (Err (at rd
+              (str owner ": this map is written flat, so a '(' here is an entry of the "
+                   "other form"))))
+    (else
+     (when paired
+       (step! rd))
+     (def (Ok _) (take-key! rd owner) :propagate)
+     (skip-space! rd)
+     (if (or (at-end? rd) (= (held-code rd) 125))
+         (Err (at rd (str owner ": this map has a key with no value")))
+         (Ok #t)))))
+
+;; The `)` of a parenthesised entry. Nothing at all in the flat form.
+(: (-> Reader string bool (Result string bool)))
+(defun (end-entry! rd owner paired)
+  (if (not paired)
+      (Ok #t)
+      (begin
+        (skip-space! rd)
+        (if (= (held-code rd) 41)
+            (begin
+              (step! rd)
+              (Ok #t))
+            (Err (at rd
+                     (str owner ": an entry holds a key and a value, and then there is " (found
+                                                                                          rd))))))))
+
+;; Is the key in the buffer this name? The comparison the whole thing is for:
+;; no string is built, and nothing is interned.
+(: (-> Reader string bool))
+(defun (key=? rd name)
+  (def sb (record-ref rd scratch))
+  (stringbuilder=? sb name))
+
+;; A field's value, as a `Bjodat` for its own instance to convert.
+(: (-> Reader (Result string Bjodat)))
+(defun (field-value rd)
+  (read-value rd 1))
+
+;; An unknown key's value, read and dropped. It has to be *read*: a value is not
+;; a token, and finding where it ends means parsing it.
+(: (-> Reader (Result string bool)))
+(defun (skip-value! rd)
+  (def (Ok _) (read-value rd 1) :propagate)
+  (Ok #t))
+
+;; ---------------------------------------------------------------------------
+;; Reading a record written as a tagged form
+;; ---------------------------------------------------------------------------
+;; `(package (name bjolang/http) (version "1.2.3"))` — the head symbol names the
+;; type, and each clause is a field.
+;;
+;; This is the *parenthesised map* with two differences: a `(` opens it rather
+;; than a `{`, and it carries a tag. So the loop a generated decoder runs is the
+;; one `next-key!` and `end-entry!` already drive, and what is new here is only
+;; the opener, the clause name being a bare symbol rather than a keyword, and
+;; what an unknown clause costs to get past.
+;;
+;; **The shape never picks the type.** A `BjoList` headed by a symbol is a
+;; tagged record where a tagged record is expected and a union case where a
+;; union is, exactly as a `{...}` is a record in one field and a lookup table in
+;; the next. The reader commits to neither and there is nothing here that could:
+;; these functions are called by a decoder that already knows what it wants.
+
+;; Steps over `(` and the head symbol, and refuses a head that is not `tag`.
+(: (-> Reader string string (Result string bool)))
+(defun (open-form! rd owner tag)
+  (skip-space! rd)
+  (cond
+    ((at-end? rd) (Err (at rd (str owner ": the document ended where (" tag " ...) was expected"))))
+    ((not (= (held-code rd) 40))
+     (Err (at rd (str owner ": expected (" tag " ...), and here there is " (found rd)))))
+    (else
+     (step! rd)
+     (skip-space! rd)
+     (def sb (buffer rd))
+     (cond
+       ((= (take-name! rd sb) 0)
+        (Err (at rd
+                 (str owner ": a form begins with the name of its type, and this is " (found rd)))))
+       ;; The comparison the whole thing is for: the tag is matched against
+       ;; the buffer, so a form costs no string and interns nothing for its
+       ;; own name any more than it does for a field's.
+       ((key=? rd tag) (Ok #t))
+       ;; Only here, on the way to refusing, is a string built.
+       (else
+        (Err (at rd
+                 (str owner
+                      ": expected ("
+                      tag
+                      " ...), and this is ("
+                      (stringbuilder->string sb)
+                      " ...)"))))))))
+
+;; `#t` when a clause's field name sits in the buffer and the reader stands at
+;; its first value; `#f` when the form closed.
+(: (-> Reader string (Result string bool)))
+(defun (next-field! rd owner)
+  (skip-space! rd)
+  (cond
+    ((at-end? rd) (Err (at rd (str owner ": the document ended inside a form"))))
+    ((= (held-code rd) 41)
+     (step! rd)
+     (Ok #f))
+    ((not (= (held-code rd) 40))
+     (Err (at rd (str owner ": a clause is written (name value), and here there is " (found rd)))))
+    (else
+     (step! rd)
+     (skip-space! rd)
+     ;; Where the head begins, which is where a refusal points.
+     (def row (record-ref rd row))
+     (def col (record-ref rd col))
+     (if (field-name! rd)
+         (Ok #t)
+         ;; The tree decoder's sentence, `bjodat-clause-shape`'s, so that the
+         ;; two decoders refuse the same document in the same words.
+         (begin
+           (record-set! rd (row row) (col col))
+           (Err (at rd (str owner ": a clause begins with a field name"))))))))
+
+;; Takes the name of a clause into the buffer, and answers whether it is one: a
+;; name that `read-value` reads as a symbol. `#t`, `123`, `-1` and `+inf.0` are
+;; runs of symbol characters too, and they are not symbols. The tree decoder
+;; refuses a clause that does not begin with a symbol, and so does this.
+(: (-> Reader bool))
+(defun (field-name! rd)
+  (def c (held-code rd))
+  (def sb (buffer rd))
+  (cond
+    ((or (= c 35) (digit-code? c)) #f)
+    ((and (= c 45)
+          (ensure! rd 2)
+          (digit-code? (cast int (array-ref (record-ref rd bytes) (+ (record-ref rd next) 1)))))
+     #f)
+    ((= (take-name! rd sb) 0) #f)
+    ((or (= c 43) (= c 45))
+     (not (or (stringbuilder=? sb "+inf.0")
+              (stringbuilder=? sb "-inf.0")
+              (stringbuilder=? sb "+nan.0")
+              (stringbuilder=? sb "-nan.0"))))
+    (else #t)))
+
+;; The `)` that closes a clause holding one value.
+;;
+;; The owner and the field name arrive apart and are joined only on the way to
+;; refusing. Joined by the caller they would be one string built per field per
+;; record — which is the cost this whole path exists to avoid — and dropped they
+;; would leave a message that does not say which clause was wrong. The tree
+;; decoder's `bjodat-one-value` says the same sentence under the same name.
+(: (-> Reader string string (Result string bool)))
+(defun (end-clause! rd owner name)
+  (skip-space! rd)
+  (if (= (held-code rd) 41)
+      (begin
+        (step! rd)
+        (Ok #t))
+      (Err (at rd (str owner "." name ": a clause holds a field name and one value")))))
+
+;; The value of a clause that holds one. A clause with no value, `(name)`, is
+;; refused in `bjodat-one-value`'s words: `read-value` would refuse its `)` as
+;; closing nothing.
+(: (-> Reader string string (Result string Bjodat)))
+(defun (clause-value rd owner name)
+  (skip-space! rd)
+  (if (= (held-code rd) 41)
+      (Err (at rd (str owner "." name ": a clause holds a field name and one value")))
+      (read-value rd 1)))
+
+;; An unknown clause, read and dropped: the name has been taken, the values have
+;; not. **Any arity**, and that is the point of it. A flat map's unknown key is
+;; one value and done, but a clause may hold none, one or five, and a reader
+;; that insisted on one would make every new clause a breaking change for every
+;; older tool. This is what keeps a manifest forward-compatible.
+(: (-> Reader (Result string bool)))
+(defun (skip-clause! rd)
+  (let go ()
+    (skip-space! rd)
+    (cond
+      ((at-end? rd) (Err (at rd "the document ended inside a clause")))
+      ((= (held-code rd) 41)
+       (step! rd)
+       (Ok #t))
+      (else
+       (match (read-value rd 1)
+         ((Err e) (Err e))
+         ((Ok _) (go)))))))
+
+;; Every value of a clause, in written order, for a `#:rest` field that takes
+;; them all. The closing `)` is stepped over.
+;;
+;; The values arrive as `Bjodat` and are converted by the element type's own
+;; instance, exactly as the single-value case does through `field-value`. That
+;; is not laziness: `read-value` carries the depth budget, so a manifest nesting
+;; `(package (depends (package (depends ...))))` five hundred deep is refused by
+;; `bjodat-max-depth` rather than by the stack. A `#:rest` that recursed
+;; straight back into a generated decoder would have no budget at all.
+(: (-> Reader (Result string (List Bjodat))))
+(defun (clause-values! rd)
+  (def out (listbuilder-empty))
+  (let go ()
+    (skip-space! rd)
+    (cond
+      ((at-end? rd) (Err (at rd "the document ended inside a clause")))
+      ((= (held-code rd) 41)
+       (step! rd)
+       (Ok (listbuilder->list out)))
+      (else
+       (match (read-value rd 1)
+         ((Err e) (Err e))
+         ((Ok v)
+          (listbuilder-add! out v)
+          (go)))))))
+
+;; One record, and then the end, for a decoder generated by `def/bjodat-type`.
+;;
+;; The decoder is declared `-?->` rather than `->`, and has to be: a written
+;; arrow outranks the default, so a plain one would pin the generated decoder to
+;; its *sync* copy — and then a bjoroutine reading a socket would call the copy
+;; that parks the thread. The blocking lint says so in as many words, which is
+;; how this was found.
+(: (-> InputPort (-> Reader (Result string %a)) (Result string %a)) #:sync)
+(defun (read-one-pass port decode)
+  (one-record (port-reader port) decode))
+
+(: (-> Reader (-?-> Reader (Result string %a)) (Result string %a)))
+(defun (one-record rd decode)
+  (skip-bom! rd)
+  (def (Ok v) (decode rd) :propagate)
+  (skip-space! rd)
+  (if (at-end? rd)
+      (Ok v)
+      (Err (at rd (str "the value ended here, and then there is " (found rd))))))
+
+(: (-> string (-?-> Reader (Result string %a)) (Result string %a)))
+(defun (parse-one-pass text decode)
+  (one-record (string-reader text) decode))
+
+;; A `[...]` of them, which is what a manifest's list of dependencies is.
+;;
+;; A `List` rather than a `Vec` because it is built by consing and turned round
+;; once, where a vec would be an RRB append per element. A caller that wants a
+;; vec can say so in one call; a caller that folds over it once — which is most
+;; of them — should not pay for a tree it does not index into.
+(: (-> InputPort (-> Reader (Result string %a)) (Result string (List %a))) #:sync)
+(defun (read-one-pass-all port decode)
+  (all-records (port-reader port) decode))
+
+(: (-> Reader (-?-> Reader (Result string %a)) (Result string (List %a))))
+(defun (all-records rd decode)
+  (skip-bom! rd)
+  (skip-space! rd)
+  (if (not (= (held-code rd) 91))
+      (Err (at rd (str "expected a vec of values, and here there is " (found rd))))
+      (begin
+        (step! rd)
+        ;; Built front to back, so a record is one cons and there is no reverse.
+        (def out (listbuilder-empty))
+        (let go ()
+          (skip-space! rd)
+          (cond
+            ((at-end? rd) (Err (at rd "the document ended inside a vec")))
+            ((= (held-code rd) 93)
+             (step! rd)
+             (Ok (listbuilder->list out)))
+            (else
+             (match (decode rd)
+               ((Err e) (Err e))
+               ((Ok v)
+                (listbuilder-add! out v)
+                (go)))))))))
+
+(: (-> string (-?-> Reader (Result string %a)) (Result string (List %a))))
+(defun (parse-one-pass-all text decode)
+  (all-records (string-reader text) decode))
+
+;; ---------------------------------------------------------------------------
+;; Writing
+;; ---------------------------------------------------------------------------
+;; The canonical spelling: maps flat, in the order they are held.
+
+(: (-> StringBuilder string void))
+(defun (escape-into! sb s)
+  (stringbuilder-add! sb #\")
+  (loop (:for c s)
+        (:do (let* ((n (char->int c)))
+               (cond
+                 ((= n 34) (stringbuilder-add-string! sb "\\\""))
+                 ((= n 92) (stringbuilder-add-string! sb "\\\\"))
+                 ((= n 10) (stringbuilder-add-string! sb "\\n"))
+                 ((= n 9) (stringbuilder-add-string! sb "\\t"))
+                 ((= n 13) (stringbuilder-add-string! sb "\\r"))
+                 (else (stringbuilder-add! sb c))))))
+  (stringbuilder-add! sb #\"))
+
+(: (-> StringBuilder char void))
+(defun (char-into! sb c)
+  (def n (char->int c))
+  (stringbuilder-add-string! sb "#\\")
+  (cond
+    ((= n 10) (stringbuilder-add-string! sb "newline"))
+    ((= n 32) (stringbuilder-add-string! sb "space"))
+    ((= n 9) (stringbuilder-add-string! sb "tab"))
+    ((= n 13) (stringbuilder-add-string! sb "return"))
+    ((= n 0) (stringbuilder-add-string! sb "nul"))
+    (else (stringbuilder-add! sb c))))
+
+;; A double with a fraction or an exponent, so that it reads back as a
+;; `BjoFloat`: .NET writes 1.0 as "1", which the reader takes for an integer.
+;; "1E+20" already has its exponent. NaN and the infinities are written as
+;; Scheme writes them, which the reader reads back.
+(: (-> double string))
+(defun (double-text d)
+  (cond
+    ((clr-nan? d) "+nan.0")
+    ((clr-positive-infinity? d) "+inf.0")
+    ((clr-negative-infinity? d) "-inf.0")
+    (else
+     (def s (double->string d))
+     (if (or (string-contains? s ".") (string-contains? s "E") (string-contains? s "e"))
+         s
+         (str s ".0")))))
+
+(: (-> StringBuilder Bjodat void))
+(defun (write-into! sb v)
+  (match v
+    ((BjoBool b) (stringbuilder-add-string! sb (if b "#t" "#f")))
+    ((BjoInt n) (stringbuilder-add-string! sb (long->string n)))
+    ((BjoFloat d) (stringbuilder-add-string! sb (double-text d)))
+    ((BjoULong n) (stringbuilder-add-string! sb (str (displayed n) "UL")))
+    ((BjoDecimal d) (stringbuilder-add-string! sb (str (decimal->string d) "M")))
+    ((BjoBigInt n) (stringbuilder-add-string! sb (str (bigint->string n) "I")))
+    ((BjoStr s) (escape-into! sb s))
+    ((BjoChar c) (char-into! sb c))
+    ((BjoSym s) (stringbuilder-add-string! sb (symbol->string s)))
+    ((BjoKey k)
+     (stringbuilder-add! sb #\:)
+     (stringbuilder-add-string! sb (keyword->string k)))
+    ((BjoList xs)
+     (stringbuilder-add! sb #\()
+     (loop (:with first #t #f)
+           (:for x xs)
+           (:do (unless first
+                  (stringbuilder-add! sb #\space))
+                (write-into! sb x)))
+     (stringbuilder-add! sb #\)))
+    ((BjoVec xs)
+     (stringbuilder-add! sb #\[)
+     (loop (:with first #t #f)
+           (:for x xs)
+           (:do (unless first
+                  (stringbuilder-add! sb #\space))
+                (write-into! sb x)))
+     (stringbuilder-add! sb #\]))
+    ((BjoMap entries)
+     (stringbuilder-add! sb #\{)
+     (loop (:with first #t #f)
+           (:for x entries)
+           (:do (unless first
+                  (stringbuilder-add! sb #\space))
+                (write-into! sb x)))
+     (stringbuilder-add! sb #\}))))
+
+(: (-> Bjodat string))
+(defun (bjodat->string v)
+  (def sb (stringbuilder-empty))
+  (write-into! sb v)
+  (stringbuilder->string sb))

@@ -1,0 +1,275 @@
+;; Cancellation: a token is a promise, and a promise is already an event.
+;;
+;; There is no cancellation machinery here, and that is the result rather than a
+;; shortcut. §6.1 asks for "a persistent event that fires once"; a
+;; `Promise CancelReason` is precisely that, so cancelling is `TrySetResult`,
+;; asking is `IsCompleted`, waiting is `Join` and building a scope tree is
+;; `Forward`. Nothing in the scheduler had to learn a new concept.
+;;
+;; What the surface adds over the promise is three things.
+;;
+;;   * A **nominal type**. `CancelToken` is not `(Promise CancelReason)`, so
+;;     `promise-join` cannot be aimed at a token — which would hand back a
+;;     `(Result Exception CancelReason)` and invite a `match` on a failure that
+;;     cannot occur — and neither can `detach`, which would arm an
+;;     unhandled-exception report for a promise nothing ever fails. The
+;;     distinction costs nothing at runtime: the generated C# is a
+;;     `Bjoml.Promise<CancelReason>` either way.
+;;
+;;   * A **split between the two rights**. `make-cancel` hands back a thunk and
+;;     a token, not one value that does both. Giving a worker its token lets it
+;;     watch its own deadline without also letting it cancel its siblings.
+;;
+;;   * A **reason**. The token says why, not merely that: a deadline, a
+;;     shutdown, a sibling's failure and a scope returning normally all want
+;;     different amounts of cleanup, and a `Unit` payload could tell none of
+;;     them apart. First reason wins — cancelling twice is still a no-op, so
+;;     what a token carries is the cause rather than the last word on it.
+;;
+;; The shape to take away is the worker below: cancellation is an ordinary
+;; `choose` branch. A fiber parked on a channel is interruptible *because* the
+;; token is an event, and interruptible-while-parked is the only kind of
+;; interruptible that costs nothing to have. .NET's equivalent needs someone to
+;; remember `ThrowIfCancellationRequested`; here you are cancellable at every
+;; `sync` without anyone remembering anything, and uncancellable only in a loop
+;; that has no `sync` at all — which is the limitation, and it is tested too.
+
+(import (std prelude))
+(import (std simpletest))
+
+(: (-> bool string))
+(defun (yes-no b)
+  (if b "yes" "no"))
+
+;; A reason rendered flat, so that every assertion below is a string compare.
+;;
+;; `None` is "not cancelled at all", which is the one case `cancelled?`
+;; collapses into its `false` — so the poll that answers *why* has four answers
+;; where the boolean has two, and this is where that shows.
+(: (-> (Option CancelReason) string))
+(defun (reason-name r)
+  (match r
+    ((Some (Requested who)) (string-append "requested " who))
+    ((Some Deadline) "deadline")
+    ((Some Scope-Ended) "scope-ended")
+    ((Some (Failed e)) "failed")
+    (None "none")))
+
+(type (: Outcome (Union (: Job int) Quit)))
+
+;; ---------------------------------------------------------------------------
+;; Cancellation is a `choose` branch
+;; ---------------------------------------------------------------------------
+;;
+;; The token goes *last*, and not for tidiness. `choose` publishes branches in
+;; order and stops at the first one already available, and a fired token is
+;; available forever — so written first it would win every iteration after the
+;; cancellation, which is right, but it would also win the iteration in which
+;; there was still a job waiting. Persistent branches last; §5.5.
+;;
+;; Note also that this loop *leaves* when it sees the token rather than going
+;; round again. Persistence makes that mandatory: a loop that carried on would
+;; spin, because the branch that woke it is available again immediately.
+
+(: (-> (Chan int) CancelToken (Chan int) void))
+(defbjo (worker jobs ct results)
+  (let go ((total 0))
+    (match (sync (choose (wrap (chan-recv jobs) (fun (j) (Job j)))
+                         (wrap (cancelled ct) (fun (u) Quit))))
+      ((Job j) (go (+ total j)))
+      (Quit (sync (chan-send results total))))))
+
+;; ---------------------------------------------------------------------------
+;; Cooperative, and only cooperative
+;; ---------------------------------------------------------------------------
+;;
+;; A bjoroutine notices cancellation at a yield point. A loop with no yield
+;; point has none, so it notices only where it is written to look — which is
+;; what `cancelled?` is for, and why it answers without suspending. This is
+;; §9's limitation 9 in one function: delete the `cancelled?` and this counts
+;; all the way to `limit` no matter who cancelled what.
+
+(: (-> CancelToken int int))
+(defun (count-until-cancelled ct limit)
+  (let go ((i 0))
+    (if (or (= i limit) (cancelled? ct))
+        i
+        (go (+ i 1)))))
+
+;; ---------------------------------------------------------------------------
+;; The ambient token
+;; ---------------------------------------------------------------------------
+;;
+;; `bjo` captures the dynamic environment, so a `parameterize` around a spawn
+;; hands the token to the whole subtree beneath it — Go's `context.Context`
+;; without a parameter in a single signature. `leaf` is a *grandchild* of the
+;; `parameterize` and never had the token passed to it.
+;;
+;; Snapshot-at-spawn is the correct semantics here for a reason that does not
+;; hold for a mutable cell: a token is an immutable handle, so the parent and
+;; the child looking at "the same token" really are looking at the same object,
+;; and the parent's `finally` restoring the binding does not take the child's
+;; token away.
+
+;; Both of these report *after* the token has fired — `leaf` waits for it, and
+;; that wait is what proves it was handed the ambient one. So both reports are
+;; syncs in a cancelled fiber, which is the one thing a cancelled fiber cannot
+;; do: an unshielded `sync` succeeds only where its partner is already parked,
+;; and is cancelled where it stands otherwise. Which of the two happens is up to
+;; the scheduler, so unshielded these assertions would hold by luck.
+;;
+;; Reporting after a cancellation is exactly the work a shield is for, and
+;; `with-shield` above is where that promise is tested on its own.
+;;
+;; `leaf`'s wait is not such a sync. A `sync` on `(cancelled tok)` where `tok`
+;; is the ambient token races that same token, and the two are ready together
+;; when it fires. The runtime commits the event first, so the wait returns
+;; the reason and does not raise. 611_cancelled_own_token stresses this.
+
+(: (-> (Chan string) void))
+(defbjo (leaf report)
+  (def fired (sync (cancelled (parameter-ref current-cancel))))
+  (with-shield
+    #:within (seconds 5)
+    (sync (chan-send report "leaf"))))
+
+(: (-> (Chan string) void))
+(defbjo (branch report)
+  (def kid (bjo (leaf report)))
+  (with-shield
+    #:within (seconds 5)
+    (def joined (sync (promise-join kid)))
+    (sync (chan-send report "branch"))))
+
+;; Spawned *outside* the scope, and so under the root token rather than the
+;; scope's. Reports what it sees rather than waiting for it, because what it
+;; sees is "nothing has been cancelled" and waiting for that would not return.
+(: (-> (Chan string) void))
+(defbjo (outsider report)
+  (sync (chan-send report (yes-no (cancelled? (parameter-ref current-cancel))))))
+
+;; The next report, or "nothing within 5 s" when none comes, so that a report
+;; that never comes is a `FAILURE:` line rather than a hang.
+(: (-bjo-> (Chan string) string))
+(defbjo (next-report report)
+  (sync (choose (chan-recv report) (wrap (timeout (seconds 5)) (fun (u) "nothing within 5 s")))))
+
+;; Raced against a generous timeout wherever a test would otherwise be able to
+;; hang: a broken link should be a `FAILURE:` line, not a suite that never
+;; finishes.
+(: (-> (Event CancelReason) long string))
+(defbjo (within ev ms)
+  (match (sync (choose (wrap ev (fun (u) (Job 0))) (wrap (timeout (milliseconds ms)) (fun (u) Quit))))
+    ((Job n) "fired")
+    (Quit "timed out")))
+
+(defbjo (main args)
+  ;; ---- The pair, and the fact ----------------------------------------------
+  (def (cancel! tok) (make-cancel))
+  (expect "a fresh token has not fired" (yes-no (cancelled? tok)) "no")
+  (expect "and has no reason to give" (reason-name (cancel-reason tok)) "none")
+  (def c1 (cancel! (Requested "the test")))
+  (expect "and has, once the thunk is called" (yes-no (cancelled? tok)) "yes")
+  (expect "carrying the reason it was given" (reason-name (cancel-reason tok)) "requested the test")
+
+  ;; Idempotent, because `TrySetResult` loses the race and says so. Worth
+  ;; pinning: the thunk gets handed to a nack, a supervisor and a `finally` at
+  ;; once, and none of them can know whether it has already run.
+  ;;
+  ;; So the reason a token carries is the *first* one raised, not the most
+  ;; specific and not the last. First-wins is the only rule a write-once cell
+  ;; can have, and it is the right one: the first reason is the cause.
+  (def c2 (cancel! Deadline))
+  (expect "cancelling twice is a no-op" (yes-no (cancelled? tok)) "yes")
+  (expect "and the first reason is the one that stuck"
+          (reason-name (cancel-reason tok))
+          "requested the test")
+
+  ;; Persistent, which is the design: cancellation is a *fact*, so every
+  ;; listener sees it and a listener that arrives late still sees it. The price
+  ;; is limitation 10 — this scope is finished, and carrying on needs a fresh
+  ;; token rather than a reset.
+  (expect "an already-cancelled token is available at once" (within (cancelled tok) 5000) "fired")
+  (expect "and again, to every later listener" (within (cancelled tok) 5000) "fired")
+
+  ;; ---- A worker taken down while parked ------------------------------------
+  ;;
+  ;; Each send is a rendezvous, so by the time the third returns the worker has
+  ;; taken all three and is back in the `choose` with nothing to receive. The
+  ;; cancellation is what wakes it. Deterministic in the other order too: if the
+  ;; worker republishes after the cancel, the token branch is already available.
+  (def (stop! wtok) (make-cancel))
+  (def jobs (make-chan))
+  (def results (make-chan))
+  (def w (bjo (worker jobs wtok results)))
+  (def j1 (sync (chan-send jobs 10)))
+  (def j2 (sync (chan-send jobs 20)))
+  (def j3 (sync (chan-send jobs 12)))
+  (def s (stop! (Requested "shutdown")))
+  (expect "a parked worker is cancellable" (sync (chan-recv results)) 42)
+
+  ;; ---- Polling, for the loop with no yield point ---------------------------
+  (def (nope quiet-tok) (make-cancel))
+  (expect "an uncancelled poll runs to the limit" (count-until-cancelled quiet-tok 1000) 1000)
+  (def (stop-now! fired-tok) (make-cancel))
+  (def n (stop-now! Deadline))
+  (expect "a cancelled poll stops at once" (count-until-cancelled fired-tok 1000) 0)
+
+  ;; ---- Linking ------------------------------------------------------------
+  ;;
+  ;; One-directional on purpose: a child that cancels itself must not take its
+  ;; parent's other children with it. A tree is repeated linking, and the leaf
+  ;; that fails cancels only what hangs below it.
+  ;;
+  ;; The link is asynchronous — `Forward` is a waiter, and a waiter is signalled
+  ;; through the scheduler — so this waits on the child's *event* rather than
+  ;; polling `cancelled?` straight after the parent's thunk. Polling here would
+  ;; be a race that usually passes, which is worse than one that never does.
+  (def (cancel-parent! parent-tok) (make-cancel))
+  (def (cancel-child! child-tok) (make-cancel))
+  (def linked (link-cancel parent-tok child-tok))
+  (def cp (cancel-parent! (Requested "the parent")))
+  (expect "cancelling a parent cancels the linked child" (within (cancelled child-tok) 5000) "fired")
+
+  ;; `Forward` forwards the *value*, so a child inherits its parent's reason
+  ;; unaltered. That is the right answer rather than a coincidence: a linked
+  ;; child was cancelled because its parent was, so the parent's reason is its
+  ;; own, and `link-cancel` needed no change for the payload at all.
+  (expect "and the child inherits the parent's reason"
+          (reason-name (cancel-reason child-tok))
+          "requested the parent")
+
+  ;; And not the other way round.
+  (def (cancel-p2! p2) (make-cancel))
+  (def (cancel-c2! c2) (make-cancel))
+  (def linked2 (link-cancel p2 c2))
+  (def cc (cancel-c2! (Requested "the child")))
+  (expect "cancelling a child leaves its parent alone" (yes-no (cancelled? p2)) "no")
+
+  ;; ---- The ambient token --------------------------------------------------
+  (expect "the default ambient token never fires"
+          (yes-no (cancelled? (parameter-ref current-cancel)))
+          "no")
+
+  (def (cancel-scope! scope-tok) (make-cancel))
+  (def report (make-chan))
+  (def root
+    (parameterize ((current-cancel scope-tok))
+      (bjo (branch report))))
+  (def cs (cancel-scope! (Requested "the scope")))
+  (expect "a grandchild sees the ambient token" (next-report report) "leaf")
+  (expect "and its parent finishes after it" (next-report report) "branch")
+  (expect "the whole subtree came home"
+          (match (sync (promise-join root))
+            ((Ok u) "done")
+            ((Err e) "failed"))
+          "done")
+
+  ;; Spawned outside the `parameterize`, a fiber gets the root token instead —
+  ;; the same rule as every other parameter, and the reason a scope has to be
+  ;; established *around* the spawn rather than before it. `scope-tok` has
+  ;; fired by now and this fiber is entirely unaffected, which is what makes a
+  ;; scope a scope.
+  (def out (bjo (outsider report)))
+  (expect "a fiber spawned outside the scope is not in it" (next-report report) "no")
+  0)

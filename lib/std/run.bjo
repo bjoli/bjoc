@@ -1,0 +1,1545 @@
+;; This Source Code Form is subject to the terms of the Mozilla Public
+;; License, v. 2.0. If a copy of the MPL was not distributed with this
+;; file, You can obtain one at http://mozilla.org/MPL/2.0/.
+;;
+;; As a special exception to the Mozilla Public License, version 2.0, if you
+;; compile your application source code and portions of this software are
+;; embedded into the generated object code or executable form as a normal
+;; consequence of the compilation process (such as inline functions,
+;; templates, generics, or macros), you may redistribute such embedded portions
+;; in such object code or executable form without complying with the source code
+;; availability requirements or notice obligations of Section 3 of the MPL 2.0.
+
+;; std/run.bjo — run external programs.
+(import (std prelude))
+(import (std syntax-match))
+(import (std stream))
+
+;; Every export is documented there; the module doc is too.
+(:doc #:file "run.bjodoc")
+
+(export
+  ;; The types. `Form` is a grammar. Its export also exports `Word`, and a
+  ;; literal in another module is read by the grammar there.
+  Word Form Cmd Filter Proc
+
+  ;; Why a form failed
+  RunError Stage run-error-message
+
+  ;; Writing a form
+  cmd
+
+  ;; Running one, blocking
+  run run/string run/strings run/status run/output run/interactive
+
+  ;; A running form
+  proc-input proc-output wait wait/all kill
+
+  ;; ...and from inside a bjoroutine
+  Reader exited running run/channel by-lines run/stream
+
+  ;; Scoped
+  with-run
+
+  ;; Job control, for a shell
+  JobControl Job JobState JobError
+  job-control job-start job-foreground job-background job-signal job-state job-id
+  job-result job-next-change)
+
+;; ===========================================================================
+;; Interop
+;; ===========================================================================
+
+(import/class
+  ;; A started command, from either backend. See `BjolangRuntime/Spawn/RunChild.cs`.
+  (RunChild (: Bjolang.Runtime.Spawn.RunChild))
+  ;; A program and its arguments, before the start.
+  (RunStart (: Bjolang.Runtime.Spawn.RunStart))
+  (ClrStream (: System.IO.Stream))
+  ;; An input port over a stream, registered on no scope: a child's pipes are
+  ;; `run`'s to close, not the ambient scope's.
+  (PipePort (: Bjolang.Runtime.BjoInputPort (-> ClrStream PipePort) #:no-raise))
+  ;; An output port over a stream, registered on no scope, for the same
+  ;; reason: a child's stdin and a redirect's file are `run`'s to close.
+  (PortOver (: Bjolang.Runtime.BjoOutputPort (-> ClrStream bool PortOver) #:no-raise))
+  (BufferMode (: Bjolang.Runtime.BufferMode))
+  ;; An output port joined to an input port. See `BjolangRuntime/BjoProcess.cs`.
+  (BjoPipe (: BjoPipe))
+  ;; The end of what a command wrote to its standard error.
+  (ErrorTail (: ErrorTail))
+  ;; Whether the stage after a command stopped reading its output.
+  (PipeLink (: PipeLink))
+  (Win32Exception (: System.ComponentModel.Win32Exception #:no-raise))
+  (InvalidOperationException
+   (: System.InvalidOperationException (-> string InvalidOperationException) #:no-raise))
+  (ProgramNotFound (: System.IO.FileNotFoundException (-> string ProgramNotFound) #:no-raise))
+  (CommandFailed (: Bjolang.Runtime.CommandFailed (-> string CommandFailed) #:no-raise))
+  ;; The terminal of this process, claimed for job control.
+  (JobControl (: Bjolang.Runtime.Spawn.JobControl))
+  ;; The commands of one job, in one process group.
+  (NativeJob (: Bjolang.Runtime.Spawn.NativeJob))
+  (JobStatus (: Bjolang.Runtime.Spawn.JobStatus))
+  (JobChange (: Bjolang.Runtime.Spawn.JobChange)))
+
+(import/extern
+  (start-of     (: Bjolang.Runtime.Spawn.RunStart.Create (-> string RunStart) #:no-raise))
+  (add-argument (: Bjolang.Runtime.Spawn.RunStart.AddArgument (-> RunStart string RunStart) #:no-raise))
+
+  ;; Starts a command. Raises as `Process.Start` does, on both backends.
+  (child-start (: Bjolang.Runtime.Spawn.RunChild.Start
+                  (-> RunStart bool RunChild)
+                  #:exceptions (System.ComponentModel.Win32Exception
+                                System.InvalidOperationException) #:no-raise))
+  ;; Starts a command whose input is the output of `upstream`. On the native
+  ;; backend the two share a kernel pipe, and `child-took-upstream?` is true.
+  (child-start-after (: Bjolang.Runtime.Spawn.RunChild.StartAfter
+                        (-> RunStart RunChild bool RunChild)
+                        #:exceptions (System.ComponentModel.Win32Exception
+                                      System.InvalidOperationException) #:no-raise))
+  (child-took-upstream? (: Bjolang.Runtime.Spawn.RunChild.TookUpstream (-> RunChild bool) #:get #:no-raise))
+  ;; Stdin and stdout as this process's own, not pipes.
+  (start-ends   (: Bjolang.Runtime.Spawn.RunStart.SetEnds (-> RunStart bool bool RunStart) #:no-raise))
+  (start-in-job (: Bjolang.Runtime.Spawn.RunStart.SetJob (-> RunStart NativeJob RunStart) #:no-raise))
+  ;; Stderr where stdout goes, as 2>&1.
+  (start-errors-to-output (: Bjolang.Runtime.Spawn.RunStart.SetErrorsToOutput
+                             (-> RunStart bool RunStart) #:no-raise))
+  (child-await  (: Bjolang.Runtime.Spawn.RunChild.WaitForExitAsync (-> RunChild void) #:async #:no-raise))
+  (child-code   (: Bjolang.Runtime.Spawn.RunChild.ExitCode (-> RunChild int) #:get #:no-raise))
+  ;; Our ends of the child's pipes.
+  (child-stdin  (: Bjolang.Runtime.Spawn.RunChild.Input (-> RunChild ClrStream) #:get #:no-raise))
+  (child-stdout (: Bjolang.Runtime.Spawn.RunChild.Output (-> RunChild ClrStream) #:get #:no-raise))
+  (child-stderr (: Bjolang.Runtime.Spawn.RunChild.Errors (-> RunChild ClrStream) #:get #:no-raise))
+  ;; Does nothing for a child that has already exited, which is the ordinary
+  ;; case when a later stage fails to start.
+  (child-kill   (: Bjolang.Runtime.Spawn.RunChild.Kill (-> RunChild void) #:no-raise))
+  (port-mode!    (: Bjolang.Runtime.BjoOutputPort.Mode (-> OutputPort BufferMode void) #:set #:no-raise))
+  ;; The synchronous close. What `run` closes on a caller's behalf is a child's
+  ;; stdin or a pipe's writer, both unbuffered, so there is nothing left to
+  ;; write and no reason for the close to suspend.
+  (close-unbuffered (: BjolangRuntime.CloseOutput (-> OutputPort void) #:raises (System.IO.IOException)))
+  (unbuffered    (: Bjolang.Runtime.BufferMode.None BufferMode #:get #:no-raise))
+
+  ;; In memory: no I/O.
+  (make-pipe    (: BjoPipe.Create (-> BjoPipe) #:no-raise))
+  (pipe-input   (: BjoPipe.Reader (-> BjoPipe InputPort) #:get #:no-raise))
+  (pipe-output  (: BjoPipe.Writer (-> BjoPipe OutputPort) #:get #:no-raise))
+
+  ;; Not `double->string`, which is `.ToString()` and so follows the machine's
+  ;; locale: on a Swedish one `(sleep 0.5)` would ask for `0,5`.
+  (number->argument (: BjoProc.Argument (-> double string) #:no-raise))
+
+  ;; Async pumps.
+  (copy-stream  (: BjoProc.PumpAsync (-> InputPort OutputPort void) #:async #:raises (System.IO.IOException)))
+  (copy-into-tail (: BjoProc.PumpIntoTailAsync (-> InputPort OutputPort ErrorTail void) #:async #:raises (System.IO.IOException)))
+  (make-tail    (: ErrorTail.Create (-> ErrorTail) #:no-raise))
+  ;; Copies and flushes, and does not close `to`.
+  (copy-into    (: BjoProc.PumpIntoAsync (-> InputPort OutputPort void) #:async #:raises (System.IO.IOException)))
+  (copy-link    (: BjoProc.PumpLinkAsync (-> InputPort OutputPort PipeLink void) #:async #:raises (System.IO.IOException)))
+  (make-link    (: PipeLink.Create (-> PipeLink) #:no-raise))
+  (reader-gone? (: PipeLink.ReaderGone (-> PipeLink bool) #:get #:no-raise))
+  (tail-text    (: ErrorTail.Text (-> ErrorTail string) #:no-raise))
+  ;; The OS error code. 2 is "no such file", as ERROR_FILE_NOT_FOUND on
+  ;; Windows and as ENOENT on Unix.
+  (win32-code   (: System.ComponentModel.Win32Exception.NativeErrorCode (-> Win32Exception int) #:get #:no-raise))
+  (read-lines   (: BjoProc.ReadLinesAsync (-> InputPort (Array string)) #:async #:raises (System.IO.IOException)))
+  (read-rest    (: Bjolang.Runtime.BjoInputPort.ReadToEndUtf8Async (-> InputPort string) #:async #:raises (System.IO.IOException)))
+
+  ;; While `run/interactive` waits, SIGINT and SIGQUIT do not cancel main.
+  (enter-interactive (: Bjolang.Runtime.Spawn.Interactive.Enter (-> void) #:no-raise))
+  (leave-interactive (: Bjolang.Runtime.Spawn.Interactive.Leave (-> void) #:no-raise))
+
+  ;; Job control. See `BjolangRuntime/Spawn/JobControl.cs` and `NativeJob.cs`.
+  (claim-terminal (: Bjolang.Runtime.Spawn.JobControl.Claim (-> JobControl)
+                     #:exceptions (System.NotSupportedException System.IO.IOException
+                                   System.ComponentModel.Win32Exception) #:no-raise))
+  (next-change    (: Bjolang.Runtime.Spawn.JobControl.NextChangeAsync (-> JobControl JobChange) #:async #:no-raise))
+  (change-id      (: Bjolang.Runtime.Spawn.JobChange.Id (-> JobChange int) #:get #:no-raise))
+  (change-status  (: Bjolang.Runtime.Spawn.JobChange.Status (-> JobChange JobStatus) #:get #:no-raise))
+  (job-begin      (: Bjolang.Runtime.Spawn.NativeJob.Begin (-> JobControl bool NativeJob) #:no-raise))
+  (job-finish     (: Bjolang.Runtime.Spawn.NativeJob.Finish (-> NativeJob void) #:no-raise))
+  (job-abort      (: Bjolang.Runtime.Spawn.NativeJob.Abort (-> NativeJob void) #:no-raise))
+  (native-job-id  (: Bjolang.Runtime.Spawn.NativeJob.Id (-> NativeJob int) #:get #:no-raise))
+  (native-status  (: Bjolang.Runtime.Spawn.NativeJob.Status (-> NativeJob JobStatus) #:get #:no-raise))
+  (native-foreground (: Bjolang.Runtime.Spawn.NativeJob.ForegroundAsync (-> NativeJob JobStatus) #:async #:no-raise))
+  (native-background (: Bjolang.Runtime.Spawn.NativeJob.Background (-> NativeJob void) #:no-raise))
+  (native-signal  (: Bjolang.Runtime.Spawn.NativeJob.Signal (-> NativeJob int void) #:no-raise))
+  (status-kind    (: Bjolang.Runtime.Spawn.JobStatus.Kind (-> JobStatus int) #:get #:no-raise))
+  (status-signal  (: Bjolang.Runtime.Spawn.JobStatus.Signal (-> JobStatus int) #:get #:no-raise))
+  (status-codes   (: Bjolang.Runtime.Spawn.JobStatus.Codes (-> JobStatus (Array int)) #:get #:no-raise)))
+
+;; A child's output as an input port over the pipe's own bytes, as Racket's
+;; subprocess ports are: its text reads decode UTF-8.
+(: (-> ClrStream InputPort))
+(defun (output-port stream)
+  (cast InputPort (PipePort. stream)))
+
+;; One command of a form: its place among the form's commands, from 0 in the
+;; order they start, and its program and arguments. Filters do not count.
+(type (: Stage (Record (: stage-index int)
+                       (: stage-argv (Vec string)))))
+
+;; Why a form did not run, or did not end well.
+;;
+;; - `InvalidForm`: the form cannot run as written.
+;; - `NotFound`: no program of the name is on PATH.
+;; - `CannotStart`: the program is there, and the OS did not start it.
+;; - `Redirect`: the file of a redirection could not be opened.
+;; - `FilterFailed`: a filter, or a copy between stages, raised.
+;; - `PortFailed`: reading the form's output raised, or flushing
+;;   `current-output-port` before the form started raised.
+;; - `Exited`: a command exited with a code other than 0. Only the runners
+;;   that return output make this error. The `string` is the end of the
+;;   command's standard error, when this module copied it to a file.
+;;
+;; A command killed by a signal exits with 128 + the signal number on Unix.
+;;
+;; `#:carries`: what `as-exception` makes of each case, raised. `NotFound` is
+;; a `FileNotFoundException`, `CannotStart` the `Win32Exception` of
+;; `Process.Start`, `Redirect` what an `FsError` carries, and `Exited` a
+;; `CommandFailed`. A `FilterFailed` or a `PortFailed` is raised again as it
+;; was.
+(type (: RunError
+         #:carries
+         (System.IO.FileNotFoundException System.ComponentModel.Win32Exception
+                                          System.IO.IOException
+                                          System.UnauthorizedAccessException
+                                          System.ArgumentException
+                                          Bjolang.Runtime.CommandFailed)
+         (Union (: InvalidForm string)
+                (: NotFound string)
+                (: CannotStart string Exception)
+                (: Redirect string FsError)
+                (: FilterFailed Exception)
+                (: PortFailed Exception)
+                (: Exited Stage int (Option string)))))
+
+(: (-> string RunError))
+(defun (run-error message)
+  (InvalidForm message))
+
+(: (-> RunError string))
+(defun (run-error-message e)
+  (match e
+    ((InvalidForm m) m)
+    ((NotFound program) #"no program named ${program} was found")
+    ((CannotStart program x) #"${program} could not be started: ${(.-Message x)}")
+    ((Redirect path x) #"the file ${path} could not be opened: ${(fs-error-message x)}")
+    ((FilterFailed x) #"a filter of the form failed: ${(.-Message x)}")
+    ((PortFailed x) #"reading or writing a port failed: ${(.-Message x)}")
+    ((Exited stage code tail)
+     (def head #"${(string-join (record-ref stage stage-argv) " ")} exited with code ${code}")
+     (match tail
+       ((Some text) #"${head}:\n${text}")
+       (None head)))))
+
+;; The exception the error holds, or one made with its message:
+;; - `NotFound`: `FileNotFoundException`, a condition.
+;; - `Exited`: `Bjolang.Runtime.CommandFailed`, a condition.
+;; - `InvalidForm`: `InvalidOperationException`, a defect: the form is the
+;;   program's own.
+(impl (AsException RunError)
+  (defun (as-exception e)
+    (match e
+      ((CannotStart _ x) x)
+      ((Redirect _ x) (fs-error-exception x))
+      ((FilterFailed x) x)
+      ((PortFailed x) x)
+      ((NotFound _) (cast Exception (ProgramNotFound. (run-error-message e))))
+      ((Exited _ _ _) (cast Exception (CommandFailed. (run-error-message e))))
+      ((InvalidForm _) (cast Exception (InvalidOperationException. (run-error-message e)))))))
+
+;; An exception from a fiber of the form, a filter or a copy, as `FilterFailed`.
+;; A cancellation is raised.
+(: (-> Exception RunError))
+(defun (stage-failure e)
+  (match e
+    ((:is Bjolang.Runtime.Cancelled) (raise e))
+    (_ (FilterFailed e))))
+
+;; Flushes `current-output-port`, so that what this process wrote comes
+;; before what a child writes to the same place. Returns a flush that raised
+;; (stdout is a closed pipe, say) as `PortFailed`.
+(: (-> (Result RunError Unit)))
+(defun (flush-output)
+  (match (try (flush-port (parameter-ref current-output-port)) #:catch (System.IO.IOException))
+    ((Ok _) (Ok unit))
+    ((Err e) (Err (PortFailed (cast Exception e))))))
+
+;; A read of the form's output that raised, as `PortFailed`.
+(: (-> (Result Exception %a) (Result RunError %a)))
+(defun (read-result r)
+  (result-map-err PortFailed r))
+
+;; Closes an end of the form when nothing waits on the close.
+;; - Closing a child's stdin or a pipe's writer signals the end of input; a
+;;   close that fails means the reader has gone, which needs no signal.
+;; - Closing on the way to an `Err` that a stage returned: that `Err` is the
+;;   failure to return.
+;; - Returns nothing, and raises no I/O failure.
+(: (-> OutputPort Unit))
+(defun (close-quietly out)
+  (ignore (try (close-output-port out) #:catch (System.IO.IOException)))
+  unit)
+
+;; `Process.Start` raised `e` for `program`.
+(: (-> string Exception RunError))
+(defun (start-failure program e)
+  (match e
+    ((:is System.ComponentModel.Win32Exception w)
+     (if (= (win32-code w) 2) (NotFound program) (CannotStart program e)))
+    (_ (CannotStart program e))))
+
+;; ===========================================================================
+;; What you write
+;; ===========================================================================
+
+;; A command written out, for when a program name is computed rather than
+;; spelled: `,(cmd program "-l")`. An unquoted value has no literal shape and
+;; is selected by its type, and `Cmd` is the only case carrying a record.
+(type (: Cmd (Record (: program string)
+                     (: arguments (Vec string)))))
+
+;; A filter stage.
+(type (: Filter (-bjo-> InputPort OutputPort Unit)))
+
+;; A form is one thing to run. You write it as a quoted literal, and this
+;; grammar reads it. The keywords `pipe`, `from-file` and the four after them
+;; name a case. The compiler checks the keyword, the number of items and each
+;; item where you write the form. A list without one of these keywords is a
+;; command, so `'(sort)` and `'(echo "x")` are commands. A keyword has
+;; priority over a program name. To run a program with the name `pipe`, write
+;; `"pipe"`.
+(def/grammar Form
+  (Form (:or (: FPipe (pipe Form ...)) (: FFrom (from-file string Form))
+             (: FInto (into-file string Form))
+             (: FAppend (append-to-file string Form))
+             (: FErrInto (errors-into-file string Form))
+             (: FErrAppend (errors-append-to-file string Form))
+             (: FErrToOut (errors-to-output Form))
+             (: FOutToErr (output-to-errors Form))
+             (: FSym symbol) ;; a bare program name
+             (: FStr string) ;; ...written as a string
+             (: FArgv (Vec string)) ;; ...or a computed argv
+             (: FCmdValue ,Cmd) ;; a bare ,(cmd ...)
+             (: FFilter ,Filter) ;; a bare ,filter
+             (: FCmd (Word ...+)))) ;; (echo "x")
+  ;; The words of a command.
+  (Word (:or (: WSym symbol) (: WStr string)
+             (: WInt int)
+             (: WDouble double)
+             (: WArgv (Vec string))
+             (: WCmd ,Cmd)
+             (: WFilter ,Filter)
+             (: WForm (Word ...)))))
+
+(: (-> string #:rest string Cmd))
+(defun (cmd program #:rest arguments)
+  (Cmd (program program)
+       (arguments (loop (:for a arguments)
+                        (:acc out (vecing a))))))
+
+;; ===========================================================================
+;; What it parses to
+;; ===========================================================================
+
+;; Parsed AST node.
+(type (: Redirection (Union RFrom RInto RAppend RErrInto RErrAppend RErrToOut ROutToErr)))
+
+(type-rec
+  (: Node (Union (: NCmd Cmd)
+                 (: NFilter Filter)
+                 (: NPipe (List Node))
+                 (: NRedirect Redirected)))
+  (: Redirected (Record (: how Redirection)
+                        (: path string)
+                        (: inner Node))))
+
+(: (-> Word string))
+(defun (word->text w)
+  (match w
+    ((WSym s) (symbol->string s))
+    ((WStr s) (str "\"" s "\""))
+    ((WInt n) (int->string n))
+    ((WDouble x) (number->argument x))
+    ((WArgv v) "a spliced vector")
+    ((WCmd c) "an unquoted command")
+    ((WFilter f) "an unquoted filter")
+    ((WForm ws) "a nested form")))
+
+(: (-> (Vec string) (Result RunError Node)))
+(defun (command-of argv)
+  (if (vec-empty? argv)
+      (Err (run-error "a command with no program name"))
+      (Ok (NCmd (Cmd (program (vec-ref argv 0))
+                     (arguments (vec-slice argv 1 (- (vec-length argv) 1))))))))
+
+;; One form, translated to a node. The grammar read each keyword where the
+;; form was written. What is left is the shape of the pipeline and the words
+;; of a command, which the grammar gives as a flat list.
+(: (-> Form (Result RunError Node)))
+(defun (form->node form)
+  (match form
+    ((FSym s) (command-of [(symbol->string s)]))
+    ((FStr s) (command-of [s]))
+    ((FArgv v) (command-of v))
+    ((FCmdValue c) (Ok (NCmd c)))
+    ((FFilter f) (Ok (NFilter f)))
+    ((FCmd words) (parse-words words))
+    ((FPipe forms) (parse-stages forms))
+    ((FFrom path inner) (form->redirect RFrom path inner))
+    ((FInto path inner) (form->redirect RInto path inner))
+    ((FAppend path inner) (form->redirect RAppend path inner))
+    ((FErrInto path inner) (form->redirect RErrInto path inner))
+    ((FErrAppend path inner) (form->redirect RErrAppend path inner))
+    ;; No file: the path is empty.
+    ((FErrToOut inner) (form->redirect RErrToOut "" inner))
+    ((FOutToErr inner) (form->redirect ROutToErr "" inner))))
+
+(: (-> (List Form) (Result RunError Node)))
+(defun (parse-stages forms)
+  (match forms
+    (Nil (Err (run-error "(pipe ...) needs at least one thing to run")))
+    ((Cons only Nil) (form->node only))
+    (_
+     (def (Ok nodes) (form->each forms) :propagate)
+     (Ok (NPipe nodes)))))
+
+(: (-> (List Form) (Result RunError (List Node))))
+(defun (form->each forms)
+  (match forms
+    (Nil (Ok Nil))
+    ((Cons form rest)
+     (def (Ok node) (form->node form) :propagate)
+     (def (Ok more) (form->each rest) :propagate)
+     (Ok (Cons node more)))))
+
+;; A redirection is its file name and the one form it wraps.
+(: (-> Redirection string Form (Result RunError Node)))
+(defun (form->redirect how path inner)
+  (def (Ok node) (form->node inner) :propagate)
+  (Ok (NRedirect (Redirected (how how) (path path) (inner node)))))
+
+;; The words of one command, flattened. The first is the program and the rest
+;; are its arguments, each one argument whatever it contains — nothing here
+;; re-splits on whitespace.
+(: (-> string))
+(defun (tag-names)
+  "pipe, from-file, into-file, append-to-file, errors-into-file, errors-append-to-file, \
+   errors-to-output, output-to-errors")
+
+;; Adds a hint about the keywords to an error.
+(: (-> (List Word) RunError RunError))
+(defun (with-tag-hint ws original)
+  (match (Tuple ws original)
+    ((Tuple (Cons (WSym s) rest) (InvalidForm message))
+     (run-error (str message
+                     " If `"
+                     (symbol->string s)
+                     "` was meant as a keyword, the keywords are: "
+                     (tag-names)
+                     ".")))
+    (_ original)))
+
+(: (-> (List Word) (Result RunError Node)))
+(defun (parse-command ws)
+  (match (words->argv ws (vec-empty))
+    ((Err e) (Err (with-tag-hint ws e)))
+    ((Ok argv) (command-of argv))))
+
+(: (-> (List Word) (Vec string) (Result RunError (Vec string))))
+(defun (words->argv ws acc)
+  (match ws
+    (Nil (Ok acc))
+    ((Cons w rest)
+     (match w
+       ((WSym s) (words->argv rest (vec-add acc (symbol->string s))))
+       ((WStr s) (words->argv rest (vec-add acc s)))
+       ((WInt n) (words->argv rest (vec-add acc (int->string n))))
+       ((WDouble x) (words->argv rest (vec-add acc (number->argument x))))
+       ((WArgv v) (words->argv rest (vec-append acc v)))
+       (_
+        (Err (run-error (str "a command's words have to be plain — this one contains "
+                             (word->text w)
+                             ", which belongs in a (pipe ...) rather than among arguments."))))))))
+
+;; A form written as a list is a command, or one thing that is a whole stage on
+;; its own: `'(,my-filter)` and `'(,(cmd ...))`. The grammar read the keywords
+;; before this runs, so a list's head is never one here — `'(sort)` and
+;; `'(echo "x")` are commands, and `'(pipe ...)` never reaches this at all.
+(: (-> (List Word) (Result RunError Node)))
+(defun (parse-words ws)
+  (match ws
+    (Nil (Err (run-error "an empty form: there is nothing here to run")))
+    ((Cons head rest)
+     (match head
+       ((WFilter f) (stage-alone (NFilter f) rest "a filter"))
+       ((WCmd c) (stage-alone (NCmd c) rest "an unquoted ,(cmd ...)"))
+       ((WForm ws)
+        (Err (run-error "this form begins with another form. To run several things in turn, name it: \
+                         (pipe (cat \"a\") (wc -l))")))
+       ((WSym s) (parse-command ws))
+       ((WStr s) (parse-command ws))
+       ((WArgv v) (parse-command ws))
+       (_
+        (Err (run-error (str "a program name has to be a word, and this form begins with "
+                             (word->text head)))))))))
+
+;; A form that is one thing already carries everything it needs, so a word
+;; after it is a pipeline nobody named.
+(: (-> Node (List Word) string (Result RunError Node)))
+(defun (stage-alone node rest what)
+  (match rest
+    (Nil (Ok node))
+    (_
+     (Err (run-error (str
+                      what
+                      " is a whole stage on its own, so nothing may follow it here. To run several \
+                       things in turn, name it: (pipe ...)"))))))
+
+;; ===========================================================================
+;; Running it
+;; ===========================================================================
+
+;; What the error of a command needs, one for each of `children`.
+(type (: Command (Record (: command-argv (Vec string))
+                         (: command-tail (Option ErrorTail))
+                         (: command-link PipeLink))))
+
+;; Started process state.
+(type (: Proc
+         #:opaque
+         (Record (: input (Option OutputPort))
+                 (: output (Option InputPort))
+                 (: children (Vec RunChild))
+                 (: commands (Vec Command))
+                 (: exits (Vec (Promise Unit)))
+                 (: waits (Vec (Promise Unit))))))
+
+;; One node, wired but not yet connected to its neighbours. A command and a
+;; filter differ only in where `sink` and `source` come from, which is what
+;; makes the pipeline loop have no cases in it.
+;;
+;; - `source-child`: the command whose standard output `source` is, when
+;;   `source` is exactly that. The next command can then read it directly.
+;; - `piped-in`: the node's input is already the output of the node before
+;;   it, through a kernel pipe, so `sink` is `None` and there is no junction
+;;   to make.
+(type (: Wired
+         #:opaque
+         (Record (: sink (Option OutputPort))
+                 (: source (Option InputPort))
+                 ;; The link of the command that `source` is the output of.
+                 (: source-link (Option PipeLink))
+                 (: source-child (Option RunChild))
+                 (: piped-in bool)
+                 (: children (Vec RunChild))
+                 (: commands (Vec Command))
+                 (: exits (Vec (Promise Unit)))
+                 (: waits (Vec (Promise Unit))))))
+
+;; How the node being wired connects at its ends, and the job its commands
+;; join.
+;; - `end-in`: the node's input is this process's stdin, not a pipe.
+;; - `end-out`: the node's output is this process's stdout, not a pipe.
+;; - `end-job`: the job each command joins, if any.
+;; - `errors-to-output`: each command's stderr goes where its stdout goes.
+;;   Set by `errors-to-output`, and cleared by `errors-into-file` and
+;;   `errors-append-to-file`, so the innermost of them wins.
+;; `run` wires with both ends piped; `run/interactive` and `job-start` with
+;; both inherited. Inside a pipeline only the first stage keeps `end-in` and
+;; only the last keeps `end-out`; a redirection takes the end it replaces.
+(type (: Ends (Record (: end-in bool)
+                      (: end-out bool)
+                      (: end-job (Option NativeJob))
+                      (: errors-to-output bool))))
+
+(: (-> (Option NativeJob) Ends))
+(defun (piped-ends job)
+  (Ends (end-in #f) (end-out #f) (end-job job) (errors-to-output #f)))
+
+(: (-> (Option NativeJob) Ends))
+(defun (inherited-ends job)
+  (Ends (end-in #t) (end-out #t) (end-job job) (errors-to-output #f)))
+
+;; The ends of one stage of a pipeline with `ends`.
+(: (-> Ends bool bool Ends))
+(defun (stage-ends ends first? last?)
+  (record-set ends
+              (end-in (and first? (record-ref ends end-in)))
+              (end-out (and last? (record-ref ends end-out)))))
+
+(: (-> Node bool))
+(defun (has-command? node)
+  (match node
+    ((NCmd _) #t)
+    ((NFilter _) #f)
+    ((NPipe nodes) (any? has-command? nodes))
+    ((NRedirect r) (has-command? (record-ref r inner)))))
+
+(: (-> (List Node) bool))
+(defun (last-stage? rest)
+  (match rest
+    (Nil #t)
+    ((Cons _ _) #f)))
+
+;; Waits for child exit once.
+(: (-> RunChild Unit))
+(defbjo (awaiting-exit child)
+  (child-await child)
+  unit)
+
+;; Starts a command. When `upstream` is the command before it, the two are
+;; connected by a kernel pipe if the backend can do that; otherwise the new
+;; command has a `sink` and the caller pumps into it.
+(: (-> Cmd (Option OutputPort) (Option RunChild) Ends (Result RunError Wired)))
+(defun (start-command c errors upstream ends)
+  (def start (start-of (record-ref c program)))
+  (loop (:for arg (record-ref c arguments))
+        (:do (ignore (add-argument start arg))))
+  (def inherit-in (and (record-ref ends end-in) (not (some? upstream))))
+  (def inherit-out (record-ref ends end-out))
+  (ignore (start-ends start inherit-in inherit-out))
+  (when (record-ref ends errors-to-output)
+    (ignore (start-errors-to-output start #t)))
+  (when-let (job (record-ref ends end-job))
+    (ignore (start-in-job start job)))
+  (def tail (make-tail))
+  (def link (make-link))
+  (def started (match upstream
+                 ((Some u) (child-start-after start u (some? errors)))
+                 (None (child-start start (some? errors)))))
+  (match started
+    ((Err e) (Err (start-failure (record-ref c program) e)))
+    ((Ok child)
+     (def piped (child-took-upstream? child))
+     (Ok (Wired (sink (if (or piped inherit-in) None (Some (child-input child))))
+                (source (if inherit-out None (Some (output-port (child-stdout child)))))
+                (source-link (if inherit-out None (Some link)))
+                (source-child (if inherit-out None (Some child)))
+                (piped-in piped)
+                (children [child])
+                (commands [(Command (command-argv (vec-append [(record-ref c program)]
+                                                              (record-ref c arguments)))
+                                    (command-tail (match errors
+                                                    ((Some _) (Some tail))
+                                                    (None None)))
+                                    (command-link link))])
+                ;; A job's commands are not awaited by a fiber: the program
+                ;; may end while a job is stopped or runs in the background,
+                ;; as a shell does. `job-foreground` reads their state.
+                (exits (match (record-ref ends end-job)
+                         ((Some _) (vec-empty))
+                         (None [(bjo (awaiting-exit child))])))
+                ;; Standard error is copied when a redirection wants it.
+                (waits (match errors
+                         ((Some w)
+                          [(bjo (pump-into-tail (output-port (child-stderr child)) w tail))])
+                         (None (vec-empty)))))))))
+
+;; Starts a filter in a fiber of this process.
+;; - Between stages: one pipe for what is written to it, one for what it
+;;   writes.
+;; - `end-in`: it reads an empty input. In a job this process is not in the
+;;   terminal's foreground group, so it cannot read the terminal.
+;; - `end-out`: it writes to `current-output-port`, which is flushed and not
+;;   closed when the filter ends.
+;; - `errors`: the file of an `errors-into-file` around it. The filter runs
+;;   with `current-error-port` bound to it. `errors-to-output` does not apply
+;;   to a filter: its stderr text would go into the next stage's input.
+(: (-> Filter (Option OutputPort) Ends Wired))
+(defun (start-filter f errors ends)
+  (def end-in (record-ref ends end-in))
+  (def end-out (record-ref ends end-out))
+  (def in (make-pipe))
+  ;; Nothing is written to this pipe yet, so closing it cannot fail.
+  (when end-in
+    (ignore (try (close-output-port (pipe-output in)) #:catch (System.IO.IOException))))
+  (def out (make-pipe))
+  (def target (if end-out (parameter-ref current-output-port) (pipe-output out)))
+  ;; The binding is made inside the fiber, so it holds where the filter runs.
+  (def done (match errors
+              ((Some e) (bjo (parameterize ((current-error-port e))
+                               (f (pipe-input in) target))))
+              (None (bjo (f (pipe-input in) target)))))
+  (Wired (sink (if end-in None (Some (pipe-output in))))
+         (source (if end-out None (Some (pipe-input out))))
+         (source-link None)
+         (source-child None)
+         (piped-in #f)
+         (children (vec-empty))
+         (commands (vec-empty))
+         (exits (vec-empty))
+         (waits [(if end-out
+                     (bjo (flush-after done target))
+                     (bjo (close-after done (pipe-output out))))])))
+
+;; Whether a filter's failure is a write after the stage reading its output
+;; stopped, as `head -n 1` does: the end of the filter, as SIGPIPE is the end
+;; of a program in a shell.
+(: (-> Exception bool))
+(defun (reader-gone-error? e)
+  (match e
+    ((:is ReaderGoneException) #t)
+    (_ #f)))
+
+;; Closes and raises errors.
+(: (-> (Promise Unit) OutputPort Unit))
+(defbjo (close-after done out)
+  (match (sync (promise-join done))
+    ((Ok u)
+     (close-output-port out)
+     unit)
+    ((Err e)
+     ;; Closing flushes, which fails again once the reader is gone.
+     (ignore (try (close-output-port out) #:catch (System.IO.IOException)))
+     (if (reader-gone-error? e) unit (raise e)))))
+
+;; Flushes and raises errors. The port is the caller's, so it stays open.
+(: (-> (Promise Unit) OutputPort Unit))
+(defbjo (flush-after done out)
+  (def result (sync (promise-join done)))
+  (flush-port out)
+  (match result
+    ((Ok u) unit)
+    ((Err e) (if (reader-gone-error? e) unit (raise e)))))
+
+;; `PumpAsync` closes its target on exhaustion, which is the whole reason it is
+;; a junction: an unclosed stdin leaves the process downstream waiting forever.
+(: (-> InputPort OutputPort Unit))
+(defbjo (pump from to)
+  (copy-stream from to)
+  unit)
+
+;; `pump`, which records in `link` that `to` stopped reading.
+;; `pump`, which leaves `to` open.
+(: (-> InputPort OutputPort Unit))
+(defbjo (pump-into from to)
+  (copy-into from to)
+  unit)
+
+(: (-> InputPort OutputPort PipeLink Unit))
+(defbjo (pump-link from to link)
+  (copy-link from to link)
+  unit)
+
+;; The shared-destination pump, which keeps the end of what it copies in
+;; `tail`. Closing is `close-when-all-done`'s job.
+(: (-> InputPort OutputPort ErrorTail Unit))
+(defbjo (pump-into-tail from to tail)
+  (copy-into-tail from to tail)
+  unit)
+
+(: (-> (Vec (Promise Unit)) OutputPort Unit))
+(defbjo (close-when-all-done ps out)
+  ;; The failure is already carried by one of `ps`, which is in this form's
+  ;; `waits` too, so it is not re-raised here — only the file is closed.
+  (ignore (join-all ps))
+  (close-output-port out)
+  unit)
+
+(: (-> (Vec RunChild) void))
+(defun (kill-all children)
+  (loop (:for child children)
+        (:do (child-kill child))))
+
+;; Undoes a form that was wired and will not run, because a stage or a file
+;; after it failed. Its processes are killed and its two ends closed: a filter
+;; then reads to the end of its input and finishes, where it would otherwise
+;; wait for input that never comes, and the scope that started it would wait
+;; for it.
+(: (-> Wired void))
+(defun (abandon w)
+  (kill-all (record-ref w children))
+  (when-let (to (record-ref w sink))
+    (close-quietly to))
+  (when-let (from (record-ref w source))
+    (close-input-port from)))
+
+;; Connect wired stages front to back. Two commands next to each other share a
+;; kernel pipe when the backend can do that; any other pair is joined by a pump
+;; from one's output into the next one's input. `upstream` is the command
+;; before the first stage, when there is one.
+(: (-> (List Node) (Option OutputPort) (Option RunChild) Ends (Result RunError Wired)))
+(defun (join-stages nodes errors upstream ends)
+  (match nodes
+    (Nil (Err (run-error "a pipeline with no stages")))
+    ((Cons first rest)
+     (def (Ok head) (wire first errors upstream (stage-ends ends #t (last-stage? rest))) :propagate)
+     (join-onto head rest errors ends))))
+
+(: (-> Wired (List Node) (Option OutputPort) Ends (Result RunError Wired)))
+(defun (join-onto joined nodes errors ends)
+  (match nodes
+    (Nil (Ok joined))
+    ((Cons node more)
+     (match (wire node errors (record-ref joined source-child) (stage-ends ends #f (last-stage? more)))
+       ;; Whatever is already running would otherwise sit on a stdin nobody
+       ;; will ever close.
+       ((Err e)
+        (abandon joined)
+        (Err e))
+       ;; `w` reads the output of `joined` directly. Our end of that output is
+       ;; closed, and there is nothing to pump.
+       ((Ok w) #:when (record-ref w piped-in)
+        (join-onto
+         (record-set joined
+                     (source (record-ref w source))
+                     (source-link (record-ref w source-link))
+                     (source-child (record-ref w source-child))
+                     (children (vec-append (record-ref joined children) (record-ref w children)))
+                     (commands (vec-append (record-ref joined commands) (record-ref w commands)))
+                     (exits (vec-append (record-ref joined exits) (record-ref w exits)))
+                     (waits (vec-append (record-ref joined waits) (record-ref w waits))))
+         more
+         errors
+         ends))
+       ((Ok w)
+        (match (junction (record-ref joined source)
+                         (record-ref w sink)
+                         (record-ref joined source-link))
+          ((Err e)
+           (abandon joined)
+           (abandon w)
+           (Err e))
+          ((Ok link)
+           (join-onto
+            (record-set joined
+                        (source (record-ref w source))
+                        (source-link (record-ref w source-link))
+                        (source-child (record-ref w source-child))
+                        (children (vec-append (record-ref joined children) (record-ref w children)))
+                        (commands (vec-append (record-ref joined commands) (record-ref w commands)))
+                        (exits (vec-append (record-ref joined exits) (record-ref w exits)))
+                        (waits (vec-add (vec-append (record-ref joined waits) (record-ref w waits))
+                                        link)))
+            more
+            errors
+            ends))))))))
+
+;; The pump from one stage to the next. `link`, when the upstream stage is a
+;; command, records whether the next stage stopped reading.
+(: (-> (Option InputPort) (Option OutputPort) (Option PipeLink) (Result RunError (Promise Unit))))
+(defun (junction upstream downstream link)
+  (def (Some from) upstream
+    :leave-with (Err (run-error "the stage before this one has its output redirected (to a file or \
+                                 to standard error), so there is nothing to pipe onwards")))
+  (match downstream
+    (None
+     (Err (run-error
+           "this stage has its input redirected from a file, so nothing can be piped into it")))
+    ((Some to)
+     (match link
+       ((Some l) (Ok (bjo (pump-link from to l))))
+       (None (Ok (bjo (pump from to))))))))
+
+;; Through the prelude's `FS` effect, as every file is opened, so a handler
+;; that answers for the disk answers for a redirect too.
+(: (-> string bool (Result RunError OutputPort)))
+(defun (open-for-writing path append)
+  (match (open-write-stream (as-path path) (if append Append Truncate))
+    ((Err e) (Err (Redirect path e)))
+    ((Ok stream) (Ok (cast OutputPort (PortOver. stream #t))))))
+
+;; A child's standard input as a port: unbuffered, because what reads the other
+;; end is another process and there is no later moment at which we would know
+;; to flush. Closing it closes the pipe, which is how the child sees the end of
+;; its input.
+(: (-> RunChild OutputPort))
+(defun (child-input child)
+  (def port (cast OutputPort (PortOver. (child-stdin child) #t)))
+  (port-mode! port unbuffered)
+  port)
+
+;; Wires `node`. `upstream` is the command before it in a pipeline, which the
+;; node's first command may read directly. `ends` says which of its ends are
+;; this process's own.
+(: (-> Node (Option OutputPort) (Option RunChild) Ends (Result RunError Wired)))
+(defun (wire node errors upstream ends)
+  (match node
+    ((NCmd c) (start-command c errors upstream ends))
+    ((NFilter f) (Ok (start-filter f errors ends)))
+    ((NPipe nodes) (join-stages nodes errors upstream ends))
+    ((NRedirect r) (wire-redirect r errors upstream ends))))
+
+(: (-> Redirected (Option OutputPort) (Option RunChild) Ends (Result RunError Wired)))
+(defun (wire-redirect r errors upstream ends)
+  (def path (record-ref r path))
+  (def inner (record-ref r inner))
+  (match (record-ref r how)
+    (RFrom
+     (def (Ok file) (result-map-err (fun (e) (Redirect path e)) (open-input-file path)) :propagate)
+     (redirect-input inner errors file (record-set ends (end-in #f))))
+    (RInto (redirect-output inner errors path #f upstream (record-set ends (end-out #f))))
+    (RAppend (redirect-output inner errors path #t upstream (record-set ends (end-out #f))))
+    (RErrInto
+     (def (Ok file) (open-for-writing path #f) :propagate)
+     (redirect-errors inner file upstream (record-set ends (errors-to-output #f))))
+    (RErrAppend
+     (def (Ok file) (open-for-writing path #t) :propagate)
+     (redirect-errors inner file upstream (record-set ends (errors-to-output #f))))
+    ;; An outer `errors-into-file` does not reach the commands under here.
+    (RErrToOut (wire inner None upstream (record-set ends (errors-to-output #t))))
+    (ROutToErr (redirect-output-to-errors inner errors upstream (record-set ends (end-out #f))))))
+
+;; The file replaces the caller as the thing writing in, so `sink` goes away.
+;; A form that does not start leaves the file closed.
+(: (-> Node (Option OutputPort) InputPort Ends (Result RunError Wired)))
+(defun (redirect-input inner errors file ends)
+  (match (wire inner errors None ends)
+    ((Err e)
+     (close-input-port file)
+     (Err e))
+    ((Ok w)
+     (match (record-ref w sink)
+       (None
+        (abandon w)
+        (close-input-port file)
+        (Err
+         (run-error
+          "this form already takes its input from somewhere, so it cannot also take it from a file")))
+       ((Some to)
+        (Ok (record-set w (sink None)
+                          (waits (vec-add (record-ref w waits) (bjo (pump file to)))))))))))
+
+;; ...and the file replaces the caller as the thing reading out, so `source`
+;; goes away. The file is opened once the form has started and has an output
+;; to give it, since opening it to write truncates it: a form that does not
+;; start leaves the file as it was.
+(: (-> Node (Option OutputPort) string bool (Option RunChild) Ends (Result RunError Wired)))
+(defun (redirect-output inner errors path append upstream ends)
+  (def (Ok w) (wire inner errors upstream ends) :propagate)
+  (match (record-ref w source)
+    (None
+     (abandon w)
+     (Err (run-error
+           "this form already sends its output somewhere, so it cannot also send it to a file")))
+    ((Some from)
+     (match (open-for-writing path append)
+       ((Err e)
+        (abandon w)
+        (Err e))
+       ((Ok file)
+        (Ok (record-set w (source None)
+                          (source-link None)
+                          (source-child None)
+                          (waits (vec-add (record-ref w waits) (bjo (pump from file)))))))))))
+
+;; The form's output goes where its standard error goes: `errors`, the file
+;; of an `errors-into-file` around it, else this process's standard error.
+;; - It is copied by a fiber, so a command's stdout is a pipe, not the
+;;   terminal.
+;; - The copy does not close the target: other commands write there too.
+;;   `redirect-errors` closes its file after all its copies.
+(: (-> Node (Option OutputPort) (Option RunChild) Ends (Result RunError Wired)))
+(defun (redirect-output-to-errors inner errors upstream ends)
+  (def (Ok w) (wire inner errors upstream ends) :propagate)
+  (match (record-ref w source)
+    (None
+     (abandon w)
+     (Err (run-error
+           "this form already sends its output somewhere, so it cannot also send it to standard error")))
+    ((Some from)
+     (def to (match errors
+               ((Some e) e)
+               (None (parameter-ref current-error-port))))
+     (Ok (record-set w (source None)
+                       (source-link None)
+                       (source-child None)
+                       (waits (vec-add (record-ref w waits) (bjo (pump-into from to)))))))))
+
+;; Standard error is not a stream this module wires between stages — every
+;; command under here writes into the one file — so neither end changes.
+;;
+;; Unlike `redirect-output`, the file is opened before the form starts: it is
+;; the error sink each command is started with. A form that does not start
+;; leaves it closed, but already truncated.
+(: (-> Node OutputPort (Option RunChild) Ends (Result RunError Wired)))
+(defun (redirect-errors inner file upstream ends)
+  ;; Every command under here writes to the one file from a fiber of its own;
+  ;; a port takes each write whole, so they can share it as it is.
+  (def shared file)
+
+  (match (wire inner (Some shared) upstream ends)
+    ((Err e)
+     (close-quietly shared)
+     (Err e))
+    ((Ok w)
+     (Ok (record-set w (waits (vec-add (record-ref w waits)
+                                       (bjo (close-when-all-done (record-ref w waits) shared)))))))))
+
+;; Parses and runs form.
+(: (-> Form (Result RunError Proc)))
+(defun (run form)
+  (def (Ok node) (form->node form) :propagate)
+  (def (Ok w) (wire node None None (piped-ends None)) :propagate)
+  (Ok (proc-of w)))
+
+(: (-> Wired Proc))
+(defun (proc-of w)
+  (Proc (input (record-ref w sink))
+        (output (record-ref w source))
+        (children (record-ref w children))
+        (commands (record-ref w commands))
+        (exits (record-ref w exits))
+        (waits (record-ref w waits))))
+
+;; Where to write the form's input, unless a `from-file` took it. Closing it is
+;; what ends the first stage.
+(: (-> Proc (Option OutputPort)))
+(defun (proc-input p)
+  (record-ref p input))
+
+;; Where to read the form's output, unless an `into-file` took it. It has to be
+;; drained, or the last stage blocks writing and `wait` never returns.
+(: (-> Proc (Option InputPort)))
+(defun (proc-output p)
+  (record-ref p output))
+
+;; ---------------------------------------------------------------------------
+;; Waiting, written once and seen from two sides
+;; ---------------------------------------------------------------------------
+;;
+;; Checks if process finished.
+
+(: (-> (Vec (Promise Unit)) (Result RunError Unit)))
+(defbjo (join-all ps)
+  (let go ((i 0))
+    (if (= i (vec-length ps))
+        (Ok unit)
+        (match (sync (promise-join (vec-ref ps i)))
+          ((Err e) (Err (stage-failure e)))
+          ((Ok u) (go (+ i 1)))))))
+
+;; Awaits process completion. Returns the code of the last command: 0 when
+;; there is none, or when a stage after it, a filter, stopped reading its
+;; output.
+(: (-> Proc (Result RunError int)))
+(defbjo (waiting p)
+  (def (Ok _) (join-all (record-ref p exits)) :propagate)
+  (def (Ok _) (join-all (record-ref p waits)) :propagate)
+  (def children (record-ref p children))
+  (def commands (record-ref p commands))
+  (def last (- (vec-length children) 1))
+  (Ok (if (or (< last 0) (reader-gone? (record-ref (vec-ref commands last) command-link)))
+          0
+          (child-code (vec-ref children last)))))
+
+;; `Exited` for the rightmost command that exited with a code other than 0.
+;;
+;; A command does not count when:
+;; - it is before the last command, and exited with 141: SIGPIPE killed it
+;;   because a later stage stopped reading, as `head` does.
+;; - a pump joins it to the next stage, and that stage stopped reading. A
+;;   `Process` child inherits the ignored SIGPIPE of .NET, so it gets EPIPE
+;;   and exits with an ordinary error code. The next stage can be a filter,
+;;   so this holds for the last command too.
+;; Two native commands share a kernel pipe. Nothing here sees the reader go
+;; away, so only 141 is excused there.
+(: (-> Proc (Result RunError Unit)))
+(defun (exit-failure p)
+  (def children (record-ref p children))
+  (def commands (record-ref p commands))
+  (def last (- (vec-length children) 1))
+  (let go ((i last))
+    (cond
+      ((< i 0) (Ok unit))
+      (:def code (child-code (vec-ref children i)))
+      (:def command (vec-ref commands i))
+      ((or (= code 0)
+           (and (< i last) (= code 141))
+           (reader-gone? (record-ref command command-link)))
+       (go (- i 1)))
+      (else
+       (Err (Exited (Stage (stage-index i) (stage-argv (record-ref command command-argv)))
+                    code
+                    (match (record-ref command command-tail)
+                      ((Some t)
+                       (def text (tail-text t))
+                       (if (string-empty? text) None (Some text)))
+                      (None None))))))))
+
+(: (-> Proc (Result RunError (Vec int))))
+(defbjo (waiting/all p)
+  (def (Ok _) (join-all (record-ref p exits)) :propagate)
+  (def (Ok _) (join-all (record-ref p waits)) :propagate)
+  (Ok (vec-map (fun (c) (child-code c)) (record-ref p children))))
+
+;; Gets blocking result.
+(: blocking-result (-> (Promise (Result RunError %a)) (Result RunError %a)) #:sync)
+(defun (blocking-result p)
+  (match (sync/blocking (promise-join p))
+    ((Err e) (Err (stage-failure e)))
+    ((Ok answer) answer)))
+
+;; Waits for last command exit.
+(: (-> Proc (Result RunError int)))
+(defun (wait p)
+  (blocking-result (bjo (waiting p))))
+
+;; Every command's exit code, in the order they were started. Filters
+;; contribute nothing — their failures arrive as the `Err` instead.
+(: (-> Proc (Result RunError (Vec int))))
+(defun (wait/all p)
+  (blocking-result (bjo (waiting/all p))))
+
+;; Returns process exit event.
+(: (-> Proc (Event (Result RunError int))))
+(defun (exited p)
+  (wrap (promise-join (bjo (waiting p))) (fun (r)
+                                           (match r
+                                             ((Err e) (Err (stage-failure e)))
+                                             ((Ok answer) answer)))))
+
+;; Stop everything. The pumps end on their own once the streams they are
+;; copying do.
+(: (-> Proc void))
+(defun (kill p)
+  (kill-all (record-ref p children)))
+
+;; A background job added to a form after it has started, so that `wait` and
+;; `exited` cover it too. `run/channel`'s reader is the one caller.
+(: (-> Proc (Promise Unit) Proc))
+(defun (with-wait p extra)
+  (record-set p (waits (vec-add (record-ref p waits) extra))))
+
+;; ===========================================================================
+;; The whole thing at once
+;; ===========================================================================
+;;
+;; --- Process runners ---
+
+;; Closes the form's stdin, so that its first stage reads to the end. A close
+;; that fails means the stage stopped reading, as `close-quietly`.
+(: (-> Proc void))
+(defun (close-input p)
+  (match (proc-input p)
+    ((Some w) (ignore (try (close-unbuffered w) #:catch (System.IO.IOException))))
+    (None unit)))
+
+(: (-> Form (Result RunError string)) #:sync)
+(defun (run/string form)
+  (def (Ok p) (run form) :propagate)
+  (close-input p)
+  (blocking-result (bjo (collecting p))))
+
+;; Read the output, then wait. The order is what matters: a last stage blocked
+;; on a full pipe never exits, so waiting first would wait forever.
+(: (-> Proc (Result RunError string)))
+(defbjo (collecting p)
+  (def (Ok text) (match (proc-output p)
+                   ((Some out) (read-result (try (read-rest out) #:catch (System.IO.IOException))))
+                   (None (Ok "")))
+    :propagate)
+  (def (Ok _) (waiting p) :propagate)
+  (def (Ok _) (exit-failure p) :propagate)
+  (Ok text))
+
+;; The output and the exit code, together.
+;;
+;; `run/string` answers the output and drops the code, which is enough for a
+;; command that is expected to work. It is not enough for one whose failure is
+;; an ordinary answer — `git show v1.0.0:manifest.bjodat` on a tag that has no
+;; manifest prints nothing and exits non-zero, and that is not the same as a
+;; tag whose manifest is empty. Both halves are here so that the caller does
+;; not have to run the thing twice to get them.
+(: (-> Form (Result RunError (Tuple int string))) #:sync)
+(defun (run/output form)
+  (def (Ok p) (run form) :propagate)
+  (close-input p)
+  (blocking-result (bjo (collecting/code p))))
+
+(: (-> Proc (Result RunError (Tuple int string))))
+(defbjo (collecting/code p)
+  (def (Ok text) (match (proc-output p)
+                   ((Some out) (read-result (try (read-rest out) #:catch (System.IO.IOException))))
+                   (None (Ok "")))
+    :propagate)
+  (def (Ok code) (waiting p) :propagate)
+  (Ok (Tuple code text)))
+;; (: (-> Form (-> InputPort (Option string)) (Result string (Vec string))))
+;; (defun (run/vec form reader)
+;;   (def (Ok proc) (run form) :leave-with (Err "Could not run form"))
+;;   (match (proc-input proc)
+;;     ((Some out) (close-output-port out))
+;;     (_ unit))
+;;   (def (Some in) (proc-output proc) :leave-with (Err "hej"))
+;;   (loop (:for a (in-port in reader))
+;;         (:acc b (vecing a))
+;;         => (Ok b)))
+
+(: (-> Form (Result RunError (Vec string))) #:sync)
+(defun (run/strings form)
+  (def (Ok p) (run form) :propagate)
+  (close-input p)
+  (blocking-result (bjo (collecting/lines p))))
+
+(: (-> Proc (Result RunError (Vec string))))
+(defbjo (collecting/lines p)
+  (def (Ok lines) (match (proc-output p)
+                    ((Some out)
+                     (read-result (try
+                                    (loop (:for l (read-lines out))
+                                          (:acc v (vecing l)))
+                                    #:catch (System.IO.IOException))))
+                    (None (Ok (vec-empty))))
+    :propagate)
+  (def (Ok _) (waiting p) :propagate)
+  (def (Ok _) (exit-failure p) :propagate)
+  (Ok lines))
+
+;; Runs for status code.
+(: (-> Form (Result RunError int)) #:sync)
+(defun (run/status form)
+  (def (Ok p) (run form) :propagate)
+  (close-input p)
+  (blocking-result (bjo (draining p))))
+
+(: (-> Proc (Result RunError int)))
+(defbjo (draining p)
+  (def (Ok _)
+    (match (proc-output p)
+      ((Some out) (read-result (try (ignore (read-rest out)) #:catch (System.IO.IOException))))
+      (None (Ok unit))) :propagate)
+  (waiting p))
+
+;; Runs a form that talks to the user: `vim`, `less`, `git commit`.
+;;
+;; - The first stage reads this process's stdin, and the last writes its
+;;   stdout, unless `from-file` or `into-file` is around them. So a program
+;;   on a terminal sees the terminal.
+;; - Flushes `current-output-port` first, so that what this process wrote
+;;   comes before what the commands write.
+;; - The commands stay in this process's group. Ctrl-Z stops this process
+;;   and them together, and Ctrl-C reaches them.
+;; - While it waits, SIGINT and SIGQUIT do not cancel main: the commands
+;;   decide what Ctrl-C and Ctrl-\ do. A command killed by SIGINT exits
+;;   with 130, and the caller decides what that means.
+;; - Returns the code of the last command, as `run/status` does, or 0 when
+;;   the form has no command.
+;; - A filter as the first stage reads an empty input. A filter as the last
+;;   stage writes to `current-output-port`, which is flushed when it ends.
+(: (-> Form (Result RunError int)) #:sync)
+(defun (run/interactive form)
+  (def (Ok node) (form->node form) :propagate)
+  (def (Ok _) (flush-output) :propagate)
+  (enter-interactive)
+  (try
+    (match (wire node None None (inherited-ends None))
+      ((Err e) (Err e))
+      ((Ok w) (blocking-result (bjo (waiting (proc-of w))))))
+    #:finally (leave-interactive)))
+
+;; ===========================================================================
+;; A form as a channel
+;; ===========================================================================
+
+;; Reader streams items to channel.
+(type (: (Reader %a) (-bjo-> InputPort (Chan %a) Unit)))
+
+;; Runs and streams to channel.
+(: (-> Form (Reader %a) (Result RunError (Tuple (Chan %a) Proc))))
+(defun (run/channel form read)
+  (def (Ok p) (run form) :propagate)
+  (def items (make-chan))
+  (match (proc-output p)
+    ;; Handles redirect output.
+    (None
+     (kill p)
+     (Err (run-error
+           "this form sends its output to a file, so there is nothing left to read onto a channel")))
+    ((Some out) (Ok (Tuple items (with-wait p (bjo (read out items))))))))
+
+;; The stock `Reader`: one item per line, `\r\n` and a missing last newline
+;; handled by `read-line`'s default mode rather than by guessing. Each line is
+;; sent as soon as it is read: a program whose output does not end, `tail -f`,
+;; still delivers its lines, and the output is never held whole.
+(: (Reader string))
+(defbjo (by-lines out items)
+  (let next ()
+    (match (read-line/opt out)
+      ((Some line)
+       (sync (chan-send items line))
+       (next))
+      (None unit))))
+
+;; ===========================================================================
+;; A form as a stream
+;; ===========================================================================
+
+;; The items `reader` reads from a form's output, as a `Stream`. Each loop
+;; over it runs the form afresh.
+;;
+;; - The form's input is closed at once. Each item is read when the loop asks
+;;   for it.
+;; - The exit code is dropped, as `run/strings` drops it.
+;; - Lifecycle: the form is killed however the loop ends, early included.
+;;   When the loop returns, its processes have exited. See `reaping`.
+;; - Raises in the loop: when the form cannot start, its output goes to a
+;;   file, a filter or a redirection fails, or `reader` raises.
+(: (-> Form (-bjo-> InputPort %a) (Stream %a)))
+(defun (run/stream form reader)
+  (make-stream (bjoroutine (out) (stream-form form reader out))))
+
+(: (-> Form (-bjo-> InputPort %a) (Emitter %a) void))
+(defbjo (stream-form form reader out)
+  (def (Ok p) (run form)
+    :leave ((Err e) (raise (as-exception e))))
+  (close-input p)
+  (try
+    (match (proc-output p)
+      (None
+       (raise (as-exception
+               (run-error
+                "this form sends its output to a file, so there is nothing left to stream"))))
+      ((Some port)
+       (let go ()
+         (unless (port-eof? port)
+           (emit! out (reader port))
+           (go)))
+       (match (result-and-then (fun (_) (exit-failure p)) (waiting p))
+         ((Err e) (raise (as-exception e)))
+         ((Ok _) unit))))
+    #:finally (reaping p)))
+
+;; The longest time `reaping` waits for a killed form's processes to exit.
+(def reap-grace (seconds 5))
+
+;; Awaits the exit of each of `children`.
+(: (-> (Vec RunChild) Unit))
+(defbjo (awaiting-exits children)
+  (loop (:for child children)
+        (:do (child-await child)))
+  unit)
+
+;; Kills the form, and waits until its processes have exited.
+;;
+;; - After this returns, the processes are dead and reaped, unless they took
+;;   longer than `reap-grace` to exit.
+;; - The wait runs in a shield, so it also works in a fiber that has been
+;;   cancelled.
+;; - Does not raise when the grace passes.
+;; - It waits for the processes only, not for the form's pumps and filters.
+;;   A pump can wait for a pipe that a grandchild process still holds open.
+(: (-> Proc void))
+(defbjo (reaping p)
+  (kill p)
+  ;; The shield's deadline is longer than `reap-grace`, so the timeout always
+  ;; commits first and the shield never raises `Cancelled`. The inner scope
+  ;; cancels the awaits that are still waiting when the grace passes.
+  (with-shield
+    #:within (seconds 6)
+    (with-cancel (stop)
+      (def exited (bjo (awaiting-exits (record-ref p children))))
+      (ignore (sync (choose (wrap (promise-join exited) (fun (_) unit)) (timeout reap-grace))))
+      (ignore (stop (Requested "the grace for the form to exit has passed"))))))
+
+;; ===========================================================================
+;; A form as one event
+;; ===========================================================================
+
+;; Stops on event.
+(: (-> (Event Unit) Proc (Promise (Result RunError string)) Unit))
+(defbjo (reap-on-loss nack p done)
+  (when (sync (choose (wrap nack (fun (u) #t)) (wrap (promise-join done) (fun (r) #f))))
+    (kill p))
+  unit)
+
+;; Wraps process in event.
+(: (-> Form (Event (Result RunError string))))
+(defun (running form)
+  (with-nack
+    (fun (nack)
+      (match (run form)
+        ((Err e) (always (Err e)))
+        ((Ok p)
+         (close-input p)
+         (def done (bjo (collecting p)))
+         (ignore (bjo (reap-on-loss nack p done)))
+         (wrap (promise-join done) (fun (r)
+                                     (match r
+                                       ((Err e) (Err (stage-failure e)))
+                                       ((Ok answer) answer)))))))))
+
+;; ===========================================================================
+;; Job control
+;; ===========================================================================
+
+;; Why `job-control` failed.
+;; - `NotATerminal`: stdin is not a terminal.
+;; - `JobsUnsupported`: the backend is `Process`, which cannot set a process
+;;   group. Job control needs Linux.
+(type (: JobError (Union NotATerminal JobsUnsupported)))
+
+;; A job's state.
+;; - `JobRunning`.
+;; - `JobStopped`: the signal that stopped it: 19 SIGSTOP, 20 SIGTSTP
+;;   (Ctrl-Z), 21 SIGTTIN, 22 SIGTTOU.
+;; - `JobDone`: each command's exit code, in start order.
+(type (: JobState (Union JobRunning (: JobStopped int) (: JobDone (Vec int)))))
+
+;; A started job.
+(type (: Job
+         #:opaque
+         (Record (: job-native NativeJob)
+                 (: job-proc Proc))))
+
+(: (-> JobStatus JobState))
+(defun (state-of s)
+  (match (status-kind s)
+    (0 JobRunning)
+    (1 (JobStopped (status-signal s)))
+    (_ (JobDone (loop (:for code (status-codes s))
+                      (:acc v (vecing code)))))))
+
+;; Claims the terminal on stdin for job control, as a shell does at start.
+;; - Waits, stopped, until this process is in the foreground of its terminal.
+;; - Makes this process a group leader and the terminal's foreground group,
+;;   and saves the terminal modes as this process's own.
+;; - From then on Ctrl-Z, Ctrl-\ and background reads and writes do not stop
+;;   or end this process. SIGTTOU is ignored, and children start with
+;;   its default. Ctrl-C is the program's to handle, with
+;;   `signal-subscribe` or `with-signal-cancel`.
+;; - Returns the same `JobControl` on each call.
+;; - The program can end while jobs run or are stopped. A stopped job then
+;;   gets SIGHUP and SIGCONT from the kernel, as when a shell exits. A job
+;;   with a filter or a copy to a file keeps the program running until the
+;;   job ends: those run in fibers of this program.
+;; - Do not read keys through .NET's `Console` in a program that uses this:
+;;   .NET then sets its own terminal modes at times this module does not
+;;   control.
+(: (-> (Result JobError JobControl)))
+(defun (job-control)
+  (match (claim-terminal)
+    ((Ok jc) (Ok jc))
+    ((Err e)
+     (match e
+       ((:is System.NotSupportedException) (Err JobsUnsupported))
+       (_ (Err NotATerminal))))))
+
+;; Starts `form` as a job: its commands in a new process group.
+;; - The first stage reads the terminal and the last writes it, unless
+;;   `from-file` or `into-file` is around them.
+;; - Flushes `current-output-port` first, as `run/interactive` does.
+;; - A filter as the first stage reads an empty input. A filter as the last
+;;   stage writes to `current-output-port`, from this process, which is not
+;;   in the job's group. `job-control` ignores SIGTTOU, so the write does
+;;   not stop this process, also with TOSTOP set.
+;; - A form with no command is `InvalidForm`: the job would have no process
+;;   group. Run it with `run/interactive`.
+;; - `foreground?`: the job gets the terminal before its first command
+;;   runs. Call `job-foreground` next to wait for it.
+;; - Without it the job runs in the background. A command that reads the
+;;   terminal then stops with SIGTTIN.
+;; - When a stage does not start, the stages already started are killed,
+;;   the terminal comes back, and the error is returned.
+(: (-> JobControl Form bool (Result RunError Job)))
+(defun (job-start jc form foreground?)
+  (def (Ok node) (form->node form) :propagate)
+  (if (has-command? node)
+      (job-wire jc node foreground?)
+      (Err (run-error "a job needs a command: a form of only filters has no process group"))))
+
+(: (-> JobControl Node bool (Result RunError Job)))
+(defun (job-wire jc node foreground?)
+  (def (Ok _) (flush-output) :propagate)
+  (def job (job-begin jc foreground?))
+  (match (wire node None None (inherited-ends (Some job)))
+    ((Err e)
+     (job-abort job)
+     (Err e))
+    ((Ok w)
+     (job-finish job)
+     (Ok (Job (job-native job) (job-proc (proc-of w)))))))
+
+;; Gives the job the terminal, continues it if it is stopped, and waits until
+;; it stops or is done.
+;; - The terminal and this process's modes come back afterwards. A stopped
+;;   job keeps its own modes for the next `job-foreground`.
+;; - The first call for a job started in the foreground does not continue it:
+;;   a stop before the call is the user's Ctrl-Z, and is returned.
+;; - For `JobDone`, the form's copies to files and its filters have ended
+;;   too. A filter or a copy that failed is the `Err`.
+(: (-> Job (Result RunError JobState)) #:sync)
+(defun (job-foreground job)
+  (blocking-result (bjo (foregrounding job))))
+
+(: (-> Job (Result RunError JobState)))
+(defbjo (foregrounding job)
+  (def state (state-of (native-foreground (record-ref job job-native))))
+  (match state
+    ((JobDone _)
+     (def p (record-ref job job-proc))
+     (def (Ok _) (join-all (record-ref p exits)) :propagate)
+     (def (Ok _) (join-all (record-ref p waits)) :propagate)
+     (Ok state))
+    (_ (Ok state))))
+
+;; Continues a stopped job without giving it the terminal. Does nothing for a
+;; job that is not stopped.
+(: (-> Job void))
+(defun (job-background job)
+  (native-background (record-ref job job-native)))
+
+;; Sends `signal` to every process of the job's group, grandchildren too.
+;; Does nothing for a job that is done.
+(: (-> Job int void))
+(defun (job-signal job signal)
+  (native-signal (record-ref job job-native) signal))
+
+(: (-> Job JobState))
+(defun (job-state job)
+  (state-of (native-status (record-ref job job-native))))
+
+;; The job's process group id. `job-next-change` reports jobs by it.
+(: (-> Job int))
+(defun (job-id job)
+  (native-job-id (record-ref job job-native)))
+
+;; For a job that is done: `Exited` for the rightmost command that failed,
+;; with the rule of `run/string` (a command before the last that exited with
+;; 141 does not count). `InvalidForm` for a job that is not done.
+(: (-> Job (Result RunError Unit)))
+(defun (job-result job)
+  (match (job-state job)
+    ((JobDone _) (exit-failure (record-ref job job-proc)))
+    (_ (Err (run-error "the job has not ended")))))
+
+;; The next change of any job's state, as the job's id and its new state.
+;; - Changes are kept from the first call on. Before that none are kept, so
+;;   a program that never calls this keeps nothing.
+;; - Blocks until a change comes. A shell calls it from a fiber of its own.
+(: (-> JobControl (Tuple int JobState)) #:sync)
+(defun (job-next-change jc)
+  (match (sync/blocking (promise-join (bjo (next-changing jc))))
+    ((Err e) (raise e))
+    ((Ok t) t)))
+
+(: (-> JobControl (Tuple int JobState)))
+(defbjo (next-changing jc)
+  (def change (next-change jc))
+  (Tuple (change-id change) (state-of (change-status change))))
+
+;; ===========================================================================
+;; Scoped
+;; ===========================================================================
+
+;; Runs form scoped to body.
+(def/macro (with-run form
+             inject
+             compare)
+  (syntax-match form
+    ((_ (name spec) first body ...)
+     ;; `name` came from the input, so hygiene leaves it alone and the body sees
+     ;; it. `started` is the template's and is renamed apart.
+     #'(let ()
+         (def started (run ,spec))
+         (try
+           (let ((,name started))
+             ,first
+             ,@body)
+           #:finally (match started
+                       ((Ok p) (kill p))
+                       ((Err e) unit)))))
+    (bad
+     (syntax-error bad
+                   "with-run names a form and takes a body: (with-run (p '(ls \"-l\")) body ...)"))))

@@ -1,0 +1,375 @@
+;; `(std http client)` against a server on the loopback, both ends written here.
+;;
+;; The server is an `HttpListener` driven by a bjoroutine, which is worth as
+;; much as the client half: it is the same interop surface — properties, a
+;; stream, an `#:async` call — seen from the other side.
+;;
+;; `main` is a plain `defun` on purpose. `fetch` is a `defbjouble`, so the very
+;; same call blocks a thread here and suspends a fiber inside `fetch-lines`
+;; below. One name tests both copies.
+
+(import (std prelude))
+(import (std ports))
+(import (std simpletest))
+(import (std http client))
+(import (only (text encodings) iso-8859-1))
+
+(import/class
+  (Listener       (: System.Net.HttpListener (-> Listener)))
+  (Prefixes       (: System.Net.HttpListenerPrefixCollection))
+  (Context        (: System.Net.HttpListenerContext))
+  (ServerRequest  (: System.Net.HttpListenerRequest))
+  (ServerResponse (: System.Net.HttpListenerResponse))
+  (NameValues     (: System.Collections.Specialized.NameValueCollection))
+  (Stream         (: System.IO.Stream))
+  (Writer         (: System.IO.StreamWriter (-> Stream Writer)))
+  ;; An input port over a request's stream, registered on no scope.
+  (StreamPort     (: Bjolang.Runtime.BjoInputPort (-> Stream StreamPort)))
+  (Object         (: System.Object)))
+
+(import/extern
+  (listener-prefixes (: System.Net.HttpListener.Prefixes (-> Listener Prefixes) #:get))
+  (prefix-add!       (: System.Net.HttpListenerPrefixCollection.Add (-> Prefixes string void)))
+  (listener-start    (: System.Net.HttpListener.Start (-> Listener void)
+                        #:exceptions (System.Net.HttpListenerException)))
+  (listener-close    (: System.Net.HttpListener.Close (-> Listener void)))
+  ;; No CancellationToken overload exists, so say so.
+  (next-context      (: System.Net.HttpListener.GetContextAsync (-> Listener Context)
+                        #:async #:uncancellable))
+  (context-request   (: System.Net.HttpListenerContext.Request (-> Context ServerRequest) #:get))
+  (context-response  (: System.Net.HttpListenerContext.Response (-> Context ServerResponse) #:get))
+  (request-path      (: System.Net.HttpListenerRequest.RawUrl (-> ServerRequest string) #:get))
+  (request-verb      (: System.Net.HttpListenerRequest.HttpMethod (-> ServerRequest string) #:get))
+  (request-stream    (: System.Net.HttpListenerRequest.InputStream (-> ServerRequest Stream) #:get))
+  (request-headers   (: System.Net.HttpListenerRequest.Headers (-> ServerRequest NameValues) #:get))
+  (name-value        (: System.Collections.Specialized.NameValueCollection.Get
+                        (-> NameValues string string)))
+  (reply-status!     (: System.Net.HttpListenerResponse.StatusCode (-> ServerResponse int void) #:set))
+  (reply-header!     (: System.Net.HttpListenerResponse.AddHeader (-> ServerResponse string string void)))
+  (reply-stream      (: System.Net.HttpListenerResponse.OutputStream (-> ServerResponse Stream) #:get))
+  (reply-done!       (: System.Net.HttpListenerResponse.Close (-> ServerResponse void)))
+  (stream-write!     (: System.IO.Stream.Write (-> Stream (Array byte) int int void)))
+  (sleep             (: System.Threading.Tasks.Task.Delay (-> int void) #:async)))
+
+;; The server side has nulls too: a header that was not sent. A .NET string
+;; becomes a Bjolang one at the call, and a null becomes "" there.
+(: (-> ServerRequest string string))
+(defun (header-or-empty req name)
+  (name-value (request-headers req) name))
+
+;; A string as its characters' code points, so a test can say exactly which
+;; characters, invisible ones included, a body read as.
+(: (-> string string))
+(defun (codes s)
+  (string-join (list->vec (list-map (fun (c) (int->string (char->int c))) (string->list s))) " "))
+
+(: (-> ServerRequest string))
+(defun (request-body req)
+  (read-all (cast InputPort (StreamPort. (request-stream req)))))
+
+;; ---------------------------------------------------------------------------
+;; The server
+;; ---------------------------------------------------------------------------
+
+;; Writing to a client that has gone away raises, which is exactly what the
+;; cancellation test makes happen — so the write is guarded and the loop
+;; carries on rather than taking the rest of the suite down with it.
+(: (-> ServerResponse int string void))
+(defun (respond! resp code body)
+  (match (try
+           (let ()
+             (reply-status! resp code)
+             (reply-header! resp "X-Fruit" "banana")
+             (reply-header! resp "Content-Type" "text/plain; charset=utf-8")
+             (let ((out (Writer. (reply-stream resp))))
+               (.Write out body)
+               (.Flush out)
+               (.Dispose out))
+             (reply-done! resp))
+           #:catch (System.Exception))
+    ((Ok written) unit)
+    ((Err e) unit)))
+
+;; A body given as bytes, under a Content-Type of the caller's: what an
+;; encoding test needs to say exactly what is on the wire.
+(: (-> ServerResponse string (Array byte) void))
+(defun (respond-bytes! resp content-type body)
+  (match (try
+           (let ()
+             (reply-status! resp 200)
+             (reply-header! resp "Content-Type" content-type)
+             (stream-write! (reply-stream resp) body 0 (array-length body))
+             (reply-done! resp))
+           #:catch (System.Exception))
+    ((Ok written) unit)
+    ((Err e) unit)))
+
+(: (-bjo-> Listener int void))
+(defbjo (serve listener remaining)
+  (when (> remaining 0)
+    (let* ((ctx (next-context listener))
+           (req (context-request ctx))
+           (resp (context-response ctx))
+           (path (request-path req))
+           (verb (request-verb req)))
+      (cond
+        ((string-starts-with? path "/hello") (respond! resp 200 "hello, bjolang"))
+        ((string-starts-with? path "/missing") (respond! resp 404 "no such fruit"))
+        ((string-starts-with? path "/query") (respond! resp 200 path))
+        ((string-starts-with? path "/lines") (respond! resp 200 "one\ntwo\nthree"))
+        ;; "grüße" in Latin-1: ü is 0xFC and ß is 0xDF, neither valid UTF-8.
+        ((string-starts-with? path "/latin1")
+         (respond-bytes! resp "text/plain; charset=iso-8859-1" #[103 114 252 223 101]))
+        ;; "grüße" in UTF-8 after a UTF-8 byte order mark.
+        ((string-starts-with? path "/utf8-bom")
+         (respond-bytes! resp "text/plain; charset=utf-8" #[239 187 191 103 114 195 188 195 159 101]))
+        ;; Declared UTF-8, but "hi" in UTF-16 behind its mark.
+        ((string-starts-with? path "/utf16-as-utf8")
+         (respond-bytes! resp "text/plain; charset=utf-8" #[255 254 104 0 105 0]))
+        ;; "€2" in windows-1252, where € is 0x80: a code page .NET has only
+        ;; once its code page provider is registered.
+        ((string-starts-with? path "/cp1252")
+         (respond-bytes! resp "text/plain; charset=Windows-1252" #[128 50]))
+        ;; "grüße" in Latin-1, under a charset nothing knows.
+        ((string-starts-with? path "/klingon")
+         (respond-bytes! resp "text/plain; charset=x-klingon" #[103 114 252 223 101]))
+        ((string-starts-with? path "/set-cookie")
+         (match (try
+                  (let ()
+                    (reply-header! resp "Set-Cookie" "fruit=banana; Path=/")
+                    (respond! resp 200 "set"))
+                  #:catch (System.Exception))
+           ((Ok done) unit)
+           ((Err e) unit)))
+        ((string-starts-with? path "/cookie")
+         (respond! resp 200 (str "cookie=" (header-or-empty req "Cookie"))))
+        ((string-starts-with? path "/echo")
+         (respond! resp
+                   200
+                   (str verb " " (request-body req)
+                        " basket=" (header-or-empty req "X-Basket")
+                        " type=" (header-or-empty req "Content-Type"))))
+        ;; Long enough that the client's 300ms timeout always wins. Kept short
+        ;; because main is a scope, so the program cannot exit until this sleep
+        ;; is over.
+        ((string-starts-with? path "/slow")
+         (sleep 1200)
+         (respond! resp 200 "eventually"))
+        (else (respond! resp 500 "unknown path")))
+      (serve listener (- remaining 1)))))
+
+;; A free port, found by asking. Nothing else in the suite listens, but a
+;; developer's machine might.
+;; A started listener on the first free port from `port` on. A listener that
+;; fails to start is disposed, so each try makes a new one.
+(: (-> int int (Option (Tuple Listener int))))
+(defun (listen-on port tries)
+  (if (= tries 0)
+      None
+      (let ((listener (Listener.)))
+        (prefix-add! (listener-prefixes listener) (str "http://127.0.0.1:" (int->string port) "/"))
+        (match (listener-start listener)
+          ((Ok listening) (Some (Tuple listener port)))
+          ((Err e) (listen-on (+ port 1) (- tries 1)))))))
+
+;; ---------------------------------------------------------------------------
+;; The suspending half
+;; ---------------------------------------------------------------------------
+
+;; A body read as lines, from a fiber. `fetch` and `read-line` call their
+;; suspending copies because this is a `defbjo`. The source is the same as the
+;; blocking calls in `main`.
+(: (-bjo-> string (Vec string)))
+(defbjo (fetch-lines url)
+  (match (fetch (http-get url))
+    ((Err e) (vec-empty))
+    ((Ok r)
+     (let ((lines (port->vec (fun (q) (read-line q)) (response-port r))))
+       (response-close r)
+       lines))))
+
+(type (: Race (Union (: Answered (Result HttpError Response)) TimedOut)))
+
+;; A request as a losing branch. The timeout wins, the request is withdrawn,
+;; and its token is cancelled — the server is left writing into a socket that
+;; nobody is reading, which `respond!` above survives.
+(: (-bjo-> string string))
+(defbjo (race-slow url)
+  (match (sync (choose (wrap (fetching (http-get url)) (fun (answer) (Answered answer)))
+                       (wrap (timeout (milliseconds 300)) (fun (fired) TimedOut))))
+    ((Answered outcome)
+     (match outcome
+       ((Ok r)
+        (let ()
+          (response-close r)
+          "answered"))
+       ((Err e) "failed")))
+    (TimedOut "timed out")))
+
+(defun (main args)
+
+  (match (listen-on 8497 20)
+    (None
+     (fail "no free port to listen on")
+     1)
+    ((Some (Tuple listener port))
+     ;; Sixteen requests reach the server below. The fiber is detached: nothing
+     ;; joins it, and `Discard`'s impl for a promise is what says so.
+     (ignore (bjo (serve listener 16)))
+
+     (let ((base (str "http://127.0.0.1:" (int->string port))))
+
+       ;; --- A GET, from an ordinary function ------------------------------
+       (match (fetch (http-get (str base "/hello")))
+         ((Err e) (fail "a plain GET failed"))
+         ((Ok r)
+          (expect "a GET comes back 200" (response-status r) 200)
+          (expect "and is ok" (response-ok? r) #t)
+          (expect "and carries its body" (response-text r) "hello, bjolang")
+          (match (response-header r "X-Fruit")
+            ((Some fruit) (expect "a header, looked up case-insensitively" fruit "banana"))
+            (None (fail "no X-Fruit header came back")))
+          (response-close r)))
+
+       ;; --- A 404 is a value ------------------------------------------------
+       ;;
+       ;; `EnsureSuccessStatusCode` is not called anywhere in `(std http client)`, and
+       ;; this is the test that says so: a 404 is an `Ok` holding a 404.
+       (match (fetch (http-get (str base "/missing")))
+         ((Err e) (fail "a 404 arrived as an Err"))
+         ((Ok r)
+          (expect "404 is a value, not a failure" (response-status r) 404)
+          (expect "and is not ok" (response-ok? r) #f)
+          ;; The `Discard` impl closes it. Dropping it without a word would be
+          ;; a compile error.
+          (ignore r)))
+
+       ;; --- Query parameters are escaped ------------------------------------
+       (match (fetch (http-get (str base "/query") #:query [("q" . "banana split") ("n" . "2")]))
+         ((Err e) (fail "a query GET failed"))
+         ((Ok r)
+          (expect "query parameters are escaped and joined"
+                  (response-text r)
+                  "/query?q=banana%20split&n=2")
+          (response-close r)))
+
+       ;; The query goes before a fragment. After the `#` it was part of the
+       ;; fragment, which is not sent, so the server got no query.
+       (match (fetch (http-get (str base "/query#top") #:query [("q" . "a&b")]))
+         ((Err e) (fail "a query GET with a fragment failed"))
+         ((Ok r)
+          (expect "a query goes before the fragment" (response-text r) "/query?q=a%26b")
+          (response-close r)))
+
+       ;; --- A POST, with a body and a header on each end ---------------------
+       ;;
+       ;; `X-Basket` belongs on the request and `Content-Type` on the content,
+       ;; and the caller writes both in the same vector.
+       (match (fetch
+               (http-post (str base "/echo") (text-body "bananas") #:headers [("X-Basket" . "full")]))
+         ((Err e) (fail "a POST failed"))
+         ((Ok r)
+          (expect "a body and both kinds of header arrive"
+                  (response-text r)
+                  "POST bananas basket=full type=text/plain; charset=utf-8")
+          (response-close r)))
+
+       ;; --- The body as a port, from a bjoroutine ---------------------------
+       (match (sync/blocking (promise-join (bjo (fetch-lines (str base "/lines")))))
+         ((Err e) (fail "the streaming fiber failed"))
+         ((Ok lines)
+          (expect "the body reads as lines through std/ports"
+                  (string-join lines "|")
+                  "one|two|three")))
+
+       ;; --- The declared charset decides ------------------------------------
+       ;;
+       ;; The charset the server named is used, and a byte order mark is a
+       ;; character like any other: it neither is skipped nor overrides the
+       ;; declaration.
+       (match (fetch (http-get (str base "/latin1")))
+         ((Err e) (fail "the Latin-1 GET failed"))
+         ((Ok r)
+          (expect "a Latin-1 body is decoded as Latin-1" (response-text r) "grüße")
+          (response-close r)))
+
+       (match (fetch (http-get (str base "/utf8-bom")))
+         ((Err e) (fail "the UTF-8 GET failed"))
+         ((Ok r)
+          (expect "a UTF-8 body keeps its mark as U+FEFF"
+                  (codes (response-text r))
+                  "65279 103 114 252 223 101")
+          (response-close r)))
+
+       ;; Read as the UTF-8 the server said it was: 0xFF and 0xFE cannot start
+       ;; a character, so each is a replacement, and the UTF-16 NULs are NULs.
+       (match (fetch (http-get (str base "/utf16-as-utf8")))
+         ((Err e) (fail "the UTF-16 GET failed"))
+         ((Ok r)
+          (expect "a UTF-16 mark does not override a UTF-8 declaration"
+                  (codes (response-text r))
+                  "65533 65533 104 0 105 0")
+          (response-close r)))
+
+       (match (fetch (http-get (str base "/cp1252")))
+         ((Err e) (fail "the windows-1252 GET failed"))
+         ((Ok r)
+          (expect "a code page, named in any case" (response-text r) "€2")
+          (response-close r)))
+
+       ;; A charset nothing knows is an error, not a guess at UTF-8.
+       (match (fetch (http-get (str base "/klingon")))
+         ((Err e) (fail "the x-klingon GET failed"))
+         ((Ok r)
+          (expect "an unknown charset raises, naming it"
+                  (match (try (response-text r) #:catch (System.Net.Http.HttpRequestException))
+                    ((Ok text) (str "read as " text))
+                    ((Err e) (.-Message e)))
+                  (str "the response declares charset=x-klingon, which is not an encoding "
+                       "(text encodings) knows. response-bytes reads its bytes as they are"))
+          (response-close r)))
+
+       (match (fetch (http-get (str base "/klingon")))
+         ((Err e) (fail "the second x-klingon GET failed"))
+         ((Ok r)
+          (expect "and its bytes are there to decode by what they are"
+                  (read-all (reencode-input-port (response-bytes-port r) iso-8859-1))
+                  "grüße")
+          (response-close r)))
+
+       ;; --- No cookie jar ----------------------------------------------------
+       ;;
+       ;; The client is shared by the whole process, so it must not send one
+       ;; caller's cookies with another caller's requests.
+       (match (fetch (http-get (str base "/set-cookie")))
+         ((Err e) (fail "the /set-cookie GET failed"))
+         ((Ok r) (response-close r)))
+       (match (fetch (http-get (str base "/cookie")))
+         ((Err e) (fail "the /cookie GET failed"))
+         ((Ok r)
+          (expect "a cookie a response set is not sent again" (response-text r) "cookie=")
+          (response-close r)))
+
+       ;; --- with-response ---------------------------------------------------
+       (with-response (r (fetch (http-get (str base "/hello"))))
+         (match r
+           ((Err e) (fail "with-response could not fetch"))
+           ((Ok got) (expect "with-response hands the body its response" (response-status got) 200))))
+
+       ;; --- A url that is not http ------------------------------------------
+       ;;
+       ;; Rejected before anything is sent, which is why it does not count
+       ;; against the server's sixteen.
+       (match (fetch (http-get "ftp://example.com/fruit"))
+         ((Ok r)
+          (fail "an ftp url was accepted")
+          (ignore r))
+         ((Err e) (expect-true "a non-http url is refused as a value" #t)))
+
+       ;; --- Losing a choose --------------------------------------------------
+       (expect "a request that loses a choose leaves the timeout to win"
+               (sync/blocking (promise-join (bjo (race-slow (str base "/slow")))))
+               (Ok "timed out"))
+
+       (listener-close listener)
+       0))))

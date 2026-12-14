@@ -9,8 +9,8 @@
 #   runtime's. main.bjolinks names the file of each assembly, so main.exe
 #   loads only these copies (the published-program resolver).
 # - A module's file is named after its assembly. The runtime's are named
-#   runtime.NAME.dll: bjo takes a compiler with BjolangRuntime.dll beside it
-#   for the F# compiler, and runs Bjolang.dll from there (`compiler-dir`).
+#   runtime.NAME.dll, so that no tool takes the bundle's copies for the
+#   installation's runtime (`$BJOLANG_HOME/runtime`).
 # - Without --r2r, the assemblies are the IL `bjo build` wrote: portable, and
 #   what a release ships.
 # - With --r2r, OUT has one composite ReadyToRun image of them all, in one
@@ -20,7 +20,7 @@
 #   `--codegenopt JitObjectStackAllocation=0`: see compile-speed-plan.org.
 # - OUT must not exist. The bundle is made beside it and moved to OUT when
 #   it is complete, so a failed run leaves nothing at OUT.
-# - The installation is $BJOLANG_HOME, else $BJO_ROOT, else ../Bjolang
+# - The installation is $BJOLANG_HOME, else $BJO_ROOT, else this tree
 #   (crossgen2 and the .NET runtime are found as precompile.sh finds them).
 set -euo pipefail
 

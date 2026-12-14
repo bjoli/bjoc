@@ -1,0 +1,1591 @@
+;; This Source Code Form is subject to the terms of the Mozilla Public
+;; License, v. 2.0. If a copy of the MPL was not distributed with this
+;; file, You can obtain one at http://mozilla.org/MPL/2.0/.
+;;
+;; As a special exception to the Mozilla Public License, version 2.0, if you
+;; compile your application source code and portions of this software are
+;; embedded into the generated object code or executable form as a normal
+;; consequence of the compilation process (such as inline functions,
+;; templates, generics, or macros), you may redistribute such embedded portions
+;; in such object code or executable form without complying with the source code
+;; availability requirements or notice obligations of Section 3 of the MPL 2.0.
+
+;; text/json.bjo
+;;
+;; RFC 8259, read off the document's UTF-8 bytes.
+
+(export Json JsonObjects json-max-depth read-json parse-json json-object-ref json->string write-json)
+
+(import (std prelude))
+(import (only (std ports) read-bytes))
+(import (std maths))
+(import (std simd))
+
+;; Every export is documented there; the module doc is too.
+(:doc #:file "json.bjodoc")
+
+;; TODO: use bjolangs builtins: bjolangs builtins uses the invariant culture now.
+;;
+;; Each is given text that `scan-number` has checked, so a FormatException
+;; would be a mistake of the scanner, a defect, and none is declared. A long
+;; that does not fit overflows, and is read again as a double.
+(import/extern
+  (clr-to-long   (: Bjolang.Runtime.BjoNum.ParseLong #:raises (System.OverflowException)))
+  (clr-to-double (: Bjolang.Runtime.BjoNum.ParseDouble #:no-raise))
+  ;; The same parsers, on the bytes in the reader's buffer: a number that is
+  ;; whole in the chunk is parsed where it is, without a copy.
+  (span->long    (: BjoString.Utf8Number.ParseLong   (-> (RoSpan byte) long) #:raises (System.OverflowException)))
+  (span->double  (: BjoString.Utf8Number.ParseDouble (-> (RoSpan byte) double) #:no-raise)))
+
+(type (: Json (Union JsonNull
+                     (: JsonBool bool)
+                     (: JsonInt long)
+                     (: JsonFloat double)
+                     (: JsonStr string)
+                     ;; An `IArray`: a parsed array is read and not changed, and an
+                     ;; `IArray` is its elements' array and no object of its own.
+                     (: JsonArr (IArray Json))
+                     (: JsonObj (Map string Json))
+                     ;; An object read with `#:objects 'fields`: its keys and values in
+                     ;; the order the document has them, each key once.
+                     (: JsonFields (IArray (Tuple string Json))))))
+
+;; How a reader stores an object: as a Map, or as its fields in an IArray,
+;; which is quicker to build and keeps their order.
+(def/grammar JsonObjects
+  (:or (: ObjectsAsMap 'map) (: ObjectsAsFields 'fields)))
+
+;; The value of `key` in an object of either kind, or None when `j` is not an
+;; object or has no such key. In a JsonFields this is a walk over the fields.
+(: (-> Json string (Option Json)))
+(defun (json-object-ref j key)
+  (match j
+    ((JsonObj m) (map-try-ref m key))
+    ((JsonFields fields)
+     (def n (iarray-length fields))
+     (let go ((i 0))
+       (cond
+         ((= i n) None)
+         (:def (Tuple k v) (iarray-ref fields i))
+         ((= k key) (Some v))
+         (else (go (+ i 1))))))
+    (_ None)))
+
+;; Max stack depth. This should probably be a parameter.
+(: int)
+(def json-max-depth 1000)
+
+;; ---------------------------------------------------------------------------
+;; The reader
+;; ---------------------------------------------------------------------------
+;; The reader works on bytes: a chunk of the document in `bytes`, the one it is
+;; looking at at `next`, and `limit` where the chunk ends. Looking is an array
+;; load and stepping is an increment. A chunk comes from the port with
+;; `read-bytes` (see `ensure!`); `parse-json` hands over the string's own bytes as the one
+;; chunk there is, and no port.
+;;
+;; The reader holds the read as a function value, `refill`, rather than the
+;; port, so that what reading a port raises is counted in `read-json`, which
+;; makes it, and not in `parse-json` (`RaiseGraph` follows calls).
+;;
+;; Everything JSON says outside a string is ASCII, so outside a string a byte
+;; is a character. Inside one, a character of several bytes is checked to be
+;; UTF-8 and copied as it is; one that is not UTF-8 is refused. A column
+;; counts characters: only a byte that starts one moves it.
+;;
+;; The byte is handled as a number, so that the end of the document is a
+;; value, `spent`, rather than a second case.
+
+(: int)
+(def spent -1)
+
+;; How much a read from the port asks for: the first one what `read-some`
+;; gives a file, each one after it twice the one before, up to `read-most`.
+;; Each read costs a sync on the port, a new array and a pass of the reader's
+;; slow path at the chunk's end, so a big document is read in big chunks.
+;; `read-bytes` makes the port's buffer as big as what it asks for, so a small
+;; one is still read in a small one.
+(: int)
+(def read-first 16384)
+
+(: int)
+(def read-most 262144)
+
+(type (: Reader (Record (: refill (Option (-> int (Option (Array byte)))) #:mutable)
+                        ;; How many bytes the next read from the port asks for.
+                        (: ask int #:mutable)
+                        (: bytes (Array byte) #:mutable)
+                        (: next int #:mutable)
+                        (: limit int #:mutable)
+                        (: row int #:mutable)
+                        (: col int #:mutable)
+                        ;; One buffer for every string and every number in the
+                        ;; document.
+                        (: scratch StringBuilder)
+                        ;; One array for every array in the document, and how much
+                        ;; of it is in use.
+                        (: stack (Array Json) #:mutable)
+                        (: top int #:mutable)
+                        ;; The keys last read, by slot; empty until the first
+                        ;; object. See `cached-key`.
+                        (: keys (Array string) #:mutable)
+                        ;; Whether objects are read as JsonFields.
+                        (: as-fields bool)
+                        ;; One builder for every JsonObj's entries, as `stack` is
+                        ;; for arrays: an object takes its own entries off the
+                        ;; end.
+                        (: entries (MapBuilder string Json))
+                        ;; One array for every JsonFields' pairs, as `stack` is
+                        ;; for arrays.
+                        (: pairs (Array (Tuple string Json)) #:mutable)
+                        (: ptop int #:mutable)
+                        ;; A hash table of pair indices, for the check for a
+                        ;; repeated key; see repeated-key/hashed?. A slot is in
+                        ;; use when its stamp is the check's, so the table is never
+                        ;; cleared.
+                        (: slot-stamps (Array int) #:mutable)
+                        (: slot-pairs (Array int) #:mutable)
+                        (: stamp int #:mutable))))
+
+;; What a reader's key cache is until the first key.
+(: (Array string))
+(def no-keys (make-array 0))
+
+;; What a reader's pair stack and hash table are until the first JsonFields
+;; that needs them.
+(: (Array (Tuple string Json)))
+(def no-pairs (make-array 0))
+
+(: (Array int))
+(def no-slots (make-array 0))
+
+;; A reader over `bytes`, and then whatever `refill` reads after them.
+(: (-> (Option (-> int (Option (Array byte)))) (Array byte) JsonObjects Reader))
+(defun (reader refill bytes objects)
+  (Reader (refill refill)
+          (as-fields (match objects
+                       (ObjectsAsMap #f)
+                       (ObjectsAsFields #t)))
+          (entries (mapbuilder-empty))
+          (pairs no-pairs)
+          (ptop 0)
+          (slot-stamps no-slots)
+          (slot-pairs no-slots)
+          (stamp 0)
+          (ask read-first)
+          (bytes bytes)
+          (next 0)
+          (limit (array-length bytes))
+          (row 1)
+          (col 1)
+          (scratch (stringbuilder-empty))
+          (stack (make-array 16))
+          (top 0)
+          (keys no-keys)))
+
+;; ---------------------------------------------------------------------------
+;; The key cache
+;; ---------------------------------------------------------------------------
+;; An array of objects repeats its keys: twenty thousand records write the same
+;; five keys twenty thousand times. This holds the last key read in each slot
+;; and compares the buffer with it, without making a string, which is what
+;; `stringbuilder=?` is for. A key read before costs that comparison and no
+;; allocation, and the objects share one string for it. `(text bjodat-core)`
+;; caches its names the same way, with the same slots.
+;;
+;; 64 slots, because an object may have many keys: a tweet has forty. Keys that
+;; share a slot take turns in it and are made each time, as without a cache.
+
+(: int)
+(def key-slots 64)
+
+;; Empty slots hold `""`, which no key but the empty one equals, and that one
+;; is `""` anyway.
+(: (-> (Array string)))
+(defun (new-key-cache)
+  (def a (make-array key-slots))
+  (loop (:for i (range 0 key-slots))
+        (:do (array-set! a i "")))
+  a)
+
+;; The first, middle and last byte and the length: three reads whatever the
+;; length, and enough to part the keys of one object. With the first byte and
+;; the length alone, `name` and `note` shared a slot, and so did `name` and
+;; `pinned`, and each made the other a string every time.
+(: (-> StringBuilder int int))
+(defun (key-slot sb n)
+  (if (= n 0)
+      0
+      (bitwise-and (+ (* (+ (* (+ (* (stringbuilder-byte-ref sb 0) 31)
+                                  (stringbuilder-byte-ref sb (shift-right n 1)))
+                               31)
+                            (stringbuilder-byte-ref sb (- n 1)))
+                         31)
+                      n)
+                   (- key-slots 1))))
+
+;; The buffer as a string, the one already made for the same key if there is
+;; one.
+(: (-> Reader StringBuilder string))
+(defun (cached-key rd sb)
+  (when (= (array-length (record-ref rd keys)) 0)
+    (record-set! rd (keys (new-key-cache))))
+  (def cache (record-ref rd keys))
+  (def i (key-slot sb (stringbuilder-length sb)))
+  (def known (array-ref cache i))
+  (cond
+    ((stringbuilder=? sb known) known)
+    (else
+     (def s (stringbuilder->string sb))
+     (array-set! cache i s)
+     s)))
+
+;; Pushes a new element into the array or grows it
+(: (-> Reader Json void))
+(defun (push! rd v)
+  (def a (record-ref rd stack))
+  (def n (record-ref rd top))
+  (cond
+    ((< n (array-length a)) (array-set! a n v))
+    (else
+     (def bigger (array-resize a (* n 2)))
+     (array-set! bigger n v)
+     (record-set! rd (stack bigger))))
+  (record-set! rd (top (+ n 1))))
+
+;; Harvests the array, by copying it out of the stack
+(: (-> Reader int (IArray Json)))
+(defun (harvest! rd mark)
+  (def v (subarray->iarray (record-ref rd stack) mark (- (record-ref rd top) mark)))
+  (record-set! rd (top mark))
+  v)
+
+;; The buffer, emptied and ready.
+(: (-> Reader StringBuilder))
+(defun (buffer rd)
+  (def sb (record-ref rd scratch))
+  (stringbuilder-clear! sb)
+  sb)
+
+;; `count` bytes of `old` from `from`, then `more`: what is left of one chunk
+;; and the next. Almost always nothing is left, and `more` is the answer.
+(: (-> (Array byte) int int (Array byte) (Array byte)))
+(defun (join-bytes old from count more)
+  (if (= count 0)
+      more
+      (let ((joined (make-array (+ count (array-length more)))))
+        (array-copy! old from joined 0 count)
+        (array-copy! more 0 joined count (array-length more))
+        joined)))
+
+;; Whether there are at least `n` bytes from `next` on, reading from the port
+;; until there are or it ends. Bytes not yet looked at are kept, so a
+;; character cut in two by the end of a chunk is whole afterwards.
+(: (-> Reader int bool))
+(defun (ensure! rd n)
+  (let go ()
+    (def have (- (record-ref rd limit) (record-ref rd next)))
+    (cond
+      ((>= have n) #t)
+      (else
+       (def (Some read) (get rd .refill)
+         :leave-with #f)
+       (def ask (record-ref rd ask))
+       (match (read (if (> n ask)
+                        n
+                        ask))
+         (None
+          (record-set! rd (refill None))
+          #f)
+         ((Some more)
+          (record-set! rd (bytes (join-bytes (record-ref rd bytes) (record-ref rd next) have more))
+                          (next 0)
+                          (limit (+ have (array-length more)))
+                          (ask (if (< ask read-most)
+                                   (* ask 2)
+                                   read-most)))
+          (go)))))))
+
+;; The byte the reader is looking at, or `spent` at the end of the document.
+(: (-> Reader int))
+(defun (held-code rd)
+  (def i (record-ref rd next))
+  (cond
+    ((< i (record-ref rd limit)) (cast int (array-ref (record-ref rd bytes) i)))
+    ((ensure! rd 1) (cast int (array-ref (record-ref rd bytes) (record-ref rd next))))
+    (else spent)))
+
+(: (-> Reader bool))
+(defun (at-end? rd)
+  (= (held-code rd) spent))
+
+;; Every character this is asked about is a json char meaning it is ascii.
+;; Anything else — the end of the document, the first byte of a letter from a
+;; language — answers #\nul.
+(: (-> Reader char))
+(defun (peek rd)
+  (def c (held-code rd))
+  (if (and (>= c 0) (< c 128))
+      (int->char c)
+      #\nul))
+
+;; Moves past the byte being looked at, which is a character of its own.
+;;
+;; It does not look at what it is stepping over, because every caller just has:
+;; a digit, an ASCII character inside a string, a bracket. A character of
+;; several bytes is taken by `take-character!`.
+(: (-> Reader void))
+(defun (step! rd)
+  (record-set! rd (next (+ (record-ref rd next) 1)) (col (+ (record-ref rd col) 1))))
+
+(: (-> int bool))
+(defun (space? c)
+  (or (= c 32) (= c 10) (= c 9) (= c 13)))
+
+;; Moves past the white space. Usually there is none, and that costs one look
+;; at the next byte.
+(: (-> Reader void))
+(defun (skip-space! rd)
+  (when (space? (held-code rd))
+    (skip-space-run! rd)))
+
+;; White space from `start`, 32 or 16 bytes at a time, to the first byte that
+;; is not white space or the last whole block before `limit`: where it ends,
+;; the line and column there, and whether a byte that is not white space was
+;; found. The line moves by the newlines; after one, the column is counted
+;; from it. 256 bits where the CPU has them, as `scan-run` has.
+(: (-> (Array byte) int int int int (Tuple int int int bool)))
+(defun (scan-space b start limit row col)
+  (if simd256-accelerated?
+      (scan-space/256 b start limit row col)
+      (scan-space/128 b start limit row col)))
+
+;; The line and column after `n` bytes of white space whose newlines are the
+;; set bits of `nls`.
+(: (-> int int int int (Tuple int int)))
+(defun (after-space nls n row col)
+  (if (= nls 0)
+      (Tuple row (+ col n))
+      ;; The bytes after the last newline are the column, less one.
+      (Tuple (+ row (popcount nls)) (- n (- 31 (leading-zeros nls))))))
+
+(: (-> (Array byte) int int int int (Tuple int int int bool)))
+(defun (scan-space/256 b start limit row col)
+  (let go ((i start)
+           (row row)
+           (col col))
+    (cond
+      ((> (+ i 32) limit) (Tuple i row col #f))
+      (:def v (simd256-load b i))
+      (:def nl (simd-eq v (simd256-splat 10uy)))
+      (:def spaces
+            (simd-mask-bits (simd-or (simd-or nl (simd-eq v (simd256-splat 32uy)))
+                                     (simd-or (simd-eq v (simd256-splat 9uy))
+                                              (simd-eq v (simd256-splat 13uy))))))
+      (:def nls (simd-mask-bits nl))
+      ((= spaces -1)
+       (def (Tuple r c) (after-space nls 32 row col))
+       (go (+ i 32) r c))
+      (else
+       (def t (trailing-zeros (bitwise-not spaces)))
+       (def (Tuple r c) (after-space (bitwise-and nls (- (shift-left 1 t) 1)) t row col))
+       (Tuple (+ i t) r c #t)))))
+
+(: (-> (Array byte) int int int int (Tuple int int int bool)))
+(defun (scan-space/128 b start limit row col)
+  (let go ((i start)
+           (row row)
+           (col col))
+    (cond
+      ((> (+ i 16) limit) (Tuple i row col #f))
+      (:def v (simd128-load b i))
+      (:def nl (simd-eq v (simd128-splat 10uy)))
+      (:def spaces
+            (simd-mask-bits (simd-or (simd-or nl (simd-eq v (simd128-splat 32uy)))
+                                     (simd-or (simd-eq v (simd128-splat 9uy))
+                                              (simd-eq v (simd128-splat 13uy))))))
+      (:def nls (simd-mask-bits nl))
+      ((= spaces 65535)
+       (def (Tuple r c) (after-space nls 16 row col))
+       (go (+ i 16) r c))
+      (else
+       (def t (trailing-zeros (bitwise-xor spaces 65535)))
+       (def (Tuple r c) (after-space (bitwise-and nls (- (shift-left 1 t) 1)) t row col))
+       (Tuple (+ i t) r c #t)))))
+
+;; White space a chunk at a time: the chunk is scanned with a local index, and
+;; the reader is moved once for it. A chunk that ends in white space is
+;; followed by the next.
+(: (-> Reader void))
+(defun (skip-space-run! rd)
+  (def b (record-ref rd bytes))
+  (def limit (record-ref rd limit))
+  (def (Tuple fast-end fast-row fast-col stopped)
+    (scan-space b (record-ref rd next) limit (record-ref rd row) (record-ref rd col)))
+  (def (Tuple end row col)
+    (let go ((i fast-end)
+             (row fast-row)
+             (col fast-col))
+      (cond
+        ((or stopped (>= i limit)) (Tuple i row col))
+        (:def c (cast int (array-ref b i)))
+        ((= c 10) (go (+ i 1) (+ row 1) 1))
+        ((or (= c 32) (= c 9) (= c 13)) (go (+ i 1) row (+ col 1)))
+        (else (Tuple i row col)))))
+  (record-set! rd (next end) (row row) (col col))
+  (when (and (>= end limit) (ensure! rd 1))
+    (skip-space-run! rd)))
+
+;; ---------------------------------------------------------------------------
+;; Characters of several bytes
+;; ---------------------------------------------------------------------------
+
+(: string)
+(def not-utf-8 "a byte that is not UTF-8")
+
+;; How many bytes a character starting with `lead` has, by RFC 3629; 0 for a
+;; byte no character starts with: a continuation byte, C0 and C1 (which could
+;; only start an overlong form), and F5 and up.
+(: (-> int int))
+(defun (utf8-length lead)
+  (cond
+    ((< lead 128) 1)
+    ((< lead 194) 0)
+    ((< lead 224) 2)
+    ((< lead 240) 3)
+    ((< lead 245) 4)
+    (else 0)))
+
+(: (-> int bool))
+(defun (continuation? b)
+  (= (bitwise-and b 192) 128))
+
+;; How many bytes the character the reader is looking at has, when they are
+;; UTF-8; 0 when they are not, or the document ends inside them. The second
+;; byte is narrower after E0 and F0, which would otherwise start an overlong
+;; form, after ED, which would start a surrogate, and after F4, which would
+;; go past U+10FFFF.
+(: (-> Reader int))
+(defun (sequence-length rd)
+  (def lead (held-code rd))
+  (def n (utf8-length lead))
+  (cond
+    ((<= n 1) n)
+    ((not (ensure! rd n)) 0)
+    (else (sequence-length-at (record-ref rd bytes) (record-ref rd next) (record-ref rd limit)))))
+
+;; The same for the character at `i` of `b`, whose bytes end at `limit`: 0
+;; also when the character runs past `limit`, where the reader may have more
+;; of it to fetch.
+(: (-> (Array byte) int int int))
+(defun (sequence-length-at b i limit)
+  (def lead (cast int (array-ref b i)))
+  (def n (utf8-length lead))
+  (cond
+    ((<= n 1) n)
+    ((> (+ i n) limit) 0)
+    (:def second (cast int (array-ref b (+ i 1))))
+    (:def low
+          (cond
+            ((= lead 224) 160)
+            ((= lead 240) 144)
+            (else 128)))
+    (:def high
+          (cond
+            ((= lead 237) 159)
+            ((= lead 244) 143)
+            (else 191)))
+    ((and (>= second low)
+          (<= second high)
+          (let check ((k 2))
+            (cond
+              ((>= k n) #t)
+              ((continuation? (cast int (array-ref b (+ i k)))) (check (+ k 1)))
+              (else #f))))
+     n)
+    (else 0)))
+
+;; Copies the `n` bytes of the character being looked at into `sb`, and moves
+;; past them: one column.
+(: (-> Reader StringBuilder int void))
+(defun (take-character! rd sb n)
+  (def b (record-ref rd bytes))
+  (def i (record-ref rd next))
+  (loop (:for k (range 0 n))
+        (:do (stringbuilder-add-byte! sb (cast int (array-ref b (+ i k))))))
+  (record-set! rd (next (+ i n)) (col (+ (record-ref rd col) 1))))
+
+;; ---------------------------------------------------------------------------
+;; Refusals
+;; ---------------------------------------------------------------------------
+;; Functions to raise errors
+
+(: (-> Reader string string))
+(defun (at rd what)
+  (str "line "
+       (int->string (record-ref rd row))
+       ", column "
+       (int->string (record-ref rd col))
+       ": "
+       what))
+
+(: (-> Reader string))
+(defun (found rd)
+  (def c (held-code rd))
+  (cond
+    ((= c spent) "the document ended")
+    ((< c 128) (str "'" (list->string (list (int->char c))) "'"))
+    (else
+     (def n (sequence-length rd))
+     (def i (record-ref rd next))
+     (if (= n 0)
+         not-utf-8
+         (str "'" (bytes->string/lossy (record-ref rd bytes) #:start i #:end (+ i n)) "'")))))
+
+(: (-> Reader string string))
+(defun (too-deep rd what)
+  (at rd
+      (str "this "
+           what
+           " nests deeper than "
+           (int->string json-max-depth)
+           ", which is as far as reading goes")))
+
+;; ---------------------------------------------------------------------------
+;; Strings
+;; ---------------------------------------------------------------------------
+
+;; The Bjolang lexer has no \b or \f of its own.
+(: string)
+(def escaped-backspace (list->string (list (int->char 8))))
+
+(: string)
+(def escaped-formfeed (list->string (list (int->char 12))))
+
+(: (-> char int))
+(defun (hex-digit c)
+  (cond
+    ((and (char>=? c #\0) (char<=? c #\9)) (- (char->int c) 48))
+    ((and (char>=? c #\a) (char<=? c #\f)) (- (char->int c) 87))
+    ((and (char>=? c #\A) (char<=? c #\F)) (- (char->int c) 55))
+    (else -1)))
+
+(: (-> int bool))
+(defun (high-surrogate? n)
+  (and (>= n 55296) (<= n 56319)))
+
+(: (-> int bool))
+(defun (low-surrogate? n)
+  (and (>= n 56320) (<= n 57343)))
+
+;; The scalar a surrogate pair stands for.
+(: (-> int int int))
+(defun (scalar-of hi lo)
+  (+ 65536 (* (- hi 55296) 1024) (- lo 56320)))
+
+(: (-> Reader (Result string int)))
+(defun (read-hex4 rd)
+  (let go ((n 0)
+           (left 4))
+    (cond
+      ((= left 0) (Ok n))
+      ((at-end? rd) (Err (at rd "the document ended inside a \\u escape")))
+      (:def d (hex-digit (peek rd)))
+      ((< d 0) (Err (at rd (str "a \\u escape takes four hex digits, and this is " (found rd)))))
+      (else
+       (step! rd)
+       (go (+ (* n 16) d) (- left 1))))))
+
+;; The pair is one character. A Bjolang char is a Unicode scalar... Not a match made in heaven
+(: (-> Reader int (Result string string)))
+(defun (read-low-surrogate rd hi)
+  (def incomplete "a high surrogate has to be followed by \\u and its low surrogate")
+  (cond
+    ((or (at-end? rd) (not (char=? (peek rd) #\\))) (Err (at rd incomplete)))
+    (:do (step! rd))
+    ((or (at-end? rd) (not (char=? (peek rd) #\u))) (Err (at rd incomplete)))
+    (:do (step! rd))
+    (:def (Ok lo) (read-hex4 rd) :propagate)
+    ((low-surrogate? lo) (Ok (list->string (list (int->char (scalar-of hi lo))))))
+    (else (Err (at rd incomplete)))))
+
+(: (-> Reader (Result string string)))
+(defun (read-unicode rd)
+  (def (Ok n) (read-hex4 rd) :propagate)
+  (cond
+    ((low-surrogate? n) (Err (at rd "a low surrogate with no high surrogate before it")))
+    ((high-surrogate? n) (read-low-surrogate rd n))
+    (else (Ok (list->string (list (int->char n)))))))
+
+(: (-> Reader (Result string string)))
+(defun (read-escape rd)
+  (if (at-end? rd)
+      (Err (at rd "the document ended after a backslash"))
+      (case (peek rd)
+        (#\"
+         (step! rd)
+         (Ok "\""))
+        (#\\
+         (step! rd)
+         (Ok "\\"))
+        (#\/
+         (step! rd)
+         (Ok "/"))
+        (#\b
+         (step! rd)
+         (Ok escaped-backspace))
+        (#\f
+         (step! rd)
+         (Ok escaped-formfeed))
+        (#\n
+         (step! rd)
+         (Ok "\n"))
+        (#\r
+         (step! rd)
+         (Ok "\r"))
+        (#\t
+         (step! rd)
+         (Ok "\t"))
+        (#\u
+         (step! rd)
+         (read-unicode rd))
+        (else (Err (at rd (str "\\" (list->string (list (peek rd))) " is not an escape")))))))
+
+;; Where a run from `start` stops, 32 or 16 bytes at a time: at the first `"`, `\`
+;; or control character, or at the last whole block before `limit`.
+;; Also how many characters are before it, which is the bytes that are not a
+;; continuation byte (10xxxxxx), whether one of them is 128 or more, and
+;; whether a stop was found. The count is the characters' count only when the
+;; bytes are UTF-8, which `take-run!` checks when one is 128 or more.
+;;
+;; 256 bits where the CPU has them, and 128 where it has not, which is every
+;; ARM64 CPU: there a 256-bit vector is two 128-bit ones done in software.
+(: (-> (Array byte) int int (Tuple int int bool bool)))
+(defun (scan-run b start limit)
+  (if simd256-accelerated?
+      (scan-run/256 b start limit)
+      (scan-run/128 b start limit)))
+
+(: (-> (Array byte) int int (Tuple int int bool bool)))
+(defun (scan-run/128 b start limit)
+  (let go ((i start)
+           (chars 0)
+           (high #f))
+    (if (> (+ i 16) limit)
+        (Tuple i chars high #f)
+        (let ()
+          (def v (simd128-load b i))
+          (def stops
+            (simd-mask-bits (simd-or (simd-or (simd-eq v (simd128-splat 34uy))
+                                              (simd-eq v (simd128-splat 92uy)))
+                                     (simd-lt v (simd128-splat 32uy)))))
+          (def conts
+            (simd-mask-bits (simd-eq (simd-and v (simd128-splat 192uy)) (simd128-splat 128uy))))
+          (def highs (simd-mask-bits (simd-ge v (simd128-splat 128uy))))
+          (if (= stops 0)
+              (go (+ i 16) (+ chars (- 16 (popcount conts))) (or high (not (= highs 0))))
+              (let ()
+                (def t (trailing-zeros stops))
+                (def before (- (shift-left 1 t) 1))
+                (Tuple (+ i t)
+                       (+ chars (- t (popcount (bitwise-and conts before))))
+                       (or high (not (= (bitwise-and highs before) 0)))
+                       #t)))))))
+
+(: (-> (Array byte) int int (Tuple int int bool bool)))
+(defun (scan-run/256 b start limit)
+  (let go ((i start)
+           (chars 0)
+           (high #f))
+    (if (> (+ i 32) limit)
+        (Tuple i chars high #f)
+        (let ()
+          (def v (simd256-load b i))
+          (def stops
+            (simd-mask-bits (simd-or (simd-or (simd-eq v (simd256-splat 34uy))
+                                              (simd-eq v (simd256-splat 92uy)))
+                                     (simd-lt v (simd256-splat 32uy)))))
+          (def conts
+            (simd-mask-bits (simd-eq (simd-and v (simd256-splat 192uy)) (simd256-splat 128uy))))
+          (def highs (simd-mask-bits (simd-ge v (simd256-splat 128uy))))
+          (if (= stops 0)
+              (go (+ i 32) (+ chars (- 32 (popcount conts))) (or high (not (= highs 0))))
+              (let ()
+                ;; The lanes before the first stop.
+                (def t (trailing-zeros stops))
+                (def before (- (shift-left 1 t) 1))
+                (Tuple (+ i t)
+                       (+ chars (- t (popcount (bitwise-and conts before))))
+                       (or high (not (= (bitwise-and highs before) 0)))
+                       #t)))))))
+
+;; Copies the run of characters that need no attention, from where the reader
+;; is to the first `"`, `\`, control character, byte that is not UTF-8 or end
+;; of the chunk, into `sb` in one piece, and moves past it. Whatever stopped
+;; the run is left for `read-text` to look at.
+;;
+;; The run is found a block at a time by `scan-run`, and the bytes left
+;; before `limit` one at a time. A run with a byte of 128 or more is checked
+;; as UTF-8 in one call. A run that is not UTF-8, or that the end of the chunk
+;; cuts inside a character, is read again by `take-run/checked!`, which stops
+;; before the byte at fault, so that the error and its column are where they
+;; were.
+(: (-> Reader StringBuilder void))
+(defun (take-run! rd sb)
+  (def b (record-ref rd bytes))
+  (def start (record-ref rd next))
+  (def limit (record-ref rd limit))
+  (def (Tuple fast-end fast-chars fast-high stopped) (scan-run b start limit))
+  (def (Tuple end chars high)
+    (if stopped
+        (Tuple fast-end fast-chars fast-high)
+        (let go ((i fast-end)
+                 (chars fast-chars)
+                 (high fast-high))
+          (cond
+            ((>= i limit) (Tuple i chars high))
+            (:def c (cast int (array-ref b i)))
+            ((or (= c 34) (= c 92) (< c 32)) (Tuple i chars high))
+            ((< c 128) (go (+ i 1) (+ chars 1) high))
+            ((continuation? c) (go (+ i 1) chars #t))
+            (else (go (+ i 1) (+ chars 1) #t))))))
+  (cond
+    ((and high (not (bytes-utf-8? b start end))) (take-run/checked! rd sb))
+    ((> end start)
+     (stringbuilder-add-bytes! sb b start end)
+     (record-set! rd (next end) (col (+ (record-ref rd col) chars))))
+    (else unit)))
+
+;; `take-run!` a byte at a time, each character checked as UTF-8: the run
+;; stops before a byte that is not, and before a character the end of the
+;; chunk cuts.
+(: (-> Reader StringBuilder void))
+(defun (take-run/checked! rd sb)
+  (def b (record-ref rd bytes))
+  (def start (record-ref rd next))
+  (def limit (record-ref rd limit))
+  (def (Tuple end chars)
+    (let go ((i start)
+             (chars 0))
+      (cond
+        ((>= i limit) (Tuple i chars))
+        (:def c (cast int (array-ref b i)))
+        ((or (= c 34) (= c 92) (< c 32)) (Tuple i chars))
+        ((< c 128) (go (+ i 1) (+ chars 1)))
+        (else
+         (def n (sequence-length-at b i limit))
+         (if (= n 0)
+             (Tuple i chars)
+             (go (+ i n) (+ chars 1)))))))
+  (when (> end start)
+    (stringbuilder-add-bytes! sb b start end)
+    (record-set! rd (next end) (col (+ (record-ref rd col) chars)))))
+
+;; Reads a json string. An object's key goes through the key cache.
+(: (-> Reader bool (Result string string)))
+(defun (read-text rd key?)
+  (step! rd)
+  (def sb (buffer rd))
+  (let go ()
+    (take-run! rd sb)
+    (def c (held-code rd))
+    (cond
+      ((= c spent) (Err (at rd "the document ended inside a string")))
+      ((= c 34)
+       (step! rd)
+       (Ok (if key?
+               (cached-key rd sb)
+               (stringbuilder->string sb))))
+      ((= c 92)
+       (step! rd)
+       (def (Ok piece) (read-escape rd) :propagate)
+       (stringbuilder-add-string! sb piece)
+       (go))
+      ((< c 32) (Err (at rd "a control character in a string has to be written as an escape")))
+      ((< c 128)
+       (stringbuilder-add-unit! sb c)
+       (step! rd)
+       (go))
+      ;; The first byte of a character of several, all copied once they are
+      ;; known to be UTF-8.
+      (:def n (sequence-length rd))
+      ((= n 0) (Err (at rd "a string has to be UTF-8, and this byte is not")))
+      (else
+       (take-character! rd sb n)
+       (go)))))
+
+;; ---------------------------------------------------------------------------
+;; Numbers
+;; ---------------------------------------------------------------------------
+
+(: (-> char bool))
+(defun (digit? c)
+  (and (char>=? c #\0) (char<=? c #\9)))
+
+(: (-> Reader StringBuilder int))
+;; Reads a digit into the string builder and advances until
+;; whatever is in the reader is no longer a digit. Returns the number of digits taken
+(defun (take-digits! rd sb)
+  (let go ((n 0))
+    (def c (held-code rd))
+    ;; ascii codes for 0-9
+    (cond
+      ((and (>= c 48) (<= c 57))
+       (stringbuilder-add-unit! sb c)
+       (step! rd)
+       (go (+ n 1)))
+      (else n))))
+
+;; Answers whether what was scanned has to be read as a double.
+(: (-> Reader StringBuilder (Result string bool)))
+(defun (scan-exponent rd sb)
+  (cond
+    ((and (not (at-end? rd)) (or (char=? (peek rd) #\e) (char=? (peek rd) #\E)))
+     (stringbuilder-add! sb #\e)
+     (step! rd)
+     (when (and (not (at-end? rd)) (or (char=? (peek rd) #\+) (char=? (peek rd) #\-)))
+       (stringbuilder-add! sb (peek rd))
+       (step! rd))
+     (if (= (take-digits! rd sb) 0)
+         (Err (at rd (str "a number needs a digit after its exponent, and this is " (found rd))))
+         (Ok #t)))
+    (else (Ok #f))))
+
+(: (-> Reader StringBuilder (Result string bool)))
+(defun (scan-fraction rd sb)
+  (cond
+    ((and (not (at-end? rd)) (char=? (peek rd) #\.))
+     (stringbuilder-add! sb #\.)
+     (step! rd)
+     (if (= (take-digits! rd sb) 0)
+         (Err (at rd (str "a number needs a digit after its decimal point, and this is " (found rd))))
+         (match (scan-exponent rd sb)
+           ((Err e) (Err e))
+           ((Ok _) (Ok #t)))))
+    (else (scan-exponent rd sb))))
+
+(: (-> Reader StringBuilder (Result string bool)))
+(defun (scan-number rd sb)
+  (when (and (not (at-end? rd)) (char=? (peek rd) #\-))
+    (stringbuilder-add! sb #\-)
+    (step! rd))
+  (cond
+    ((or (at-end? rd) (not (digit? (peek rd))))
+     (Err (at rd (str "a number needs a digit here, and this is " (found rd)))))
+
+    ;; Check whether a zero is a lone zero or if it is a number with a leading zero
+    ;; which is not allowed.
+    ((char=? (peek rd) #\0)
+     (stringbuilder-add! sb #\0)
+     (step! rd)
+     (if (and (not (at-end? rd)) (digit? (peek rd)))
+         (Err (at rd "a number may not have a leading zero"))
+         (scan-fraction rd sb)))
+    (else
+     (ignore (take-digits! rd sb))
+     (scan-fraction rd sb))))
+
+;; A number byte by byte, fetching more of the document as it goes: for a
+;; number that the end of a chunk cuts.
+(: (-> Reader (Result string Json)))
+(defun (read-number/slow rd)
+  (def sb (buffer rd))
+  (def (Ok fractional?) (scan-number rd sb) :propagate)
+  (if fractional?
+      (Ok (JsonFloat (clr-to-double sb)))
+      ;; Wider than a long is still a number, and a double is what every
+      ;; other reader answers with.
+      (match (try (clr-to-long sb) #:catch (System.OverflowException))
+        ((Ok n) (Ok (JsonInt n)))
+        ((Err _) (Ok (JsonFloat (clr-to-double sb)))))))
+
+;; ---------------------------------------------------------------------------
+;; Numbers off the chunk
+;; ---------------------------------------------------------------------------
+;; A number is read off the chunk's bytes with a local index, and the reader
+;; moves past it once at the end, rather than once a byte. A number is ASCII,
+;; so the column moves by as many bytes as the number has.
+;;
+;; A number that reaches the end of the chunk, when the port may have more,
+;; could be longer than the chunk shows. That one is read by
+;; `read-number/slow`, which fetches the rest.
+
+;; What a scan of a number found, with a position: the end of the number, or
+;; for a refusal the byte that is wrong. A tuple of two ints rather than a
+;; union, because a tuple is a value and a union case with a field is an
+;; allocation for every number in the document.
+(type (: NumberScan (Tuple int int)))
+
+(: int)
+(def num-int 0)
+(: int)
+(def num-frac 1)
+(: int)
+(def num-no-digit 2)
+(: int)
+(def num-leading-zero 3)
+(: int)
+(def num-no-fraction-digit 4)
+(: int)
+(def num-no-exponent-digit 5)
+
+(: (-> (Array byte) int int bool))
+(defun (digit-at? b i limit)
+  (and (< i limit)
+       (let ((c (cast int (array-ref b i))))
+         (and (>= c 48) (<= c 57)))))
+
+(: (-> (Array byte) int int int bool))
+(defun (byte-at? b i limit code)
+  (and (< i limit) (= (cast int (array-ref b i)) code)))
+
+;; The position after the digits from `i`.
+(: (-> (Array byte) int int int))
+(defun (digits-end b i limit)
+  (let go ((i i))
+    (if (digit-at? b i limit)
+        (go (+ i 1))
+        i)))
+
+;; The exponent, if there is one, from `i`, after a number that is fractional
+;; when `frac?` is.
+(: (-> (Array byte) int int bool NumberScan))
+(defun (scan-exponent-at b i limit frac?)
+  (cond
+    ((or (byte-at? b i limit 101) (byte-at? b i limit 69))
+     (def signed
+       (if (or (byte-at? b (+ i 1) limit 43) (byte-at? b (+ i 1) limit 45))
+           (+ i 2)
+           (+ i 1)))
+     (def end (digits-end b signed limit))
+     (if (= end signed)
+         (Tuple num-no-exponent-digit end)
+         (Tuple num-frac end)))
+    (frac? (Tuple num-frac i))
+    (else (Tuple num-int i))))
+
+;; The fraction, if there is one, from `i`.
+(: (-> (Array byte) int int NumberScan))
+(defun (scan-fraction-at b i limit)
+  (cond
+    ((byte-at? b i limit 46)
+     (def end (digits-end b (+ i 1) limit))
+     (if (= end (+ i 1))
+         (Tuple num-no-fraction-digit end)
+         (scan-exponent-at b end limit #t)))
+    (else (scan-exponent-at b i limit #f))))
+
+;; The number from `pos`, whose digits start at `first`, by RFC 8259.
+(: (-> (Array byte) int int int NumberScan))
+(defun (scan-number-at b pos first limit)
+  (cond
+    ((not (digit-at? b first limit)) (Tuple num-no-digit first))
+    ((byte-at? b first limit 48)
+     (if (digit-at? b (+ first 1) limit)
+         (Tuple num-leading-zero (+ first 1))
+         (scan-fraction-at b (+ first 1) limit)))
+    (else (scan-fraction-at b (digits-end b first limit) limit))))
+
+;; Up to 18 digits cannot overflow a long, so they are added up as they are.
+;; Longer ones go through the parser, which answers a double when the number
+;; is too wide for a long.
+(: (-> Reader (Array byte) int int int Json))
+(defun (integer-of rd b start first end)
+  (cond
+    ((<= (- end first) 18)
+     (def n
+       (let go ((i first)
+                (acc 0L))
+         (if (< i end)
+             (go (+ i 1) (+ (* acc 10L) (cast System.Int64 (- (cast int (array-ref b i)) 48))))
+             acc)))
+     (JsonInt (if (= first start)
+                  n
+                  (- 0L n))))
+    (else
+     (match (try (long-at b start end) #:catch (System.OverflowException))
+       ((Ok n) (JsonInt n))
+       ((Err _) (JsonFloat (double-at b start end)))))))
+
+;; The number from `start` to `end` of the reader's bytes, parsed where it is.
+;; In functions of their own, so that the span is not a local of the readers
+;; that call them.
+(: (-> (Array byte) int int long))
+(defun (long-at b start end)
+  (span->long (array->ro-span b #:from start #:to end)))
+
+(: (-> (Array byte) int int double))
+(defun (double-at b start end)
+  (span->double (array->ro-span b #:from start #:to end)))
+
+(: (-> Reader (Result string Json)))
+(defun (read-number rd)
+  (def* (b (record-ref rd bytes))
+        (start (record-ref rd next))
+        (limit (record-ref rd limit))
+        (first (if (byte-at? b start limit 45)
+                   (+ start 1)
+                   start))
+        ((status . end) (scan-number-at b start first limit))
+        (more? (match (record-ref rd refill)
+                 (None #f)
+                 (_ #t))))
+  (cond
+    ((and more? (>= end limit)) (read-number/slow rd))
+    (else
+     (record-set! rd (next end) (col (+ (record-ref rd col) (- end start))))
+     (cond
+       ((= status num-int) (Ok (integer-of rd b start first end)))
+       ((= status num-frac) (Ok (JsonFloat (double-at b start end))))
+       ((= status num-no-digit)
+        (Err (at rd (str "a number needs a digit here, and this is " (found rd)))))
+       ((= status num-leading-zero) (Err (at rd "a number may not have a leading zero")))
+       ((= status num-no-fraction-digit)
+        (Err (at rd (str "a number needs a digit after its decimal point, and this is " (found rd)))))
+       (else
+        (Err (at rd (str "a number needs a digit after its exponent, and this is " (found rd)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Values
+;; ---------------------------------------------------------------------------
+
+;; only one json null, true or false value.
+(: Json)
+(def json-true (JsonBool #t))
+
+(: Json)
+(def json-false (JsonBool #f))
+
+(: Json)
+(def json-null JsonNull)
+
+(: (-> Reader string Json (Result string Json)))
+(defun (read-word rd word value)
+  (let go ((k (string-cursor-start word)))
+    (cond
+      ((string-cursor-end? word k) (Ok value))
+      ((or (at-end? rd) (not (char=? (peek rd) (string-cursor-ref word k))))
+       (Err (at rd (str "'" word "' is spelled out to here, and then there is " (found rd)))))
+      (else
+       (step! rd)
+       (go (string-cursor-next word k))))))
+
+(: (-> Reader int (Result string Json)))
+(defun (read-array rd depth)
+  (cond
+    ((> depth json-max-depth) (Err (too-deep rd "array")))
+    (:do
+     (step! rd)
+     (skip-space! rd))
+    (:def mark (record-ref rd top))
+    ((at-end? rd) (Err (at rd "the document ended inside an array")))
+    ((char=? (peek rd) #\])
+     (step! rd)
+     (Ok (JsonArr (harvest! rd mark))))
+    (else
+     (let go ()
+       (def (Ok v) (read-value rd (+ depth 1)) :propagate)
+       (push! rd v)
+       (skip-space! rd)
+       (cond
+         ((at-end? rd) (Err (at rd "the document ended inside an array")))
+         ((char=? (peek rd) #\,)
+          (step! rd)
+          (go))
+         ((char=? (peek rd) #\])
+          (step! rd)
+          (Ok (JsonArr (harvest! rd mark))))
+         (else (Err (at rd (str "an array wants ',' or ']' here, and this is " (found rd))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Objects as fields
+;; ---------------------------------------------------------------------------
+;; An object's pairs go on the reader's pair stack, as an array's elements go
+;; on `stack`, and are copied out once into the object's own IArray. A key
+;; written twice is found when the object closes: by comparing every two
+;; keys of a small object, and through a hash table of a bigger one, which
+;; the reader keeps, so that the check allocates nothing. Only an object that
+;; does repeat a key is built again.
+
+;; Pushes a pair onto the pair stack, growing it.
+(: (-> Reader (Tuple string Json) void))
+(defun (push-pair! rd p)
+  (def a (record-ref rd pairs))
+  (def n (record-ref rd ptop))
+  (cond
+    ((< n (array-length a)) (array-set! a n p))
+    (else
+     (def bigger
+       (array-resize a
+                     (if (< n 8)
+                         16
+                         (* n 2))))
+     (array-set! bigger n p)
+     (record-set! rd (pairs bigger))))
+  (record-set! rd (ptop (+ n 1))))
+
+;; Up to this many keys, every two are compared.
+(: int)
+(def few-keys 8)
+
+;; Whether a key is in the pairs from `from` to `to` twice.
+(: (-> Reader (Array (Tuple string Json)) int int bool))
+(defun (repeated-key? rd a from to)
+  (if (<= (- to from) few-keys)
+      (let outer ((i from))
+        (cond
+          ((>= i to) #f)
+          ((let inner ((j (+ i 1)))
+             (cond
+               ((>= j to) #f)
+               ((= (fst (array-ref a i)) (fst (array-ref a j))) #t)
+               (else (inner (+ j 1)))))
+           #t)
+          (else (outer (+ i 1)))))
+      (repeated-key/hashed? rd a from to)))
+
+;; The table at least twice as big as `n`, and a power of two.
+(: (-> Reader int void))
+(defun (fit-table! rd n)
+  (def size (array-length (record-ref rd slot-stamps)))
+  (when (< size (* 2 n))
+    (def bigger
+      (let grow ((s 64))
+        (if (< s (* 2 n))
+            (grow (* s 2))
+            s)))
+    (record-set! rd (slot-stamps (make-array bigger)) (slot-pairs (make-array bigger)) (stamp 0))))
+
+;; Open addressing over the key's hash. Keys are compared only when their
+;; slots collide.
+(: (-> Reader (Array (Tuple string Json)) int int bool))
+(defun (repeated-key/hashed? rd a from to)
+  (fit-table! rd (- to from))
+  (def stamps (record-ref rd slot-stamps))
+  (def index (record-ref rd slot-pairs))
+  (def mask (- (array-length stamps) 1))
+  (def stamp (+ (record-ref rd stamp) 1))
+  (record-set! rd (stamp stamp))
+  (let go ((i from))
+    (cond
+      ((>= i to) #f)
+      (else
+       (def k (fst (array-ref a i)))
+       (let probe ((s (bitwise-and (eq-hash k) mask)))
+         (cond
+           ((not (= (array-ref stamps s) stamp))
+            (array-set! stamps s stamp)
+            (array-set! index s i)
+            (go (+ i 1)))
+           ((= (fst (array-ref a (array-ref index s))) k) #t)
+           (else (probe (bitwise-and (+ s 1) mask)))))))))
+
+;; The pairs from `from` to `to` with each key once: where it was last, with
+;; its last value, as a Map keeps the last value.
+(: (-> (Array (Tuple string Json)) int int (IArray (Tuple string Json))))
+(defun (last-of-each a from to)
+  (def out (listbuilder-empty))
+  (loop (:for i (range from to))
+        (:do (def k (fst (array-ref a i)))
+             (unless (let later ((j (+ i 1)))
+                       (cond
+                         ((>= j to) #f)
+                         ((= (fst (array-ref a j)) k) #t)
+                         (else (later (+ j 1)))))
+               (listbuilder-add! out (array-ref a i)))))
+  (list->iarray (listbuilder->list out)))
+
+;; The object's pairs, copied out of the stack.
+(: (-> Reader int (IArray (Tuple string Json))))
+(defun (harvest-pairs! rd mark)
+  (def a (record-ref rd pairs))
+  (def top (record-ref rd ptop))
+  (def v
+    (if (repeated-key? rd a mark top)
+        (last-of-each a mark top)
+        (subarray->iarray a mark (- top mark))))
+  (record-set! rd (ptop mark))
+  v)
+
+;; Reads an object as a JsonFields. On a duplicate key, the last value wins.
+(: (-> Reader int (Result string Json)))
+(defun (read-object/fields rd depth)
+  (cond
+    ((> depth json-max-depth) (Err (too-deep rd "object")))
+    (:do
+     (step! rd)
+     (skip-space! rd))
+    (:def mark (record-ref rd ptop))
+    ((at-end? rd) (Err (at rd "the document ended inside an object")))
+    ((char=? (peek rd) #\})
+     (step! rd)
+     (Ok (JsonFields (harvest-pairs! rd mark))))
+    (else
+     (let go ()
+       (skip-space! rd)
+       (cond
+         ((at-end? rd) (Err (at rd "the document ended inside an object")))
+         ((not (char=? (peek rd) #\"))
+          (Err (at rd (str "an object's key has to be a string, and this is " (found rd)))))
+         (:def (Ok key) (read-text rd #t) :propagate)
+         (:do (skip-space! rd))
+         ((or (at-end? rd) (not (char=? (peek rd) #\:)))
+          (Err (at rd (str "an object wants ':' after a key, and this is " (found rd)))))
+         (:do (step! rd))
+         (:def (Ok v) (read-value rd (+ depth 1)) :propagate)
+         (:do
+          (push-pair! rd (Tuple key v))
+          (skip-space! rd))
+         ((at-end? rd) (Err (at rd "the document ended inside an object")))
+         ((char=? (peek rd) #\,)
+          (step! rd)
+          (go))
+         ((char=? (peek rd) #\})
+          (step! rd)
+          (Ok (JsonFields (harvest-pairs! rd mark))))
+         (else (Err (at rd (str "an object wants ',' or '}' here, and this is " (found rd))))))))))
+
+;; Reads an object as `#:objects` says.
+(: (-> Reader int (Result string Json)))
+(defun (read-object rd depth)
+  (if (record-ref rd as-fields)
+      (read-object/fields rd depth)
+      (read-object/map rd depth)))
+
+;; Reads an object as a JsonObj. On a duplicate key, the last value wins.
+(: (-> Reader int (Result string Json)))
+(defun (read-object/map rd depth)
+  (cond
+    ((> depth json-max-depth) (Err (too-deep rd "object")))
+    (:do
+     (step! rd)
+     (skip-space! rd))
+    (:def b (record-ref rd entries))
+    (:def mark (mapbuilder-length b))
+    ((at-end? rd) (Err (at rd "the document ended inside an object")))
+    ((char=? (peek rd) #\})
+     (step! rd)
+     (Ok (JsonObj (map-empty))))
+    (else
+     (let go ()
+       (skip-space! rd)
+       (cond
+         ((at-end? rd) (Err (at rd "the document ended inside an object")))
+         ((not (char=? (peek rd) #\"))
+          (Err (at rd (str "an object's key has to be a string, and this is " (found rd)))))
+         (:def (Ok key) (read-text rd #t) :propagate)
+         (:do (skip-space! rd))
+         ((or (at-end? rd) (not (char=? (peek rd) #\:)))
+          (Err (at rd (str "an object wants ':' after a key, and this is " (found rd)))))
+         (:do (step! rd))
+         (:def (Ok v) (read-value rd (+ depth 1)) :propagate)
+         (:do
+          (mapbuilder-add! b key v)
+          (skip-space! rd))
+         ((at-end? rd) (Err (at rd "the document ended inside an object")))
+         ((char=? (peek rd) #\,)
+          (step! rd)
+          (go))
+         ((char=? (peek rd) #\})
+          (step! rd)
+          (Ok (JsonObj (mapbuilder-take! b mark))))
+         (else (Err (at rd (str "an object wants ',' or '}' here, and this is " (found rd))))))))))
+
+(: (-> Reader int (Result string Json)))
+(defun (read-value rd depth)
+  (skip-space! rd)
+  (if (at-end? rd)
+      (Err (at rd "the document ended where a value was expected"))
+      (case (peek rd)
+        (#\{ (read-object rd depth))
+        (#\[ (read-array rd depth))
+        (#\"
+         (match (read-text rd #f)
+           ((Err e) (Err e))
+           ((Ok s) (Ok (JsonStr s)))))
+        (#\t (read-word rd "true" json-true))
+        (#\f (read-word rd "false" json-false))
+        (#\n (read-word rd "null" json-null))
+        ((#\- #\0 #\1 #\2 #\3 #\4 #\5 #\6 #\7 #\8 #\9) (read-number rd))
+        (else (Err (at rd (str (found rd) " does not begin a value")))))))
+
+;; ---------------------------------------------------------------------------
+;; Reading a document
+;; ---------------------------------------------------------------------------
+;; Whether the reader is looking at a byte order mark: EF BB BF.
+(: (-> Reader bool))
+(defun (at-mark? rd)
+  (and (ensure! rd 3)
+       (let ((b (record-ref rd bytes))
+             (i (record-ref rd next)))
+         (and (= (cast int (array-ref b i)) 239)
+              (= (cast int (array-ref b (+ i 1))) 187)
+              (= (cast int (array-ref b (+ i 2))) 191)))))
+
+(: (-> Reader (Result string Json)))
+(defun (read-document rd)
+  ;; A byte order mark ahead of the value is skipped, as RFC 8259 lets a
+  ;; parser do, and does not count as a column.
+  (when (at-mark? rd)
+    (record-set! rd (next (+ (record-ref rd next) 3))))
+  (def (Ok v) (read-value rd 1) :propagate)
+  (skip-space! rd)
+  (if (at-end? rd)
+      (Ok v)
+      (Err (at rd (str "the value ended here, and then there is " (found rd))))))
+
+(: (Array byte))
+(def no-bytes (make-array 0))
+
+(: (-> InputPort (#:objects JsonObjects) (Result string Json)))
+(defun (read-json port #:objects 'map)
+  (read-document (reader (Some (fun (n) (read-bytes port n))) no-bytes objects)))
+
+;; The string's bytes are the document: no port in between. The reader is
+;; the one that reads a port, so the compiler finds a wait in it; there is
+;; no port here, and thus no wait.
+(: (-> string (#:objects JsonObjects) (Result string Json)) #:non-blocking)
+(defun (parse-json text #:objects 'map)
+  (read-document (reader None (string->bytes text) objects)))
+
+;; ---------------------------------------------------------------------------
+;; The writer
+;; ---------------------------------------------------------------------------
+;; One `StringBuilder` for the whole document, which `write-json` sends to
+;; its port and empties each time it is full. The keys of a JsonObj are
+;; written in sorted order: a `Map` does not keep the order they were read in,
+;; and sorted keys make the same value give the same text in every run. A
+;; JsonFields has an order of its own, and is written in it.
+
+(import/class
+  (ArgumentException (: System.ArgumentException (-> string ArgumentException) #:no-raise)))
+
+(import/extern
+  (clr-finite? (: System.Double.IsFinite (-> double bool) #:no-raise)))
+
+(: (Vec char))
+(def hex-digits (string->vec "0123456789abcdef"))
+
+(: (-> StringBuilder int void))
+(defun (add-hex4! sb n)
+  (stringbuilder-add-string! sb "\\u")
+  (loop (:for shift (list 12 8 4 0))
+        (:do (stringbuilder-add! sb (vec-ref hex-digits (bitwise-and (shift-right n shift) 15))))))
+
+;; One character as JSON writes it in a string: an escape for `"`, `\` and the
+;; control characters, as RFC 8259 requires, and with `ascii` for every
+;; character outside ASCII too, as one `\u` escape or, outside the BMP, as a
+;; surrogate pair of them.
+(: (-> StringBuilder char bool void))
+(defun (add-char! sb c ascii)
+  (def n (char->int c))
+  (cond
+    ((= n 34) (stringbuilder-add-string! sb "\\\""))
+    ((= n 92) (stringbuilder-add-string! sb "\\\\"))
+    ((= n 10) (stringbuilder-add-string! sb "\\n"))
+    ((= n 13) (stringbuilder-add-string! sb "\\r"))
+    ((= n 9) (stringbuilder-add-string! sb "\\t"))
+    ((= n 8) (stringbuilder-add-string! sb "\\b"))
+    ((= n 12) (stringbuilder-add-string! sb "\\f"))
+    ((< n 32) (add-hex4! sb n))
+    ((and ascii (> n 126) (< n 65536)) (add-hex4! sb n))
+    ((and ascii (>= n 65536))
+     (def v (- n 65536))
+     (add-hex4! sb (+ 55296 (shift-right v 10)))
+     (add-hex4! sb (+ 56320 (bitwise-and v 1023))))
+    (else (stringbuilder-add! sb c))))
+
+;; The characters a string has to have escaped: `"`, `\` and the control
+;; characters. All ASCII, so `string-search-any` finds them with a byte search.
+(: string)
+(def must-escape
+  (str "\"\\"
+       (list->string (loop (:for n (range 0 32))
+                           (:acc (listing (int->char n)))))))
+
+;; A string, quoted. The runs between the characters that have to be escaped
+;; are copied whole. With `ascii` every character outside ASCII has to be
+;; escaped too, so each character is looked at.
+(: (-> StringBuilder string bool void))
+(defun (add-string! sb s ascii)
+  (stringbuilder-add! sb #\")
+  (if ascii
+      (string-for-each (fun (c) (add-char! sb c ascii)) s)
+      (let go ((from (string-cursor-start s)))
+        (match (string-search-any s must-escape from)
+          (None (stringbuilder-add-substring! sb s from (string-cursor-end s)))
+          ((Some at)
+           (stringbuilder-add-substring! sb s from at)
+           (add-char! sb (string-cursor-ref s at) ascii)
+           (go (string-cursor-next s at))))))
+  (stringbuilder-add! sb #\"))
+
+;; The shortest text that reads back as the same double, with `.0` added when
+;; it has neither a point nor an exponent, so that it reads back as a
+;; `JsonFloat` and not a `JsonInt`.
+(: (-> StringBuilder double void))
+(defun (add-float! sb d)
+  (unless (clr-finite? d)
+    (raise (cast Exception (ArgumentException. (str "JSON has no number for " (double->string d))))))
+  (def from (stringbuilder-length sb))
+  (stringbuilder-add-double! sb d)
+  ;; The bytes just written: `.` is 46, `E` 69 and `e` 101.
+  (def fraction?
+    (let go ((i from))
+      (cond
+        ((= i (stringbuilder-length sb)) #f)
+        ((let ((b (stringbuilder-byte-ref sb i)))
+           (or (= b 46) (= b 69) (= b 101)))
+         #t)
+        (else (go (+ i 1))))))
+  (unless fraction?
+    (stringbuilder-add-string! sb ".0")))
+
+;; An object's entries in an array, in the order of their keys. An insertion
+;; sort, in place: an object has a few keys, and a sort that allocates as it
+;; merges costs more than the comparisons for them. One with many keys is
+;; sorted by `vec-sort-by`, which takes n log n comparisons.
+(: (-> (Map string Json) (Array (Tuple string Json))))
+(defun (sorted-entries fields)
+  (def n (map-length fields))
+  (if (> n 16)
+      (vec->array (vec-sort-by (fun (a b) (compare (fst a) (fst b))) (map->vec fields)))
+      (let ()
+        (def entries (make-array n))
+        (loop (:for e (map->seq fields))
+              (:for i (range 0 n))
+              (:do (array-set! entries i e)))
+        (loop (:for i (range 1 n))
+              (:do (def e (array-ref entries i))
+                   (let shift ((j (- i 1)))
+                     (cond
+                       ((and (>= j 0) (> (compare (fst (array-ref entries j)) (fst e)) 0))
+                        (array-set! entries (+ j 1) (array-ref entries j))
+                        (shift (- j 1)))
+                       (else (array-set! entries (+ j 1) e))))))
+        entries)))
+
+(: (-> StringBuilder int int void))
+(defun (add-newline! sb indent level)
+  (when (> indent 0)
+    (stringbuilder-add! sb #\newline)
+    (loop (:for _ (range 0 (* indent level)))
+          (:do (stringbuilder-add! sb #\space)))))
+
+;; How full the builder may get before `write-json` sends it to its port.
+;; Below the builder's chunk size, so the builder stays one buffer.
+(: int)
+(def json-write-part 32768)
+
+;; Hands the builder to `flush` once it holds `json-write-part` bytes. Called
+;; between two elements or two fields.
+(: (-> StringBuilder (-?-> StringBuilder void) void) #:inline)
+(defun (maybe-flush! sb flush)
+  (when (>= (stringbuilder-length sb) json-write-part)
+    (flush sb)))
+
+;; `j` added to `sb`. `flush` is given the builder when it is full, and
+;; empties it; `json->string` gives one that does nothing.
+(: (-> StringBuilder Json int bool int (-?-> StringBuilder void) void))
+(defun (add-value! sb j indent ascii level flush)
+  (match j
+    (JsonNull (stringbuilder-add-string! sb "null"))
+    ((JsonBool b) (stringbuilder-add-string! sb (if b "true" "false")))
+    ((JsonInt n) (stringbuilder-add-long! sb n))
+    ((JsonFloat d) (add-float! sb d))
+    ((JsonStr s) (add-string! sb s ascii))
+    ((JsonArr items)
+     (cond
+       ((iarray-empty? items) (stringbuilder-add-string! sb "[]"))
+       (else
+        (stringbuilder-add! sb #\[)
+        (loop (:for item items)
+              (:with first? #t #f)
+              (:do (unless first?
+                     (stringbuilder-add! sb #\,))
+                   (add-newline! sb indent (+ level 1))
+                   (add-value! sb item indent ascii (+ level 1) flush)
+                   (maybe-flush! sb flush)))
+        (add-newline! sb indent level)
+        (stringbuilder-add! sb #\]))))
+    ((JsonObj fields)
+     (cond
+       ((map-empty? fields) (stringbuilder-add-string! sb "{}"))
+       (else
+        ;; The entries, sorted by key once: each is written with the value it
+        ;; already holds, and no key is looked up again.
+        (stringbuilder-add! sb #\{)
+        (loop (:for (Tuple k v) (sorted-entries fields))
+              (:with first? #t #f)
+              (:do (add-field! sb k v first? indent ascii level flush)))
+        (add-newline! sb indent level)
+        (stringbuilder-add! sb #\}))))
+    ;; In their own order, which for a document read is the document's. The
+    ;; same loop as a JsonObj's, written again so that each walks a type it
+    ;; knows: a function generic in the collection would have a suspending
+    ;; copy, which is not specialised.
+    ((JsonFields fields)
+     (cond
+       ((iarray-empty? fields) (stringbuilder-add-string! sb "{}"))
+       (else
+        (stringbuilder-add! sb #\{)
+        (loop (:for (Tuple k v) fields)
+              (:with first? #t #f)
+              (:do (add-field! sb k v first? indent ascii level flush)))
+        (add-newline! sb indent level)
+        (stringbuilder-add! sb #\}))))))
+
+;; One field of an object at `level`, and the comma before it unless it is
+;; the first.
+(: (-> StringBuilder string Json bool int bool int (-?-> StringBuilder void) void) #:inline)
+(defun (add-field! sb k v first? indent ascii level flush)
+  (unless first?
+    (stringbuilder-add! sb #\,))
+  (add-newline! sb indent (+ level 1))
+  (add-string! sb k ascii)
+  (stringbuilder-add-string! sb
+                             (if (> indent 0)
+                                 ": "
+                                 ":"))
+  (add-value! sb v indent ascii (+ level 1) flush)
+  (maybe-flush! sb flush))
+
+;; JSON text for a value. Compact unless `#:indent` is more than 0, which puts
+;; each element and field on a line of its own, indented that many spaces a
+;; level. With `#:ascii #t`, the text is ASCII.
+(: (-> Json (#:indent int) (#:ascii bool) string))
+(defun (json->string j #:indent 0 #:ascii #f)
+  (def sb (stringbuilder-empty))
+  (add-value! sb j indent ascii 0 (fun (_) unit))
+  (stringbuilder->string sb))
+
+(import/extern
+  (clr-write-builder       (: Bjolang.Runtime.BjoOutputPort.WriteBuilder
+                              (-> OutputPort StringBuilder void) #:blocking #:raises (System.IO.IOException)))
+  (clr-write-builder-await (: Bjolang.Runtime.BjoOutputPort.WriteBuilderAsync
+                              (-> OutputPort StringBuilder void) #:async #:raises (System.IO.IOException))))
+
+;; A builder's bytes to `p`, and the builder emptied.
+(: (-> OutputPort StringBuilder void))
+(defbjouble (write-builder! p sb)
+  (#:sync (clr-write-builder p sb) (stringbuilder-clear! sb))
+  (#:bjo (clr-write-builder-await p sb) (stringbuilder-clear! sb)))
+
+;; The text `json->string` gives, written to `port`. It goes out in parts of
+;; about `json-write-part` bytes as it is made, so no string of the whole
+;; text is made. From a bjoroutine, each part's write suspends.
+(: (-> OutputPort Json (#:indent int) (#:ascii bool) void))
+(defun (write-json port j #:indent 0 #:ascii #f)
+  (def sb (stringbuilder-empty))
+  ;; A local function, not a `fun`, so that it takes the colour of the copy
+  ;; it is in: in the suspending copy of `write-json`, its write suspends.
+  (defun (flush b)
+    (write-builder! port b))
+  (add-value! sb j indent ascii 0 flush)
+  (write-builder! port sb))
+
+(impl (Written Json)
+  (defun (written j)
+    (json->string j))
+  (defun (write-into j b)
+    (stringbuilder-add-string! b (written j))))

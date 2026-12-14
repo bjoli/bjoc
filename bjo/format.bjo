@@ -1,0 +1,3638 @@
+;; bjo/format.bjo — `bjo fmt`: a canonical layout of Bjolang source.
+;;
+;; The line breaks are chosen by a pretty printer, in the style of `raco fmt`,
+;; and the source's own are not kept. The indentation is that of bjomode.el.
+;;
+;;   - Of the layouts a form may have, the one chosen overflows `wide` columns
+;;     the least, and of those has the fewest lines (see "Measures").
+;;   - What is kept: comments, one blank line in a row, the lines and columns of
+;;     tables (`import/extern`, `import/class`, `defeffect`), the groups of an
+;;     export list, and how many forms are on the head's line of a macro named
+;;     `def...` or `with-...`.
+;;   - A string that runs past the limit where no layout of the lists fits is
+;;     split with line continuations, and one fmt may split has its continued
+;;     lines joined first, so it is split where it now needs to be (see
+;;     `split-string`). A raw string, one with a line break of its own, and
+;;     the strings of a `(:doc ...)` or a table are written as they are. A tab
+;;     becomes a space, or `\t` in a string.
+;;   - The printer works out where each line starts only to judge what fits.
+;;     Its line breaks are then indented by the Emacs rules.
+;;
+;; The indentation follows Emacs's own algorithm rather than an idea of it,
+;; because the two have to agree: `calculate-lisp-indent` for the column a
+;; line's form lines up under, `lisp-indent-specform` and `lisp-indent-defform`
+;; for a form with a body, the rules `bjo-indent-function` adds, and even the
+;; column `lisp-indent-region` keeps for the following lines at the same depth.
+;; The comments below say which of them each part is.
+;;
+;; The tokens are the compiler's lexer's, from `fold-tokens` in (std read). A
+;; text the compiler cannot lex is not laid out, and the message is the
+;; compiler's.
+;;
+;; A string's lines are text, not code. Its continued lines move with it, but
+;; its value is never changed. The result is checked against the source: it must
+;; have the same tokens in the same order, with strings compared by value. If
+;; not, the file is left alone. Only `--rewrite` changes tokens (see
+;; "Rewriting").
+
+(export format-source wide)
+
+(import (std prelude) (std mutable map))
+(import (only (std read) fold-tokens read-error-message TokenKind SourceToken))
+
+;; ---------------------------------------------------------------------------
+;; Tokens
+
+(type (: Tok (Union (: TOpen string)
+                    (: TClose string)
+                    ;; A symbol, a number, a keyword, a character, or a prefix such
+                    ;; as ' or #' — anything up to a space, a bracket, a quote or a
+                    ;; semicolon.
+                    (: TAtom string)
+                    ;; A string of any kind, as written, over several lines too.
+                    (: TStr string)
+                    (: TComment string)
+                    (: TSpace string)
+                    TNewline)))
+
+(: text-between (-> (Vec char) int int string))
+(defun (text-between cs from to)
+  (def sb (stringbuilder-empty))
+  (let go ((i from))
+    (when (< i to)
+      (stringbuilder-add! sb (vec-ref cs i))
+      (go (+ i 1))))
+  (stringbuilder->string sb))
+
+(: char-at (-> (Vec char) int char))
+(defun (char-at cs i)
+  (if (< i (vec-length cs))
+      (vec-ref cs i)
+      #\nul))
+
+(: opening? (-> char bool))
+(defun (opening? c)
+  (or (= c #\() (= c #\[) (= c #\{)))
+
+(: closing? (-> char bool))
+(defun (closing? c)
+  (or (= c #\)) (= c #\]) (= c #\})))
+
+(: line-break? (-> (Vec char) int bool))
+(defun (line-break? cs i)
+  (or (= (char-at cs i) #\newline)
+      (and (= (char-at cs i) #\return) (= (char-at cs (+ i 1)) #\newline))))
+
+(: blank-char? (-> (Vec char) int bool))
+(defun (blank-char? cs i)
+  (and (< i (vec-length cs)) (char-whitespace? (vec-ref cs i)) (not (line-break? cs i))))
+
+;; What the compiler's lexer counts as part of a name: a character literal's
+;; name, `#\space`, is a run of them.
+(: symbol-char? (-> char bool))
+(defun (symbol-char? c)
+  (not (or (char-whitespace? c)
+           (opening? c)
+           (closing? c)
+           (= c #\,)
+           (= c #\:)
+           (= c #\")
+           (= c #\;)
+           (= c #\'))))
+
+(: blank-end (-> (Vec char) int int))
+(defun (blank-end cs i)
+  (if (blank-char? cs i)
+      (blank-end cs (+ i 1))
+      i))
+
+(: line-end (-> (Vec char) int int))
+(defun (line-end cs i)
+  (if (or (>= i (vec-length cs)) (line-break? cs i))
+      i
+      (line-end cs (+ i 1))))
+
+(: after-break (-> (Vec char) int int))
+(defun (after-break cs i)
+  (if (= (char-at cs i) #\return)
+      (+ i 2)
+      (+ i 1)))
+
+(: quotes-at (-> (Vec char) int int))
+(defun (quotes-at cs i)
+  (let go ((p i))
+    (if (= (char-at cs p) #\")
+        (go (+ p 1))
+        (- p i))))
+
+(: line-of (-> (Vec char) int int))
+(defun (line-of cs i)
+  (let go ((k 0)
+           (line 1))
+    (cond
+      ((>= k i) line)
+      ((= (vec-ref cs k) #\newline) (go (+ k 1) (+ line 1)))
+      (else (go (+ k 1) line)))))
+
+(: unterminated (-> (Vec char) int string (Result string int)))
+(defun (unterminated cs i what)
+  (Err #"line ${(int->string (line-of cs i))}: ${what} that does not end"))
+
+;; Past the end of the string at `i`, which is one of the three kinds the
+;; lexer reads: plain, raw on one line, or raw over several lines, which ends
+;; on the first line whose text begins with as many quotes as opened it.
+(: string-end (-> (Vec char) int (Result string int)))
+(defun (string-end cs i)
+  (def n (vec-length cs))
+  (def k (quotes-at cs i))
+  (def opened (+ i k))
+  (def w (blank-end cs opened))
+  (cond
+    ((and (>= k 3) (>= w n)) (unterminated cs i "a raw string"))
+    ((and (>= k 3) (line-break? cs w))
+     (let lines ((p (after-break cs w)))
+       (def start (blank-end cs p))
+       (def e (line-end cs p))
+       (cond
+         ((>= p n) (unterminated cs i "a raw string"))
+         ((= (quotes-at cs start) k) (Ok (+ start k)))
+         ((>= e n) (unterminated cs i "a raw string"))
+         (else (lines (after-break cs e))))))
+    ((>= k 3)
+     (let one ((p opened))
+       (def run (quotes-at cs p))
+       (cond
+         ((or (>= p n) (line-break? cs p)) (unterminated cs i "a raw string"))
+         ((>= run k) (Ok (+ p k)))
+         ((> run 0) (one (+ p run)))
+         (else (one (+ p 1))))))
+    (else
+     (let plain ((p (+ i 1)))
+       (cond
+         ((>= p n) (unterminated cs i "a string"))
+         ((= (vec-ref cs p) #\\) (plain (+ p 2)))
+         ((= (vec-ref cs p) #\") (Ok (+ p 1)))
+         (else (plain (+ p 1))))))))
+
+;; The token of fmt that `t`, of the kind `k`, is. An atom is not: `fold-toks`
+;; joins a run of them.
+(: tok-of (-> TokenKind SourceToken Tok))
+(defun (tok-of k t)
+  (def text (record-ref t text))
+  (match k
+    (TokOpen (TOpen text))
+    (TokClose (TClose text))
+    (TokString (TStr (without-continued-indent text (record-ref (record-ref t range) start-column))))
+    (TokComment (TComment (string-trim-right text)))
+    (TokSpace (TSpace text))
+    (TokNewline TNewline)
+    (TokAtom (TAtom text))))
+
+;; `f` of each token of `source`, in order, and `init`. The tokens are the
+;; compiler's lexer's (see `fold-tokens` in (std read)), read as from `file`:
+;; - A run of atoms with nothing between them is one atom: a prefix and what
+;;   follows it, as in `,x` and `#'x`, are one word to the layout.
+;; - A string is read without the indentation its continuations drop.
+;; - A text that the compiler cannot lex is an error, with its message.
+(: fold-toks (-> string string (-> Tok %a %a) %a (Result string %a)))
+(defun (fold-toks source file f init)
+  (defun (flush pending acc)
+    (match pending
+      ((Some s) (f (TAtom s) acc))
+      (None acc)))
+  (defun (step (: t SourceToken) state)
+    (def (Tuple pending acc) state)
+    (match (record-ref t kind)
+      (TokAtom
+       (def text (record-ref t text))
+       (Tuple (Some (match pending
+                      ((Some before) (str before text))
+                      (None text)))
+              acc))
+      (k (Tuple None (f (tok-of k t) (flush pending acc))))))
+  (match (fold-tokens source step (Tuple None init) #:file file)
+    ((Err e) (Err (read-error-message e)))
+    ((Ok (Tuple pending acc)) (Ok (flush pending acc)))))
+
+;; The tokens of `source`, read as from `file` (see `fold-toks`).
+(: tokenize (-> string string (Result string (List Tok))))
+(defun (tokenize source file)
+  (def (Ok toks) (fold-toks source file Cons Nil) :propagate)
+  (Ok (list-reverse toks)))
+
+;; Whether the tokens of `source` are `wanted`, as `significant` writes them.
+;; It compares them as it reads them, and makes no list of them.
+(: tokens-are? (-> string string (List string) (Result string bool)))
+(defun (tokens-are? source file wanted)
+  (defun (step t left)
+    (if (meaningful? t)
+        (match left
+          ((Some (Cons w rest)) #:when (= w (significant-text t)) (Some rest))
+          (_ None))
+        left))
+  (match (fold-toks source file step (Some wanted))
+    ((Err why) (Err why))
+    ((Ok (Some Nil)) (Ok #t))
+    ((Ok _) (Ok #f))))
+
+;; The tokens that make the program: everything but the spacing, and a string
+;; with its tabs written `\t`, as the layout writes them, and its continued
+;; lines joined, since the layout re-indents them. A comment's words are
+;; compared, its tabs being spaces once laid out.
+(: significant (-> (List Tok) (List string)))
+(defun (significant toks)
+  (loop (:for t toks)
+        (:acc out (listing (significant-text t)) #:when (meaningful? t))
+    => out))
+
+;; What `significant` writes for the token `t`.
+(: significant-text (-> Tok string))
+(defun (significant-text t)
+  (match t
+    ((TStr s) (escape-tabs (joined-continuations s)))
+    ((TComment s) (string-replace (string-replace s "\t" "") " " ""))
+    (_ (tok-text t))))
+
+(: meaningful? (-> Tok bool))
+(defun (meaningful? t)
+  (match t
+    ((TSpace _) #f)
+    (TNewline #f)
+    (_ #t)))
+
+(: tok-text (-> Tok string))
+(defun (tok-text t)
+  (match t
+    ((TOpen s) s)
+    ((TClose s) s)
+    ((TAtom s) s)
+    ((TStr s) s)
+    ((TComment s) s)
+    ((TSpace s) s)
+    (TNewline "\n")))
+
+;; A string's tabs written `\t`, as its value is unchanged by: outside the
+;; holes of an interpolated string, and never in a raw one, which has no
+;; escapes. A tab after a backslash is kept. The lexer rejects one in the
+;; source, but `significant` joins the continuations first, and fmt does not
+;; make the escape mean something.
+(: escape-tabs (-> string string))
+(defun (escape-tabs s)
+  (cond
+    ((string-starts-with? s "\"\"\"") s)
+    ((not (string-contains? s "\t")) s)
+    (else
+     (def cs (string->vec s))
+     (def n (vec-length cs))
+     (def sb (stringbuilder-empty))
+     (defun (copy from to)
+       (stringbuilder-add-string! sb (text-between cs from to)))
+     (let go ((p 0))
+       (when (< p n)
+         (def c (vec-ref cs p))
+         (cond
+           ((= c #\\)
+            (copy p (+ p 2))
+            (go (+ p 2)))
+           ((= c #\tab)
+            (stringbuilder-add-string! sb "\\t")
+            (go (+ p 1)))
+           ((and (= c #\$) (= (char-at cs (+ p 1)) #\{) (string-starts-with? s "#\""))
+            (def past (hole-end cs (+ p 2)))
+            (copy p past)
+            (go past))
+           (else
+            (stringbuilder-add! sb c)
+            (go (+ p 1))))))
+     (stringbuilder->string sb))))
+
+;; ---------------------------------------------------------------------------
+;; Line continuations
+;;
+;; A backslash that ends a line in a string stands for nothing, and neither
+;; does the next line's indentation up to the column the string's text starts
+;; at; indentation beyond that is text. What a continued line says therefore
+;; depends on where the string starts, which the layout moves. So a string is
+;; read without the indentation a continuation drops, and written with as much
+;; as where it is written drops: the text it stands for stays the same.
+;;
+;; A raw string has no escapes. In the holes of an interpolated string nothing
+;; is changed: a string in a hole that continues lines is left as it is.
+
+;; The column the text of the string `s` written at `col` starts at.
+(: text-column (-> string int int))
+(defun (text-column s col)
+  (if (string-starts-with? s "#\"")
+      (+ col 2)
+      (+ col 1)))
+
+;; Whether the backslash at `p` is a line continuation, and if so where the
+;; line break after it starts.
+(: continuation-at (-> (Vec char) int (Option int)))
+(defun (continuation-at cs p)
+  (let go ((k (+ p 1)))
+    (cond
+      ((line-break? cs k) (Some k))
+      ((or (= (char-at cs k) #\space) (= (char-at cs k) #\tab)) (go (+ k 1)))
+      (else None))))
+
+;; The string `s`, written with its text from `text-col` on, each continuation
+;; as `\` and the line break alone, and from each continued line the
+;; indentation it drops: what it stands for wherever it is written. Indentation
+;; it keeps is kept.
+(: without-continued-indent (-> string int string))
+(defun (without-continued-indent s col)
+  (def text-col (text-column s col))
+  (rewrite-continuations s #t (fun (sb cs at)
+                                (let skip ((j at))
+                                  (if (and (< (- j at) text-col)
+                                           (or (= (char-at cs j) #\space) (= (char-at cs j) #\tab)))
+                                      (skip (+ j 1))
+                                      j)))))
+
+;; The string `s`, as `without-continued-indent` reads it, written at `col`:
+;; each continued line indented to where its text starts.
+(: with-continued-indent (-> string int string))
+(defun (with-continued-indent s col)
+  (def text-col (text-column s col))
+  (rewrite-continuations s #t (fun (sb cs at)
+                                (unless (or (>= at (vec-length cs)) (line-break? cs at))
+                                  (stringbuilder-add-string! sb (spaces text-col)))
+                                at)))
+
+;; `s` with each continuation written as `\` and its line break, and after it
+;; what `after` writes, given where the continued line starts; it answers where
+;; to go on from. Without `keep?` a continuation's `\` and line break are left
+;; out, which joins the lines. A raw string is as it is.
+(: rewrite-continuations (-> string bool (-> StringBuilder (Vec char) int int) string))
+(defun (rewrite-continuations s keep? after)
+  (cond
+    ((string-starts-with? s "\"\"\"") s)
+    ((not (string-contains? s "\\")) s)
+    (else
+     (def cs (string->vec s))
+     (def n (vec-length cs))
+     (def sb (stringbuilder-empty))
+     (def interpolated? (string-starts-with? s "#\""))
+     (let go ((p 0))
+       (when (< p n)
+         (def c (vec-ref cs p))
+         (cond
+           ((= c #\\)
+            (match (continuation-at cs p)
+              ((Some k)
+               (def past
+                 (if (= (char-at cs k) #\return)
+                     (+ k 2)
+                     (+ k 1)))
+               (when keep?
+                 (stringbuilder-add! sb #\\)
+                 (stringbuilder-add-string! sb (text-between cs k past)))
+               (go (after sb cs past)))
+              (None
+               (stringbuilder-add-string! sb (text-between cs p (+ p 2)))
+               (go (+ p 2)))))
+           ((and interpolated? (= c #\$) (= (char-at cs (+ p 1)) #\{))
+            (def past (hole-end cs (+ p 2)))
+            (stringbuilder-add-string! sb (text-between cs p past))
+            (go past))
+           (else
+            (stringbuilder-add! sb c)
+            (go (+ p 1))))))
+     (stringbuilder->string sb))))
+
+;; The string `s`, as `without-continued-indent` reads it, with its continued
+;; lines joined: its value, written without continuations. This is what two
+;; strings are compared by when the layout has re-indented one of them.
+(: joined-continuations (-> string string))
+(defun (joined-continuations s)
+  (rewrite-continuations s #f (fun (sb cs at) at)))
+
+;; A token as it is written at `col`: a string with its continued lines
+;; indented to where its text then starts.
+(: tok-written (-> Tok int string))
+(defun (tok-written t col)
+  (match t
+    ((TStr s) (with-continued-indent s col))
+    (_ (tok-text t))))
+
+;; Past the `}` closing the hole whose code starts at `q`: brace depth, with a
+;; string and a `#\{` in the hole skipped whole, as the compiler's lexer reads
+;; a hole.
+(: hole-end (-> (Vec char) int int))
+(defun (hole-end cs q)
+  (let hole ((q q)
+             (depth 1))
+    (def c (char-at cs q))
+    (cond
+      ((>= q (vec-length cs)) q)
+      ((= c #\")
+       (match (string-end cs q)
+         ((Ok e) (hole e depth))
+         ((Err _) (vec-length cs))))
+      ((and (= c #\#) (= (char-at cs (+ q 1)) #\\)) (hole (+ q 3) depth))
+      ((= c #\{) (hole (+ q 1) (+ depth 1)))
+      ((and (= c #\}) (= depth 1)) (+ q 1))
+      ((= c #\}) (hole (+ q 1) (- depth 1)))
+      (else (hole (+ q 1) depth)))))
+
+;; ---------------------------------------------------------------------------
+;; Lines
+
+;; A line's tokens, its own indentation taken off, and that indentation as it
+;; was, which a `;;;` comment keeps.
+(type (: Line (Record (: toks (List Tok))
+                      (: indent string))))
+
+(: lines-of (-> (List Tok) (List Line)))
+(defun (lines-of toks)
+  (let go ((toks toks)
+           (here Nil)
+           (out Nil))
+    (match toks
+      (Nil (list-reverse (Cons (tidy (list-reverse here)) out)))
+      ((Cons TNewline rest) (go rest Nil (Cons (tidy (list-reverse here)) out)))
+      ((Cons t rest) (go rest (Cons t here) out)))))
+
+(: space? (-> Tok bool))
+(defun (space? t)
+  (match t
+    ((TSpace _) #t)
+    (_ #f)))
+
+(: comment? (-> Tok bool))
+(defun (comment? t)
+  (match t
+    ((TComment _) #t)
+    (_ #f)))
+
+;; A line without the spaces at its ends and just inside its brackets.
+(: tidy (-> (List Tok) Line))
+(defun (tidy toks)
+  (def indent
+    (match toks
+      ((Cons (TSpace s) _) s)
+      (_ "")))
+  (def trimmed (list-reverse (drop-spaces (list-reverse (drop-spaces toks)))))
+  (Line (toks (inside-brackets trimmed)) (indent indent)))
+
+(: drop-spaces (-> (List Tok) (List Tok)))
+(defun (drop-spaces toks)
+  (match toks
+    ((Cons t rest) #:when (space? t) (drop-spaces rest))
+    (_ toks)))
+
+(: inside-brackets (-> (List Tok) (List Tok)))
+(defun (inside-brackets toks)
+  (match toks
+    ((Cons (TOpen o) (Cons s rest)) #:when (and (space? s) (not (starts-comment? rest)))
+     (inside-brackets (Cons (TOpen o) rest)))
+    ((Cons s (Cons (TClose c) rest)) #:when (space? s) (inside-brackets (Cons (TClose c) rest)))
+    ((Cons t rest) (Cons t (inside-brackets rest)))
+    (Nil Nil)))
+
+(: starts-comment? (-> (List Tok) bool))
+(defun (starts-comment? toks)
+  (match toks
+    ((Cons t _) (comment? t))
+    (Nil #f)))
+
+(: blank? (-> Line bool))
+(defun (blank? l)
+  (empty? (record-ref l toks)))
+
+(: drop-blank-lines (-> (List Line) (List Line)))
+(defun (drop-blank-lines lines)
+  (match lines
+    ((Cons l rest) #:when (blank? l) (drop-blank-lines rest))
+    (_ lines)))
+
+;; No blank lines at the ends, and at most one in a row anywhere else.
+(: squeeze-blank-lines (-> (List Line) (List Line)))
+(defun (squeeze-blank-lines lines)
+  (def trimmed (list-reverse (drop-blank-lines (list-reverse (drop-blank-lines lines)))))
+  (let go ((lines trimmed)
+           (run 0)
+           (out Nil))
+    (match lines
+      (Nil (list-reverse out))
+      ((Cons l rest) #:when (blank? l)
+       (if (>= run 1)
+           (go rest run out)
+           (go rest (+ run 1) (Cons l out))))
+      ((Cons l rest) (go rest 0 (Cons l out))))))
+
+;; ---------------------------------------------------------------------------
+;; Indentation
+
+;; A form inside a list, as the indentation reads it: where it starts, a prefix
+;; such as ' or #' included; the physical line it starts on; the column of the
+;; first form that starts on that line; its text if it is an atom, or its
+;; opening bracket; and for a list the column of that bracket.
+(type (: Elem (Record (: col int)
+                      (: line int)
+                      (: line-first int)
+                      (: raw string)
+                      (: is-list bool)
+                      (: bracket int))))
+
+;; An open list: its bracket, the bracket's column and line, the forms in it so
+;; far, the last first, and the first two of them.
+(type (: Frame (Record (: bracket string)
+                       (: col int)
+                       (: line int)
+                       (: elems (List Elem))
+                       (: count int)
+                       (: first (Option Elem))
+                       (: second (Option Elem)))))
+
+;; A column, and whether `lisp-indent-region` keeps it for the following lines
+;; at the same depth, which it does for a plain number and not for the
+;; (COLUMN START) a rule answers when the next line may differ.
+(type (: Indent (Record (: col int)
+                        (: keep bool))))
+
+(: indent (-> int bool Indent))
+(defun (indent col keep)
+  (Indent (col col) (keep keep)))
+
+(: with-elem (-> Frame Elem Frame))
+(defun (with-elem f e)
+  (def n (record-ref f count))
+  (Frame (bracket (record-ref f bracket))
+         (col (record-ref f col))
+         (line (record-ref f line))
+         (elems (Cons e (record-ref f elems)))
+         (count (+ n 1))
+         (first (if (= n 0)
+                    (Some e)
+                    (record-ref f first)))
+         (second (if (= n 1)
+                     (Some e)
+                     (record-ref f second)))))
+
+(: raw-of (-> (Option Elem) string))
+(defun (raw-of e)
+  (match e
+    ((Some x) (record-ref x raw))
+    (None "")))
+
+(: last-of (-> Frame Elem Elem))
+(defun (last-of f head)
+  (match (record-ref f elems)
+    ((Cons e _) e)
+    (Nil head)))
+
+;; How a form with a body indents, from `bjo-indent-forms` in bjomode.el: how
+;; many forms come before the body, or a rule of its own.
+(type (: Rule (Union (: Body int) DefForm NamedLet DefStar)))
+
+(: rule-of (-> string (Option Rule)))
+(defun (rule-of head)
+  (match head
+    ((or "seq" "letrec" "export" "re-export" "import" "import/extern" "import/class" "type" "type-rec"
+         "bjo" "begin" "spawn" "spawn/daemon" "spawn/detached" "with-shield" "cond" "time-it" "try")
+     (Some (Body 0)))
+    ;; A definition: everything after its head is the body, whatever else is on
+    ;; the head's line.
+    ((or "defun" "defbjo" "defbjouble" "impl" "impl/extern" ":doc") (Some DefForm))
+    ((or "def/mutable" "def/trait" "def/macro" "def/pattern" "type/derive" "when" "unless" "match"
+         "case" "with-open" "parameterize" "parameterize*" "fun" "bjoroutine" "let*" "syntax-match"
+         "when-let" "if-let" "with-cancel" "with-deadline" "with-response" "with-run" "with-return")
+     (Some (Body 1)))
+    ("let/mono" (Some (Body 2)))
+    ("if" (Some (Body 3)))
+    ("def" (Some DefForm))
+    ("let" (Some NamedLet))
+    ("def*" (Some DefStar))
+    (_ None)))
+
+;; The characters Emacs reads as a prefix of the form after them.
+(: prefix-char? (-> char bool))
+(defun (prefix-char? c)
+  (or (= c #\') (= c #\#) (= c #\,) (= c #\@) (= c #\`)))
+
+(: list-drop-while (-> (-> %a bool) (List %a) (List %a)))
+(defun (list-drop-while drop? xs)
+  (match xs
+    ((Cons x rest) #:when (drop? x) (list-drop-while drop? rest))
+    (_ xs)))
+
+(: without-prefix (-> string string))
+(defun (without-prefix s)
+  (list->string (list-drop-while prefix-char? (string->list s))))
+
+(: prefix-length (-> string int))
+(defun (prefix-length s)
+  (- (string-length s) (string-length (without-prefix s))))
+
+(: prefix-only? (-> string bool))
+(defun (prefix-only? s)
+  (and (not (string-empty? s)) (string-empty? (without-prefix s))))
+
+;; Whether a form written `raw` begins with a word or a symbol character once
+;; its prefix is past: a symbol or a number, not a list, a string or a
+;; character literal.
+(: symbolic? (-> string bool))
+(defun (symbolic? raw)
+  (match (string->list (without-prefix raw))
+    ((Cons c _) (not (or (opening? c) (= c #\") (= c #\\) (= c #\;))))
+    (Nil #f)))
+
+;; Returns the default indentation column for the next line inside list `f`,
+;; before any head-specific rule is applied. This is Emacs's
+;; `calculate-lisp-indent`:
+;;
+;; - If the head is a list, align with the head.
+;; - If an argument follows the head on the head's line, align with that
+;;   argument.
+;; - If the head is alone on its line, align with the head, i.e. one column
+;;   in from the bracket.
+;; - Otherwise, align with the first form on the previous form's line.
+(: normal-indent (-> Frame Elem int))
+(defun (normal-indent f head)
+  (def last (last-of f head))
+  (cond
+    ((record-ref head is-list) (record-ref head bracket))
+    ((= (record-ref last line) (record-ref head line))
+     (match (record-ref f second)
+       ((Some s) (record-ref s col))
+       (None (record-ref head col))))
+    (else (record-ref last line-first))))
+
+;; `lisp-indent-specform`: the first two of a form's `n` distinguished forms
+;; four in, a third under them, and the body two in.
+(: specform (-> int Frame int Indent))
+(defun (specform n f normal)
+  (def args (- (record-ref f count) 1))
+  (def left (- n args))
+  (def body (+ (record-ref f col) 2))
+  (cond
+    ((> left 0)
+     (indent (if (<= args 1)
+                 (+ (record-ref f col) 4)
+                 normal)
+             #f))
+    ((or (and (= n 0) (= args 0)) (and (= left 0) (<= body normal))) (indent body #t))
+    (else (indent normal #t))))
+
+;; `lisp-indent-defform`: a body two in, when the form before it is on the
+;; line of the bracket.
+(: defform (-> Frame Elem (Option Indent)))
+(defun (defform f head)
+  (if (= (record-ref (last-of f head) line) (record-ref f line))
+      (Some (indent (+ (record-ref f col) 2) #t))
+      None))
+
+;; Whether a `let` is a named one: a name after `let` on its line.
+(: named-let? (-> Frame Elem bool))
+(defun (named-let? f head)
+  (match (record-ref f second)
+    ((Some s) #:when (= (record-ref s line) (record-ref head line)) (let-name? (record-ref s raw)))
+    (_ #f)))
+
+;; Returns true if `name` is a form that takes a record followed by
+;; `(field value)` setters.
+(: record-setter? (-> string bool))
+(defun (record-setter? name)
+  (match name
+    ((or "record-set" "record-set!" "struct-set" "struct-set!") #t)
+    (_ #f)))
+
+;; `bjo-indent-function`: what the form's head says, if it says anything.
+(: by-head (-> Frame Elem int (Option Indent)))
+(defun (by-head f head normal)
+  (def raw (record-ref head raw))
+  (def name (without-prefix raw))
+  (def head-col (+ (record-ref head col) (prefix-length raw)))
+  (cond
+    ((string-starts-with? raw "#:") (Some (specform 0 f normal)))
+    ;; A list or a string as the head: the rest under the form after it on its
+    ;; line, or under the head when nothing follows it there. A guard is part
+    ;; of the pattern, so after `#:when` and its guard the form is the one
+    ;; after those.
+    ((not (symbolic? raw))
+     (def forms (list-reverse (record-ref f elems)))
+     (def after
+       (match forms
+         ((Cons _ (Cons w (Cons _ (Cons x _)))) #:when (= (record-ref w raw) "#:when") (Some x))
+         ((Cons _ (Cons w _)) #:when (= (record-ref w raw) "#:when") None)
+         ((Cons _ (Cons x _)) (Some x))
+         (_ None)))
+     (Some (match after
+             ((Some s) #:when (= (record-ref s line) (record-ref head line))
+              (indent (record-ref s col) #t))
+             (_ (indent (record-ref head col) #t)))))
+    ((= name ":match") (Some (indent head-col #t)))
+    ;; `(record-set target (f v) ...)`: if the first setter is on the head's
+    ;; line, the following setters align under it. Otherwise fall back to the
+    ;; normal call indentation.
+    ((record-setter? name)
+     (match (list-reverse (record-ref f elems))
+       ((Cons _ (Cons _ (Cons setter _))) #:when (= (record-ref setter line) (record-ref head line))
+        (Some (indent (record-ref setter col) #t)))
+       (_ None)))
+    (else
+     (match (rule-of name)
+       ((Some DefForm) (defform f head))
+       ((Some (Body n)) (Some (specform n f normal)))
+       ((Some NamedLet)
+        (Some (specform (if (named-let? f head)
+                            2
+                            1)
+                        f
+                        normal)))
+       ((Some DefStar) None)
+       ;; A head that begins with `def` defines something and one that begins
+       ;; with `with-` runs a body in something; both have a body.
+       (None
+        (if (and (> (string-length name) 3)
+                 (or (string-starts-with? name "def") (string-starts-with? name "with-")))
+            (defform f head)
+            None))))))
+
+;; A line that starts with a keyword goes under a keyword that starts the line
+;; of the form before it, when that is not the list's first form.
+(: keyword-aligned (-> Frame Elem int string int))
+(defun (keyword-aligned f head normal here)
+  (def last (last-of f head))
+  (def on-its-line (list-filter #(= (record-ref & line) (record-ref last line)) (record-ref f elems)))
+  (match (list-reverse on-its-line)
+    ((Cons s _) #:when (and (string-starts-with? here ":")
+                            (not (and (= (record-ref s col) (record-ref head col))
+                                      (= (record-ref s line) (record-ref head line))))
+                            (string-starts-with? (record-ref s raw) ":"))
+     (record-ref s col))
+    (_ normal)))
+
+;; Where `def`'s failure part may be: the forms after a `def`'s head, or all
+;; of a parenthesised clause of a `def*`. `None` for any other list.
+(: clause-forms (-> Frame (Option Frame) (Option (List Elem))))
+(defun (clause-forms f outer)
+  (def forms (list-reverse (record-ref f elems)))
+  (def head (raw-of (record-ref f first)))
+  (def in-def-star?
+    (match outer
+      ((Some o) (= (raw-of (record-ref o first)) "def*"))
+      (None #f)))
+  (cond
+    ((or (= head "def") (= head ":def"))
+     (Some (match forms
+             ((Cons _ rest) rest)
+             (Nil Nil))))
+    ((and in-def-star? (= (record-ref f bracket) "(") (not (= head "def*"))) (Some forms))
+    (else None)))
+
+(: failure-keyword? (-> string bool))
+(defun (failure-keyword? s)
+  (match (without-prefix s)
+    ((or ":leave-with" ":leave" ":propagate" ":default") #t)
+    (_ #f)))
+
+;; `bjo--failure-indent`: a failure keyword two in from the clause's bracket,
+;; and the arms after `:leave` under the first of them.
+(: failure-indent (-> Frame (Option Frame) string bool (Option Indent)))
+(defun (failure-indent f outer here here-form?)
+  (match (clause-forms f outer)
+    ((Some forms) #:when (>= (+ (list-length forms) (if here-form? 1 0)) 2)
+     (cond
+       ((and here-form? (failure-keyword? here)) (Some (indent (+ (record-ref f col) 2) #f)))
+       (else
+        (match (list-drop-while #(not (= (without-prefix (record-ref & raw)) ":leave")) forms)
+          ((Cons _ (Cons arm _)) (Some (indent (record-ref arm col) #f)))
+          ((Cons leave Nil) (Some (indent (record-ref leave col) #f)))
+          (Nil None)))))
+    (_ None)))
+
+;; A form whose result a `=>` introduces, which goes two in, as a body does.
+(: loop-form? (-> Frame bool))
+(defun (loop-form? f)
+  (match (raw-of (record-ref f first))
+    ((or "loop" ":loop" "subloop" ":subloop" "seql") #t)
+    (_ #f)))
+
+(: binding-form? (-> string bool))
+(defun (binding-form? head)
+  (match head
+    ((or "let" "let*" "letrec" "with-open" "parameterize" "parameterize*") #t)
+    (_ #f)))
+
+;; `bjo--binding-list-p`: whether `f` is the bindings of a `let` or a form like
+;; it, `outer`: the list after the head, or after the name of a named `let`.
+(: binding-list? (-> Frame (Option Frame) bool))
+(defun (binding-list? f outer)
+  (def (Some o) outer
+    :leave-with #f)
+  (def head (raw-of (record-ref o first)))
+  (def named? (and (= head "let") (let-name? (raw-of (record-ref o second)))))
+  ;; `f` is open inside `o`, so it is the last of `o`'s forms so far.
+  (and (= (record-ref f bracket) "(") (binding-form? head) (= (record-ref o count) (if named? 3 2))))
+
+;; Whether `bjo--calculate-indent` stops the column being kept: in a `def`
+;; clause and in a `loop` or a `seql`, where the next line may indent
+;; differently.
+(: no-reuse? (-> Frame (Option Frame) bool))
+(defun (no-reuse? f outer)
+  (or (loop-form? f)
+      (match (clause-forms f outer)
+        ((Some forms) (not (empty? forms)))
+        (None #f))))
+
+;; The column for a line inside `f`, whose first token is `here` and starts a
+;; form if `here-form?`.
+(: indent-in (-> Frame (Option Frame) string bool Indent))
+(defun (indent-in f outer here here-form?)
+  ;; Returns true if the current list is the value of a keyword argument of a
+  ;; `defeffect`, e.g. the name list in `#:cold (name ...)`. Such a list is
+  ;; data, so its elements align under the first one.
+  (: effect-names? (-> (Option Frame) bool))
+  (defun (effect-names? outer)
+    (match outer
+      ((Some o)
+       (and (= (raw-of (record-ref o first)) "defeffect")
+            ;; `o`'s most recent element is the current list, so the
+            ;; one before it is what precedes the list.
+            (match (record-ref o elems)
+              ((Cons _ (Cons e _)) (keyword-arg? (record-ref e raw)))
+              (_ #f))))
+      (None #f)))
+  (def calculated
+    (match (record-ref f first)
+      (None (indent (+ (record-ref f col) 1) #t))
+      ;; A vec or an array is data, and a `let`'s bindings are a list of them:
+      ;; every element goes under the first, whatever it is. The rules below
+      ;; are for code.
+      ((Some head)
+       #:when (or (= (record-ref f bracket) "[") (binding-list? f outer) (effect-names? outer))
+       (indent (record-ref head col) #t))
+      ((Some head)
+       (def normal (normal-indent f head))
+       (match (by-head f head normal)
+         ((Some i) i)
+         (None (indent (keyword-aligned f head normal here) #t))))))
+  (match (failure-indent f outer here here-form?)
+    ((Some i) i)
+    (None
+     (cond
+       ((and (loop-form? f) (= here "=>")) (indent (+ (record-ref f col) 2) #f))
+       ((and (record-ref calculated keep) (no-reuse? f outer))
+        (indent (record-ref calculated col) #f))
+       (else calculated)))))
+
+;; ---------------------------------------------------------------------------
+;; Writing it out
+
+;; What is known while the lines are written: the lists open, the innermost
+;; first; the column kept at each depth, the innermost first, one more than
+;; there are lists open, and how many lists were open when they were kept;
+;; the physical line being written; and what is to be said about the lines so
+;; far, each with its line, the last first.
+(type (: State (Record (: frames (List Frame))
+                       (: kept (List (Option int)))
+                       (: kept-depth int)
+                       (: line int)
+                       (: notes (List (Tuple int string))))))
+
+;; The width past which a line the layout made wider is pointed out: an
+;; indenter only moves text right, and a line it moves too far wants breaking
+;; by hand. Racket's style has the same limit.
+(: wide int)
+(def wide 102)
+
+;; What is to be said about a line whose tokens are `toks` as it is written:
+;; that it has a tab in a raw string, which no escape can write. How wide it
+;; is is said once it is broken; see `width-notes`.
+(: notes-on (-> (List Tok) (List string)))
+(defun (notes-on toks)
+  (if (any? (fun (t)
+              (match t
+                ((TStr s) (and (string-starts-with? s "\"\"\"") (string-contains? s "\t")))
+                (_ #f)))
+            toks)
+      (list "a tab in a raw string, which has no escape for it; write the text another way")
+      Nil))
+
+;; The lines of `result` wider than `wide`, each with its width as a note, but
+;; one that is part of a line of `source` as wide already: a string, a comment
+;; or a table nothing here breaks, which a person has to, and has been told of.
+(: width-notes (-> string string (List (Tuple int string))))
+(defun (width-notes source result)
+  (def wide-before
+    (loop (:for l (string-split source "\n"))
+          (:acc out (listing (string-trim l)) #:when (> (columns l) wide))
+      => out))
+  (def lines (string-split result "\n"))
+  (loop (:for i (range 0 (vec-length lines)))
+        (:acc out (listing (Tuple (+ i 1)
+                                  #"${(int->string (columns (vec-ref lines i)))} columns, more than \
+                                    ${(int->string wide)}; break the line"))
+              #:when (let ((l (vec-ref lines i)))
+                       (and (> (columns l) wide)
+                            (not (any? #(string-contains? & (string-trim l)) wide-before)))))
+    => out))
+
+;; Whether fmt may split the string `s` and join it again: a plain or an
+;; interpolated string on one line, continued lines joined. A raw string, and
+;; one with a line break of its own or in a hole, are written as they are.
+(: flowing? (-> string bool))
+(defun (flowing? s)
+  (and (or (string-starts-with? s "#\"") (string-starts-with? s "\""))
+       (not (string-starts-with? s "\"\"\""))
+       (not (string-contains? s "\n"))))
+
+;; The string `s` with its continued lines joined, if it is `flowing?` once
+;; they are; otherwise `s`.
+(: reflowed-string (-> string string))
+(defun (reflowed-string s)
+  (def joined (joined-continuations s))
+  (if (flowing? joined)
+      joined
+      s))
+
+;; The `flowing?` string `s`, written at `col`, split with line continuations
+;; so that each line fits within `wide`, the last with `tail` columns after it.
+;; - A line is split after its last space that leaves room for the backslash,
+;;   with text before it on the line and a word after it. The space stays
+;;   before the backslash and the continued line starts where the text does,
+;;   so the string stands for what it did.
+;; - Never in an escape or in an interpolation's hole, and never inside
+;;   brackets or a `code` span of the text: a message's example of code stays
+;;   on one line.
+;; - A line with no such space is left too wide.
+;; - Returns None when no line is split.
+(: split-string (-> string int int (Option string)))
+(defun (split-string s col tail)
+  (def cs (string->vec s))
+  (def n (vec-length cs))
+  (def interpolated? (string-starts-with? s "#\""))
+  (def opening (if interpolated? 2 1))
+  (def text-col (text-column s col))
+  (def sb (stringbuilder-empty))
+  ;; `from` is where the line being written starts in `cs`, `p` the character
+  ;; looked at, `column` its column, `best` the last space to split after,
+  ;; `seen?` whether the line has had text, and `depth` how many brackets and
+  ;; backticks of the text are open at `p`.
+  (let go ((from 0)
+           (p opening)
+           (column (+ col opening))
+           (best None)
+           (seen? #f)
+           (split? #f)
+           (depth 0)
+           (ticked? #f))
+    (def c (char-at cs p))
+    (def depth-after
+      (match c
+        ((or #\( #\[ #\{) (+ depth 1))
+        ((or #\) #\] #\}) (if (> depth 0) (- depth 1) 0))
+        (_ depth)))
+    ;; The width of what starts at `p`: an escape and a hole are whole.
+    (def step
+      (cond
+        ((>= p n) 0)
+        ((= c #\\) 2)
+        ((and interpolated? (= c #\$) (= (char-at cs (+ p 1)) #\{)) (- (hole-end cs (+ p 2)) p))
+        (else 1)))
+    (def end (+ column step))
+    (def limit
+      (if (>= (+ p step) n)
+          (- wide tail)
+          wide))
+    (cond
+      ((and (> end limit) (some? best))
+       (def at (option-ref-or best 0))
+       (stringbuilder-add-string! sb (text-between cs from (+ at 1)))
+       (stringbuilder-add-string! sb "\\\n")
+       (go (+ at 1) (+ at 1) text-col None #f #t 0 #f))
+      ((>= p n)
+       (stringbuilder-add-string! sb (text-between cs from n))
+       (if split?
+           (Some (stringbuilder->string sb))
+           None))
+      ((= c #\space)
+       (def next (char-at cs (+ p 1)))
+       (def word-after? (and (< (+ p 2) n) (not (or (= next #\space) (= next #\")))))
+       (go from
+           (+ p 1)
+           end
+           (if (and seen? word-after? (<= (+ column 2) wide) (= depth 0) (not ticked?))
+               (Some p)
+               best)
+           seen?
+           split?
+           depth
+           ticked?))
+      ((= c #\`) (go from (+ p 1) end best #t split? depth (not ticked?)))
+      ((= step 1) (go from (+ p 1) end best #t split? depth-after ticked?))
+      (else (go from (+ p step) end best #t split? depth ticked?)))))
+
+(: spaces (-> int string))
+(defun (spaces n)
+  (def sb (stringbuilder-empty))
+  (let go ((i 0))
+    (when (< i n)
+      (stringbuilder-add! sb #\space)
+      (go (+ i 1))))
+  (stringbuilder->string sb))
+
+;; The column after `s` written at `col`, and how many line breaks it has.
+(: advance (-> string int (Tuple int int)))
+(defun (advance s col)
+  (string-fold (fun (c at)
+                 (match at
+                   ((Tuple column breaks)
+                    (if (= c #\newline)
+                        (Tuple 0 (+ breaks 1))
+                        (Tuple (+ column 1) breaks)))))
+               (Tuple col 0)
+               s))
+
+(: expand-tabs (-> string int string))
+(defun (expand-tabs s col)
+  (def sb (stringbuilder-empty))
+  (ignore (string-fold (fun (c at)
+                         (cond
+                           ((= c #\tab)
+                            (def to (* 8 (+ 1 (/ at 8))))
+                            (stringbuilder-add-string! sb (spaces (- to at)))
+                            to)
+                           (else
+                            (stringbuilder-add! sb c)
+                            (+ at 1))))
+                       col
+                       s))
+  (stringbuilder->string sb))
+
+;; The kept columns adjusted from `from` lists open to `depth`, as
+;; `lisp-indent-calc-next` adjusts its stack: one dropped per list closed
+;; since, a fresh one per list opened.
+(: kept-at (-> (List (Option int)) int int (List (Option int))))
+(defun (kept-at kept from depth)
+  (cond
+    ((> from depth)
+     (kept-at (match kept
+                ((Cons _ rest) rest)
+                (Nil Nil))
+              (- from 1)
+              depth))
+    ((< from depth) (kept-at (Cons None kept) (+ from 1) depth))
+    (else kept)))
+
+;; The text of a line's first token, and whether it starts a form.
+(: first-of-line (-> (List Tok) (Tuple string bool)))
+(defun (first-of-line toks)
+  (match toks
+    ((Cons (TAtom s) _) (Tuple s #t))
+    ((Cons (TOpen s) _) (Tuple s #t))
+    ((Cons (TStr s) _) (Tuple s #t))
+    ((Cons (TComment s) _) (Tuple s #f))
+    ((Cons (TClose s) _) (Tuple s #f))
+    (_ (Tuple "" #f))))
+
+;; One line, indented, and the state after it.
+(: write-line (-> StringBuilder State Line State))
+(defun (write-line out st l)
+  (def toks (record-ref l toks))
+  (def frames (record-ref st frames))
+  (def depth (list-length frames))
+  (def kept (kept-at (record-ref st kept) (record-ref st kept-depth) depth))
+  (def (Tuple here here-form?) (first-of-line toks))
+  (def (Tuple col keep)
+    (match kept
+      ((Cons (Some c) _) (Tuple c #f))
+      (_
+       (match frames
+         (Nil (Tuple 0 #t))
+         ((Cons f rest)
+          (def outer
+            (match rest
+              ((Cons o _) (Some o))
+              (Nil None)))
+          (def i (indent-in f outer here here-form?))
+          (Tuple (record-ref i col) (record-ref i keep)))))))
+  (def kept-now
+    (match kept
+      ((Cons None rest) #:when keep (Cons (Some col) rest))
+      (_ kept)))
+  ;; A `;;;` comment stays where it was, as `lisp-indent-line` leaves it.
+  (def lead
+    (if (string-starts-with? here ";;;")
+        (record-ref l indent)
+        (spaces col)))
+  (def buffer (stringbuilder-empty))
+  (unless (empty? toks)
+    (stringbuilder-add-string! buffer lead))
+  (def (Tuple frames-after line-after)
+    (write-toks buffer toks frames (string-length lead) (record-ref st line)))
+  (stringbuilder-add-string! out (stringbuilder->string buffer))
+  (stringbuilder-add! out #\newline)
+  (State (frames frames-after)
+         (kept kept-now)
+         (kept-depth depth)
+         (line (+ line-after 1))
+         (notes (list-foldl (fun (note acc) (Cons (Tuple (record-ref st line) note) acc))
+                            (record-ref st notes)
+                            (notes-on toks)))))
+
+;; Whether the token is a prefix, ' or #' or #, written right before the form
+;; it belongs to.
+(: prefix-of-next? (-> Tok (List Tok) bool))
+(defun (prefix-of-next? t rest)
+  (match t
+    ((TAtom s) #:when (prefix-only? s)
+     (match rest
+       ((Cons (TOpen _) _) #t)
+       ((Cons (TStr _) _) #t)
+       ((Cons (TAtom _) _) #t)
+       (_ #f)))
+    (_ #f)))
+
+(: starts-form? (-> Tok bool))
+(defun (starts-form? t)
+  (match t
+    ((TAtom _) #t)
+    ((TOpen _) #t)
+    ((TStr _) #t)
+    (_ #f)))
+
+;; The forms the token adds to the lists open, and the list it opens or closes.
+(: after-tok (-> Tok (List Frame) Elem (List Frame)))
+(defun (after-tok t frames e)
+  (def added
+    (match frames
+      ((Cons f outer)
+       (if (starts-form? t)
+           (Cons (with-elem f e) outer)
+           frames))
+      (Nil Nil)))
+  (match t
+    ((TOpen s)
+     (Cons (Frame (bracket s)
+                  (col (record-ref e bracket))
+                  (line (record-ref e line))
+                  (elems Nil)
+                  (count 0)
+                  (first None)
+                  (second None))
+           added))
+    ((TClose _)
+     (match frames
+       ((Cons _ outer) outer)
+       (Nil Nil)))
+    (_ added)))
+
+;; The tokens of one line, written from `col` on physical line `line`, and the
+;; lists open after them and the physical line they end on.
+(: write-toks (-> StringBuilder (List Tok) (List Frame) int int (Tuple (List Frame) int)))
+(defun (write-toks out toks frames col line)
+  ;; `first` is the column of the first form on the physical line, once there
+  ;; is one; `prefix` that of a prefix waiting for the form it belongs to.
+  (let go ((toks toks)
+           (frames frames)
+           (col col)
+           (line line)
+           (first None)
+           (prefix None))
+    (match toks
+      (Nil (Tuple frames line))
+      ((Cons t rest)
+       (def written
+         (match t
+           ((TSpace s) (expand-tabs s col))
+           ((TComment s) (expand-tabs s col))
+           (_ (tok-written t col))))
+       (stringbuilder-add-string! out written)
+       (def (Tuple next-col breaks) (advance written col))
+       (def waits? (prefix-of-next? t rest))
+       (def form-col
+         (match prefix
+           ((Some p) p)
+           (None col)))
+       (def line-first
+         (match first
+           ((Some c) c)
+           (None form-col)))
+       (def e
+         (Elem (col form-col)
+               (line line)
+               (line-first line-first)
+               (raw (match t
+                      ((TStr _) "\"")
+                      (_ (tok-text t))))
+               (is-list (match t
+                          ((TOpen _) #t)
+                          (_ #f)))
+               (bracket col)))
+       (def frames-after
+         (if waits?
+             frames
+             (after-tok t frames e)))
+       (def first-after
+         (cond
+           ((> breaks 0) None)
+           ((and (or waits? (starts-form? t)) (none? first)) (Some form-col))
+           (else first)))
+       (def prefix-after
+         (cond
+           (waits? (Some form-col))
+           (else None)))
+       (go rest frames-after next-col (+ line breaks) first-after prefix-after)))))
+
+;; ---------------------------------------------------------------------------
+;; Brackets
+
+(: partner (-> string string))
+(defun (partner open)
+  (match open
+    ("(" ")")
+    ("[" "]")
+    (_ "}")))
+
+;; Whether every bracket closes the one opened last: indentation means nothing
+;; where they do not, and Emacs, asked to indent such a file, never finishes.
+(: balanced (-> (List Tok) (Result string Unit)))
+(defun (balanced toks)
+  ;; `open` holds each bracket still open and its line, the innermost first.
+  (let go ((toks toks)
+           (open Nil)
+           (line 1))
+    (match toks
+      (Nil
+       (match open
+         (Nil (Ok unit))
+         ((Cons (Tuple b at) _) (Err #"line ${(int->string at)}: a ${b} that is never closed"))))
+      ((Cons t rest)
+       (match t
+         (TNewline (go rest open (+ line 1)))
+         ((TStr s) (go rest open (+ line (snd (advance s 0)))))
+         ((TOpen b) (go rest (Cons (Tuple b line) open) line))
+         ((TClose c)
+          (match open
+            (Nil (Err #"line ${(int->string line)}: a ${c} that closes nothing"))
+            ((Cons (Tuple b at) outer)
+             (if (= (partner b) c)
+                 (go rest outer line)
+                 (Err #"line ${(int->string line)}: a ${c} where the ${b} of line \
+                        ${(int->string at)} wants a ${(partner b)}")))))
+         (_ (go rest open line)))))))
+
+;; ---------------------------------------------------------------------------
+;; The tree
+;;
+;; The tokens of a file parsed into nested lists. The source's line breaks are
+;; dropped, except where a rule below says that they decide the layout.
+
+(type-rec
+  ;; An atom or a string with its prefixes, or a list.
+  (: Node (Union (: Leaf (List Tok))
+                 (: Branch Group)))
+  ;; - `prefix`: the tokens written directly before the bracket, e.g. `#map`.
+  ;; - `tail`: the comments after the last item.
+  ;; - `width`: the columns the list takes on one line.
+  ;; - `plain`: no comment and no multi-line string inside it.
+  ;; - `spans`: the source has it over several lines.
+  (: Group (Record (: id int)
+                   (: prefix (List Tok))
+                   (: open string)
+                   (: items (Vec Item))
+                   (: tail (List Note))
+                   (: width int)
+                   (: plain bool)
+                   (: spans bool)))
+  ;; - `lead`: the comments on lines of their own before the item.
+  ;; - `trail`: the comment after the item on its line.
+  ;; - `blank`: a blank line comes before the item, after the `lead` comments.
+  ;; - `broke`: the item starts a line in the source.
+  ;; - `space`: what separates the item from the one before it on its line.
+  (: Item (Record (: lead (List Note))
+                  (: blank bool)
+                  (: broke bool)
+                  (: space string)
+                  (: node Node)
+                  (: trail (Option string))))
+  ;; A comment on a line of its own, with the indentation it had.
+  (: Note (Record (: text string)
+                  (: indent string)
+                  (: blank bool))))
+
+(: columns (-> string int))
+(defun (columns s)
+  (fst (advance s 0)))
+
+(: prefix-width (-> (List Tok) int))
+(defun (prefix-width toks)
+  (list-foldl (fun (t n) (+ n (columns (tok-text t)))) 0 toks))
+
+(: breaks? (-> Tok bool))
+(defun (breaks? t)
+  (match t
+    ((TStr s) (string-contains? s "\n"))
+    (_ #f)))
+
+(: node-width (-> Node int))
+(defun (node-width n)
+  (match n
+    ((Leaf toks) (prefix-width toks))
+    ((Branch g) (record-ref g width))))
+
+;; Returns true if the node can be written as one line of text.
+(: node-plain? (-> Node bool))
+(defun (node-plain? n)
+  (match n
+    ((Leaf toks) (not (any? breaks? toks)))
+    ((Branch g) (record-ref g plain))))
+
+(: node-spans? (-> Node bool))
+(defun (node-spans? n)
+  (match n
+    ((Leaf toks) (any? breaks? toks))
+    ((Branch g) (record-ref g spans))))
+
+;; The text of an atom, and "" for a string or a list.
+(: node-atom (-> Node string))
+(defun (node-atom n)
+  (match n
+    ((Leaf (Cons (TAtom s) Nil)) s)
+    (_ "")))
+
+(: node-list? (-> Node bool))
+(defun (node-list? n)
+  (match n
+    ((Branch _) #t)
+    (_ #f)))
+
+(: make-group (-> int (List Tok) string (Vec Item) (List Note) Group))
+(defun (make-group id prefix open items tail)
+  (def n (vec-length items))
+  (def (Tuple width plain spans)
+    (let go ((k 0)
+             (width 0)
+             (plain (empty? tail))
+             (spans (not (empty? tail))))
+      (if (= k n)
+          (Tuple width plain spans)
+          (let ((it (vec-ref items k)))
+            (go (+ k 1)
+                (+ width (node-width (record-ref it node)))
+                (and plain
+                     (empty? (record-ref it lead))
+                     (none? (record-ref it trail))
+                     (node-plain? (record-ref it node)))
+                (or spans (and (> k 0) (record-ref it broke)) (node-spans? (record-ref it node))))))))
+  (Group (id id)
+         (prefix prefix)
+         (open open)
+         (items items)
+         (tail tail)
+         (width (+ width
+                   (prefix-width prefix)
+                   2
+                   (if (> n 0)
+                       (- n 1)
+                       0)))
+         (plain plain)
+         (spans spans)))
+
+;; What has been parsed: the items, the comments after them, and the tokens
+;; left, starting with the closing bracket.
+(type (: Parsed (Record (: items (Vec Item))
+                        (: tail (List Note))
+                        (: rest (List Tok)))))
+
+;; Parses items up to a closing bracket or the end. `next-id` numbers the lists.
+(: parse (-> (List Tok) (-> int) Parsed))
+(defun (parse toks next-id)
+  ;; `breaks` counts the line breaks since the last item or comment, and
+  ;; `indent` is the space the current line starts with. `notes` holds comments
+  ;; waiting for the item after them, the last first. `prefix` holds tokens
+  ;; written directly before the current one, the last first.
+  (let go ((toks toks)
+           (breaks 0)
+           (indent "")
+           (notes Nil)
+           (prefix Nil)
+           (out Nil))
+    (defun (add node rest)
+      (go rest
+          0
+          ""
+          Nil
+          Nil
+          (Cons (Item (lead (list-reverse notes))
+                      (blank (> breaks 1))
+                      (broke (or (> breaks 0) (not (empty? notes))))
+                      (space (if (string-empty? indent)
+                                 " "
+                                 indent))
+                      (node node)
+                      (trail None))
+                out)))
+    (defun (done rest)
+      (Parsed (items (list->vec (list-reverse out))) (tail (list-reverse notes)) (rest rest)))
+    (match toks
+      (Nil (done Nil))
+      ((Cons (TClose _) _) (done toks))
+      ((Cons TNewline rest) (go rest (+ breaks 1) "" notes prefix out))
+      ((Cons (TSpace s) rest) (go rest breaks s notes prefix out))
+      ((Cons (TComment s) rest)
+       (match out
+         ((Cons it earlier) #:when (and (= breaks 0) (empty? notes) (none? (record-ref it trail)))
+          (go rest 0 "" notes Nil (Cons (record-set it (trail (Some s))) earlier)))
+         (_
+          (def n (Note (text s) (indent indent) (blank (> breaks 1))))
+          (go rest 0 "" (Cons n notes) Nil out))))
+      ((Cons (TOpen b) rest)
+       (def id (next-id))
+       (def inner (parse rest next-id))
+       (def after
+         (match (record-ref inner rest)
+           ((Cons _ r) r)
+           (Nil Nil)))
+       (add (Branch
+             (make-group id (list-reverse prefix) b (record-ref inner items) (record-ref inner tail)))
+            after))
+      ((Cons t rest)
+       (def glued?
+         (match t
+           ((TAtom _)
+            (match rest
+              ((Cons (TOpen _) _) #t)
+              ((Cons (TStr _) _) #t)
+              ((Cons (TAtom _) _) #t)
+              (_ #f)))
+           ;; Two strings with nothing between them, as `#""` and `""`.
+           ((TStr _)
+            (match rest
+              ((Cons (TStr _) _) #t)
+              ((Cons (TAtom _) _) #t)
+              (_ #f)))
+           (_ #f)))
+       (if glued?
+           (go rest breaks indent notes (Cons t prefix) out)
+           (add (Leaf (list-reverse (Cons t prefix))) rest))))))
+
+;; ---------------------------------------------------------------------------
+;; Measures
+;;
+;; A layout is chosen the way the pretty printer behind `raco fmt` does it
+;; ("A Pretty Expressive Printer", Porncharoenwase et al., 2023). Laying out a
+;; form at a column gives a set of measures, one per layout worth keeping. A
+;; layout is dropped if another one costs no more and ends no further right.
+
+;; What a layout writes.
+(type (: Rope (Union Empty
+                     Blank
+                     Break
+                     (: Text Tok)
+                     (: Flat Node)
+                     (: Join Rope Rope))))
+
+;; A layout: the column after it, its cost, and what it writes. The cost is
+;; compared part by part, in this order:
+;; - `over`: the columns past `wide`, each line's squared.
+;; - `lines`: the line breaks.
+;; - `style`: what the less preferred layouts add.
+(type (: Measure (Record (: last int)
+                         (: over int)
+                         (: lines int)
+                         (: style int)
+                         (: rope Rope))))
+
+;; What `width` columns of text at `col` add to `over`. The parts of one line
+;; add up to what the line costs as a whole.
+(: overflow (-> int int int))
+(defun (overflow col width)
+  ;; Capped so that the square cannot overflow.
+  (def end (+ col width))
+  (def stop
+    (if (> end 5000)
+        5000
+        end))
+  (cond
+    ((<= stop wide) 0)
+    (else
+     (def a
+       (cond
+         ((> col 5000) (- 5000 wide))
+         ((> col wide) (- col wide))
+         (else 0)))
+     (def b (- stop wide))
+     (- (* b b) (* a a)))))
+
+(: text-measure (-> int int Rope Measure))
+(defun (text-measure col width rope)
+  (Measure (last (+ col width)) (over (overflow col width)) (lines 0) (style 0) (rope rope)))
+
+(: cost<=? (-> Measure Measure bool))
+(defun (cost<=? a b)
+  (cond
+    ((not (= (record-ref a over) (record-ref b over))) (< (record-ref a over) (record-ref b over)))
+    ((not (= (record-ref a lines) (record-ref b lines)))
+     (< (record-ref a lines) (record-ref b lines)))
+    (else (<= (record-ref a style) (record-ref b style)))))
+
+;; `a` followed by `b`, which was laid out from where `a` ends.
+(: then (-> Measure Measure Measure))
+(defun (then a b)
+  (Measure (last (record-ref b last))
+           (over (+ (record-ref a over) (record-ref b over)))
+           (lines (+ (record-ref a lines) (record-ref b lines)))
+           (style (+ (record-ref a style) (record-ref b style)))
+           (rope (Join (record-ref a rope) (record-ref b rope)))))
+
+(: dominates? (-> Measure Measure bool))
+(defun (dominates? a b)
+  (and (<= (record-ref a last) (record-ref b last)) (cost<=? a b)))
+
+;; The set `ms` with `m` in it. The earlier of two equal layouts is kept.
+(: with-measure (-> Measure (List Measure) (List Measure)))
+(defun (with-measure m ms)
+  (if (any? #(dominates? & m) ms)
+      ms
+      (list-append (list-filter #(not (dominates? m &)) ms) (list m))))
+
+(: merged (-> (List Measure) (List Measure) (List Measure)))
+(defun (merged a b)
+  (list-foldl with-measure a b))
+
+(: best (-> (List Measure) Measure))
+(defun (best ms)
+  (match ms
+    ((Cons m rest)
+     (list-foldl (fun (x b)
+                   (if (cost<=? b x)
+                       b
+                       x))
+                 m
+                 rest))
+    (Nil (text-measure 0 0 Empty))))
+
+;; `m`, then a line break and possibly a blank line, then column `col`.
+(: newline-to (-> Measure int bool Measure))
+(defun (newline-to m col blank?)
+  (Measure (last col)
+           (over (record-ref m over))
+           (lines (+ (record-ref m lines) 1))
+           (style (record-ref m style))
+           (rope (Join (record-ref m rope)
+                       (if blank?
+                           (Join Break Break)
+                           Break)))))
+
+;; `m` with `rope` after it, which takes no columns.
+(: with-rope (-> Measure Rope Measure))
+(defun (with-rope m rope)
+  (record-set m (rope (Join (record-ref m rope) rope))))
+
+;; ---------------------------------------------------------------------------
+;; Forms
+
+;; Where a list is, which decides what it is:
+;; - `Code`: an expression, a definition or a declaration.
+;; - `Data`: quoted data, a pattern or a parameter list.
+;; - `Table`: kept in the lines the source has it in.
+;; - `Bindings`, `Binding`: the bindings of a `let`, and one of them.
+;; - `NamedBindings`: the bindings of a named `let`.
+;; - `Arm`, `Clause`: a clause of a `match` and of a `cond`.
+;; - `DefClause`: a clause of a `def*`.
+;; - `InType`: a type.
+(type (: Place (Union Code Data Table Bindings NamedBindings Binding Arm Clause DefClause InType)))
+
+;; The kinds of list, each with its own layouts (see `plans`).
+(type (: Kind (Union KCall
+                     KData
+                     KTable
+                     KBindings
+                     KNamedBindings
+                     KBinding
+                     KArm
+                     KDef
+                     KLoopDef
+                     KDefStar
+                     KDefClause
+                     ;; A head, this many forms on its line, and a body below.
+                     (: KBody int)
+                     ;; As `KBody`, but also allowed on one line.
+                     (: KSmallBody int)
+                     ;; As many forms on the head's line as the source has there.
+                     KKept
+                     ;; A `str`: its lines as written if they fit, or else filled.
+                     KStr
+                     ;; A body right after the head.
+                     KBlock
+                     ;; As `KBlock`, but allowed on one line with a single form.
+                     KSmallBlock
+                     KCond
+                     KMatch
+                     KIf
+                     (: KLet bool)
+                     KLetrec
+                     KLoop
+                     KLoopClause
+                     KLoopDo
+                     KMatchClause
+                     KSetter
+                     KSignature
+                     KArrow
+                     ;; A type with at least two fields or cases that have types.
+                     KFields
+                     ;; The entries of a hash macro.
+                     KEntries
+                     KImport
+                     KExport)))
+
+(: item-at (-> Group int Node))
+(defun (item-at g k)
+  (if (and (>= k 0) (< k (vec-length (record-ref g items))))
+      (record-ref (vec-ref (record-ref g items) k) node)
+      (Leaf Nil)))
+
+(: head-of (-> Group string))
+(defun (head-of g)
+  (without-prefix (node-atom (item-at g 0))))
+
+;; The head of a list, and "" for any other node.
+(: head-atom (-> Node string))
+(defun (head-atom n)
+  (match n
+    ((Branch g) (node-atom (item-at g 0)))
+    (_ "")))
+
+;; Whether a node is a clause of a loop, such as `(:for x xs)`.
+(: loop-clause? (-> Node bool))
+(defun (loop-clause? n)
+  (def head (head-atom n))
+  (and (string-starts-with? head ":") (> (string-length head) 1)))
+
+;; Returns the number of items of `g` that `p` holds for.
+(: count-items (-> Group (-> Node bool) int))
+(defun (count-items g p)
+  (def items (record-ref g items))
+  (let go ((k 0)
+           (n 0))
+    (if (= k (vec-length items))
+        n
+        (go (+ k 1)
+            (if (p (record-ref (vec-ref items k) node))
+                (+ n 1)
+                n)))))
+
+(: table-head? (-> string bool))
+(defun (table-head? head)
+  (match head
+    ((or "import/extern" "import/class" "defeffect") #t)
+    (_ #f)))
+
+(: loop-head? (-> string bool))
+(defun (loop-head? head)
+  (match head
+    ((or "loop" ":loop" "subloop" ":subloop" "seql") #t)
+    (_ #f)))
+
+(: let-name? (-> string bool))
+(defun (let-name? raw)
+  (match (list-drop-while #(= & #\,) (string->list raw))
+    ((Cons c _) (char-alphabetic? c))
+    (Nil #f)))
+
+(: keyword-arg? (-> string bool))
+(defun (keyword-arg? raw)
+  (and (string-starts-with? raw "#:") (> (string-length raw) 2)))
+
+;; Whether `g` is a record or a union of several fields or cases, which go on a
+;; line each.
+(: fields? (-> Group string bool))
+(defun (fields? g head)
+  (and (> (count-items g #(= (head-atom &) ":")) 1)
+       (match head
+         ((or "Record" "Struct" "Union") #t)
+         (_ #f))))
+
+;; Whether `g` is the list of a hash macro, `#map(...)`.
+(: hash-macro? (-> Group bool))
+(defun (hash-macro? g)
+  (match (record-ref g prefix)
+    ((Cons (TAtom s) Nil) (and (string-starts-with? s "#") (not (prefix-only? s))))
+    (_ #f)))
+
+;; What the list `g` is in `place`.
+(: kind-of (-> Group Place Kind))
+(defun (kind-of g place)
+  (def head (head-of g))
+  (def quoted?
+    (match (record-ref g prefix)
+      ((Cons (TAtom "'") Nil) #t)
+      (_ #f)))
+  (match place
+    (Table KTable)
+    (_ #:when quoted? KData)
+    (_ #:when (= (record-ref g open) "[") KData)
+    (Code #:when (and (hash-macro? g) (node-list? (item-at g 0))) KEntries)
+    (Data KData)
+    (Bindings KBindings)
+    (NamedBindings KNamedBindings)
+    (Binding KBinding)
+    (Arm KArm)
+    (Clause
+     (match head
+       (":def" KLoopDef)
+       (":match" KMatchClause)
+       (_ KArm)))
+    (DefClause KDefClause)
+    (InType
+     (cond
+       ((= head ":") KSignature)
+       ((string-ends-with? head "->") KArrow)
+       ((fields? g head) KFields)
+       (else KCall)))
+    (Code
+     (if (= (record-ref g open) "{")
+         KCall
+         (code-kind g head)))))
+
+(: code-kind (-> Group string Kind))
+(defun (code-kind g head)
+  (match head
+    ("" KCall)
+    ("if" KIf)
+    ("cond" KCond)
+    ((or "match" "case" "syntax-match") KMatch)
+    ("let" (KLet (let-name? (node-atom (item-at g 1)))))
+    ((or "let*" "with-open" "parameterize" "parameterize*") (KLet #f))
+    ("letrec" KLetrec)
+    ((or "def" "def/mutable") KDef)
+    (":def" KLoopDef)
+    ("def*" KDefStar)
+    ((or "defun" "defbjo" "defbjouble" "def/trait" "def/macro" "def/pattern" "when" "unless"
+         "when-let" "if-let" "with-cancel" "with-deadline" "with-response" "with-run" "with-return")
+     (KBody 1))
+    ((or "fun" "bjoroutine" "type/derive") (KSmallBody 1))
+    ("let/mono" (KBody 2))
+    ((or "begin" "seq") KBlock)
+    ("str" KStr)
+    ;; In an `impl`, `(type %elem int)` sets an associated type.
+    ("type" #:when (not (node-list? (item-at g 1))) KCall)
+    ((or "bjo" "spawn" "spawn/daemon" "spawn/detached" "with-shield" "time-it" "try" "type"
+         "type-rec")
+     KSmallBlock)
+    ((or "import") KImport)
+    ((or "export" "re-export") KExport)
+    (":" KSignature)
+    (":do" KLoopDo)
+    (":match" KMatchClause)
+    ((or "impl" "impl/extern" ":doc") KKept)
+    (_
+     (cond
+       ((table-head? head) KTable)
+       ((record-setter? head) KSetter)
+       ((and (loop-head? head) (> (count-items g loop-clause?) 0)) KLoop)
+       ((and (string-starts-with? head ":") (> (string-length head) 1)) KLoopClause)
+       ((and (> (string-length head) 3)
+             (or (string-starts-with? head "def") (string-starts-with? head "with-")))
+        KKept)
+       (else KCall)))))
+
+;; The place of item `k` of `g`, which is `kind` in `place`.
+(: place-of (-> Group Place Kind int Place))
+(defun (place-of g place kind k)
+  (match kind
+    (KTable Table)
+    (KData
+     (match place
+       (Code #:when (and (= (record-ref g open) "[") (empty? (record-ref g prefix))) Code)
+       (_ Data)))
+    (KBindings Binding)
+    (KNamedBindings Binding)
+    (KBinding
+     (if (= k 0)
+         Data
+         Code))
+    (KArm
+     (if (and (= k 0) (= place Arm))
+         Data
+         Code))
+    (KDef
+     (cond
+       ((= k 1) Data)
+       ((and (> k 2) (= (node-atom (item-at g (leave-index g))) ":leave") (> k (leave-index g))) Arm)
+       (else Code)))
+    (KLoopDef
+     (if (= k 1)
+         Data
+         Code))
+    (KDefStar DefClause)
+    (KDefClause
+     (if (= k 0)
+         Data
+         Code))
+    (KCond Clause)
+    (KMatch
+     (if (> k 1)
+         Arm
+         Code))
+    (KMatchClause
+     (if (= k 1)
+         Data
+         Code))
+    ((KLet named?)
+     (cond
+       ((not (= k (if named? 2 1))) Code)
+       (named? NamedBindings)
+       (else Bindings)))
+    (KLetrec
+     (if (= k 1)
+         Bindings
+         Code))
+    ((KBody _)
+     (match (head-of g)
+       ((or "defun" "defbjo" "defbjouble")
+        (if (= k 1)
+            Data
+            Code))
+       (_ Code)))
+    ((KSmallBody _)
+     (if (= k 1)
+         Data
+         Code))
+    (KSignature
+     (if (= k 0)
+         Code
+         InType))
+    (KArrow InType)
+    (KFields InType)
+    (KCall
+     (match place
+       (InType InType)
+       (_ Code)))
+    (_ Code)))
+
+;; The index of the `:leave` of a `def`, or one past its items.
+(: leave-index (-> Group int))
+(defun (leave-index g)
+  (def items (record-ref g items))
+  (let go ((k 0))
+    (cond
+      ((= k (vec-length items)) k)
+      ((= (node-atom (record-ref (vec-ref items k) node)) ":leave") k)
+      (else (go (+ k 1))))))
+
+;; Whether the form itself, whatever is in it, may be on one line.
+(: one-line? (-> Group Kind bool))
+(defun (one-line? g kind)
+  (def n (vec-length (record-ref g items)))
+  (match kind
+    (KTable (= n 0))
+    (KBindings (<= n 1))
+    ;; Two bindings stay on one line if the source has them on one.
+    (KNamedBindings (or (<= n 1) (and (<= n 2) (not (record-ref g spans)))))
+    (KArm
+     (<= n
+         (if (= (node-atom (item-at g 1)) "#:when")
+             4
+             2)))
+    (KDef (def-one-line? g))
+    (KLoopDef (def-one-line? g))
+    (KDefClause (def-one-line? g))
+    ;; A function of one straight-line body form stays on the line if the
+    ;; source has it there.
+    ((KBody k)
+     (or (<= n (+ k 1))
+         (and (= n (+ k 2))
+              (match (head-of g)
+                ((or "defun" "defbjo" "defbjouble") #t)
+                (_ #f))
+              (not (record-ref g spans))
+              (straight-line? (item-at g (+ k 1))))))
+    ((KSmallBody k) (<= n (+ (head-line g k) 2)))
+    (KKept (not (record-ref g spans)))
+    (KStr (not (record-ref g spans)))
+    (KBlock (<= n 2))
+    (KSmallBlock (or (<= n 2) (and (= (head-of g) "try") (keyword-arg? (node-atom (item-at g 2))))))
+    (KCond (<= n 1))
+    ;; A single arm stays on the line if the source has it there.
+    (KMatch (or (<= n 2) (and (= n 3) (not (record-ref g spans)))))
+    (KMatchClause
+     (<= n
+         (if (= (node-atom (item-at g 3)) "#:when")
+             6
+             4)))
+    ;; A ternary `if` stays on the line if the source has it there.
+    (KIf
+     (or (= (count-items g node-list?) 0)
+         (and (not (record-ref g spans)) (= (count-items g straight-line?) n))))
+    ((KLet _) (<= n 2))
+    (KLetrec (<= n 2))
+    (KDefStar (<= n 2))
+    (KFields #f)
+    (KLoop (<= (count-items g loop-clause?) 1))
+    (KLoopDo (<= n 2))
+    (_ #t)))
+
+;; Whether `k` is a kind of form that branches, binds or has a body.
+(: control-kind? (-> Kind bool))
+(defun (control-kind? k)
+  (match k
+    (KIf #t)
+    (KCond #t)
+    (KMatch #t)
+    ((KLet _) #t)
+    (KLetrec #t)
+    (KLoop #t)
+    ((KBody _) #t)
+    ((KSmallBody _) #t)
+    (KBlock #t)
+    (KSmallBlock #t)
+    (KDef #t)
+    (KDefStar #t)
+    (KKept #t)
+    (_ #f)))
+
+;; Whether `n` is straight-line code: no list in it is a form that branches,
+;; binds or has a body (see `control-kind?`).
+(: straight-line? (-> Node bool))
+(defun (straight-line? n)
+  (match n
+    ((Leaf _) #t)
+    ((Branch g)
+     (and (not (control-kind? (code-kind g (head-of g))))
+          (= (count-items g straight-line?) (vec-length (record-ref g items)))))))
+
+;; Of the failure parts, only `:propagate` may share the line.
+(: def-one-line? (-> Group bool))
+(defun (def-one-line? g)
+  (def failing (fun (n) (and (failure-keyword? (node-atom n)) (not (= (node-atom n) ":propagate")))))
+  (= (count-items g failing) 0))
+
+;; ---------------------------------------------------------------------------
+;; Rewriting
+;;
+;; `bjo fmt --rewrite` changes the tree before it is laid out:
+;;
+;; - `(case k ((5) ...))` becomes `(case k (5 ...))`.
+;; - An `if` whose else branch is another test, an `if` or a `cond`, becomes a
+;;   `cond`. Bindings before the test become `:def` clauses, and those before
+;;   the last body become `def`s in the `else`.
+;; - An `if` whose then branch is a `(let () ...)` becomes a `cond`.
+;; - A `let` that ends a body becomes `def`s.
+;; - An `if` with a branch that is a `let` with a `def` in its body becomes a
+;;   `cond`, and the `let` `def`s.
+;; - A two-arm `match` that ends a body in return position becomes a `def`.
+;;
+;; A `let` is kept (see `defs-of`) if it binds a function, or if a `def` might
+;; not mean the same. Names are not resolved: a name is taken to be used
+;; wherever it is written. Quoted data, templates, patterns, types, tables and
+;; hash macros are not changed, and neither is a form with a comment that would
+;; have no place.
+;;
+;; Every rewrite keeps the order of what is written, which `kept-by-rewrite`
+;; checks, but a match as a `def` (see "A match in return position"), which
+;; `rewrite-kept?` checks.
+
+;; What the rewrites may add or remove, besides brackets.
+(: rewritable? (-> string bool))
+(defun (rewritable? s)
+  (match s
+    ((or "if" "cond" "else" "let" "let*" "def" ":def" "begin" ":propagate" ":leave-with" ":leave") #t)
+    (_ #f)))
+
+;; The tokens a rewrite keeps, in order.
+(: kept-by-rewrite (-> (List Tok) (List string)))
+(defun (kept-by-rewrite toks)
+  (significant (list-filter (fun (t)
+                              (match t
+                                ((TOpen _) #f)
+                                ((TClose _) #f)
+                                ((TAtom s) (not (rewritable? s)))
+                                (_ #t)))
+                            toks)))
+
+;; Whether `--rewrite` may rewrite the tokens: they have `(std prelude)` in
+;; code, or no `import` or `export` at all, as a snippet has. A module under
+;; the prelude may have no `cond`, or one whose clauses are not bodies, so it
+;; is left as it is.
+(: rewritable-module? (-> (List Tok) bool))
+(defun (rewritable-module? toks)
+  (let go ((ts (list-filter meaningful? toks))
+           (module? #f))
+    (match ts
+      ((Cons (TOpen "(") (Cons (TAtom "std") (Cons (TAtom "prelude") (Cons (TClose _) _)))) #t)
+      ((Cons (TOpen "(") (Cons (TAtom (or "import" "export")) rest)) (go rest #t))
+      ((Cons _ rest) (go rest module?))
+      (Nil (not module?)))))
+
+;; Whether the tokens `wanted` keep those of `toks` that a rewrite must keep,
+;; with `dropped` the ones it dropped. With none dropped the order is kept too.
+;; A match that is a `def` drops its `match` and moves its failure arm ahead of
+;; the body it keeps, so then the tokens are compared as a multiset.
+(: rewrite-kept? (-> (List Tok) (List string) (List Tok) bool))
+(defun (rewrite-kept? wanted dropped toks)
+  (if (empty? dropped)
+      (= (kept-by-rewrite wanted) (kept-by-rewrite toks))
+      (= (list-sort (list-append dropped (kept-by-rewrite wanted)))
+         (list-sort (kept-by-rewrite toks)))))
+
+;; The comment of the note `n`.
+(: note-comment (-> Note Tok))
+(defun (note-comment n)
+  (TComment (record-ref n text)))
+
+;; Every token of `items` and the comments after them, without the spacing and
+;; before `out`, the last first.
+(: all-toks (-> (Vec Item) (List Note) (List Tok) (List Tok)))
+(defun (all-toks items tail out)
+  (defun (notes ns (: out (List Tok)))
+    (list-foldl (fun (c out) (Cons (note-comment c) out)) out ns))
+  (let go ((k 0)
+           (out out))
+    (cond
+      ((= k (vec-length items)) (notes tail out))
+      (else
+       (def it (vec-ref items k))
+       (def led (notes (record-ref it lead) out))
+       (def done
+         (match (record-ref it node)
+           ((Leaf toks) (list-foldl Cons led toks))
+           ((Branch g)
+            (def opened
+              (Cons (TOpen (record-ref g open)) (list-foldl Cons led (record-ref g prefix))))
+            (Cons (TClose (partner (record-ref g open)))
+                  (all-toks (record-ref g items) (record-ref g tail) opened)))))
+       (go (+ k 1)
+           (match (record-ref it trail)
+             ((Some s) (Cons (TComment s) done))
+             (None done)))))))
+
+(: new-item (-> Node Item))
+(defun (new-item node)
+  (Item (lead Nil) (blank #f) (broke #t) (space " ") (node node) (trail None)))
+
+(: new-atom (-> string Item))
+(defun (new-atom s)
+  (new-item (Leaf (list (TAtom s)))))
+
+(: new-list (-> (-> int) (List Item) (List Note) Node))
+(defun (new-list next-id items tail)
+  (Branch (make-group (next-id) Nil "(" (list->vec items) tail)))
+
+;; `items` with the comments of `it` before the first.
+(: led-by (-> Item (List Item) (List Item)))
+(defun (led-by it items)
+  (match items
+    (Nil Nil)
+    ((Cons a rest)
+     (Cons (record-set a (lead (list-append (record-ref it lead) (record-ref a lead)))
+                         (blank (or (record-ref it blank) (record-ref a blank))))
+           rest))))
+
+(: items-between (-> Group int int (List Item)))
+(defun (items-between g from to)
+  (loop (:for i (range from to))
+        (:acc out (listing (vec-ref (record-ref g items) i)))
+    => out))
+
+(: items-from (-> Group int (List Item)))
+(defun (items-from g k)
+  (items-between g k (vec-length (record-ref g items))))
+
+(: uncommented? (-> Item bool))
+(defun (uncommented? it)
+  (and (empty? (record-ref it lead)) (none? (record-ref it trail))))
+
+;; The list that `it` is, if it is in round brackets, has no prefix and has no
+;; comment after it or at its head.
+(: bare-list (-> Item (Option Group)))
+(defun (bare-list it)
+  (match (record-ref it node)
+    ((Branch g) #:when (and (none? (record-ref it trail)) (bare-group? g)) (Some g))
+    (_ None)))
+
+(: bare-group? (-> Group bool))
+(defun (bare-group? g)
+  (and (empty? (record-ref g prefix))
+       (= (record-ref g open) "(")
+       (> (vec-length (record-ref g items)) 0)
+       (uncommented? (vec-ref (record-ref g items) 0))))
+
+;; Whether the atom or string `s` has the name `name` in it. Parts of a name
+;; such as `x.y`, and what is in the holes of a string, count.
+(: text-mentions? (-> string string bool))
+(defun (text-mentions? s name)
+  (def part? (fun (c) (and (symbol-char? c) (not (any? #(= & c) (list #\. #\# #\@ #\` #\$))))))
+  (def cs (string->vec s))
+  (def n (vec-length cs))
+  (if (string-contains? s name)
+      (or (any? #(not (part? &)) (string->list name))
+          (let go ((k 0)
+                   (start 0))
+            (cond
+              ((= k n) (= (text-between cs start k) name))
+              ((part? (vec-ref cs k)) (go (+ k 1) start))
+              ((= (text-between cs start k) name) #t)
+              (else (go (+ k 1) (+ k 1))))))
+      #f))
+
+(: mentions? (-> Node string bool))
+(defun (mentions? n name)
+  (match n
+    ((Leaf toks) (any? #(text-mentions? (tok-text &) name) toks))
+    ((Branch g)
+     (or (any? #(text-mentions? (tok-text &) name) (record-ref g prefix))
+         (any? #(mentions? (record-ref & node) name) (items-from g 0))))))
+
+;; The names that what a `let` binds gives, if a `def` may have it as its
+;; pattern: a name, or a `(Tuple a b)` of them. A capital might make the name a
+;; constructor in a pattern.
+(: bound-names (-> Node (Option (List string))))
+(defun (bound-names n)
+  (defun (name? s)
+    (match (string->list s)
+      ((Cons c _) (and (char-alphabetic? c) (not (char-upper-case? c))))
+      (Nil #f)))
+  (match n
+    ((Branch g) #:when (= (head-of g) "Tuple")
+     (def names (list-map #(node-atom (record-ref & node)) (items-from g 1)))
+     (if (and (bare-group? g) (all? name? names))
+         (Some names)
+         None))
+    (_
+     (def s (node-atom n))
+     (if (name? s)
+         (Some (list s))
+         None))))
+
+(: function? (-> Node bool))
+(defun (function? n)
+  (match n
+    ((Branch g)
+     (or (= (head-of g) "fun")
+         (match (record-ref g prefix)
+           ((Cons (TAtom "#") Nil) #t)
+           (_ #f))))
+    (_ #f)))
+
+;; A `let` as definitions: the items `def` or `:def` goes before, what they
+;; bind, and the body.
+(type (: Defs (Record (: bindings (List (Tuple Item (List Item))))
+                      (: names (List string))
+                      (: body (List Item))
+                      (: tail (List Note)))))
+
+;; The definitions of the `let` or `let*` that `it` is. None if one of them
+;; - binds a function, or a name its own value has in it, which a `def` of a
+;;   function sees as itself;
+;; - has the name of an earlier one, or in a `let` mentions it, where the
+;;   bindings do not see each other.
+;; None, too, if the body defines functions: they might be seen by the values.
+(: defs-of (-> Item (Option Defs)))
+(defun (defs-of it)
+  (def (Some g) (bare-list it)
+    :leave-with None)
+  (def all (items-from g 0))
+  (match all
+    ((Cons _ (Cons bs (Cons first rest)))
+     (def bindings
+       (match (record-ref bs node)
+         ((Branch b)
+          (if (and (uncommented? bs)
+                   (empty? (record-ref b prefix))
+                   (= (record-ref b open) "(")
+                   (empty? (record-ref b tail)))
+              (Some (items-from b 0))
+              None))
+         (_ None)))
+     (def body (Cons first rest))
+     (def let? (= (head-of g) "let"))
+     (cond
+       ((not (or let? (= (head-of g) "let*"))) None)
+       ((any? #(= (head-atom (record-ref & node)) "defun") body) None)
+       (else
+        (def (Some bound) bindings
+          :leave-with None)
+        (let go ((left bound)
+                 (names Nil)
+                 (out Nil))
+          (match left
+            (Nil
+             (Some (Defs (bindings (list-reverse out))
+                         (names names)
+                         (body body)
+                         (tail (record-ref g tail)))))
+            ((Cons b more)
+             (def (Some pair) (bare-list b)
+               :leave-with None)
+             (def target (item-at pair 0))
+             (def value (item-at pair 1))
+             (def (Some new) (bound-names target)
+               :leave-with None)
+             (cond
+               ((not (= (vec-length (record-ref pair items)) 2)) None)
+               ((not (empty? (record-ref pair tail))) None)
+               ((function? value) None)
+               ((any? #(mentions? value &) new) None)
+               ((any? (fun (n) (any? #(= & n) names)) new) None)
+               ((and let? (any? #(mentions? value &) names)) None)
+               (else
+                (go more (list-append new names) (Cons (Tuple b (items-from pair 0)) out))))))))))
+    (_ None)))
+
+;; The definitions written with `head`, `def` or `:def`.
+(: written-defs (-> (-> int) string Defs (List Item)))
+(defun (written-defs next-id head ds)
+  (list-map (fun (pair)
+              (match pair
+                ((Tuple b items)
+                 (record-set b (node (new-list next-id (Cons (new-atom head) items) Nil))))))
+            (record-ref ds bindings)))
+
+;; The forms `it` is in a body, and the comments after them. A `begin` and a
+;; `(let () ...)` are their forms, and other forms themselves. With `lets?` a
+;; `let` is its definitions and its body.
+(: body-of (-> (-> int) bool Item (Tuple (List Item) (List Note))))
+(defun (body-of next-id lets? it)
+  (match (bare-list it)
+    ((Some g) #:when (and (= (head-of g) "begin") (> (vec-length (record-ref g items)) 1))
+     (Tuple (led-by it (items-from g 1)) (record-ref g tail)))
+    (_
+     (match (defs-of it)
+       ((Some ds) #:when (or lets? (empty? (record-ref ds bindings)))
+        (Tuple (led-by it (list-append (written-defs next-id "def" ds) (record-ref ds body)))
+               (record-ref ds tail)))
+       (_ (Tuple (list it) Nil))))))
+
+;; The test, the then branch and the else branch of an `if`.
+(: if-parts (-> Group (Option (Tuple Item Item Item))))
+(defun (if-parts g)
+  (if (and (bare-group? g) (= (head-of g) "if") (empty? (record-ref g tail)))
+      (match (items-from g 1)
+        ((Cons test (Cons a (Cons b Nil))) #:when (empty? (record-ref test lead))
+         (Some (Tuple test a b)))
+        (_ None))
+      None))
+
+(: bare-if (-> Item (Option (Tuple Item Item Item))))
+(defun (bare-if it)
+  (def (Some g) (bare-list it)
+    :leave-with None)
+  (if-parts g))
+
+(: bare-cond (-> Item (Option (List Item))))
+(defun (bare-cond it)
+  (def (Some g) (bare-list it)
+    :leave-with None)
+  (if (and (= (head-of g) "cond")
+           (empty? (record-ref g tail))
+           (> (vec-length (record-ref g items)) 1))
+      (Some (items-from g 1))
+      None))
+
+;; Whether `it` is a test, or bindings and then one, which make clauses.
+(: leads-to-test? (-> Item bool))
+(defun (leads-to-test? it)
+  (or (some? (bare-if it))
+      (some? (bare-cond it))
+      (match (only-body it)
+        ((Some (Tuple _ inner)) (leads-to-test? inner))
+        (None #f))))
+
+;; A `let` with one form in its body, and that form.
+(: only-body (-> Item (Option (Tuple Defs Item))))
+(defun (only-body it)
+  (def (Some ds) (defs-of it)
+    :leave-with None)
+  (match (record-ref ds body)
+    ((Cons inner Nil) #:when (and (empty? (record-ref ds tail)) (none? (record-ref inner trail)))
+     (Some (Tuple ds inner)))
+    (_ None)))
+
+;; A clause `(test ...)` whose body is `it`. The comment after `it` goes after
+;; the clause.
+(: clause-of (-> (-> int) bool Item Item Item))
+(defun (clause-of next-id lets? test it)
+  (def (Tuple forms tail) (body-of next-id lets? it))
+  (match (Tuple forms tail)
+    ((Tuple (Cons only Nil) Nil)
+     (def clause (new-item (new-list next-id (list test (record-set only (trail None))) Nil)))
+     (record-set clause (trail (record-ref only trail))))
+    (_ (new-item (new-list next-id (Cons test forms) tail)))))
+
+;; The clauses for the else branch `it`.
+(: else-clauses (-> (-> int) Item (List Item)))
+(defun (else-clauses next-id it)
+  (match (bare-if it)
+    ((Some (Tuple test a b))
+     (led-by it (Cons (clause-of next-id #f test a) (else-clauses next-id b))))
+    (None
+     (match (bare-cond it)
+       ((Some clauses) (led-by it clauses))
+       (None
+        (match (only-body it)
+          ((Some (Tuple ds inner)) #:when (leads-to-test? inner)
+           (led-by it (list-append (written-defs next-id ":def" ds) (else-clauses next-id inner))))
+          (_
+           (def unled (record-set it (lead Nil) (blank #f)))
+           (led-by it (list (clause-of next-id #t (new-atom "else") unled))))))))))
+
+;; Whether `it` is a `let` with bindings and a `def` in its body, which mixes
+;; the two ways of binding. A `def` of a name the `let` binds keeps it a `let`.
+(: mixed-let? (-> Item bool))
+(defun (mixed-let? it)
+  (def (Some ds) (defs-of it)
+    :leave-with #f)
+  (def defs (list-filter #(= (head-atom (record-ref & node)) "def") (record-ref ds body)))
+  (and (not (empty? (record-ref ds bindings)))
+       (not (empty? defs))
+       (not (any? (fun (d)
+                    (match (record-ref d node)
+                      ((Branch dg) (any? #(mentions? (item-at dg 1) &) (record-ref ds names)))
+                      (_ #t)))
+                  defs))))
+
+;; `g` as a `cond`, if it is an `if` that is to be one: its else branch leads
+;; to another test, or a branch is a `(let () ...)` or a `mixed-let?`.
+(: if->cond (-> (-> int) Group (Option Node)))
+(defun (if->cond next-id g)
+  (def (Some (Tuple test a b)) (if-parts g)
+    :leave-with None)
+  (def block?
+    (match (defs-of a)
+      ((Some ds) (empty? (record-ref ds bindings)))
+      (None #f)))
+  (def mixed? (mixed-let? a))
+  (if (or block? mixed? (mixed-let? b) (leads-to-test? b))
+      (Some (new-list next-id
+                      (Cons (new-atom "cond")
+                            (Cons (clause-of next-id mixed? test a) (else-clauses next-id b)))
+                      Nil))
+      None))
+
+;; The index of the first form of the body of `g`, if it has one whose `let`s
+;; may be `def`s.
+(: body-start (-> Group Place Kind (Option int)))
+(defun (body-start g place kind)
+  (def guard? (fun (k) (= (node-atom (item-at g k)) "#:when")))
+  (match kind
+    ;; What a `:do` binds is in scope in the clauses below.
+    (KArm #:when (= (head-of g) ":do") None)
+    (KArm
+     (Some (if (guard? 1)
+               3
+               1)))
+    (KMatchClause #:when (= place Clause)
+                  (Some (if (guard? 3)
+                            5
+                            3)))
+    ((KLet #t) (Some 3))
+    (_
+     (match (head-of g)
+       ((or "defun" "defbjo" "defbjouble" "fun" "when" "unless" "with-return") #:when (= place Code)
+        (Some 2))
+       (_ None)))))
+
+;; `g` with the `let` that ends its body as `def`s, if it has one. None of the
+;; forms before it may have a name that it binds.
+(: with-last-let (-> (-> int) Group Place Kind (Option Group)))
+(defun (with-last-let next-id g place kind)
+  (def (Some start) (body-start g place kind)
+    :leave-with None)
+  (def last (- (vec-length (record-ref g items)) 1))
+  (cond
+    ((< last start) None)
+    (else
+     (def it (vec-ref (record-ref g items) last))
+     (def (Some ds) (defs-of it)
+       :leave-with None)
+     (def before (items-between g start last))
+     (def clash?
+       (any? (fun (name) (any? #(mentions? (record-ref & node) name) before)) (record-ref ds names)))
+     (if (or clash? (and (not (empty? before)) (empty? (record-ref ds bindings))))
+         None
+         (let ((forms (led-by it (list-append (written-defs next-id "def" ds) (record-ref ds body)))))
+           (Some (make-group (next-id)
+                             (record-ref g prefix)
+                             (record-ref g open)
+                             (list->vec (list-append (items-between g 0 last) forms))
+                             (list-append (record-ref ds tail) (record-ref g tail)))))))))
+
+;; ---------------------------------------------------------------------------
+;; A match in return position as a `def`
+;;
+;; A `match` of two arms that ends a body in the function's return position
+;; becomes a `def` of the one arm's pattern, and that arm's body after it. That
+;; arm unwraps a success, `(Ok ...)` or `(Some ...)`. The other arm is the
+;; failure part:
+;; - an arm that rebuilds its own case, `((Err e) (Err e))`: `:propagate`;
+;; - a single short form that uses none of its arm's names: `:leave-with`;
+;; - any other: `:leave` and the arm.
+;;
+;; The return position is the body of a `defun`, and from there the last form
+;; of an arm of a `match` or a clause of a `cond`. A lambda's body and a loop's
+;; are not: a match reads better there. A `def`'s failure part gives the
+;; innermost body its value, so the rewrite means the same wherever a match
+;; ends a body.
+
+;; Whether `s` is a constructor: it starts with a capital.
+(: constructor? (-> string bool))
+(defun (constructor? s)
+  (match (string->list s)
+    ((Cons c _) (char-upper-case? c))
+    (Nil #f)))
+
+;; Whether `s` is a name a pattern binds.
+(: pattern-name? (-> string bool))
+(defun (pattern-name? s)
+  (match (string->list s)
+    ((Cons c _) (and (char-alphabetic? c) (not (char-upper-case? c))))
+    (Nil #f)))
+
+;; The names a pattern binds, as they are written.
+(: pattern-names (-> Node (List string)))
+(defun (pattern-names n)
+  (match n
+    ((Leaf _)
+     (def s (node-atom n))
+     (if (pattern-name? s)
+         (list s)
+         Nil))
+    ((Branch g)
+     (list-foldl (fun (it out) (list-append (pattern-names (record-ref it node)) out))
+                 Nil
+                 (items-from g 1)))))
+
+;; Whether a pattern is a constructor and fields that are names or `_`: a whole
+;; case, which `:propagate` can rebuild.
+(: whole-case? (-> Node bool))
+(defun (whole-case? n)
+  (match n
+    ((Leaf _) (constructor? (node-atom n)))
+    ((Branch g)
+     (and (bare-group? g)
+          (empty? (record-ref g tail))
+          (constructor? (head-of g))
+          (all? (fun (it)
+                  (def s (node-atom (record-ref it node)))
+                  (and (uncommented? it) (or (= s "_") (pattern-name? s))))
+                (items-from g 1))))))
+
+;; Whether a pattern unwraps a success, `(Ok ...)` or `(Some ...)`: the only
+;; ones a `def` keeps. Another union's cases, such as `Cons` and `Nil`, are a
+;; case analysis, which reads better as a match.
+(: success-pattern? (-> Node bool))
+(defun (success-pattern? n)
+  (match n
+    ((Branch g) (and (bare-group? g) (any? #(= & (head-of g)) (list "Ok" "Some"))))
+    (_ #f)))
+
+;; The tokens of `it` as `kept-by-rewrite` counts them. None if a comment is in
+;; it, which a rewrite that drops it would lose.
+(: dropped-toks (-> Item (Option (List string))))
+(defun (dropped-toks it)
+  (def toks (all-toks (list->vec (list it)) Nil Nil))
+  (if (and (uncommented? it)
+           (not (any? (fun (t)
+                        (match t
+                          ((TComment _) #t)
+                          (_ #f)))
+                      toks)))
+      (Some (kept-by-rewrite toks))
+      None))
+
+;; The text of a node, without the spacing.
+(: node-text (-> Item (List string)))
+(defun (node-text it)
+  (significant (all-toks (list->vec (list (record-set it (lead Nil) (trail None)))) Nil Nil)))
+
+;; A two-arm match's arm: its pattern and its body.
+(type (: MatchArm (Record (: whole Item)
+                          (: pattern Item)
+                          (: body (List Item)))))
+
+(: arm-of (-> Item (Option MatchArm)))
+(defun (arm-of it)
+  (def (Some g) (bare-list it)
+    :leave-with None)
+  (match (items-from g 0)
+    ((Cons pat (Cons first rest)) #:when (and (uncommented? it)
+                                              (empty? (record-ref g tail))
+                                              (uncommented? pat)
+                                              (not (= (node-atom (record-ref first node)) "#:when")))
+     (Some (MatchArm (whole it) (pattern pat) (body (Cons first rest)))))
+    (_ None)))
+
+;; Whether the arm rebuilds its own case: `((Err e) (Err e))`, `(None None)`.
+(: passes-through? (-> MatchArm bool))
+(defun (passes-through? a)
+  (def pat (record-ref a pattern))
+  (match (record-ref a body)
+    ((Cons only Nil)
+     (and (whole-case? (record-ref pat node))
+          (not (any? #(= & "_") (node-text pat)))
+          (= (node-text pat) (node-text only))))
+    (_ #f)))
+
+;; Whether the arm is a single short form: an atom, or a list that is not a
+;; form of its own body or branches.
+(: short-arm? (-> MatchArm bool))
+(defun (short-arm? a)
+  (match (record-ref a body)
+    ((Cons only Nil)
+     (match (head-atom (record-ref only node))
+       ((or "match" "case" "cond" "if" "let" "let*" "when" "unless" "begin" "def" "def*" "loop") #f)
+       (_ #t)))
+    (_ #f)))
+
+;; The `def` that a match becomes: the arm it keeps, and the failure part.
+(type (: Kept (Record (: arm MatchArm)
+                      (: failure (List Item))
+                      (: dropped (List string)))))
+
+;; The arm of the two that the `def` keeps, and its failure part.
+(: kept-arm (-> MatchArm MatchArm (Option Kept)))
+(defun (kept-arm a b)
+  (defun (leaving (: keep MatchArm) (: other MatchArm))
+    (cond
+      ((not (success-pattern? (record-ref (record-ref keep pattern) node))) None)
+      ((passes-through? other)
+       (def (Some gone) (dropped-toks (record-ref other whole))
+         :leave-with None)
+       (if (whole-case? (record-ref (record-ref keep pattern) node))
+           (Some (Kept (arm keep) (failure (list (new-atom ":propagate"))) (dropped gone)))
+           None))
+      (else
+       (def names (pattern-names (record-ref (record-ref other pattern) node)))
+       (def (Cons value Nil) (record-ref other body)
+         :leave-with None)
+       (if (any? #(mentions? (record-ref value node) &) names)
+           (Some (Kept (arm keep)
+                       (failure (list (new-atom ":leave") (record-ref other whole)))
+                       (dropped Nil)))
+           (match (dropped-toks (record-ref other pattern))
+             ((Some gone)
+              (Some (Kept (arm keep) (failure (list (new-atom ":leave-with") value)) (dropped gone))))
+             (None None))))))
+  (def a-through? (passes-through? a))
+  (def b-through? (passes-through? b))
+  (cond
+    ((and a-through? b-through?) None)
+    (b-through? (leaving a b))
+    (a-through? (leaving b a))
+    ((and (short-arm? b) (not (short-arm? a))) (leaving a b))
+    ((and (short-arm? a) (not (short-arm? b))) (leaving b a))
+    (else None)))
+
+;; Whether `g` is a body in the function's return position: a `defun`'s, or
+;; with `tail?` an arm's or a clause's.
+(: return-body? (-> Group Place Kind bool bool))
+(defun (return-body? g place kind tail?)
+  (match kind
+    ((KBody _) (and (= place Code) (any? #(= & (head-of g)) (list "defun" "defbjo" "defbjouble"))))
+    (KArm tail?)
+    (_ #f)))
+
+;; Whether item `k` of `g`, which is `kind` and in return position with
+;; `tail?`, is in return position too.
+(: tail-at? (-> Group Place Kind bool int bool))
+(defun (tail-at? g place kind tail? k)
+  (def last? (= k (- (vec-length (record-ref g items)) 1)))
+  (cond
+    ((return-body? g place kind tail?)
+     (match (body-start g place kind)
+       ((Some start) (and last? (>= k start)))
+       (None #f)))
+    ((not tail?) #f)
+    (else
+     (match kind
+       (KMatch (and (> k 1) (any? #(= & (head-of g)) (list "match" "case"))))
+       (KCond (> k 0))
+       (_ #f)))))
+
+;; `g` with the two-arm `match` that ends its body as a `def`, if it is a body
+;; in return position (see `return-body?`). What the rewrite drops is given to
+;; `drop!`.
+(: with-tail-match (-> (-> int) (-> (List string) Unit) Group Place Kind bool (Option Group)))
+(defun (with-tail-match next-id drop! g place kind tail?)
+  (def (Some start) (if (return-body? g place kind tail?)
+                        (body-start g place kind)
+                        None)
+    :leave-with None)
+  (def last (- (vec-length (record-ref g items)) 1))
+  (def it (vec-ref (record-ref g items) last))
+  (def (Some m) (if (>= last start)
+                    (bare-list it)
+                    None)
+    :leave-with None)
+  (def parts (items-from m 0))
+  (def (Cons _ (Cons scrutinee (Cons first (Cons second Nil)))) parts
+    :leave-with None)
+  (def (Some a) (arm-of first)
+    :leave-with None)
+  (def (Some b) (arm-of second)
+    :leave-with None)
+  (def (Some k) (if (and (= (head-of m) "match") (empty? (record-ref m tail)))
+                    (kept-arm a b)
+                    None)
+    :leave-with None)
+  (def keep (record-ref k arm))
+  (def body (record-ref keep body))
+  (def before (items-between g start last))
+  (def names
+    (list-append (pattern-names (record-ref (record-ref keep pattern) node))
+                 (list-foldl (fun (d out)
+                               (match (record-ref d node)
+                                 ((Branch dg) #:when (= (head-of dg) "def")
+                                  (list-append (pattern-names (item-at dg 1)) out))
+                                 (_ out)))
+                             Nil
+                             body)))
+  (cond
+    ((any? #(= (head-atom (record-ref & node)) "defun") body) None)
+    ((any? (fun (n)
+             (or (mentions? (record-ref scrutinee node) n)
+                 (any? #(mentions? (record-ref & node) n) before)))
+           names)
+     None)
+    (else
+     (drop! (Cons "match" (record-ref k dropped)))
+     (def made
+       (new-item (new-list next-id
+                           (list-append (list (new-atom "def") (record-ref keep pattern) scrutinee)
+                                        (record-ref k failure))
+                           Nil)))
+     (Some (make-group (next-id)
+                       (record-ref g prefix)
+                       (record-ref g open)
+                       (list->vec (list-append (items-between g 0 last) (led-by it (Cons made body))))
+                       (record-ref g tail))))))
+
+;; Whether `n` is a literal that may be a datum of a `case`.
+(: literal? (-> Node bool))
+(defun (literal? n)
+  (match n
+    ((Leaf (Cons (TStr s) Nil)) (not (string-starts-with? s "#")))
+    ((Leaf (Cons (TAtom s) Nil))
+     (match (string->list s)
+       ((Cons #\# _) (or (= s "#t") (= s "#f") (string-starts-with? s "#\\") (keyword-arg? s)))
+       ((Cons #\' _) (and (> (string-length s) 1) (not (prefix-only? s))))
+       ((Cons #\- (Cons c _)) (char-numeric? c))
+       ((Cons c _) (char-numeric? c))
+       (Nil #f)))
+    (_ #f)))
+
+;; A clause of a `case` without the brackets around a single datum.
+(: bare-datum (-> (-> int) Item Item))
+(defun (bare-datum next-id it)
+  (match (record-ref it node)
+    ((Branch g) #:when (bare-group? g)
+     (match (items-from g 0)
+       ((Cons data body)
+        (match (bare-list data)
+          ((Some d) #:when (and (= (vec-length (record-ref d items)) 1)
+                                (empty? (record-ref d tail))
+                                (literal? (item-at d 0)))
+           (def datum (record-set data (node (item-at d 0))))
+           (record-set it (node (new-list next-id (Cons datum body) (record-ref g tail)))))
+          (_ it)))
+       (Nil it)))
+    (_ it)))
+
+;; `g` with the rewrites of the list itself made, as many as there are. With
+;; `tail?` it is in the function's return position (see `tail-at?`).
+(: rewritten-list (-> (-> int) (-> (List string) Unit) Group Place bool Group))
+(defun (rewritten-list next-id drop! g place tail?)
+  (def kind (kind-of g place))
+  (match (if (= place Code)
+             (if->cond next-id g)
+             None)
+    ((Some (Branch made)) made)
+    (_
+     (match (with-last-let next-id g place kind)
+       ((Some made) (rewritten-list next-id drop! made place tail?))
+       (None
+        (match (with-tail-match next-id drop! g place kind tail?)
+          ((Some made) (rewritten-list next-id drop! made place tail?))
+          (None (rewritten-case next-id g kind))))))))
+
+;; A `case` with its single data out of their brackets.
+(: rewritten-case (-> (-> int) Group Kind Group))
+(defun (rewritten-case next-id g kind)
+  (match kind
+    (KMatch #:when (= (head-of g) "case")
+            (make-group (next-id)
+                        (record-ref g prefix)
+                        (record-ref g open)
+                        (list->vec (list-append (items-between g 0 2)
+                                                (list-map #(bare-datum next-id &) (items-from g 2))))
+                        (record-ref g tail)))
+    (_ g)))
+
+;; Whether what is in `g` is code to rewrite.
+(: rewritable-list? (-> Group Place bool))
+(defun (rewritable-list? g place)
+  (def code?
+    (match (record-ref g prefix)
+      (Nil #t)
+      ((Cons (TAtom "#") Nil) #t)
+      (_ #f)))
+  (def in-code?
+    (match place
+      ((or Data Table InType) #f)
+      (_ #t)))
+  (def head?
+    (match (head-of g)
+      ((or "quote" "quasiquote" "syntax" "quasisyntax" ":doc" "import" "export" "re-export") #f)
+      (_ #t)))
+  (and code? in-code? head?))
+
+;; `n` rewritten. With `tail?` it is in the function's return position, and
+;; what a rewrite drops is given to `drop!`.
+(: rewritten (-> (-> int) (-> (List string) Unit) Node Place bool Node))
+(defun (rewritten next-id drop! n place tail?)
+  (match n
+    ((Branch g) #:when (rewritable-list? g place)
+     (def made
+       (if (bare-group? g)
+           (rewritten-list next-id drop! g place tail?)
+           g))
+     (def kind (kind-of made place))
+     (def items
+       (loop (:for k (range 0 (vec-length (record-ref made items))))
+             (:acc out (listing (let ((it (vec-ref (record-ref made items) k)))
+                                  (record-set it (node (rewritten
+                                                        next-id
+                                                        drop!
+                                                        (record-ref it node)
+                                                        (place-of made place kind k)
+                                                        (tail-at? made place kind tail? k)))))))
+         => out))
+     (Branch (make-group (next-id)
+                         (record-ref made prefix)
+                         (record-ref made open)
+                         (list->vec items)
+                         (record-ref made tail))))
+    (_ n)))
+
+;; ---------------------------------------------------------------------------
+;; Plans
+
+;; What comes before an item of a list:
+;; - `Same`: a space. The item before it is kept on one line if it can be.
+;; - `Mark`: as `Same`. The items after it align under this one.
+;; - `Under`: a line break, aligned.
+;; - `(In n)`: a line break, `n` columns in from the bracket. The items after it
+;;   align under this one.
+;; - `Fill`: as `Same` if the item fits on the line, else as `Under`.
+(type (: Gap (Union Same Mark Under (: In int) Fill)))
+
+;; One way to lay out a list: the gap before each item but the first, and what
+;; it adds to the style cost.
+(type (: Plan (Record (: gaps (Vec Gap))
+                      (: style int))))
+
+;; The plan for `g` with the gap `gap` returns for each index. A keyword
+;; argument's value stays with its keyword.
+(: plan (-> Group int (-> int Gap) Plan))
+(defun (plan g style gap)
+  (def n (vec-length (record-ref g items)))
+  (def out (vecbuilder-empty))
+  (let go ((k 0))
+    (when (< k n)
+      (def value?
+        (and (> k 1)
+             (keyword-arg? (node-atom (item-at g (- k 1))))
+             (not (keyword-arg? (node-atom (item-at g k))))))
+      (vecbuilder-add! out
+                       (if value?
+                           Same
+                           (gap k)))
+      (go (+ k 1))))
+  (Plan (gaps (vecbuilder->vec out)) (style style)))
+
+;; The first argument on the head's line and the others under it, or every
+;; argument below the head, `n` columns in.
+(: call-plans (-> Group int (List Plan)))
+(defun (call-plans g n)
+  (list (plan g 0 (fun (k)
+                    (if (= k 1)
+                        Mark
+                        Under)))
+        (plan g 1 (fun (k)
+                    (if (= k 1)
+                        (In n)
+                        Under)))))
+
+;; Every item but the last on the head's line, for a call whose last argument
+;; is a function over several lines.
+(: hugging-plans (-> Group (List Plan)))
+(defun (hugging-plans g)
+  (def n (vec-length (record-ref g items)))
+  (match (head-atom (item-at g (- n 1)))
+    ((or "fun" "bjoroutine") #:when (> n 2)
+     (if (all-plain? g (- n 1))
+         (list (plan g 0 (fun (k)
+                           (if (= k 1)
+                               Mark
+                               Same))))
+         Nil))
+    (_ Nil)))
+
+;; Whether the first `n` items of `g` can be written on one line.
+(: all-plain? (-> Group int bool))
+(defun (all-plain? g n)
+  (let go ((k 0))
+    (or (>= k n) (and (node-plain? (item-at g k)) (go (+ k 1))))))
+
+;; `k` forms on the head's line and the others 2 in.
+(: body-plan (-> Group int int Plan))
+(defun (body-plan g on-line style)
+  (plan g style (fun (k)
+                  (if (<= k on-line)
+                      Same
+                      (In 2)))))
+
+;; Returns how many forms go on the head's line when `k` come before the body: a
+;; return type, `: type`, goes there too.
+(: head-line (-> Group int int))
+(defun (head-line g k)
+  (if (= (node-atom (item-at g (+ k 1))) ":")
+      (+ k 2)
+      k))
+
+;; The forms of a `def`, a `:def` or a `def*` clause whose pattern is item
+;; `first`. The value is on the pattern's line or `below`, and each failure
+;; part is on a line of its own, 2 in.
+;;
+;; A `def*` clause is laid out as a binding of a `let`: a value over several
+;; lines starts on the pattern's line too, if it fits there.
+(: def-plans (-> Group int Gap (List Plan)))
+(defun (def-plans g first below)
+  (def string-value?
+    (match (item-at g (+ first 1))
+      ((Leaf _) #t)
+      (_ #f)))
+  (def parts
+    (list (plan g 0 (fun (k) (def-gap g first below #f k)))
+          (plan g 0 (fun (k) (def-gap g first below #t k)))))
+  (def def*-clause? (= first 0))
+  (if (or def*-clause? string-value? (> (vec-length (record-ref g items)) (+ first 2)))
+      (Cons (plan g 0 (fun (k) (def-gap g first Same #f k))) parts)
+      parts))
+
+;; The gap before item `k` of a `def`. `propagate?` puts `:propagate` on the
+;; value's line.
+(: def-gap (-> Group int Gap bool int Gap))
+(defun (def-gap g first value propagate? k)
+  (def raw (node-atom (item-at g k)))
+  (def before
+    (if (> k 0)
+        (node-atom (item-at g (- k 1)))
+        ""))
+  (cond
+    ((= k first) Mark)
+    ((= k (+ first 1)) value)
+    ((and propagate? (= raw ":propagate")) Same)
+    ((failure-keyword? raw) (In 2))
+    ((= before ":leave") Mark)
+    ((failure-keyword? before) Same)
+    (else Under)))
+
+;; The index of the type in a signature: the first item after the name that is
+;; not a keyword, or the first item if that is an arrow, since the signature then
+;; has no name.
+(: type-index (-> Group int))
+(defun (type-index g)
+  (def n (vec-length (record-ref g items)))
+  (if (string-ends-with? (head-atom (item-at g 1)) "->")
+      1
+      (let go ((k 2))
+        (if (and (< k n) (keyword-arg? (node-atom (item-at g k))))
+            (go (+ k 1))
+            k))))
+
+;; A signature: the `where` and the first marker start a line. The type is on
+;; the name's line or below it.
+(: signature-plan (-> Group int Gap Plan))
+(defun (signature-plan g style type-gap)
+  (def at (type-index g))
+  (def n (vec-length (record-ref g items)))
+  (def first-marker
+    (let go ((k (+ at 1)))
+      (if (or (>= k n) (keyword-arg? (node-atom (item-at g k))))
+          k
+          (go (+ k 1)))))
+  (def out (vecbuilder-empty))
+  (let go ((k 0))
+    (when (< k n)
+      (vecbuilder-add! out
+                       (cond
+                         ((= k 1) Mark)
+                         ((= k at) type-gap)
+                         ((= k first-marker) Under)
+                         ((and (> k at) (< k first-marker)) Under)
+                         ((keyword-arg? (node-atom (item-at g k))) Fill)
+                         (else Same)))
+      (go (+ k 1))))
+  (Plan (gaps (vecbuilder->vec out)) (style style)))
+
+(: plans (-> Group Kind (List Plan)))
+(defun (plans g kind)
+  (def items (record-ref g items))
+  (def n (vec-length items))
+  (defun (broke? k)
+    (record-ref (vec-ref items k) broke))
+  (match kind
+    (KCall (list-append (hugging-plans g) (call-plans g 1)))
+    (KData (data-plans g))
+    (KTable (list (table-plan g)))
+    (KStr (list (fill-plan g)))
+    (KBindings (list (plan g 0 (fun (k) (In 1)))))
+    (KNamedBindings (list (plan g 0 (fun (k) (In 1)))))
+    (KBinding (call-plans g 1))
+    (KArm (arm-plans g))
+    (KDef (def-plans g 1 (In 2)))
+    (KLoopDef (def-plans g 1 Under))
+    (KDefStar (call-plans g 1))
+    (KDefClause (def-plans g 0 (In 1)))
+    ((KBody k) (list (body-plan g (head-line g k) 0)))
+    ((KSmallBody k) (list (body-plan g (head-line g k) 0)))
+    (KKept
+     (def on-line
+       (let go ((k 1))
+         (if (and (< k n) (not (broke? k)))
+             (go (+ k 1))
+             (- k 1))))
+     (def least
+       (if (> on-line 1)
+           1
+           on-line))
+     (if (or (not (record-ref g spans)) (= on-line least))
+         (list (body-plan g least 0))
+         (list (body-plan g on-line 0) (body-plan g least 1))))
+    (KBlock (list (body-plan g 0 0)))
+    (KSmallBlock
+     (def single? (and (<= n 2) (= (head-of g) "type")))
+     (if single?
+         (list (body-plan g 1 0) (body-plan g 0 1))
+         (list (body-plan g 0 0))))
+    (KCond (list (body-plan g 0 0)))
+    (KMatch (list (body-plan g 1 0)))
+    (KMatchClause
+     (list (plan g 0 (fun (k)
+                       (if (or (< k 3) (= (node-atom (item-at g k)) "#:when"))
+                           Same
+                           (In 1))))))
+    (KIf
+     (list (plan g 0 (fun (k)
+                       (if (= k 1)
+                           Mark
+                           Under)))))
+    ((KLet named?) (list (body-plan g (if named? 2 1) 0)))
+    (KLetrec (call-plans g 2))
+    (KLoop (list (loop-plan g)))
+    (KLoopClause
+     (list (plan g 0 (fun (k)
+                       (cond
+                         ((= k 1) Mark)
+                         ((= k 2) Same)
+                         (else Under))))
+           (plan g 1 (fun (k)
+                       (if (= k 1)
+                           Mark
+                           Under)))))
+    (KLoopDo (call-plans g 1))
+    (KSetter
+     (def stacked
+       (plan g 0 (fun (k)
+                   (cond
+                     ((= k 1) Same)
+                     ((= k 2) Mark)
+                     (else Under)))))
+     (if (and (> n 2) (node-plain? (item-at g 1)))
+         (Cons stacked (call-plans g 1))
+         (call-plans g 1)))
+    (KSignature
+     (cond
+       ((<= n 2) (call-plans g 1))
+       ((> (type-index g) 2) (list (signature-plan g 0 Under)))
+       (else (list (signature-plan g 0 Same) (signature-plan g 1 Under)))))
+    (KArrow (list (arrow-plan g)))
+    (KFields (call-plans g 1))
+    (KEntries (data-plans g))
+    (KImport (call-plans g 2))
+    (KExport
+     (list (plan g 0 (fun (k)
+                       (cond
+                         ((= k 1) (In 2))
+                         ((broke? k) Under)
+                         (else Fill))))))))
+
+;; A function type over lines: the positional parameters on the line of the
+;; arrow, the keyword parameters from the next line, and the result on a line of
+;; its own. Each part is filled, under the first parameter. A part that comes
+;; first starts on the arrow's line. `#:rest` and its type are positional.
+(: arrow-plan (-> Group Plan))
+(defun (arrow-plan g)
+  (def n (vec-length (record-ref g items)))
+  (defun (keyword? k)
+    (and (< k (- n 1)) (string-starts-with? (head-atom (item-at g k)) "#:")))
+  (plan g 0 (fun (k)
+              (cond
+                ((= k 1) Mark)
+                ((= k (- n 1)) Under)
+                ((and (keyword? k) (not (keyword? (- k 1)))) Under)
+                (else Fill)))))
+
+;; The lines the source has.
+(: table-plan (-> Group Plan))
+(defun (table-plan g)
+  (def items (record-ref g items))
+  (def out (vecbuilder-empty))
+  (let go ((k 0))
+    (when (< k (vec-length items))
+      (vecbuilder-add! out
+                       (cond
+                         ((record-ref (vec-ref items k) broke) Under)
+                         ((= k 1) Mark)
+                         (else Same)))
+      (go (+ k 1))))
+  (Plan (gaps (vecbuilder->vec out)) (style 0)))
+
+;; The arguments after the first, as many on a line as fit, under the first.
+(: fill-plan (-> Group Plan))
+(defun (fill-plan g)
+  (plan g 0 (fun (k)
+              (if (= k 1)
+                  Mark
+                  Fill))))
+
+;; Data is filled, and has an item per line if any item is a list. A list that
+;; starts with one has every item under the first.
+(: data-plans (-> Group (List Plan)))
+(defun (data-plans g)
+  (def lists? (> (count-items g node-list?) 0))
+  (def first-list? (node-list? (item-at g 0)))
+  (cond
+    ((or first-list? (and lists? (= (record-ref g open) "["))) (list (plan g 0 (fun (k) (In 1)))))
+    ((= (record-ref g open) "[") (list (plan g 0 (fun (k) Fill))))
+    (lists? (call-plans g 1))
+    (else
+     (list (plan g 0 (fun (k)
+                       (if (= k 1)
+                           Mark
+                           Fill)))))))
+
+;; A clause: its pattern, its `#:when` guard, and its body below, under the
+;; pattern. A guard that does not fit goes below the pattern.
+(: arm-plans (-> Group (List Plan)))
+(defun (arm-plans g)
+  (cond
+    ((= (node-atom (item-at g 1)) "#:when")
+     (def first-list? (node-list? (item-at g 0)))
+     (list (plan g 0 (fun (k)
+                       (cond
+                         ((= k 1) (if first-list? Same Mark))
+                         ((> k 3) Under)
+                         ((> k 2)
+                          (if first-list?
+                              (In 1)
+                              Under))
+                         (else Same))))
+           (plan g 1 (fun (k)
+                       (if (= k 1)
+                           (In 1)
+                           Under)))))
+    (else (list (plan g 0 (fun (k) (In 1)))))))
+
+;; A loop: each clause on a line of its own, under the first. `=>` and the
+;; result are 2 in.
+(: loop-plan (-> Group Plan))
+(defun (loop-plan g)
+  (plan g 0 (fun (k)
+              (cond
+                ((= (node-atom (item-at g k)) "=>") (In 2))
+                ((= (node-atom (item-at g (- k 1))) "=>") Same)
+                ((= k 1) Mark)
+                (else Under)))))
+
+;; ---------------------------------------------------------------------------
+;; Choosing a layout
+
+;; What is known about the lists of one top-level form, by list id: whether one
+;; may be on one line, and its layouts, by id and column.
+(type (: Memo (Record (: flat (MutableMap int bool))
+                      (: laid (MutableMap int (List Measure))))))
+
+(: flat-ok? (-> Memo Node Place bool))
+(defun (flat-ok? memo node place)
+  (match node
+    ((Leaf _) (node-plain? node))
+    ((Branch g) #:when (not (record-ref g plain)) #f)
+    ((Branch g)
+     (match (mutablemap-try-ref (record-ref memo flat) (record-ref g id))
+       ((Some known) known)
+       (None
+        (def kind (kind-of g place))
+        (def n (vec-length (record-ref g items)))
+        (def ok
+          (and (one-line? g kind)
+               (let go ((k 0))
+                 (or (= k n)
+                     (and (flat-ok? memo (item-at g k) (place-of g place kind k)) (go (+ k 1)))))))
+        (mutablemap-set! (record-ref memo flat) (record-ref g id) ok)
+        ok)))))
+
+;; The layouts of an atom or a string at `col`.
+(: leaf-measure (-> (List Tok) int Measure))
+(defun (leaf-measure toks col)
+  (list-foldl (fun (t m)
+                (def at (record-ref m last))
+                (def written (tok-written t at))
+                (def part
+                  (if (breaks? t)
+                      (string-measure written t at)
+                      (text-measure at (columns written) (Text t))))
+                (then m part))
+              (text-measure col 0 Empty)
+              toks))
+
+;; A string over several lines, whose widths are its own.
+(: string-measure (-> string Tok int Measure))
+(defun (string-measure written t col)
+  (def (Tuple last breaks) (advance written col))
+  (Measure (last last) (over 0) (lines breaks) (style 0) (rope (Text t))))
+
+;; A string that `split-string` split, written at `col`. Each line costs its
+;; overflow, and each split costs 1 as well: a split is chosen only where no
+;; layout without one fits, and then over one that runs past the limit.
+(: split-measure (-> string int Measure))
+(defun (split-measure s col)
+  (def lines (string-split (with-continued-indent s col) "\n"))
+  (def n (vec-length lines))
+  (def over
+    (loop (:for k (range 0 n))
+          (:acc o (summing (if (= k 0)
+                               (overflow col (columns (vec-ref lines 0)))
+                               (overflow 0 (columns (vec-ref lines k))))))
+      => o))
+  (Measure (last (if (= n 1)
+                     (+ col (columns (vec-ref lines 0)))
+                     (columns (vec-ref lines (- n 1)))))
+           (over (+ over (- n 1)))
+           (lines (- n 1))
+           (style 0)
+           (rope (Text (TStr s)))))
+
+;; The layouts of `node` at `col`, with `tail` closing brackets after it. With
+;; `frozen?` it is in a `(:doc ...)` or a table, whose strings are not split.
+(: lay (-> Memo Node Place int int bool (List Measure)))
+(defun (lay memo node place col tail frozen?)
+  (match node
+    ((Leaf (Cons (TStr s) Nil))
+     #:when (and (not frozen?) (flowing? s) (> (+ col (columns s) tail) wide))
+     (def whole (leaf-measure (list (TStr s)) col))
+     (match (split-string s col tail)
+       ((Some split) (merged (list whole) (list (split-measure split col))))
+       (None (list whole))))
+    ((Leaf toks) (list (leaf-measure toks col)))
+    ((Branch g)
+     (def key
+       (+ (* (record-ref g id) 1024)
+          (if (> col 1023)
+              1023
+              col)))
+     (match (mutablemap-try-ref (record-ref memo laid) key)
+       ((Some known) known)
+       (None
+        (def width (record-ref g width))
+        (def flat? (flat-ok? memo node place))
+        ;; A line this wide is never chosen when there is anything to break.
+        ;; A `str` that does not fit is filled, so that its layouts are those of
+        ;; the text it is filled to.
+        (def possible?
+          (and flat?
+               (or (< width 1000) (= (vec-length (record-ref g items)) 0))
+               (or (<= (+ col width tail) wide) (not (= (kind-of g place) KStr)))))
+        (def flat
+          (if possible?
+              (list (text-measure col width (Flat node)))
+              Nil))
+        (def found
+          (if (or (= (vec-length (record-ref g items)) 0) (and flat? (<= (+ col width tail) wide)))
+              (if flat?
+                  flat
+                  (lay-group memo g place col tail frozen?))
+              (merged flat (lay-group memo g place col tail frozen?))))
+        (mutablemap-set! (record-ref memo laid) key found)
+        found)))))
+
+;; The least overflow of the layouts `ms`, with `tail` brackets after each.
+(: least-overflow (-> (List Measure) int int))
+(defun (least-overflow ms tail)
+  (list-foldl (fun (m least)
+                (def over (+ (record-ref m over) (overflow (record-ref m last) tail)))
+                (if (< over least) over least))
+              1000000000
+              ms))
+
+;; The layouts of `g` that its plans give. A `str` has its layout as written
+;; unless filling it overflows less, with the `tail` brackets after it.
+(: lay-group (-> Memo Group Place int int bool (List Measure)))
+(defun (lay-group memo g place col tail frozen?)
+  (def kind (kind-of g place))
+  (def opening
+    (then (leaf-measure (record-ref g prefix) col)
+          (text-measure (+ col (prefix-width (record-ref g prefix)))
+                        1
+                        (Text (TOpen (record-ref g open))))))
+  (def n (vec-length (record-ref g items)))
+  (: laid (-> (List Plan) (List Measure)))
+  (defun (laid ps)
+    (list-foldl
+     (fun (p found)
+       (merged found (list-map #(closed g &) (lay-plan memo g place kind p opening tail frozen?))))
+     Nil
+     ps))
+  (cond
+    ((= n 0) (list (closed g opening)))
+    ;; A `str` keeps the lines it is written in unless filling it overflows
+    ;; less.
+    ((= kind KStr)
+     (def as-written (laid (list (table-plan g))))
+     (def filled (laid (plans g kind)))
+     (if (<= (least-overflow as-written tail) (least-overflow filled tail))
+         as-written
+         filled))
+    (else (laid (plans g kind)))))
+
+;; `m`, which is `g` up to its closing bracket, with the bracket. A comment
+;; before the bracket puts it on a line of its own.
+(: closed (-> Group Measure Measure))
+(defun (closed g m)
+  (def n (vec-length (record-ref g items)))
+  (def noted
+    (list-foldl (fun (c m) (with-note (newline-to m 0 (record-ref c blank)) c))
+                m
+                (record-ref g tail)))
+  (def after-comment?
+    (or (not (empty? (record-ref g tail)))
+        (and (> n 0) (some? (record-ref (vec-ref (record-ref g items) (- n 1)) trail)))))
+  (def at
+    (if after-comment?
+        (newline-to noted 0 #f)
+        noted))
+  (then at (text-measure (record-ref at last) 1 (Text (TClose (partner (record-ref g open)))))))
+
+;; `m` with the comment `c` on the line it has just started.
+(: with-note (-> Measure Note Measure))
+(defun (with-note m c)
+  (def indent (record-ref c indent))
+  (with-rope m
+    (if (string-empty? indent)
+        (Text (TComment (record-ref c text)))
+        (Join (Text (TSpace indent)) (Text (TComment (record-ref c text)))))))
+
+;; The layouts of `g` according to `p`, up to its closing bracket.
+(: lay-plan (-> Memo Group Place Kind Plan Measure int bool (List Measure)))
+(defun (lay-plan memo g place kind p opening tail frozen?)
+  (def items (record-ref g items))
+  (def inner-frozen? (or frozen? (frozen-list? g kind)))
+  (def n (vec-length items))
+  (def bracket (- (record-ref opening last) 1))
+  (def gaps (record-ref p gaps))
+  ;; `ms` are the layouts up to item `k`, and `align` is the column that items
+  ;; after it align under.
+  (let go ((k 0)
+           (align (+ bracket 1))
+           (ms (list (record-set opening (style (record-ref p style))))))
+    (cond
+      ((= k n) ms)
+      (else
+       (def it (vec-ref items k))
+       (def its-place (place-of g place kind k))
+       (def its-tail
+         (if (= k (- n 1))
+             (+ tail 1)
+             0))
+       (def node (record-ref it node))
+       (def forced?
+         (or (not (empty? (record-ref it lead)))
+             (and (> k 0) (some? (record-ref (vec-ref items (- k 1)) trail)))))
+       ;; Whether the next item stays on this one's line.
+       (def followed?
+         (and (< (+ k 1) n)
+              (none? (record-ref it trail))
+              (empty? (record-ref (vec-ref items (+ k 1)) lead))
+              (match (vec-ref gaps (+ k 1))
+                (Same #t)
+                (Mark #t)
+                (_ #f))))
+       ;; The layouts of the item after `m`.
+       (: placed (-> Measure (List Measure)))
+       (defun (placed m)
+         (def at (record-ref m last))
+         (def whole
+           (if (and followed? (flat-ok? memo node its-place))
+               (list (text-measure at (node-width node) (Flat node)))
+               (lay memo node its-place at its-tail inner-frozen?)))
+         (list-map (fun (x) (trailed it (then m x))) whole))
+       (def space
+         (match kind
+           (KTable (record-ref it space))
+           (_ " ")))
+       (: spaced (-> Measure Measure))
+       (defun (spaced m)
+         (then m (text-measure (record-ref m last) (columns space) (Text (TSpace space)))))
+       (: on-new-line (-> int (List Measure)))
+       (defun (on-new-line at)
+         (go (+ k 1) at (placed (led it (best ms) at (> k 0)))))
+       (: each-placed (-> (List Measure)))
+       (defun (each-placed)
+         (list-foldl (fun (m found) (merged found (placed (spaced m)))) Nil ms))
+       (cond
+         ((= k 0)
+          (go 1
+              align
+              (list-foldl (fun (m found) (merged found (placed (led it m align #f)))) Nil ms)))
+         (else
+          (match (vec-ref gaps k)
+            (Under (on-new-line align))
+            ((In d) (on-new-line (+ bracket d)))
+            (_ #:when forced? (on-new-line align))
+            (Same (go (+ k 1) align (each-placed)))
+            (Mark
+             (list-foldl (fun (m found)
+                           (def s (spaced m))
+                           (merged found (go (+ k 1) (record-ref s last) (placed s))))
+                         Nil
+                         ms))
+            (Fill
+             (def m (best ms))
+             ;; A keyword needs room for its value too.
+             (def value
+               (if (and (keyword-arg? (node-atom node)) (< (+ k 1) n))
+                   (+ 1
+                      (node-width (item-at g (+ k 1)))
+                      (if (= k (- n 2))
+                          (+ tail 1)
+                          0))
+                   0))
+             (def stop (+ (record-ref m last) 1 (node-width node) value its-tail))
+             (if (and (<= stop wide) (flat-ok? memo node its-place))
+                 (go (+ k 1) align (placed (spaced m)))
+                 (on-new-line align))))))))))
+
+;; `m` with its comments and, if `break?`, a line break before item `it`, which
+;; then starts at `col`.
+(: led (-> Item Measure int bool Measure))
+(defun (led it m col break?)
+  (def (Tuple after started?)
+    (list-foldl (fun (c st)
+                  (match st
+                    ((Tuple m started?)
+                     (Tuple (with-note (if started?
+                                           (newline-to m col (record-ref c blank))
+                                           m)
+                              c)
+                            #t))))
+                (Tuple m break?)
+                (record-ref it lead)))
+  (if started?
+      (newline-to after col (record-ref it blank))
+      m))
+
+;; `m` with the comment on the line of item `it`, which costs nothing.
+(: trailed (-> Item Measure Measure))
+(defun (trailed it m)
+  (match (record-ref it trail)
+    ((Some s) (with-rope m (Join Blank (Text (TComment s)))))
+    (None m)))
+
+;; ---------------------------------------------------------------------------
+;; Printing
+
+;; Whether the strings in `g`, which is `kind`, are written as they are: a
+;; `(:doc ...)` is published as bjodat, which has no columns to continue a line
+;; by, and a table keeps its lines.
+(: frozen-list? (-> Group Kind bool))
+(defun (frozen-list? g kind)
+  (or (= kind KTable) (= (head-of g) ":doc")))
+
+;; `n` with each string fmt may split joined again (see `reflowed-string`), so
+;; that the layout splits it where it now needs to. With `frozen?` it is in a
+;; `frozen-list?`.
+(: reflowed (-> (-> int) Node Place bool Node))
+(defun (reflowed next-id n place frozen?)
+  (match n
+    ((Leaf (Cons (TStr s) Nil)) #:when (not frozen?) (Leaf (list (TStr (reflowed-string s)))))
+    ((Leaf _) n)
+    ((Branch g)
+     (def kind (kind-of g place))
+     (def inner? (or frozen? (frozen-list? g kind)))
+     (def items
+       (loop (:for k (range 0 (vec-length (record-ref g items))))
+             (:acc out (vecing (let ((it (vec-ref (record-ref g items) k)))
+                                 (record-set it (node (reflowed next-id
+                                                                (record-ref it node)
+                                                                (place-of g place kind k)
+                                                                inner?))))))
+         => out))
+     (Branch
+      (make-group (next-id) (record-ref g prefix) (record-ref g open) items (record-ref g tail))))))
+
+;; The tokens of `items`, a file's top-level forms, each laid out.
+(: printed (-> (Vec Item) (List Note) (List Tok)))
+(defun (printed items tail)
+  ;; The tokens, the last first.
+  (def rope
+    (let go ((k 0)
+             (out Empty))
+      (cond
+        ((= k (vec-length items))
+         (list-foldl
+          (fun (c out)
+            (Join out
+                  (record-ref (with-note (newline-to (text-measure 0 0 Empty) 0 (record-ref c blank))
+                                c)
+                              rope)))
+          out
+          tail))
+        (else
+         (def it (vec-ref items k))
+         (def memo (Memo (flat (mutablemap)) (laid (mutablemap))))
+         (def start (led it (text-measure 0 0 Empty) 0 #t))
+         (def form (then start (best (lay memo (record-ref it node) Code 0 0 #f))))
+         (go (+ k 1) (Join out (record-ref (trailed it form) rope)))))))
+  (list-reverse (rope-toks rope Nil)))
+
+;; The tokens of `rope` before `out`, the last first.
+(: rope-toks (-> Rope (List Tok) (List Tok)))
+(defun (rope-toks rope out)
+  (match rope
+    (Empty out)
+    (Blank (Cons (TSpace " ") out))
+    (Break (Cons TNewline out))
+    ((Text t) (Cons t out))
+    ((Flat n) (node-toks n out))
+    ((Join a b) (rope-toks b (rope-toks a out)))))
+
+;; The tokens of `n` on one line before `out`, the last first.
+(: node-toks (-> Node (List Tok) (List Tok)))
+(defun (node-toks n out)
+  (match n
+    ((Leaf toks) (list-foldl Cons out toks))
+    ((Branch g)
+     (def items (record-ref g items))
+     (def opened (Cons (TOpen (record-ref g open)) (list-foldl Cons out (record-ref g prefix))))
+     (def filled
+       (let go ((k 0)
+                (out opened))
+         (if (= k (vec-length items))
+             out
+             (go (+ k 1)
+                 (node-toks (record-ref (vec-ref items k) node)
+                            (if (= k 0)
+                                out
+                                (Cons (TSpace " ") out)))))))
+     (Cons (TClose (partner (record-ref g open))) filled))))
+
+;; The tokens with their line breaks chosen again, after the tokens the result
+;; must have, and what the rewrites dropped. The tokens are `toks`, or with
+;; `rewrite?` those of the rewritten tree.
+(: rebroken (-> bool (List Tok) (Tuple (List Tok) (List Tok) (List string))))
+(defun (rebroken rewrite? toks)
+  (def gone (mutablemap))
+  (defun (drop! (: ts (List string)))
+    (mutablemap-set! gone 0 (list-append ts (mutablemap-ref-or gone 0 Nil)))
+    unit)
+  (def ids (mutablemap))
+  (defun (next-id)
+    (def id (+ (mutablemap-ref-or ids 0 0) 1))
+    (mutablemap-set! ids 0 id)
+    id)
+  (def written
+    (list-map (fun (t)
+                (match t
+                  ((TStr s) (TStr (escape-tabs s)))
+                  (_ t)))
+              toks))
+  (def p (parse written next-id))
+  (def tail (record-ref p tail))
+  (defun (flowed items)
+    (vec-map (fun (it) (record-set it (node (reflowed next-id (record-ref it node) Code #f)))) items))
+  (if rewrite?
+      (let ((items (vec-map
+                    (fun (it)
+                      (record-set it (node (rewritten next-id drop! (record-ref it node) Code #f))))
+                    (record-ref p items))))
+        (Tuple (list-reverse (all-toks items tail Nil))
+               (printed (flowed items) tail)
+               (mutablemap-ref-or gone 0 Nil)))
+      (Tuple toks (printed (flowed (record-ref p items)) tail) Nil)))
+
+;; ---------------------------------------------------------------------------
+;; Tables as written
+;;
+;; A top-level `import/extern` is a table that a person lays out. The result
+;; has its text as the source has it, if it has as many lines there.
+
+;; A part of a text: the text between top-level lists, or a top-level list with
+;; its head. The head is the first atom or string in the list, "(" for a list,
+;; or "" for none.
+(type (: Piece (Union (: Outside string)
+                      (: Listed string string))))
+
+(: joined (-> (List string) string))
+(defun (joined parts)
+  (string-join (list->vec (list-reverse parts)) ""))
+
+;; The parts of `text`, in order, or `None` if it does not lex. The texts of
+;; the parts make `text`.
+(: pieces (-> string (Option (List Piece))))
+(defun (pieces text)
+  (defun (step (: t SourceToken) state)
+    (def (Tuple depth head parts out) state)
+    (def s (record-ref t text))
+    (def first? (and (= depth 1) (= head "")))
+    (match (record-ref t kind)
+      (TokOpen
+       (if (= depth 0)
+           (Tuple 1 "" (list s) (Cons (Outside (joined parts)) out))
+           (Tuple (+ depth 1) (if first? "(" head) (Cons s parts) out)))
+      (TokClose
+       (cond
+         ((= depth 1) (Tuple 0 "" Nil (Cons (Listed head (joined (Cons s parts))) out)))
+         ((= depth 0) (Tuple 0 head (Cons s parts) out))
+         (else (Tuple (- depth 1) head (Cons s parts) out))))
+      (TokAtom (Tuple depth (if first? s head) (Cons s parts) out))
+      (TokString (Tuple depth (if first? s head) (Cons s parts) out))
+      (_ (Tuple depth head (Cons s parts) out))))
+  (match (fold-tokens text step (Tuple 0 "" Nil Nil))
+    ((Ok (Tuple 0 _ parts out)) (Some (list-reverse (Cons (Outside (joined parts)) out))))
+    (_ None)))
+
+(: line-count (-> string int))
+(defun (line-count s)
+  (vec-length (string-split s "\n")))
+
+;; `result`, the layout of `source`, with each top-level `import/extern` as
+;; `source` has it. A table whose lines the layout changed in number keeps its
+;; layout, so that the notes on lines stay right.
+(: with-tables-kept (-> string string string))
+(defun (with-tables-kept source result)
+  (defun (table? p)
+    (match p
+      ((Listed "import/extern" _) #t)
+      (_ #f)))
+  (match (Tuple (pieces source) (pieces result))
+    ((Tuple (Some from) (Some laid))
+     (let go ((laid laid)
+              (kept (list-filter table? from))
+              (out Nil))
+       (match laid
+         (Nil (joined out))
+         ((Cons (Listed "import/extern" text) rest)
+          (match kept
+            ((Cons (Listed _ written) more)
+             (go rest more (Cons (if (= (line-count written) (line-count text)) written text) out)))
+            (_ (go rest Nil (Cons text out)))))
+         ((Cons (Listed _ text) rest) (go rest kept (Cons text out)))
+         ((Cons (Outside text) rest) (go rest kept (Cons text out))))))
+    (_ result)))
+
+;; ---------------------------------------------------------------------------
+;; The whole of it
+
+;; `source` laid out, with what is to be said about its lines, each with its
+;; line number in what is laid out (see `notes-on`); or why it cannot be: it
+;; does not read, or, which would be a bug here, laying it out would change
+;; its tokens. With `rewrite?` the forms are rewritten first (see "Rewriting").
+;; A message names `file`.
+(: format-source
+   (-> bool string (#:file string) (Result string (Tuple string (List (Tuple int string))))))
+(defun (format-source rewrite? source #:file "")
+  (def (Ok toks) (tokenize source file)
+    :leave ((Err why) (Err why)))
+  (def (Ok _) (balanced toks)
+    :leave ((Err why) (Err why)))
+  (def (Tuple wanted broken dropped) (rebroken (and rewrite? (rewritable-module? toks)) toks))
+  (def (Tuple laid notes) (layout broken))
+  (def result
+    (if (string-contains? source "import/extern")
+        (with-tables-kept source laid)
+        laid))
+  (def (Ok same?) (tokens-are? result file (significant wanted))
+    :leave ((Err why) (Err #"formatting made it unreadable: ${why}")))
+  (cond
+    ((not (rewrite-kept? wanted dropped toks))
+     (Err "rewriting would change more than it may, which is a bug in bjo fmt"))
+    (same? (Ok (Tuple result (list-sort (list-append notes (width-notes source result))))))
+    (else (Err "formatting would change its tokens, which is a bug in bjo fmt"))))
+
+;; The tokens laid out, and what is to be said about their lines.
+(: layout (-> (List Tok) (Tuple string (List (Tuple int string)))))
+(defun (layout toks)
+  (def lines (squeeze-blank-lines (lines-of toks)))
+  (def out (stringbuilder-empty))
+  (def done
+    (list-foldl (fun (l st) (write-line out st l))
+                (State (frames Nil) (kept (list None)) (kept-depth 0) (line 1) (notes Nil))
+                lines))
+  (Tuple (stringbuilder->string out) (list-reverse (record-ref done notes))))

@@ -1,0 +1,259 @@
+* Design: loops that the compiler vectorizes
+
+Status: a plan. Nothing of it is built.
+
+This document describes how the compiler makes vector code of a simple
+loop: the same loop as the program writes, with 4 or 8 elements a step
+instead of one, and the same answer. A loop that is not of that shape is
+compiled as it is now. The model is what LLVM does for Julia, Rust and C:
+a narrow shape that is recognized, and a scalar loop for everything else.
+
+** Why
+
+.NET's JIT does not vectorize loops. A loop over an array is about one
+element a nanosecond at best, and code that uses ~Vector256~ or
+~TensorPrimitives~ is several times faster. So a library that is fast has a
+second API: arithmetic on whole arrays or columns, beside the loops. The
+second API is the one a program has to learn, and it does less than a loop
+can.
+
+Python libraries have the second API for another reason: a loop in Python
+is about 50 times slower than one in Bjolang, so pandas, NumPy and Polars
+are built so that a program does not write one. Bjolang's loops are
+compiled, as Julia's are. What is missing is what Julia's compiler has, the
+vector code for a simple loop. With it, the loop is the one API, and it is
+fast where its shape allows.
+
+Measured on 1 000 000 rows of a table (bjostat, bench/compare.bjo): the
+product of two columns took 5.7 ms as a loop, 1.9 ms with kernels on whole
+columns, and 0.8 ms in Polars. The kernels' multiplication alone took
+0.7 to 1.0 ms.
+
+** Which loops
+
+The compiler looks at a loop after trait inlining and ~Simplify~, when the
+loop is in the typed tree with its iterables' and collectors' methods
+spliced. A loop is vectorized when all of these hold. A loop that is not
+is compiled as before, and the compiler can say why (see "What the compiler
+says").
+
+*** The drivers
+
+Every ~:for~ walks memory that is contiguous, and all of them walk the same
+number of elements:
+
+- a ~range~, which is the index;
+- an ~Array~ or a span;
+- a value whose type implements ~Contiguous~ (below).
+
+A ~:with~, a ~:while~ or an ~:until~ is not vectorized. A driver of a type
+variable is not either: the type is not known. A copy of a constrained
+generic made at a concrete type (Monomorphise) is checked at its types.
+
+*** The body
+
+Straight-line code, of which each lane is computed from its own elements:
+
+- arithmetic ~+ - *~ and comparisons at the primitive number types, ~int~,
+  ~long~, ~float~ and ~double~; ~/~ at ~float~ and ~double~;
+- ~min~, ~max~, ~abs~, and casts between those types;
+- ~and~ and ~or~ of these, which are already evaluated without a jump
+  (Simplify);
+- an ~if~ whose two arms are of these: a blend, which takes each lane from
+  one arm or the other;
+- ~(:when-let (Some x) x*)~, where ~x*~ is the element of a ~Contiguous~
+  driver with a null bitmap: a mask of the lanes that are not null;
+- ~(:when test)~ before the accumulators: a mask.
+
+Not: a call that is not one of these, a division of integers (it throws at
+0), a ~set!~, a ~:finish~, an ~:abandon~, a nested loop, and a value carried
+from one element to the next other than through an accumulator.
+
+*** The accumulators
+
+Only collectors that have a vector form:
+
+| Collector                     | Vector form                           | Answer               |
+|-------------------------------+---------------------------------------+----------------------|
+| a column or array of values   | a vector computed and stored          | the same             |
+| ~counting~                    | a count a lane, added at the end      | the same             |
+| ~summing~ of integers         | a sum a lane, added at the end        | the same             |
+| ~summing~ of floats, asked for | the same                              | rounded differently  |
+| ~selecting~ (a filter)        | a mask, and the kept rows compacted   | the same             |
+
+A collector says that it has a vector form; the compiler does not find it
+out. A collector that makes a column or an array says so with the trait
+~BlockCollector~, beside ~Collector~:
+
+#+BEGIN_SRC scheme
+;; The collector's element is %value or (Option %value).
+(def/trait (BlockCollector %c)
+  (type %value)
+  (type %acc)
+  (: block-count (-> %c %acc int))                    ; elements so far
+  (: block-grow (-> %c %acc int %acc))                ; n more, not None
+  (: block-span (-> %c %acc int int (Span %value)))   ; elements to write
+  (: block-none! (-> %c %acc int void)))              ; element i is None
+#+END_SRC
+
+The vector loop grows the accumulator once for all its elements, stores the
+vectors into the span, and makes each lane that is None None. The other
+collectors of the table get vector forms in phase 3.
+
+*Sums of floats are vectorized only when the program asks*, as Julia's
+~@simd~ asks: lanes add in another order than the scalar loop, and the last
+bits of the sum can differ. ~(summing/fast x)~ is a possible way to ask. A
+map, a count and a sum of integers give the same answer either way, and are
+vectorized without being asked.
+
+** ~Contiguous~: a promise of the implementation
+
+#+BEGIN_SRC scheme
+;; The Iterable's cursor is an int from 0, stepping by 1, done at the length
+;; of the values. The element at cursor i is values[i], or, when the element
+;; is an (Option %value), (Some values[i]) if bit i of the valid bitmap is set
+;; and None if it is not.
+(def/trait (Contiguous %s)
+  (type %value)
+  (: contiguous? (-> %s bool))                     ; #f: use the scalar loop
+  (: contiguous-values (-> %s (RoSpan %value)))
+  (: contiguous-valid (-> %s (RoSpan byte))))      ; empty: no element is None
+#+END_SRC
+
+A span cannot be in an ~Option~ (see ~SpanCheck~), so ~contiguous?~ says
+whether the other two give all the elements.
+
+The compiler finds an implementation for each driver's type when it
+compiles, as it finds the ~Iterable~ that a ~:for~ uses. It does not prove
+that the memory is contiguous: the implementation says so, as an ~Iterable~
+says how a walk goes. An implementation that is wrong is a fault of the
+implementation, as a wrong ~Iterable~ is. An ~Array~ needs no
+implementation: the compiler knows ~array-ref~. A library implements it for
+its own types, as bjostat does for the cells of a column of numbers.
+
+It is a trait, and not something the compiler finds in an ~Iterable~ with
+an ~int~ cursor, so that a program's speed does not depend on details of
+another's code that the reader cannot see. A type is contiguous because its
+author said so.
+
+** Two loops and a test: what is known only when the program runs
+
+Some of it is known only when the loop runs: a column may have no span (a
+column of strings, or one of several chunks), and two drivers may have
+different lengths. So the compiler makes two loops and a test before them:
+
+#+BEGIN_SRC csharp
+if (every contiguous-values is Some, and the lengths are equal)
+    // the vector loop: Vector256 over whole vectors, masks from the bitmaps,
+    // then the scalar loop for the last elements
+else
+    // the scalar loop, as now
+#+END_SRC
+
+The test is made once a loop, not once an element. The answer of the two
+loops is the same, except for the sums of floats a program asked for.
+
+** What the compiler says
+
+An option, such as ~--report-vectorization~, writes a line for each loop:
+vectorized, or not and why: "~(Cells string)~ is not Contiguous", "the body
+calls ~f~", "~%s~ is a type variable here". Without it, nothing is said: a
+loop that is not vectorized is not an error.
+
+** The order of work
+
+1. *Maps over ranges, arrays and spans*: a loop whose accumulator stores
+   each value, into an array, a builder or a vec of numbers. The answers are
+   exact. Every Bjolang program that maps arrays gains.
+2. *~Contiguous~ and null bitmaps*: loops over a library's values, with
+   ~:when-let~ as masks. A bjostat loop that makes a column is then near
+   Polars on one thread.
+3. *Reductions and filters*: counts and integer sums under masks, sums of
+   floats when asked for, and filters by compaction. A compaction without
+   AVX-512 needs a table of permutations; it may come last for that reason.
+
+Each step is measured against the scalar loop it replaces, in paired
+rounds, and against Polars where there is a comparison to make.
+
+** Status of steps 1 and 2, and of reductions and filters from step 3
+
+~VectorMarks~ runs after ~Monomorphise~ and before ~TraitInline~. It marks
+each ~iterable-current~ of a driver whose type implements ~Contiguous~, and
+each ~collector-step~ of a collector that implements ~BlockCollector~: after
+~TraitInline~ these are only the bodies of the implementations. A mark is a
+call of a name no program can write, with the marked call as its last
+argument.
+
+Before the code is written, ~Codegen.findVectorLoops~ finds the flat loops
+that ~vectorLoopOf~ accepts, and replaces each mark by the call it marks.
+~emitVectorLoop~ writes a ~Vector256~ part before the scalar loop of each
+loop it found. A loop is accepted when:
+
+- each driver walks an int cursor that steps by 1: a ~range~, an ~Array~,
+  or a ~Contiguous~ type;
+- the body binds names with ~let~ to lane values, and puts them in one
+  ~(array-set! out i x)~, one step of a ~BlockCollector~, or accumulators
+  that count or sum integers (~counting~, ~summing~ of ~int~ or ~long~);
+- before the accumulators, ~:when~ and ~:when-let~ make a mask of the lanes
+  that the accumulators and a ~BlockCollector~ take. A ~:when~ test is a
+  comparison of lanes (~<~, ~>~, ~<=~, ~>=~), joined by ~and~, ~or~ and
+  ~not~;
+- a cursor's own values, such as ~row~ in ~(:for row (range 0 n))~, can go
+  to a ~BlockCollector~;
+- a lane value reads arrays at a cursor, uses names and literals that the
+  loop does not change, and applies ~+~, ~-~, ~*~, and ~/~ on ~double~ and
+  ~float~; casts from ~long~ to ~double~ and from ~int~ to ~float~ are
+  permitted;
+- a lane value of Options is ~Some~, ~None~, or a ~match~ on Options whose
+  arm for Some values gives an Option and whose other arm gives None. The
+  lanes that are Some are a mask, from the valid bitmaps of the drivers;
+- all lanes have the same size: ~double~ and ~long~, or ~float~ and ~int~.
+
+The vector part runs if the hardware accelerates ~Vector256~ and each
+~Contiguous~ driver says ~contiguous?~. It does as many whole vectors as
+each driver, range and array holds, so its loads and stores need no bounds
+checks. Then the scalar loop does the rest from the cursors the vector part
+moved. The environment variable ~BJOLANG_NO_VECTORS~ makes the compiler
+write the scalar loops only.
+
+A count adds the number of bits in its mask. A sum adds the lanes of its
+mask to a vector, and the lanes of the vector to the accumulator after the
+loop. An integer sum wraps, so the order of the additions does not change
+it. A sum of floats is not vectorized.
+
+A ~BlockCollector~ under a mask is a filter. The vector part stores each
+vector at the end of a buffer and copies each lane to the end of the kept
+ones; the count of the kept ones grows by 1 for a lane that is kept, so no
+jump depends on the mask. The buffer goes to the collector when it is full
+and after the loop. A cursor's values that are kept are written one lane at
+a time, so they can be ints in a loop of longs.
+
+The prelude has a ~BlockCollector~ of its own, ~arraying~, which collects
+into an ~Array~, and ~(std mutable vec)~ makes ~MutableVec~ ~Contiguous~.
+So a plain Bjolang loop such as
+~(loop (:for x xs) (:when (> x 2.0)) (:acc (arraying (* 10.0 x))))~ is a
+vector loop too.
+
+Not done yet: a ~:when~ before ~array-set!~, ~=~ in a test, an ~if~ as a blend, ~min~, ~max~ and ~abs~,
+~summing/fast~ for floats, vecs, and a report of which loops were
+vectorized.
+
+Measured (Ryzen 9 5900X, AVX2, 1M elements, paired rounds in one process
+for the vector loop, separate processes for the scalar baseline):
+
+| loop                                   | scalar  | vector  |
+|----------------------------------------+---------+---------|
+| ~(+ (array-ref xs i) (* 3 (array-ref ys i)))~, ints | 374 µs | 111 µs |
+| ~(* (array-ref ps i) (cast double (array-ref qs i)))~ | 344 µs | 270 µs |
+| ~(* x x)~, longs                       | 265 µs  | 158 µs  |
+| ~(+ x x)~, longs                       | 288 µs  | 152 µs  |
+| bjostat ~new column~: two Cells, ~column-building/option~ | 4.11–4.17 ms | 0.99–2.84 ms |
+| bjostat ~filter, count only~: two ~:when-let~, a ~:when~, ~counting~ | 3.53 ms | 0.41 ms |
+| bjostat ~filter, no columns~: the same, ~selecting~ the rows | 4.07–4.15 ms | 1.37 ms |
+| bjostat ~filter, kept rows~: the same and the copy of the rows | 9.72 ms | 6.69 ms |
+
+The conversion from ~long~ to ~double~ has no AVX2 instruction, which is
+why the second loop gains least. The bjostat new column is 8 MB each time,
+and its time changes much between processes: 0.99 ms alone, 2.84 ms after
+the other benchmarks of bench/compare.bjo. How much of it is the new memory
+is not measured yet. Polars takes 0.62 ms on one thread for the same column.

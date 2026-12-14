@@ -13,7 +13,7 @@
 #   optimized as fully, and only tiering compiles the hot methods again.
 # - Running it again gives the same files: crossgen2 compiles the IL a
 #   precompiled assembly keeps.
-# - The installation is $BJOLANG_HOME, else $BJO_ROOT, else ../Bjolang.
+# - The installation is $BJOLANG_HOME, else $BJO_ROOT, else this tree.
 # - BJOC_NO_R2R=1 does nothing.
 set -euo pipefail
 
@@ -21,7 +21,7 @@ if [ "${BJOC_NO_R2R:-}" = "1" ]; then exit 0; fi
 
 here=$(cd "$(dirname "$0")" && pwd)
 src="$here/src"
-home=${BJOLANG_HOME:-${BJO_ROOT:-$(cd "$here/../Bjolang" && pwd)}}
+home=${BJOLANG_HOME:-${BJO_ROOT:-$here}}
 
 # The runtime main.exe runs on, as its runtimeconfig.json names it.
 version=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$src/main.runtimeconfig.json" | head -1)
@@ -48,7 +48,7 @@ cp "$src"/*.dll "$src/main.exe" "$stage/in/"
 
 # Every directory bjoc loads assemblies from. crossgen2 skips a method that
 # needs a reference it cannot find, without a word, so each one is given.
-refs=(-r "$framework/*.dll" -r "$home/bin/compiler/*.dll" -r "$stage/in/*.dll" -r "$stage/in/main.exe")
+refs=(-r "$framework/*.dll" -r "$home/runtime/*.dll" -r "$stage/in/*.dll" -r "$stage/in/main.exe")
 while read -r dir; do refs+=(-r "$dir/*.dll"); done < <(find "$home/lib" -name '*.dll' -printf '%h\n' | sort -u)
 
 export crossgen2 stage

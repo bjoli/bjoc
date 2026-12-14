@@ -1,10 +1,10 @@
 #!/bin/bash
 # install.sh: builds bjoc from a commit, checks it, and installs it as bin/
 # with the standard library and runtime it was checked with. Nothing else
-# writes bin/.
+# writes bin/ but bootstrap.sh, which installs a release.
 #
 # Usage:
-#   install.sh [--rev REV] [--force] [--keep N]
+#   install.sh [--rev REV] [--force] [--keep N] [--seed BJOC]
 #   install.sh --rollback
 #   install.sh --use ID
 #   install.sh --status
@@ -12,39 +12,35 @@
 # - --rev REV: the commit to install, HEAD by default. Uncommitted changes are
 #   never installed: with REV HEAD, a tree with changes to tracked files is
 #   rejected.
-# - --force: installs a commit that is not newer than the installed one, or
-#   a Bjolang tree whose commit is not.
+# - --force: installs a commit that is not newer than the installed one.
 # - --keep N: how many installs to keep, 3 by default. The installed one is
 #   always kept.
+# - --seed BJOC: builds stage 1 with the bjoc main.exe BJOC instead of the
+#   installed one, for an installed bjoc that cannot build REV.
 # - --rollback: makes bin/ the install it replaced again. Nothing is built.
 # - --use ID: makes bin/ the kept install installs/ID, as after --rollback.
 # - --status: prints what bin/ is.
 #
 # The steps. Any that fails leaves bin/ as it was.
-# 1. Rejects REV unless the installed commit is an ancestor of it, and the
-#    Bjolang tree unless it has no uncommitted changes to tracked files and
-#    the installed Bjolang commit is an ancestor of its HEAD (--force skips
-#    the ancestor checks). An install with no commit recorded may be
-#    replaced by any.
-# 2. The installation the install carries (`home`): a copy of the Bjolang
-#    tree's lib/ and runtime assemblies (bin/compiler), with their file
-#    times, after build_compiler.sh has brought the runtime up to date.
-#    Every step below builds and tests against it (BJOLANG_HOME), so the
-#    standard library bjoc runs on is the one it compiles against.
-#    `home/fallback-compiler` names the tree's F# compiler, which bjoc hands
-#    what it cannot build to.
+# 1. Rejects REV unless the installed commit is an ancestor of it (--force
+#    skips the check). An install with no commit recorded may be replaced
+#    by any.
+# 2. The installation the install carries (`home`): a copy of this tree's
+#    lib/ and runtime/, with their file times, after build_runtime.sh has
+#    brought the runtime up to date. Every step below builds and tests
+#    against it (BJOLANG_HOME), so the standard library bjoc runs on is the
+#    one it compiles against.
 #    Stage 1: checks REV out in a worktree of its own, and builds it with
-#    the installed bjoc (the F# compiler when there is none).
-# 3. Stage 2: builds REV again, in a second worktree, with stage 1 and the
-#    F# fallback off (BJOC_FALLBACK). This is what is installed.
+#    the installed bjoc (or --seed).
+# 3. Stage 2: builds REV again, in a second worktree, with stage 1. This is
+#    what is installed.
 # 4. bundle.sh --r2r makes a copy of stage 2 that runs from any directory.
-# 5. Stage 3: the copy builds REV once more, with the fallback off.
-# 6. The copy runs the full run_tests.py and run_bjo_tests.py in the
-#    Bjolang tree. A run_tests.py failure, of a check or of a numbered
-#    test, must be listed in REV's install-known-failures.txt;
-#    run_bjo_tests.py must pass whole. The library in `home` must be
-#    current before them (build_std.sh in the tree makes it so), and they
-#    must leave it as it was.
+# 5. Stage 3: the copy builds REV once more.
+# 6. The copy runs the full run_tests.py and run_bjo_tests.py in this tree.
+#    A run_tests.py failure, of a check or of a numbered test, must be
+#    listed in REV's install-known-failures.txt; run_bjo_tests.py must pass
+#    whole. The library in `home` must be current before them
+#    (build_std.sh makes it so), and they must leave it as it was.
 # 7. The copy goes to installs/ID, with INSTALL-INFO, and bin becomes a
 #    symbolic link to it, in one rename.
 #
@@ -54,15 +50,13 @@
 #   (`identity` in serve-client.bjo).
 # - The logs of a run are in installs/.logs/ID. Those of a run that failed
 #   are kept.
-# - The Bjolang tree is $BJOLANG_TREE, else ../Bjolang. The tests run in it
-#   against the install's `home`, and INSTALL-INFO records its commit.
 # - An installed bjoc uses its `home` unless BJOLANG_HOME names another
 #   installation (`installation` in driver.bjo).
 # - One install runs at a time (flock on installs/.lock).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-tree=$(cd "${BJOLANG_TREE:-$here/../Bjolang}" && pwd)
+tree=$here
 bjo="$tree/bjo/bjo"
 installs="$here/installs"
 bin="$here/bin"
@@ -71,16 +65,18 @@ args=("$@")
 rev=HEAD
 force=0
 keep=3
+seed_arg=""
 mode=install
 while [ $# -gt 0 ]; do
     case $1 in
         --rev) rev=$2; shift 2 ;;
         --force) force=1; shift ;;
         --keep) keep=$2; shift 2 ;;
+        --seed) seed_arg=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
         --rollback) mode=rollback; shift ;;
         --use) mode=use; target=$2; shift 2 ;;
         --status) mode=status; shift ;;
-        *) echo "usage: install.sh [--rev REV] [--force] [--keep N] | --rollback | --use ID | --status" >&2; exit 2 ;;
+        *) echo "usage: install.sh [--rev REV] [--force] [--keep N] [--seed BJOC] | --rollback | --use ID | --status" >&2; exit 2 ;;
     esac
 done
 
@@ -149,22 +145,11 @@ if [ "$rev" = HEAD ] && [ -n "$(git status --porcelain --untracked-files=no)" ];
     die "the tree has uncommitted changes, which would not be installed; commit them, or pass --rev"
 fi
 short=$(git rev-parse --short "$commit")
-if [ -n "$(git -C "$tree" status --porcelain --untracked-files=no)" ]; then
-    die "$tree has uncommitted changes; commit them first, so that the install's library is a commit"
-fi
-bjolang=$(git -C "$tree" rev-parse HEAD)
-installed_bjolang=""
-if [ -n "$current" ]; then installed_bjolang=$(info "$installs/$current" bjolang | cut -d' ' -f1); fi
-if [ "$force" = 0 ] && [ -n "$installed_bjolang" ] && [ "$installed_bjolang" != "$bjolang" ]; then
-    if ! git -C "$tree" merge-base --is-ancestor "$installed_bjolang" "$bjolang" 2>/dev/null; then
-        die "$tree is at $(git -C "$tree" rev-parse --short HEAD), which is not newer than the installed Bjolang $(git -C "$tree" rev-parse --short "$installed_bjolang" 2>/dev/null || echo "$installed_bjolang") (--force installs it anyway)"
-    fi
-fi
 installed=""
 if [ -n "$current" ]; then installed=$(info "$installs/$current" commit); fi
 if [ "$force" = 0 ] && [ -n "$installed" ] && [ "$installed" != unknown ]; then
-    if [ "$installed" = "$commit" ] && [ "$installed_bjolang" = "$bjolang" ]; then
-        die "$short with Bjolang $(git -C "$tree" rev-parse --short HEAD) is installed already (--force installs it again)"
+    if [ "$installed" = "$commit" ]; then
+        die "$short is installed already (--force installs it again)"
     fi
     if [ "$installed" != "$commit" ] && ! git merge-base --is-ancestor "$installed" "$commit" 2>/dev/null; then
         die "$short is not newer than the installed $(git rev-parse --short "$installed" 2>/dev/null || echo "$installed"): the installed commit is not an ancestor of it (--force installs it anyway)"
@@ -182,70 +167,71 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Builds the commit in a new worktree NAME with COMPILER (empty: the F#
-# compiler), and FALLBACK (empty: the F# fallback stays on). REV, if given,
-# is built instead of the commit. The caller's BJOLANG_COMPILER and
-# BJOC_FALLBACK are not passed on.
+# Builds the commit in a new worktree NAME with the bjoc COMPILER. REV, if
+# given, is built instead of the commit. The caller's BJOLANG_COMPILER is not
+# passed on.
 build() {
-    local name=$1 compiler=$2 fallback=$3 rev=${4:-$commit}
+    local name=$1 compiler=$2 rev=${3:-$commit}
     local dir="$work/$name"
     git -C "$here" worktree add --quiet --detach "$dir" "$rev"
     worktrees+=("$dir")
     local start=$SECONDS
-    local vars=(-u BJOLANG_COMPILER -u BJOC_FALLBACK)
-    if [ -n "$compiler" ]; then vars+=("BJOLANG_COMPILER=$compiler"); fi
-    if [ -n "$fallback" ]; then vars+=("BJOC_FALLBACK=$fallback"); fi
-    if ! (cd "$dir" && env "${vars[@]}" BJOLANG_HOME="$staged" "$bjo" build > "$logs/$name.log" 2>&1); then
+    if ! (cd "$dir" && env BJOLANG_COMPILER="$compiler" BJOLANG_HOME="$staged" "$bjo" build > "$logs/$name.log" 2>&1); then
         die "$name failed to build; see $logs/$name.log"
     fi
     [ -f "$dir/src/main.exe" ] || die "$name built no src/main.exe; see $logs/$name.log"
     say "$name built in $((SECONDS - start)) s"
 }
 
-# Stage 1 is built by the installed bjoc. A bjoc types externs against the
-# runtime it runs on, and the installed one carries its own, so it cannot
-# build sources that call what the tree's runtime added since. When the
-# tree's runtime differs from that copy, the installed bjoc first builds its
-# own commit as stage 0, which runs on the tree's runtime, and stage 0
+# Stage 1 is built by the installed bjoc, or --seed. A bjoc types externs
+# against the runtime it runs on, and the installed one carries its own, so
+# it cannot build sources that call what the tree's runtime added since. When
+# the tree's runtime differs from that copy, the installed bjoc first builds
+# its own commit as stage 0, which runs on the tree's runtime, and stage 0
 # builds stage 1.
 seed=""
-seeded_by="the F# compiler"
+seeded_by=""
 stage0=""
-if [ -n "$current" ]; then
+if [ -n "$seed_arg" ]; then
+    [ -f "$seed_arg" ] || die "--seed: $seed_arg is not there"
+    seed=$seed_arg
+    seeded_by=$seed_arg
+elif [ -n "$current" ]; then
     seed="$installs/$current/main.exe"
     seeded_by=$current
-    if ! cmp -s "$installs/$current/home/bin/compiler/BjolangRuntime.dll" "$tree/bin/compiler/BjolangRuntime.dll"; then
+    (cd "$tree" && ./build_runtime.sh) > "$logs/build_runtime.log" 2>&1 \
+        || die "build_runtime.sh failed; see $logs/build_runtime.log"
+    if ! cmp -s "$installs/$current/home/runtime/BjolangRuntime.dll" "$tree/runtime/BjolangRuntime.dll"; then
         stage0=$installed
         [ -n "$stage0" ] && [ "$stage0" != unknown ] \
             || die "the runtime differs from the one $current carries, and its commit is unknown, so there is no stage 0 to build"
         seeded_by="$current through stage 0, its commit on the tree's runtime"
     fi
+else
+    die "there is no installed bjoc to build stage 1; run ./bootstrap.sh, or pass --seed"
 fi
-say "installing $short with Bjolang $(git -C "$tree" rev-parse --short HEAD) (stage 1 is built by $seeded_by)"
-nofallback=/nonexistent/Bjolang.dll
+say "installing $short (stage 1 is built by $seeded_by)"
 
 # 2. The installation it carries.
-(cd "$tree" && ./build_compiler.sh) > "$logs/build_compiler.log" 2>&1 \
-    || die "build_compiler.sh failed; see $logs/build_compiler.log"
-fsharp=$(cd "$tree" && ./build_compiler.sh --path)
+(cd "$tree" && ./build_runtime.sh) > "$logs/build_runtime.log" 2>&1 \
+    || die "build_runtime.sh failed; see $logs/build_runtime.log"
 staged="$work/home"
-mkdir -p "$staged/bin/compiler"
+mkdir -p "$staged/runtime"
 cp -a "$tree/lib" "$staged/lib"
 for name in BjolangRuntime SchemeList BjoString BjoRx; do
     for ext in dll pdb xml; do
-        if [ -f "$tree/bin/compiler/$name.$ext" ]; then cp -a "$tree/bin/compiler/$name.$ext" "$staged/bin/compiler/"; fi
+        if [ -f "$tree/runtime/$name.$ext" ]; then cp -a "$tree/runtime/$name.$ext" "$staged/runtime/"; fi
     done
 done
-printf '%s\n' "$fsharp" > "$staged/fallback-compiler"
 say "copied the library and runtime of $tree"
 
 # Stage 0, stage 1 and stage 2.
 if [ -n "$stage0" ]; then
-    build stage0 "$seed" "$fsharp" "$stage0"
+    build stage0 "$seed" "$stage0"
     seed="$work/stage0/src/main.exe"
 fi
-build stage1 "$seed" "$fsharp"
-build stage2 "$work/stage1/src/main.exe" "$nofallback"
+build stage1 "$seed"
+build stage2 "$work/stage1/src/main.exe"
 
 # 4. The copy.
 candidate="$work/candidate"
@@ -257,7 +243,7 @@ mv "$staged" "$candidate/home"
 staged="$candidate/home"
 
 # 5. Stage 3.
-build stage3 "$candidate/main.exe" "$nofallback"
+build stage3 "$candidate/main.exe"
 
 # 6. The tests. The library the install carries is the one its main.exe
 # links, so it must be current before them, and nothing may change it.
@@ -265,7 +251,7 @@ dotnet "$candidate/main.exe" --build-graph "$staged/lib" --dry-run > "$logs/std-
     || die "the library check failed; see $logs/std-check.log"
 grep -q '^Graph: [0-9]* modules, 0 to build' "$logs/std-check.log" \
     || die "the library copied from $tree is not current: $(grep -m1 '^Graph:' "$logs/std-check.log"); run build_std.sh there first"
-library() { (cd "$staged" && find lib bin -type f -printf '%p %s %T@\n' | sort | md5sum); }
+library() { (cd "$staged" && find lib runtime -type f -printf '%p %s %T@\n' | sort | md5sum); }
 before=$(library)
 start=$SECONDS
 (cd "$tree" && BJOLANG_HOME="$staged" BJOLANG_COMPILER="$candidate/main.exe" PYTHONUNBUFFERED=1 \
@@ -288,9 +274,7 @@ say "run_bjo_tests.py passed in $((SECONDS - start)) s"
     echo "commit $commit"
     echo "subject $(git log -1 --format=%s "$commit")"
     echo "installed $(date -Iseconds)"
-    echo "built-by ${current:-the F# compiler}"
-    echo "bjolang $bjolang"
-    echo "bjolang-tree $tree"
+    echo "built-by ${seed_arg:-${current:-unknown}}"
     if [ -n "$current" ]; then echo "previous $current"; fi
 } > "$candidate/INSTALL-INFO"
 mv "$candidate" "$installs/$id"

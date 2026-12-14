@@ -1,0 +1,2215 @@
+;; bjo — the command that runs Bjolang.
+;;
+;; The commands all end in the compiler: `run`, `build`, `check`, `repl`, and
+;; `init` and `fetch`, which prepare what the others compile. What is here
+;; rather than in the compiler is what a compiler cannot do for itself — decide
+;; whether to start one at all, find the project a command was run inside,
+;; fetch what its manifest names, and hand the console to what it starts.
+;;
+;; A *project* is a directory with a `manifest.bjodat`. Inside one, every
+;; command compiles against the project's `.bjo/roots`, which says which
+;; directory each package name means; outside one, every command behaves as it
+;; did before there were projects. What a project is and how its dependencies
+;; are resolved is in `project.bjo`, `resolve.bjo`, `git.bjo` and `lock.bjo` —
+;; this file is the command line and the compiler processes, and stays that.
+;;
+;; `bjo` does not compile dependencies one at a time. The compiler builds an
+;; imported module itself, in dependency order, so what `bjo` has to do is make
+;; the modules findable — the roots file — and then compile the one entry.
+;;
+;; Staleness is *read*, not worked out. A build writes `<source>.bjobuild`
+;; naming the mode it produced, the artefact, the compiler, and every source and
+;; module it read; see `Build.writeBuildRecord`. So the question "is there
+;; anything to do?" is a timestamp comparison over a list, and nothing here has
+;; to know what an `include` is or where a module path resolves to. Those are
+;; the compiler's to know. A driver that worked them out from the source
+;; itself could disagree with the compiler about what a file depends on.
+;;
+;; Children inherit this process's console, which is why `(std run)` is not used
+;; to run them: it redirects stdin and stdout in order to read them, and the
+;; output of a program run under `bjo` belongs to whoever ran it. The REPL needs
+;; a terminal on both ends for the same reason. The one child whose output `bjo`
+;; reads is a benchmark program asked for its list, which nobody watches.
+;;
+;; Everything that waits for a child is `#:sync`, down from `dispatch`. Waiting
+;; is what this command does and it has one thread to do it on, so a suspending
+;; copy of any of it would be a body nothing here ever calls — reported, rightly,
+;; as parking a thread that is nobody's to yield.
+;;
+;; A command line is a sequence of refusals before it is a command, so most of
+;; what follows is written as guards: `def` binds the case that carries on and
+;; says what the body produces when it does not, and `with-return` is what a
+;; failure that ends the command leaves through. The alternative is the same
+;; decisions as nesting, indented once per thing that can go wrong.
+;;
+;; Where the failing case has nothing to say for itself — two `Option`s in a row
+;; and no answer but `None` — it is a `(do ...)` block instead, and neither
+;; failure is written down at all.
+
+(import (std prelude))
+;; The manifest types, for the fields this file reads out of a `Package`:
+;; `record-ref` needs the declaration, and an import of `project.bjo` alone
+;; does not bring it. `(text bjodat)` comes with them — the manifest's own
+;; instances are written against its traits.
+(import (text bjodat))
+(import "manifest.bjo")
+(import "project.bjo")
+(import "resolve.bjo")
+(import "publish.bjo")
+(import "android.bjo")
+(import "bench.bjo")
+(import "format.bjo")
+(import "fmtrecord.bjo")
+(import "dep.bjo")
+(import (std parallel))
+(import (only (std fmt) show as-red as-green as-bold))
+(import (only (std run) run/output))
+(import (only (std os) temp-directory dotnet-description os-description runtime-identifier))
+(import "diff.bjo")
+(import "task.bjo")
+(import "completions.bjo")
+
+;; ---------------------------------------------------------------------------
+;; Interop
+;; ---------------------------------------------------------------------------
+
+(import/class
+  (Process (: System.Diagnostics.Process))
+  (ProcessStartInfo (: System.Diagnostics.ProcessStartInfo (-> ProcessStartInfo) #:no-raise))
+  (StreamReader (: System.IO.StreamReader))
+  (DateTime (: System.DateTime)))
+
+(import/extern
+  (settings-program!   (: System.Diagnostics.ProcessStartInfo.FileName
+                          (-> ProcessStartInfo string void) #:set #:no-raise))
+  (settings-use-shell! (: System.Diagnostics.ProcessStartInfo.UseShellExecute
+                          (-> ProcessStartInfo bool void) #:set #:no-raise))
+  (settings-argument   (: BjoProc.AddArgument
+                          (-> ProcessStartInfo string ProcessStartInfo) #:no-raise))
+  (settings-pipe-out!  (: System.Diagnostics.ProcessStartInfo.RedirectStandardOutput
+                          (-> ProcessStartInfo bool void) #:set #:no-raise))
+  (process-out   (: System.Diagnostics.Process.StandardOutput (-> Process StreamReader) #:get #:no-raise))
+  (reader-line   (: System.IO.StreamReader.ReadLine (-> StreamReader string) #:blocking #:raises (System.IO.IOException)))
+  (reader-peek   (: System.IO.StreamReader.Peek (-> StreamReader int) #:blocking #:raises (System.IO.IOException)))
+  (process-start (: System.Diagnostics.Process.Start (-> ProcessStartInfo Process)
+                    #:exceptions (System.ComponentModel.Win32Exception
+                                  System.InvalidOperationException) #:no-raise))
+  ;; The synchronous wait, and deliberately: `bjo` has nothing to do until the
+  ;; child is done, and the thread it parks is the process's own.
+  (process-wait  (: System.Diagnostics.Process.WaitForExit (-> Process void) #:blocking #:no-raise))
+  (process-code  (: System.Diagnostics.Process.ExitCode (-> Process int) #:get #:no-raise))
+  (error-message (: System.Exception.Message (-> Exception string) #:get #:no-raise))
+  (clr-mtime     (: System.IO.File.GetLastWriteTimeUtc (-> string DateTime) #:raises (System.IO.IOException System.UnauthorizedAccessException)))
+  (clr-ticks     (: System.DateTime.Ticks (-> DateTime long) #:get #:no-raise))
+  (string->long  (: System.Int64.TryParse (-> string (out long) (Option long)) #:no-raise))
+  (clr-change-extension (: System.IO.Path.ChangeExtension (-> string string string) #:no-raise))
+  (clr-directory-name (: System.IO.Path.GetDirectoryName (-> string string) #:no-raise))
+  (clr-path-rooted? (: System.IO.Path.IsPathRooted (-> string bool) #:no-raise))
+  ;; Where this executable sits, for an installation that was not told where it
+  ;; is. See `root`.
+  (clr-base-dir  (: System.AppContext.BaseDirectory #:get #:no-raise)))
+
+;; ---------------------------------------------------------------------------
+;; Starting something, and waiting for it
+;; ---------------------------------------------------------------------------
+
+;; Whether `exec` sends a child's standard output to bjo's standard error.
+;; `bjo sz` builds with it set, so that its standard output holds only what
+;; the samizdat program writes.
+(def child-out-to-stderr (make-parameter #f))
+
+;; Copies each line of `reader` to standard error, until it ends: `Peek`
+;; returns -1 at the end, and waits for the child until then.
+(: copy-to-stderr! (-> StreamReader void) #:sync)
+(defun (copy-to-stderr! reader)
+  (unless (< (reader-peek reader) 0)
+    (writeln (parameter-ref current-error-port) (reader-line reader))
+    (copy-to-stderr! reader)))
+
+;; Runs `program` and answers its exit code.
+;;
+;; No redirection, unless `child-out-to-stderr` is set: the child writes to the
+;; terminal `bjo` was started from, reads from the same stdin, and is not a
+;; pipe stage. `UseShellExecute` off is what makes the program name resolve
+;; against PATH.
+(: exec (-> string (Vec string) int) #:sync)
+(defun (exec program arguments)
+  (def to-stderr? (parameter-ref child-out-to-stderr))
+  (def settings (ProcessStartInfo.))
+  (settings-program! settings program)
+  (settings-use-shell! settings #f)
+  (when to-stderr?
+    (settings-pipe-out! settings #t))
+  (loop (:for a arguments)
+        (:do (ignore (settings-argument settings a))))
+  (match (process-start settings)
+    ((Err e)
+     (println #"bjo: could not start ${program}: ${(error-message e)}")
+     ;; What a shell answers for a command it could not run.
+     127)
+    ((Ok child)
+     ;; Only standard output is a pipe, so reading it to the end cannot wait
+     ;; on a child that waits on another pipe.
+     (when to-stderr?
+       (copy-to-stderr! (process-out child)))
+     (process-wait child)
+     (process-code child))))
+
+;; ---------------------------------------------------------------------------
+;; Timestamps
+;; ---------------------------------------------------------------------------
+
+;; A file's last write, in ticks. A file that is not there is as old as anything
+;; can be, so a dependency that has been deleted is not newer than the artefact
+;; and does not force a rebuild that would fail for the same reason.
+(: (-> string long))
+(defun (mtime path)
+  (if (file-exists? path)
+      (clr-ticks (clr-mtime path))
+      0L))
+
+(: (-> string string bool))
+(defun (newer? a b)
+  (> (mtime a) (mtime b)))
+
+;; ---------------------------------------------------------------------------
+;; The installation
+;; ---------------------------------------------------------------------------
+
+;; The directory the compiler and its sources live in.
+;;
+;; `BJO_ROOT` is what the launcher exports. Without it, this executable was
+;; started some other way, and the one thing it knows about itself is where it
+;; sits: a build puts the binary beside its source, so `bjo.exe` is in
+;; `<root>/bjo`.
+(: string)
+(def root
+  (match (get-environment-variable "BJO_ROOT")
+    ((Some dir) dir)
+    (None (path-absolute (path-combine clr-base-dir "..")))))
+
+;; The compiler. `build_compiler.sh` is the one place that knows where it is,
+;; and the launcher exports its answer as `BJOLANG_COMPILER`. The fallback is
+;; that same answer written down, for a `bjo.exe` started without the launcher.
+(: string)
+(def compiler-dll
+  (match (get-environment-variable "BJOLANG_COMPILER")
+    ((Some path) path)
+    (None (path-combine root "bin" "main.exe"))))
+
+;; ---------------------------------------------------------------------------
+;; The compiler binary
+;; ---------------------------------------------------------------------------
+
+;; Is there a compiler to use at all?
+(: (-> bool))
+(defun (have-compiler?)
+  (cond
+    ((file-exists? compiler-dll) #t)
+    (else
+     (println "bjo: there is no compiler built here yet. Run 'bjo rebjo'.")
+     #f)))
+
+;; ---------------------------------------------------------------------------
+;; The build record
+;; ---------------------------------------------------------------------------
+
+;; What a build wrote down about itself. `compiler`, `source` and `dep` lines
+;; are read into one list: they are all files the artefact must be newer than,
+;; and nothing here has a reason to tell them apart.
+(type (: BuildRecord (Record (: mode string)
+                             (: output string)
+                             (: inputs (List string))
+                             ;; The compiler that built it. Its timestamp is also
+                             ;; in `inputs`; this is compared as a path, because a
+                             ;; different compiler can be older than the artefact,
+                             ;; and the timestamp check would then call the
+                             ;; artefact current.
+                             (: compiler string)
+                             ;; The .NET shared frameworks the file's package
+                             ;; declared when it was built. Not a file, so not an
+                             ;; input: a declaration that is *removed* deletes the
+                             ;; declarations file, and a file that is not there is
+                             ;; newer than nothing.
+                             (: frameworks (List string))
+                             ;; The declarations file this was built against, or ""
+                             ;; where there was none. It is an input as well — a
+                             ;; rewrite is a change the timestamps can see — and
+                             ;; this is for the change they cannot: the file
+                             ;; appearing, or going away with the last declaration
+                             ;; in the whole graph.
+                             (: declaration-file string)
+                             ;; The `--nuget` directory it was built with, or "".
+                             ;; Compared for the same reason as `declaration-file`:
+                             ;; packages removed from the manifest leave no file
+                             ;; that a timestamp could show.
+                             (: nuget string)
+                             ;; For a program: its runtime settings, as
+                             ;; `name=value`, sorted. Compared for the same reason
+                             ;; as `nuget`: they are in the manifest, and a change
+                             ;; to them changes no file that the build read.
+                             (: runtime (List string))
+                             ;; For a program built with `--aot`: its native
+                             ;; executable. "" otherwise.
+                             (: aot string)
+                             ;; With `--aot-cpu`: the CPU it was built for. ""
+                             ;; otherwise.
+                             (: aot-cpu string)
+                             ;; With `--aot-keep-packages`: "yes". "" otherwise.
+                             (: aot-keep-packages string)
+                             ;; For a program: what its resolver loads, as the
+                             ;; `link` and `native` lines name them. What
+                             ;; `bjo publish` copies.
+                             (: links (List (Tuple string string)))
+                             (: natives (List (Tuple string string)))
+                             ;; The artefact's last write when the record was
+                             ;; written, 0 where it does not say. A record whose
+                             ;; artefact was written since is another build's.
+                             (: written long)
+                             ;; For a library, the digest of what an importer is
+                             ;; compiled against, or "".
+                             (: interface string)
+                             ;; Each linked module's digest as this build saw it, as
+                             ;; `(digest . path)`.
+                             (: interface-of (List (Tuple string string)))
+                             ;; The `source` lines alone.
+                             (: sources (List string)))))
+
+(: (-> string string))
+(defun (record-file file)
+  (clr-change-extension file ".bjobuild"))
+
+;; A line is `key value`, and the value may contain spaces — a path is allowed
+;; them — so it is everything after the first one rather than a field of a
+;; split. A line with no space at all is no line, which is the `None` the bind
+;; short-circuits to.
+(: (-> string (Option (Tuple string string))))
+(defun (split-line line)
+  (option-map (fun (space)
+                (Tuple (substring line (string-cursor-start line) space)
+                       (substring line (string-cursor-next line space) (string-cursor-end line))))
+              (string-find #(char=? & #\space) line)))
+
+;; A `link` or `native` value: a name, then a path. A value with no space in it
+;; is a name with no path, which a publish reports as a file that is not there.
+(: (-> string (Tuple string string)))
+(defun (pair-of value)
+  (match (split-line value)
+    ((Some pair) pair)
+    (None (Tuple value ""))))
+
+;; The keys that name a file the artefact must be newer than. What they are
+;; called apart is nothing this has to know.
+;; `roots` is an input like any other: it says which directory each package name
+;; means, so a build made against a different one is a build against different
+;; code — and the `dep` lines here are the files the old one chose.
+;; A record's paths are relative to the record's directory, except one outside
+;; the tree it is in, which is absolute. See `BuildRecord.relativeTo`.
+;;
+;; - `path-keys`: the value is a path.
+;; - `pair-keys`: the value is a name or a digest, a space, and a path.
+(def path-keys (list "output" "compiler" "roots" "frameworks" "nuget" "nuget-list" "aot" "source" "dep"
+                     "fact-source"))
+(def pair-keys (list "link" "native" "interface-of"))
+
+;; `path` from a record in `dir`, as an absolute path.
+(: (-> string string string))
+(defun (resolve-in dir path)
+  (if (clr-path-rooted? path)
+      path
+      (path-absolute (path-combine dir path))))
+
+;; The value of a record line in `dir`, its path resolved.
+(: (-> string string string string))
+(defun (record-value dir key value)
+  (cond
+    ((list-contains? path-keys key) (resolve-in dir value))
+    ((list-contains? pair-keys key)
+     (match (split-line value)
+       ((Some (Tuple name path)) (str name " " (resolve-in dir path)))
+       (None value)))
+    (else value)))
+
+(: (-> string bool))
+(defun (input-key? key)
+  (case key
+    (("source" "dep" "compiler" "roots" "frameworks" "nuget-list") #t)
+    (else #f)))
+
+;; `None` when there is no record, or when what is there names no artefact —
+;; which is a record written by a newer `bjo` or a truncated one, and either way
+;; not something to decide against.
+(: (-> string (Option BuildRecord)))
+(defun (read-record file)
+  (with-return ret
+    (def path (record-file file))
+    (unless (file-exists? path)
+      (ret None))
+
+    (def dir (clr-directory-name (path-absolute path)))
+    (loop (:for line (string-split (raise-err (file-read-text path)) "\n"))
+          ;; A line with no key at all is not one. `:when-let` skips it, and an
+          ;; accumulator that is not stepped keeps what it had.
+          (:when-let (Some (Tuple key raw)) (split-line (string-trim line)))
+          (:let value (record-value dir key raw))
+          (:acc mode (folding ""
+                              (if (= key "mode")
+                                  value
+                                  mode)))
+          (:acc artefact (folding ""
+                                  (if (= key "output")
+                                      value
+                                      artefact)))
+          (:acc compiler (folding ""
+                                  (if (= key "compiler")
+                                      value
+                                      compiler)))
+          ;; A key this `bjo` does not know is a record from a later one, and is
+          ;; accumulated nowhere: the three fields here are what a decision is
+          ;; made of, and they are all present.
+          (:acc inputs (listing value) #:when (input-key? key))
+          (:acc frameworks (listing value) #:when (= key "framework"))
+          (:acc declarations (folding ""
+                                      (if (= key "frameworks")
+                                          value
+                                          declarations)))
+          (:acc nuget (folding ""
+                               (if (= key "nuget")
+                                   value
+                                   nuget)))
+          (:acc runtime (listing value) #:when (= key "runtime"))
+          (:acc aot (folding ""
+                             (if (= key "aot")
+                                 value
+                                 aot)))
+          (:acc aot-cpu (folding ""
+                                 (if (= key "aot-cpu")
+                                     value
+                                     aot-cpu)))
+          (:acc aot-keep-packages (folding ""
+                                           (if (= key "aot-keep-packages")
+                                               value
+                                               aot-keep-packages)))
+          ;; `link <name> <path>` and `native <key> <path>`: the value splits
+          ;; at its first space the way a line does, and a path may hold more.
+          (:acc links (listing (pair-of value)) #:when (= key "link"))
+          (:acc natives (listing (pair-of value)) #:when (= key "native"))
+          (:acc written (folding 0L
+                                 (if (= key "written")
+                                     (match (string->long value)
+                                       ((Some n) n)
+                                       (None 0L))
+                                     written)))
+          (:acc interface (folding ""
+                                   (if (= key "interface")
+                                       value
+                                       interface)))
+          (:acc interface-of (listing (pair-of value)) #:when (= key "interface-of"))
+          (:acc sources (listing value) #:when (= key "source"))
+      => (if (= artefact "")
+             None
+             (Some (BuildRecord (mode mode)
+                                (output artefact)
+                                (inputs inputs)
+                                (compiler compiler)
+                                (frameworks (list-sort frameworks))
+                                (declaration-file declarations)
+                                (nuget nuget)
+                                (runtime (list-sort runtime))
+                                (aot aot)
+                                (aot-cpu aot-cpu)
+                                (aot-keep-packages aot-keep-packages)
+                                (links links)
+                                (natives natives)
+                                (written written)
+                                (interface interface)
+                                (interface-of interface-of)
+                                (sources sources)))))))
+
+;; ---------------------------------------------------------------------------
+;; Compiling
+;; ---------------------------------------------------------------------------
+
+;; The source a name refers to. A bare `foo` is `foo.bjo` when that exists,
+;; which is what makes `bjo run examples/vec` work.
+(: (-> string (Option string)))
+(defun (resolve-source name)
+  (cond
+    ((file-exists? name) (Some name))
+    ((file-exists? (str name ".bjo")) (Some (str name ".bjo")))
+    (else None)))
+
+;; `--roots <file>` where there is a project, and nothing where there is not.
+;; The compiler records the file as an input of what it builds, so a build made
+;; against other packages is stale by the same comparison every other change is.
+;; What a compile is made against: where the packages are, and which of them
+;; declared a .NET shared framework. Carried together because every command
+;; that passes one passes the other, and two things a caller has to keep in
+;; step are two things a caller can get out of step.
+;;
+;; Both are `None` outside a project, and the second is `None` inside one where
+;; no package declared anything — which is the ordinary case, and is what keeps
+;; such a project's command line exactly what it was before frameworks existed.
+;;
+;; `nuget` is the directory of the restored NuGet packages, and `None` unless
+;; the manifest names some.
+;;
+;; `runtime` is the root manifest's runtime settings, as `name=value`, which a
+;; program is built with, `aot` whether it is built as a Native AOT
+;; executable too, `aot-cpu` the CPU that executable is for, or "", and
+;; `aot-trim` whether it trims the NuGet packages. Empty, #f, "" and #t outside
+;; a project.
+(type (: Against (Record (: roots (Option string))
+                         (: frameworks (Option string))
+                         (: nuget (Option string))
+                         (: runtime (List string))
+                         (: aot bool)
+                         (: aot-cpu string)
+                         (: aot-trim bool))))
+
+(: Against)
+(def nothing-against
+  (Against (roots None)
+           (frameworks None)
+           (nuget None)
+           (runtime Nil)
+           (aot #f)
+           (aot-cpu "")
+           (aot-trim #t)))
+
+(: (-> Prepared Against))
+(defun (prepared-against ready)
+  (Against (roots (Some (prepared-roots-file ready)))
+           (frameworks (prepared-frameworks-file ready))
+           (nuget (prepared-nuget-dir ready))
+           (runtime (prepared-runtime ready))
+           (aot (prepared-aot ready))
+           (aot-cpu (prepared-aot-cpu ready))
+           (aot-trim (prepared-aot-trim ready))))
+
+(: (-> string (Option string) (List string)))
+(defun (flag-for flag path)
+  (match path
+    ((Some p) (Cons flag (Cons p Nil)))
+    (None Nil)))
+
+;; `--runtime name=value` for each runtime setting.
+(: (-> (List string) (List string)))
+(defun (runtime-flags settings)
+  (match settings
+    (Nil Nil)
+    ((Cons setting rest) (Cons "--runtime" (Cons setting (runtime-flags rest))))))
+
+;; `--aot`, with `--aot-cpu` when the manifest names a CPU and
+;; `--aot-keep-packages` when it turns trimming off.
+(: (-> Against (List string)))
+(defun (aot-flags a)
+  (if (not (record-ref a aot))
+      Nil
+      (list-append (if (= (record-ref a aot-cpu) "")
+                       '("--aot")
+                       (list "--aot" "--aot-cpu" (record-ref a aot-cpu)))
+                   (if (record-ref a aot-trim)
+                       '()
+                       '("--aot-keep-packages")))))
+
+;; The compiler records both files as inputs of what it builds, so a build made
+;; against other packages — or against another set of declarations — is stale by
+;; the same comparison every other change is.
+(: (-> Against (List string)))
+(defun (against-flags a)
+  ;; TODO list-append*.
+  (list-append (flag-for "--roots" (record-ref a roots))
+               (list-append (flag-for "--frameworks" (record-ref a frameworks))
+                            (list-append (flag-for "--nuget" (record-ref a nuget))
+                                         (list-append (aot-flags a)
+                                                      (runtime-flags (record-ref a runtime)))))))
+
+;; What the frameworks file says the package holding `file` declares.
+;;
+;; The longest directory that contains the file wins, which is the rule the
+;; compiler uses to decide the same question — and has to be, because a
+;; dependency fetched into `.bjo/pkg` lives *under* the root project.
+(: (-> Against string (List string)))
+(defun (declared-for against file)
+  (def (Some path) (get against .frameworks)
+    :leave-with Nil)
+  (cond
+    ((not (file-exists? path)) Nil)
+    (:def full (path-absolute file))
+    (:def lines (string-split (raise-err (file-read-text path)) "\n"))
+    ;; Two passes rather than one: the package a file belongs to is the
+    ;; longest directory containing it, and which that is cannot be known
+    ;; until every line has been seen.
+    (:def owner
+          (loop (:for line lines)
+                (:when-let (Some (Tuple dir name)) (split-tab (string-trim line)))
+                (:acc out (folding ""
+                                   (if (and (string-starts-with? full (str dir "/"))
+                                            (> (string-length dir) (string-length out)))
+                                       dir
+                                       out)))))
+    ((= owner "") Nil)
+    (else
+     (list-sort (loop (:for line lines)
+                      (:when-let (Some (Tuple dir name)) (split-tab (string-trim line)))
+                      (:acc out (listing name) #:when (= dir owner)))))))
+
+;; A frameworks-file line: a directory, a tab, a framework name.
+(: (-> string (Option (Tuple string string))))
+(defun (split-tab line)
+  (def (Some tab) (string-find #(char=? & #\tab) line) :propagate)
+  (Some (Tuple (substring line (string-cursor-start line) tab)
+               (substring line (string-cursor-next line tab) (string-cursor-end line)))))
+
+;; Is there anything to do before the artefact can be used?
+(: (-> string string Against bool))
+(defun (stale? file wanted against)
+  ;; No record at all is *stale*, not current: there is nothing that says what
+  ;; the artefact was built from, so the only safe answer is to build it. `#f`
+  ;; here makes `ensure-built` serve a record that is not there, and fail with
+  ;; an exit code and no message.
+  (def (Some rec) (read-record file)
+    :leave-with #t)
+  (or (built-otherwise? rec wanted against file)
+      (any? #(newer? & (record-ref rec output)) (record-ref rec inputs))))
+
+;; Whether paths `a` and `b` name one file.
+;; - Equal absolute paths do.
+;; - Otherwise compares device and inode, following symbolic links. bjoc
+;;   records the path its process runs from, which has every link resolved,
+;;   so `BJOLANG_COMPILER=bjoc/bin/main.exe` names a link to the same file.
+;; - Without inodes (Windows), only the paths are compared.
+(: (-> string string bool))
+(defun (same-file? a b)
+  (or (= (path-absolute a) (path-absolute b))
+      (match (file-identity a)
+        ((Some id) (= (Some id) (file-identity b)))
+        (None #f))))
+
+;; Whether the record links a `BjolangRuntime` other than the one in
+;; `runtime-assembly-dir`, which a build now would link. A record that links none,
+;; as an older one may, is not judged by it.
+(: (-> BuildRecord bool))
+(defun (other-runtime? rec)
+  (def current (path-combine (runtime-assembly-dir) "BjolangRuntime.dll"))
+  (loop (:for (Tuple name path) (record-ref rec links))
+        (:finish (and (= name "BjolangRuntime") (not (same-file? path current))) #t)
+    => #f))
+
+;; Whether the record describes a build other than the one asked for, whatever
+;; the timestamps say.
+(: (-> BuildRecord string Against string bool))
+(defun (built-otherwise? rec wanted against file)
+  (def artefact (record-ref rec output))
+  (or (not (= (record-ref rec mode) wanted))
+      (not (file-exists? artefact))
+      ;; Built by another compiler than the one this would build it with, or by
+      ;; one the record does not name.
+      (= (record-ref rec compiler) "")
+      (not (same-file? (record-ref rec compiler) compiler-dll))
+      ;; Built against another installation: the same compiler with another
+      ;; `BJOLANG_HOME` links another runtime and library.
+      (other-runtime? rec)
+      ;; A changed declaration is a changed build: what a module may *name*
+      ;; follows from it, so one built under another set has to be built again
+      ;; — and told, if it now names something it may not.
+      (not (= (record-ref rec frameworks) (declared-for against file)))
+      ;; And the same for the file itself coming or going. The last
+      ;; declaration in a graph being taken out deletes it, and a file that is
+      ;; not there is newer than nothing — while the dependency that used to
+      ;; declare it still has to be built again, which is the compiler's own
+      ;; comparison and only runs if this one sends it there.
+      (not (= (record-ref rec declaration-file)
+              (match (record-ref against frameworks)
+                ((Some path) path)
+                (None ""))))
+      ;; Packages added to or removed from the manifest.
+      (not (= (record-ref rec nuget)
+              (match (record-ref against nuget)
+                ((Some dir) (path-absolute dir))
+                (None ""))))
+      ;; Runtime settings changed in the manifest. Only a program has them: a
+      ;; library has no runtimeconfig, and its record no `runtime` lines.
+      (and (string-ends-with? artefact ".exe")
+           (not (= (record-ref rec runtime) (record-ref against runtime))))
+      ;; `(aot ...)` changed in the manifest, or the native executable is gone.
+      (and (string-ends-with? artefact ".exe")
+           (not (= (not (= (record-ref rec aot) "")) (record-ref against aot))))
+      ;; `(aot-cpu ...)` changed, for a program that is built as AOT.
+      (and (string-ends-with? artefact ".exe")
+           (record-ref against aot)
+           (not (= (record-ref rec aot-cpu) (record-ref against aot-cpu))))
+      ;; `(aot-trim ...)` changed, the same way.
+      (and (string-ends-with? artefact ".exe")
+           (record-ref against aot)
+           (not (= (= (record-ref rec aot-keep-packages) "yes") (not (record-ref against aot-trim)))))
+      (and (record-ref against aot) (not (file-exists? (record-ref rec aot))))))
+
+;; A linked module whose own record vouches for the interface `entry` says the
+;; build saw: the module and the sources it was built from. Nothing otherwise.
+(: (-> (Tuple string string) (List string)))
+(defun (interface-kept entry)
+  (def (Tuple digest dll) entry)
+  (def (Some dep) (read-record dll)
+    :leave-with Nil)
+  (if (and (= (record-ref dep written) (mtime dll)) (= (record-ref dep interface) digest))
+      (cons dll (record-ref dep sources))
+      Nil))
+
+;; Early cutoff, for an artefact whose imports have just been built: current if
+;; everything newer than it is a linked module whose interface is the one it was
+;; built against, or a source such a module was built from. The compiler decides
+;; a library this way; this is the same for the entry it is never asked about.
+;;
+;; - Never current for a Native AOT build: its executable has the code of the
+;;   linked modules compiled in, so a changed body is a changed executable.
+(: (-> string string Against bool))
+(defun (current-by-interface? file wanted against)
+  (def* ((Some rec) (read-record file)
+          :leave-with #f)
+        (artefact (record-ref rec output)))
+  (def excused
+    (loop (:for entry (record-ref rec interface-of))
+          (:acc out (folding Nil (list-append (interface-kept entry) out)))
+      => out))
+  (and (not (record-ref against aot))
+       (not (built-otherwise? rec wanted against file))
+       (file-exists? artefact)
+       (= (record-ref rec written) (mtime artefact))
+       (all? (fun (input) (or (not (newer? input artefact)) (any? #(= & input) excused)))
+             (record-ref rec inputs))))
+
+(: compile (-> string bool bool Against int) #:sync)
+(defun (compile file debug? lib? roots)
+  (def flags
+    (list-append (if lib?
+                     (Cons "--lib" Nil)
+                     Nil)
+                 (list-append (if debug?
+                                  (Cons "-d" Nil)
+                                  Nil)
+                              (against-flags roots))))
+  (exec "dotnet" (list->vec (Cons compiler-dll (list-append flags (Cons file Nil))))))
+
+;; Modules and everything they import, built in parallel, each as soon as what
+;; it imports is built: the compiler's `--build-graph`. With `deps-only?` the
+;; files themselves are left out, which is what a program's entry needs before
+;; it is compiled as a program.
+(: compile-graph (-> (List string) bool Against int) #:sync)
+(defun (compile-graph files deps-only? roots)
+  (def flags
+    (list-append (Cons "--build-graph"
+                       (Cons "--quiet"
+                             (if deps-only?
+                                 (Cons "--deps-only" Nil)
+                                 Nil)))
+                 (against-flags roots)))
+  (exec "dotnet" (list->vec (Cons compiler-dll (list-append flags files)))))
+
+;; Every module of a library, in one compiler process, one after another.
+;;
+;; `--if-stale` leaves out what is current, and `--batch` pays the compiler's
+;; half-second start once rather than once per module. What a debug build of a
+;; library goes through: a graph build's workers build without `-d`.
+(: compile-batch (-> (List string) bool Against int) #:sync)
+(defun (compile-batch files debug? roots)
+  (def flags
+    (list-append (Cons "--batch" (Cons "--if-stale" Nil))
+                 (list-append (if debug?
+                                  (Cons "-d" Nil)
+                                  Nil)
+                              (against-flags roots))))
+  (exec "dotnet" (list->vec (cons compiler-dll (list-append flags files)))))
+
+;; The artefact as it already stands, for a file that needs no building.
+;;
+;; Only reached when `stale?` has answered from a record, so there is one to
+;; read; `None` is the file having gone away between the two reads.
+(: (-> string (Result int (Tuple BuildRecord bool))))
+(defun (record-as-built file)
+  (match (read-record file)
+    ((Some rec) (Ok (rec . #f)))
+    ;; Only reachable when `stale?` answered from a record that has gone away
+    ;; since, and the exit code alone would be a command that failed without
+    ;; saying anything at all.
+    (None (Err (fail #"bjo: the build record for ${file} went away while it was being read.")))))
+
+;; Whether what `file` imports should be built before it, by a graph build: when
+;; nothing says what it was built from, or something other than the file itself
+;; changed. An edit to the entry alone is the common case, and it compiles
+;; straight away; the entry's own compile would build a stale import too, one
+;; after another, which is what the graph saves.
+(: (-> string bool))
+(defun (imports-first? file)
+  (def* ((Some rec) (read-record file)
+          :leave-with #t)
+        (artefact (record-ref rec output))
+        (self (path-absolute file)))
+  (or (not (file-exists? artefact))
+      (any? #(and (not (= (path-absolute &) self)) (newer? & artefact)) (record-ref rec inputs))))
+
+;; Compiles `file` if it needs it, and answers the record the build left — which
+;; is where the artefact's name comes from. A file with no `main` is a library
+;; whether or not `--lib` was passed, so the compiler is the only one that knows
+;; whether it produced a `.exe` or a `.dll`.
+;;
+;; `Err` carries an exit code, so a failed compile leaves through here with the
+;; compiler's own status rather than a made-up one. The `bool` says whether this
+;; call is what built it.
+(: ensure-built (-> string bool bool bool Against (Result int (Tuple BuildRecord bool))) #:sync)
+(defun (ensure-built file debug? lib? force? roots)
+  (with-return ret
+    (unless (have-compiler?)
+      (ret (Err 1)))
+
+    ;; A debug build is never served from the record: the dumps `-d` asks for
+    ;; are produced by compiling, so a cached one has nothing to show.
+    (def wanted (if debug? "debug" "release"))
+    (unless (or force? debug? (stale? file wanted roots))
+      (ret (record-as-built file)))
+
+    (when (imports-first? file)
+      (let ((imports (compile-graph (Cons file Nil) #t roots)))
+        (unless (= imports 0)
+          (ret (Err imports))))
+      ;; What they changed may be nothing the entry was compiled against.
+      (unless (or force? debug? (not (current-by-interface? file wanted roots)))
+        (ret (record-as-built file))))
+
+    (def status (compile file debug? lib? roots))
+    (unless (= status 0)
+      (ret (Err status)))
+
+    ;; The compiler said it succeeded and left no record. It writes one after
+    ;; every build that did, so this is a compiler too old for this `bjo`.
+    (def (Some built) (read-record file)
+      :leave (None
+              (println #"bjo: ${file} compiled, but left no build record.")
+              (Err 1)))
+
+    (Ok (Tuple built #t))))
+
+;; ---------------------------------------------------------------------------
+;; The commands
+;; ---------------------------------------------------------------------------
+
+;; Starts a built program with `arguments`: its Native AOT executable when the
+;; record names one that is there, and the `.exe` under `dotnet` otherwise.
+(: run-built (-> BuildRecord (List string) int) #:sync)
+(defun (run-built rec arguments)
+  (def native (record-ref rec aot))
+  (if (and (not (= native "")) (file-exists? native))
+      (exec native (list->vec arguments))
+      (exec "dotnet" (list->vec (Cons (record-ref rec output) arguments)))))
+
+;; Everything after the source file belongs to the program, which is the only
+;; reading that lets a program have flags of its own.
+;;
+;; - A record of a library build is not trusted to mean "no main". A file
+;;   that another file imports is compiled as a library, main or not, and
+;;   that build leaves the record. So a library record that was not just
+;;   built causes one forced build of the file as a program.
+;; - Raises "no main" only when that build also makes a library.
+(: cmd-run (-> string (List string) bool bool Against int) #:sync)
+(defun (cmd-run file program-args debug? force? roots)
+  (match (ensure-built file debug? #f force? roots)
+    ((Err status) status)
+    ((Ok (Tuple rec #f)) #:when (string-ends-with? (record-ref rec output) ".dll")
+     (cmd-run file program-args debug? #t roots))
+    ((Ok (Tuple rec _)) #:when (string-ends-with? (record-ref rec output) ".dll")
+     (println #"bjo: ${file} has no main, so it builds a library: ${(record-ref rec output)}")
+     (println "bjo: there is nothing to run. Use 'bjo build' for a library.")
+     1)
+    ((Ok (Tuple rec _)) (run-built rec program-args))))
+
+(: cmd-build (-> string bool bool bool Against int) #:sync)
+(defun (cmd-build file debug? lib? force? roots)
+  (def (Ok (Tuple rec built?)) (ensure-built file debug? lib? force? roots)
+    :leave ((Err status) status))
+  (def what (if built? "Built" "Up to date"))
+  (println #"${what}: ${(record-ref rec output)}")
+  0)
+
+;; Nothing is written, so no record is read and none is left. A dependency is
+;; still built — checking a module against an import means reading that import's
+;; metadata, and the metadata is in the `.dll` — but that is the compiler's
+;; business rather than this one's.
+;;
+;; Many files go to one compiler process: a cold one costs about half a second
+;; before it does anything, and `--batch` pays that once instead of per file.
+(: cmd-check (-> (List string) Against int) #:sync)
+(defun (cmd-check files roots)
+  (check-with "--check" files roots))
+
+;; `bjo raises`: a check that also prints, for each file, the conditions each
+;; definition can raise and the .NET calls no import declares.
+(: cmd-raises (-> (List string) Against int) #:sync)
+(defun (cmd-raises files roots)
+  (check-with "--raises" files roots))
+
+(: check-with (-> string (List string) Against int) #:sync)
+(defun (check-with flag files roots)
+  (cond
+    ((not (have-compiler?)) 1)
+    (else
+     (def batch
+       (match files
+         ((Cons _ (Cons _ _)) (Cons "--batch" Nil))
+         (_ Nil)))
+     (exec "dotnet"
+           (list->vec #fr(cons compiler-dll
+                               flag
+                               (list-append (against-flags roots) (list-append batch files))))))))
+
+;; `bjo test`: builds each test file and runs it, with `filters` as its
+;; arguments, so that a test file ending in `(run-tests)` runs the tests whose
+;; names contain one of them. A test file prints its failures and one line,
+;; so this adds nothing for a single file; for several, one line at the end
+;; says how many failed. Answers 1 if any file failed to build or to pass.
+;;
+;; `named?` says that the files were named on the command line. A file found
+;; under tests/ that has no main is a module that the tests import, such as a
+;; fixture, and is not run. A named file without a main is an error.
+(: cmd-test (-> (List string) bool (List string) bool bool bool int) #:sync)
+(defun (cmd-test files named? filters debug? force? locked?)
+  (defun (destructure-roots file)
+    (def (Ok roots) (roots-for-file file locked?)
+      :leave ((Err why) (Some (fail why))))
+    (match (ensure-built file debug? #f force? roots)
+      ((Err status) (Some status))
+      ((Ok (Tuple rec _)) #:when (string-ends-with? (record-ref rec output) ".dll")
+       (if named?
+           (Some (fail #"bjo test: ${file} has no main. End a test file with (run-tests)."))
+           None))
+      ((Ok (Tuple rec _)) (Some (exec "dotnet" (list->vec (Cons (record-ref rec output) filters)))))))
+  (def statuses
+    (loop (:for file files)
+          (:let status (destructure-roots file))
+          (:when-let (Some code) status)
+          (:do (unless (= code 0)
+                 (show [(as-bold (as-red #"bjo test: ${file} failed.")) "\n"])))
+          (:acc out (listing code))))
+  (def failed (length (list-filter #(not (= & 0)) statuses)))
+  (when (> (length statuses) 1)
+    (show [(if (= failed 0)
+               (as-green #"bjo test: ${(length statuses)} files, all passed.")
+               (as-bold (as-red #"bjo test: ${failed} of ${(length statuses)} files failed.")))
+           "\n"]))
+  (if (= failed 0)
+      0
+      1))
+
+;; `bjo task`: the tasks of tasks.bjo, in the project's root, or here outside
+;; a project. See `task.bjo`.
+;;
+;; - tasks.bjo is built as a library, against the project's roots, and its
+;;   published docs give the tasks.
+;; - With no words, or only -h or --help, the tasks are listed, and nothing
+;;   else is built.
+;; - Otherwise the entry point is written to .bjo/tasks/main.bjo, when it
+;;   changed, built, and run with the words as they are, in the directory of
+;;   tasks.bjo.
+(: cmd-task (-> (List string) bool bool bool int) #:sync)
+(defun (cmd-task words debug? force? locked?)
+  (with-return ret
+    (def dir
+      (match (find-project-dir (current-directory))
+        ((Some d) d)
+        (None (current-directory))))
+    (def file (path-combine dir tasks-file-name))
+    (unless (file-exists? file)
+      (ret (fail #"bjo task: there is no ${tasks-file-name} in ${dir}. Write one: each function it \
+                   exports is a task.")))
+    (def (Ok roots) (roots-near dir locked?)
+      :leave ((Err why) (fail why)))
+    (def (Ok (Tuple built _)) (ensure-built file debug? #t force? roots)
+      :leave ((Err status) status))
+    (def (Ok tasks) (read-tasks file (record-ref built output))
+      :leave ((Err why) (fail #"bjo task: ${why}")))
+    (cond
+      ((or (empty? words) (= words (list "-h")) (= words (list "--help")))
+       (println (task-list-text tasks))
+       0)
+      ((empty? tasks) (fail #"bjo task: ${tasks-file-name} exports no tasks."))
+      (else
+       (def entry (path-combine dir ".bjo" "tasks" "main.bjo"))
+       (write-if-changed! entry (task-entry-source tasks "../../tasks.bjo"))
+       (def (Ok (Tuple rec _)) (ensure-built entry debug? #f force? roots)
+         :leave ((Err status) status))
+       ;; A task runs in the directory of tasks.bjo, wherever bjo task is
+       ;; run from, so its relative paths are the project's.
+       (set-current-directory! dir)
+       (run-built rec words)))))
+
+;; The file of a project's own samizdat setup: its commands and hooks.
+(: string)
+(def sz-file-name "sz.bjo")
+
+;; The entry point that imports a project's sz.bjo, at .bjo/sz/main.bjo.
+(: string)
+(def sz-project-entry
+  (string-join [";; Written by bjo sz from sz.bjo. Do not edit: it is written again." ""
+                "(import (std prelude))" "(import (samizdat cli))"
+                "(import (only \"../../sz.bjo\" configure))" "" "(defun (main args)"
+                "  (sz-main args configure))" ""]
+               "\n"))
+
+;; `bjo sz`: the samizdat command line of `(samizdat cli)`.
+;;
+;; - Without an sz.bjo in the project's root, or here outside a project, the
+;;   program is bjo/sz/main.bjo of this installation, built once against the
+;;   standard library.
+;; - With one, the entry point is written to .bjo/sz/main.bjo when it changed,
+;;   and built against the project's roots. It passes sz.bjo's `configure` to
+;;   `sz-main`.
+;; - The program runs with the words as they are, in the current directory, so
+;;   a relative file name is the user's.
+;; - What the builds say goes to standard error, so that standard output holds
+;;   only the program's output, also on the run that builds it.
+(: cmd-sz (-> (List string) bool bool bool int) #:sync)
+(defun (cmd-sz words debug? force? locked?)
+  (def dir
+    (match (find-project-dir (current-directory))
+      ((Some d) d)
+      (None (current-directory))))
+  (def own? (file-exists? (path-combine dir sz-file-name)))
+  (def (Ok roots) (if own?
+                      (roots-near dir locked?)
+                      (Ok nothing-against))
+    :leave ((Err why) (fail why)))
+  (def entry
+    (if own?
+        (path-combine dir ".bjo" "sz" "main.bjo")
+        (path-combine root "bjo" "sz" "main.bjo")))
+  (when own?
+    (write-if-changed! entry sz-project-entry))
+  (def (Ok (Tuple rec _)) (parameterize ((child-out-to-stderr #t))
+                            (ensure-built entry debug? #f force? roots))
+    :leave ((Err status) status))
+  (run-built rec words))
+
+;; `bjo bench` is `bench.bjo`'s. What it needs from here is lent to it: a
+;; benchmark file built in Release, whatever `-d` says; a program run on the
+;; console; and a source file found.
+(: build-bench (-> string bool bool (Result int BenchProgram)) #:sync)
+(defun (build-bench file force? locked?)
+  (def (Ok roots) (roots-for-file file locked?)
+    :leave ((Err why) (Err (fail why))))
+  (match (ensure-built file #f #f force? roots)
+    ((Err status) (Err status))
+    ((Ok (Tuple rec _)) #:when (string-ends-with? (record-ref rec output) ".dll")
+     (Err (fail #"bjo bench: ${file} has no main. End a benchmark file with (run-benches).")))
+    ((Ok (Tuple rec _)) (Ok (BenchProgram (source file) (exe (record-ref rec output)))))))
+
+(: (-> bool bool BenchTools))
+(defun (bench-tools force? locked?)
+  (BenchTools (build (fun (file) (build-bench file force? locked?)))
+              (exec exec)
+              (resolve resolve-source)))
+
+;; The compiler's REPL edits its own lines at a terminal, with completion and
+;; history, so it is run as it is. Under a wrapper that edits lines itself,
+;; such as `rlwrap`, set BJOLANG_REPL_PLAIN to have it read line by line.
+;; - The compiler's `--repl` takes `--roots` and no other flag, so the
+;;   project's frameworks, packages and runtime settings are not passed.
+(: cmd-repl (-> Against int) #:sync)
+(defun (cmd-repl roots)
+  (def flags (flag-for "--roots" (record-ref roots roots)))
+  (if (not (have-compiler?))
+      1
+      (exec "dotnet" (list->vec (Cons compiler-dll (list-append flags (Cons "--repl" Nil)))))))
+
+;; ---------------------------------------------------------------------------
+;; Projects
+;; ---------------------------------------------------------------------------
+
+;; The flags a command was given, and what was left after them. Declared here
+;; rather than beside the parser below it, because the project commands take
+;; one and a signature cannot name a type that has not been declared yet.
+(type (: Cmdline (Record (: debug bool)
+                         (: force bool)
+                         (: lib bool)
+                         (: locked bool)
+                         ;; `-o DIR`: where `publish` writes. Only `publish` takes it.
+                         (: output (Option string))
+                         ;; `--whole-stdlib`: `publish` copies all of the standard
+                         ;; library, sources and documentation included.
+                         (: whole-stdlib bool)
+                         ;; `--android`: `publish` makes an Android app. See
+                         ;; `android.bjo`.
+                         (: android bool)
+                         (: rest (List string)))))
+
+;; The directory a file sits in, for the walk upward that finds a project.
+(: (-> string string))
+(defun (file-directory file)
+  (match (parent-directory (path-absolute file))
+    ((Some dir) dir)
+    (None (path-absolute file))))
+
+;; The project a directory is inside, if it is inside one.
+(: project-around (-> string (Result string (Option Project))) #:sync)
+(defun (project-around where)
+  (def (Some dir) (find-project-dir where)
+    :leave-with (Ok None))
+  (def (Ok project) (project-at dir) :propagate)
+  (Ok (Some project)))
+
+;; The project a command that named no file was run in. Not finding one is an
+;; error here, because the command had nothing else to work on.
+(: project-here (-> string (Result string Project)) #:sync)
+(defun (project-here command)
+  (def (Ok (Some project)) (project-around (current-directory))
+    :leave ((Ok None)
+            (Err (str
+                  #"bjo ${command}: this is not a project — there is no ${manifest-name} "
+                  "here or in any directory above. Name a file, or make a project with 'bjo init'.")))
+           ((Err why) (Err why)))
+  (Ok project))
+
+;; `prepare`, and then every path dependency built under its own roots,
+;; frameworks and packages, dependencies first.
+;;
+;; - A path dependency's own modules are built, except its entry, and every
+;;   module of each package it fetched: the consumer may import any of them,
+;;   and the compiler links them without building them.
+;; - Nothing is compiled when every one of them is current by its record.
+;; - Raises (as `Err`) when a build fails. The compiler has printed why.
+(: prepare-built (-> Project bool (Result string Prepared)) #:sync)
+(defun (prepare-built project locked?)
+  (def (Ok ready) (prepare project locked?) :propagate)
+  (let go ((deps (prepared-built-elsewhere ready)))
+    (match deps
+      (Nil (Ok ready))
+      ((Cons (Tuple dep dep-ready) rest)
+       (if (= (build-elsewhere dep dep-ready) 0)
+           (go rest)
+           (Err (str "bjo: building "
+                     (package-name-of dep)
+                     " at "
+                     (project-dir dep)
+                     ", a path dependency, failed.")))))))
+
+;; Builds the modules of a path dependency that a consumer may link. See
+;; `prepare-built`. Returns the compiler's exit code.
+(: build-elsewhere (-> Project Prepared int) #:sync)
+(defun (build-elsewhere dep ready)
+  (def against (prepared-against ready))
+  (def entry
+    (if (project-has-entry? dep)
+        (path-absolute (project-entry dep))
+        ""))
+  ;; Its own root and the packages it fetched. A path dependency of its own
+  ;; is built by its own step.
+  (def sources
+    (list-filter #(not (= (path-absolute &) entry))
+                 (loop (:for r (prepared-roots ready))
+                       (:when (none? (root-built-by r)))
+                       (:acc out (folding Nil (list-append (sources-under (root-dir r)) out)))
+                   => out)))
+  (if (all? #(or (not (stale? & "release" against)) (current-by-interface? & "release" against))
+            sources)
+      0
+      (compile-graph sources #f against)))
+
+;; The roots a command compiles against, from where it was run.
+;;
+;; `None` outside a project, which is every command behaving as it did before
+;; there were projects. Inside one, the project is resolved and fetched first:
+;; a file in a project imports the project's packages whether it is reached as
+;; `src/main.bjo` or as the entry.
+(: roots-near (-> string bool (Result string Against)) #:sync)
+(defun (roots-near where locked?)
+  (def (Ok (Some project)) (project-around where)
+    :leave ((Ok None) (Ok nothing-against))
+           ((Err why) (Err why)))
+  (def (Ok ready) (prepare-built project locked?) :propagate)
+  (Ok (prepared-against ready)))
+
+(: roots-for-file (-> string bool (Result string Against)) #:sync)
+(defun (roots-for-file file locked?)
+  (roots-near (file-directory file) locked?))
+
+;; Builds a project, and answers the entry's build record where there is one.
+;;
+;; The entry decides the shape. A program is one compile of one file: the
+;; compiler follows its imports and builds what they name, in order. A library
+;; has no entry to follow, so every module under `src/` is named instead.
+;;
+;; `say?` is off for `run`, which has the program's own output to show and
+;; nothing to add to it.
+(: build-project (-> Project Cmdline bool (Result int (Option BuildRecord))) #:sync)
+(defun (build-project project line say?)
+  (with-return ret
+    (def (Ok ready) (prepare-built project (record-ref line locked))
+      :leave ((Err why) (Err (fail why))))
+    (def roots (prepared-against ready))
+
+    (unless (project-has-entry? project)
+      (ret (build-library project line roots say?)))
+
+    (match (ensure-built (project-entry project)
+                         (record-ref line debug)
+                         #f
+                         (record-ref line force)
+                         roots)
+      ((Err status) (Err status))
+      ((Ok (Tuple rec built?))
+       (when say?
+         (println (str (if built? "Built" "Up to date") ": " (record-ref rec output))))
+       (Ok (Some rec))))))
+
+(: (-> Project string))
+(defun (package-name-of project)
+  (name->string (record-ref (project-package project) name)))
+
+(: build-library (-> Project Cmdline Against bool (Result int (Option BuildRecord))) #:sync)
+(defun (build-library project line roots say?)
+  (with-return ret
+    (def sources (sources-under (project-src project)))
+    (when (empty? sources)
+      (ret (Err (fail #"bjo build: there are no modules under ${(project-src project)}."))))
+
+    (def status
+      (if (record-ref line debug)
+          (compile-batch sources #t roots)
+          (compile-graph sources #f roots)))
+    (unless (= status 0)
+      (ret (Err status)))
+
+    (when say?
+      (def n (length sources))
+      (println (str (package-name-of project)
+                    " is a library: "
+                    (int->string n)
+                    (if (= n 1)
+                        " module"
+                        " modules")
+                    " under src/, all current.")))
+    (Ok None)))
+
+(: build-and-say (-> Project Cmdline int) #:sync)
+(defun (build-and-say project line)
+  (match (build-project project line #t)
+    ((Err status) status)
+    ((Ok _) 0)))
+
+;; `bjo run` on a project: build it, then start the entry's artefact.
+(: run-project (-> Project Cmdline (List string) int) #:sync)
+(defun (run-project project line arguments)
+  (with-return ret
+    (unless (project-has-entry? project)
+      (ret (fail (str "bjo run: "
+                      (package-name-of project)
+                      " is a library — there is no "
+                      (record-ref (project-package project) entry)
+                      " to run. 'bjo build' builds it."))))
+
+    (match (build-project project line #f)
+      ((Err status) status)
+      ;; A project with an entry always answers with its record.
+      ((Ok None) 1)
+      ((Ok (Some rec))
+       (def out (record-ref rec output))
+       (if (string-ends-with? out ".dll")
+           (fail (str "bjo run: " (project-entry project) " has no main, so it builds a library: "
+                      out))
+           (run-built rec arguments))))))
+
+;; `bjo check` with no file, inside a project: everything the project holds.
+(: check-project (-> Project Cmdline int) #:sync)
+(defun (check-project project line)
+  (with-return ret
+    (def (Ok ready) (prepare-built project (record-ref line locked))
+      :leave ((Err why) (fail why)))
+    (def sources (sources-under (project-src project)))
+    (def files
+      (if (and (project-has-entry? project) (not (any? #(= & (project-entry project)) sources)))
+          (Cons (project-entry project) sources)
+          sources))
+    (when (empty? files)
+      (ret (fail #"bjo check: there are no modules under ${(project-src project)}.")))
+    (cmd-check files (prepared-against ready))))
+
+;; ---------------------------------------------------------------------------
+;; Publishing
+;; ---------------------------------------------------------------------------
+
+;; The runtime the compiler links programs against:
+;; - `runtime-assembly-dir`: the precompiled copies.
+;; - The Release build of BjolangRuntime when BJOLANG_NO_R2R turns the
+;;   precompiled code off, or there are none.
+(: string)
+(def runtime-dir
+  (let ((precompiled (runtime-assembly-dir))
+        (off? (match (get-environment-variable "BJOLANG_NO_R2R")
+                ((Some v) (not (or (= v "") (= v "0"))))
+                (None #f))))
+    (if (and (not off?) (file-exists? (path-combine precompiled "BjolangRuntime.dll")))
+        precompiled
+        (path-combine root "BjolangRuntime" "bin" "Release" target-framework))))
+
+;; The packages a project was built from, with the resources their manifests
+;; declare. The project itself is the one whose files go under `app/`.
+(: (-> Project Prepared (List PublishedPackage)))
+(defun (published-packages project ready)
+  (def own-name (record-ref (project-package project) name))
+  (loop (:for r (prepared-roots ready))
+        (:when-let (Some dir) (root-package-dir r))
+        (:let resources (match (root-package r)
+                          ((Some package) (record-ref package resources))
+                          (None Nil)))
+        (:acc out (listing (PublishedPackage (name (root-name r))
+                                             (dir dir)
+                                             (resources resources)
+                                             (own (= (root-name r) own-name)))))
+    => out))
+
+;; Publishes a program that has been built, and says where to.
+(: publish-built (-> BuildRecord (List PublishedPackage) Cmdline string int) #:sync)
+(defun (publish-built rec packages line out)
+  (def program (record-ref rec output))
+  (if (string-ends-with? program ".dll")
+      (fail (str "bjo publish: "
+                 program
+                 " has no main, so it is a library. Only a program can be published."))
+      (match (publish (Publication (program program)
+                                   (native-program (record-ref rec aot))
+                                   (links (record-ref rec links))
+                                   (natives (record-ref rec natives))
+                                   (packages packages)
+                                   (lib (lib-dir))
+                                   (whole-stdlib (record-ref line whole-stdlib))
+                                   (runtime runtime-dir)
+                                   (out out)))
+        ((Err why) (fail why))
+        ((Ok n)
+         (def dir (path-absolute out))
+         (def (Some name) (path-filename program)
+           :default program)
+         (def (Some native) (path-filename (record-ref rec aot))
+           :default "")
+         (cond
+           ((= native "")
+            ;; The copies of the program's modules, precompiled in place. The
+            ;; builds stay IL, so that a rebuild after an edit runs no crossgen2.
+            (def status (exec "dotnet" (list->vec (list compiler-dll "--precompile-published" dir))))
+            (unless (= status 0)
+              (println #"bjo publish: precompiling the published modules failed \
+                         (exit code ${(int->string status)}). They are left as IL."))
+            (println #"Published ${program} to ${dir}: ${n} files.")
+            (println #"Run it with: dotnet ${(path-combine dir name)}"))
+           (else
+            (println #"Published the Native AOT executable of ${program} to ${dir}: ${n} files.")
+            (println #"Run it with: ${(path-combine dir native)}")))
+         0))))
+
+;; `bjo publish` in a project: a release build of its entry, then the copy.
+(: publish-project (-> Project Cmdline int) #:sync)
+(defun (publish-project project line)
+  (with-return ret
+    (unless (project-has-entry? project)
+      (ret (fail (str "bjo publish: "
+                      (package-name-of project)
+                      " is a library — there is no "
+                      (record-ref (project-package project) entry)
+                      " to publish."))))
+    (def (Ok ready) (prepare-built project (record-ref line locked))
+      :leave ((Err why) (fail why)))
+    (match (ensure-built (project-entry project)
+                         #f
+                         #f
+                         (record-ref line force)
+                         (prepared-against ready))
+      ((Err status) status)
+      ((Ok (Tuple rec _))
+       (publish-built rec
+                      (published-packages project ready)
+                      line
+                      (match (record-ref line output)
+                        ((Some dir) dir)
+                        (None (path-combine (project-dir project) "publish"))))))))
+
+;; `bjo publish file.bjo`. A file inside a project is built against the
+;; project's packages, and carries their resources, as `bjo build` would build
+;; it; one outside a project has neither.
+(: publish-file (-> string Cmdline int) #:sync)
+(defun (publish-file file line)
+  (with-return ret
+    (def (Ok around) (project-around (file-directory file))
+      :leave ((Err why) (fail why)))
+    (def context
+      (match around
+        (None (Ok None))
+        ((Some project)
+         (match (prepare-built project (record-ref line locked))
+           ((Ok ready) (Ok (Some (Tuple project ready))))
+           ((Err why) (Err why))))))
+    (def (Ok prepared) context
+      :leave ((Err why) (fail why)))
+    (def roots
+      (match prepared
+        ((Some (Tuple _ ready)) (prepared-against ready))
+        (None nothing-against)))
+    (def packages
+      (match prepared
+        ((Some (Tuple project ready)) (published-packages project ready))
+        (None Nil)))
+    (match (ensure-built file #f #f (record-ref line force) roots)
+      ((Err status) status)
+      ((Ok (Tuple rec _))
+       (publish-built rec
+                      packages
+                      line
+                      (match (record-ref line output)
+                        ((Some dir) dir)
+                        (None (path-combine (file-directory file) "publish"))))))))
+
+;; The Android app of a project: a release build of its entry, and the job
+;; that makes an APK of it. See `android.bjo`.
+;; - `what` names the command in errors: "bjo publish --android".
+;; - The manifest must have `(android-id ...)`.
+;; - Returns the exit code for `bjo` when the project has no app or its
+;;   build fails.
+(: android-job-of (-> Project Cmdline string (Result int AndroidJob)) #:sync)
+(defun (android-job-of project line what)
+  (with-return ret
+    (def package (project-package project))
+    (unless (project-has-entry? project)
+      (ret (Err (fail (str what
+                           ": "
+                           (package-name-of project)
+                           " is a library — there is no "
+                           (record-ref package entry)
+                           " to make an app of.")))))
+    (def (Some id) (record-ref package android-id)
+      :leave (None
+              (Err (fail
+                    (str
+                     what
+                     ": the manifest of "
+                     (package-name-of project)
+                     " has no (android-id \"org.example.app\"). The id names the app on Android.")))))
+    (def icon
+      (option-map #(path-absolute (path-combine (project-dir project) &))
+                  (record-ref package android-icon)))
+    (match icon
+      ((Some png) #:when (not (string-ends-with? (string-downcase png) ".png"))
+       (ret (Err (fail (str what ": the android-icon " png " is not a PNG. Android needs a PNG.")))))
+      ((Some png) #:when (not (file-exists? png))
+       (ret (Err (fail (str what ": the android-icon " png " is not there.")))))
+      (_ unit))
+    (def (Ok ready) (prepare-built project (record-ref line locked))
+      :leave ((Err why) (Err (fail why))))
+    (def (Ok (Tuple rec _))
+      (ensure-built (project-entry project) #f #f (record-ref line force) (prepared-against ready))
+      :leave ((Err status) (Err status)))
+    (when (string-ends-with? (record-ref rec output) ".dll")
+      (ret (Err (fail (str what ": " (project-entry project) " has no main, so it is a library.")))))
+    ;; The root project's packages first: its version of a package wins. The
+    ;; packages with `(android #f)` are a list of their own.
+    (def own-name (record-ref package name))
+    (def other-packages
+      (loop (:for r (prepared-roots ready))
+            (:when (not (= (root-name r) own-name)))
+            (:when-let (Some p) (root-package r))
+            (:acc out (listing p))
+        => out))
+    (: nuget-of (-> bool (List (Tuple string string))))
+    (defun (nuget-of android?)
+      (loop (:for p (Cons package other-packages))
+            (:subloop)
+            (:for n (record-ref p packages))
+            (:when (= (nuget-android? n) android?))
+            (:acc out (listing (Tuple (nuget-id n) (nuget-version n))))
+        => out))
+    (Ok (AndroidJob (id id)
+                    (label (option-ref-or (record-ref package android-label)
+                                          (string-join (list->vec (list-map symbol->string own-name))
+                                                       ".")))
+                    (abis (record-ref package android-abis))
+                    (version (record-ref package version))
+                    (program (record-ref rec output))
+                    (links (record-ref rec links))
+                    (nuget (nuget-of #t))
+                    (not-android (nuget-of #f))
+                    (aot (option-ref-or (record-ref package android-aot) #f))
+                    (dev #f)
+                    (permissions (record-ref package android-permissions))
+                    (share-target (option-ref-or (record-ref package android-share-target) #f))
+                    (icon icon)
+                    (dir (path-combine (project-dot-bjo project) "android"))
+                    (out (Some (match (record-ref line output)
+                                 ((Some dir) dir)
+                                 (None (path-combine (project-dir project) "publish-android")))))
+                    (exec exec)))))
+
+;; `bjo publish --android` in a project: an APK of its program, in `-o` or
+;; in `publish-android/` in the project.
+(: publish-android-project (-> Project Cmdline int) #:sync)
+(defun (publish-android-project project line)
+  (with-return ret
+    (def (Ok job) (android-job-of project line "bjo publish --android")
+      :leave ((Err status) status))
+    (match (publish-android job)
+      ((Err why) (fail why))
+      ((Ok apk)
+       (println #"Published ${(project-entry project)} as ${apk}")
+       (println #"Install it with: adb install -r ${apk}")
+       0))))
+
+;; `bjo run --android` in a project: an APK of its program for the connected
+;; device, installed and started, with the app's log shown.
+;; - The APK is for the device's ABI only. It is a development build (see
+;;   `AndroidJob`), also when the manifest says `(android-aot #t)`.
+;; - The project is `.bjo/android-dev/`, so that it does not replace the
+;;   one of `bjo publish --android`.
+(: run-android-project (-> Project Cmdline int) #:sync)
+(defun (run-android-project project line)
+  (with-return ret
+    (def adb (adb-program))
+    (def (Ok abi) (device-abi adb)
+      :leave ((Err why) (fail why)))
+    (def (Ok job) (android-job-of project line "bjo run --android")
+      :leave ((Err status) status))
+    (def dev
+      (record-set job (abis (list abi))
+                      (aot #f)
+                      (dev #t)
+                      (dir (path-combine (project-dot-bjo project) "android-dev"))
+                      (out None)))
+    (def (Ok apk) (publish-android dev)
+      :leave ((Err why) (fail why)))
+    (run-on-device adb apk (record-ref job id) exec)))
+
+;; ---------------------------------------------------------------------------
+;; The command line
+;; ---------------------------------------------------------------------------
+
+;; Flags come before the source file, and `--` ends them for a file whose name
+;; begins with a dash. The first thing that is not a flag ends them too, and
+;; everything from there on is positional — so `bjo run prog.bjo -d` passes `-d`
+;; to the program rather than to the compiler.
+;;
+;; With `pass-unknown?`, a flag bjo does not know ends bjo's flags instead of
+;; being an error: `bjo test --seed 7` gives `--seed 7` to the test files.
+(: (-> (List string) bool (Result string Cmdline)))
+(defun (parse-flags argv pass-unknown?)
+  (let go ((left argv)
+           (debug #f)
+           (force #f)
+           (lib #f)
+           (locked #f)
+           (output None)
+           (whole-stdlib #f)
+           (android #f))
+    (defun (done rest)
+      (Cmdline (debug debug)
+               (force force)
+               (lib lib)
+               (locked locked)
+               (output output)
+               (whole-stdlib whole-stdlib)
+               (android android)
+               (rest rest)))
+    (match left
+      (Nil (Ok (done Nil)))
+      ((Cons a more)
+       (case a
+         ("--" (Ok (done more)))
+         (("-d" "--debug") (go more #t force lib locked output whole-stdlib android))
+         (("-c" "--compile") (go more debug #t lib locked output whole-stdlib android))
+         ("--lib" (go more debug force #t locked output whole-stdlib android))
+         ("--locked" (go more debug force lib #t output whole-stdlib android))
+         ("--whole-stdlib" (go more debug force lib locked output #t android))
+         ("--android" (go more debug force lib locked output whole-stdlib #t))
+         (("-o" "--output")
+          (match more
+            ((Cons dir after) (go after debug force lib locked (Some dir) whole-stdlib android))
+            (Nil (Err "bjo: -o needs a directory"))))
+         (else
+          (if (and (string-starts-with? a "-") (not pass-unknown?))
+              (Err #"bjo: unknown flag '${a}'")
+              (Ok (done left)))))))))
+
+;; `bjo fmt`: each file laid out (see `format.bjo`), and written back if that
+;; changed it, or with `check?` only named. Returns 1 when a file could not be
+;; laid out, or, with `check?`, when one is not.
+;; - The files are laid out on the compute threads of (std parallel). What is
+;;   said and written is then done in the order of `files`.
+;; - In a project, the files found laid out are recorded in `.bjo/fmt` (see
+;;   `fmtrecord.bjo`), and a file that has not changed since is not read again.
+(: cmd-fmt (-> (List string) bool bool bool int) #:sync)
+(defun (cmd-fmt files rewrite? check? diff?)
+  (def project (find-project-dir (current-directory)))
+  (def stamp
+    (formatter-stamp (list (path-combine clr-base-dir "format.dll")
+                           (path-combine root "lib" "std" "read.dll"))))
+  (def store (option-map (fun (dir) (record-path dir rewrite?)) project))
+  (def known
+    (match store
+      ((Some path) (load-record path stamp))
+      (None (map-empty))))
+  (def jobs (list->vec (list-map (fun (file) (Tuple file (record-key project file))) files)))
+  (def results
+    (par-map (fun (job)
+               (def (Tuple file key) job)
+               (def recorded
+                 (match key
+                   ((Some k) (map-try-ref known k))
+                   (None None)))
+               (fmt-result file rewrite? recorded (some? key)))
+             jobs))
+  (def (Tuple failures record)
+    (loop (:for i (range 0 (vec-length jobs)))
+          (:acc out (folding (Tuple 0 known)
+                             (let (((Tuple n rec) out)
+                                   ((Tuple file key) (vec-ref jobs i)))
+                               (def (Tuple failed mark)
+                                 (fmt-report file check? diff? (some? key) (vec-ref results i)))
+                               (Tuple (+ n failed)
+                                      (match (Tuple key mark)
+                                        ((Tuple (Some k) (Some m)) (map-set rec k m))
+                                        ((Tuple (Some k) None) (map-remove rec k))
+                                        (_ rec))))))
+      => out))
+  (match (Tuple project store)
+    ((Tuple (Some dir) (Some path))
+     ;; Entries of files that are gone are dropped.
+     (def kept
+       (loop (:for (Tuple k m) (map->list record))
+             (:acc out (folding (map-empty)
+                                (if (file-exists? (path-combine dir k)) (map-set out k m) out)))
+         => out))
+     (ignore (save-record! path stamp kept)))
+    (_ unit))
+  (if (> failures 0)
+      1
+      0))
+
+;; The key of `file` in the record of `project`: its path in the project, or
+;; `None` when it is outside it or there is no project.
+(: (-> (Option string) string (Option string)))
+(defun (record-key project file)
+  (def (Some dir) project :propagate)
+  (def full (path-absolute file))
+  (def prefix (if (string-ends-with? dir "/") dir (str dir "/")))
+  (if (and (string-starts-with? full prefix) (not (string-contains? full "\n")))
+      (Some (string-drop full (string-length prefix)))
+      None))
+
+;; What laying out one file comes to, before anything is said or written:
+;; - `AsItIs`: it is laid out already. The mark is what to record of it, when
+;;   it can be recorded.
+;; - `Changes`: its text, and its text laid out, with what is said about its
+;;   lines.
+;; - `Fails`: why it cannot be laid out.
+(type (: FmtResult (Union (: AsItIs (Option Mark))
+                          (: Changes string string (List (Tuple int string)))
+                          (: Fails string))))
+
+;; Lays out `file` on a compute thread. It says and writes nothing.
+;; - `recorded` is the record's mark of it. When its size and time are as
+;;   recorded, it is not read. When its text has the recorded hash, it is not
+;;   laid out.
+;; - `recordable?` is whether it is in the project. Its text is hashed only
+;;   then.
+;; - The mark is made from the file's size and time before it is read, so a
+;;   change while it is read gives it a time that the record does not have.
+(: (-> string bool (Option Mark) bool FmtResult))
+(defun (fmt-result file rewrite? recorded recordable?)
+  (def info (file-info file))
+  (defun (mark hash)
+    (if recordable?
+        (option-map
+         (fun (i)
+           (Mark (size (record-ref i size)) (modified-ms (record-ref i modified-ms)) (hash hash)))
+         info)
+        None))
+  (match (Tuple recorded info)
+    ((Tuple (Some m) (Some i)) #:when (and (= (record-ref m size) (record-ref i size))
+                                           (= (record-ref m modified-ms) (record-ref i modified-ms)))
+     (AsItIs recorded))
+    (_
+     (def (Ok source) (file-read-text file)
+       :leave ((Err e) (Fails (fs-error-message e))))
+     (def hash (if recordable? (text-hash source) ""))
+     (match recorded
+       ((Some m) #:when (= (record-ref m hash) hash) (AsItIs (mark hash)))
+       (_
+        (match (format-source rewrite? source #:file (as-seen-from-here file))
+          ((Err why) (Fails why))
+          ((Ok (Tuple text _)) #:when (= text source) (AsItIs (mark hash)))
+          ((Ok (Tuple text long)) (Changes source text long))))))))
+
+;; Says and writes what `result` is for `file`. Returns 1 when that fails the
+;; command, and the mark to record of the file.
+;; - A file that is laid out already is not mentioned.
+;; - With `diff?` nothing is written: what would change is printed as a
+;;   unified diff, which `patch -p0` takes, and so what is said about a line
+;;   goes to standard error, out of the diff's way.
+;; - A file written is recorded with its new size and time.
+(: (-> string bool bool bool FmtResult (Tuple int (Option Mark))))
+(defun (fmt-report file check? diff? recordable? result)
+  (def shown (as-seen-from-here file))
+  (match result
+    ((AsItIs mark) (Tuple 0 mark))
+    ((Fails why)
+     (println #"bjo fmt: ${shown}: ${why}")
+     (Tuple 1 None))
+    ((Changes source text long) #:when diff?
+     (display (unified-diff shown shown source text))
+     (loop (:for at long)
+           (:do (writeln (parameter-ref current-error-port) (noted shown at))))
+     (Tuple (if check? 1 0) None))
+    ((Changes _ _ long) #:when check?
+     (println #"${shown}: not formatted")
+     (list-for-each #(println (noted shown &)) long)
+     (Tuple 1 None))
+    ((Changes _ text long)
+     (raise-err (file-write-text file text))
+     (println #"formatted ${shown}")
+     (list-for-each #(println (noted shown &)) long)
+     (Tuple 0 (if recordable? (mark-of file (text-hash text)) None)))))
+
+;; What `format-source` says about a line of `file`, as a line of output.
+(: (-> string (Tuple int string) string))
+(defun (noted file at)
+  (def (Tuple line note) at)
+  #"${file}:${(int->string line)}: ${note}")
+
+;; A path under the current directory without it, as a person would type it.
+(: (-> string string))
+(defun (as-seen-from-here path)
+  (def cwd (current-directory))
+  (def here
+    (if (string-ends-with? cwd "/")
+        cwd
+        (str cwd "/")))
+  (if (string-starts-with? path here)
+      (string-drop path (string-length here))
+      path))
+
+;; `bjo fmt -`: standard input laid out to standard output, for an editor. What
+;; is wrong goes to standard error, and nothing to standard output.
+(: (-> bool bool int))
+(defun (fmt-stdin rewrite? diff?)
+  (def input (get current-input-port))
+  (def lines
+    (let go ((acc Nil))
+      (match (read-line/opt input)
+        ((Some line) (go (Cons line acc)))
+        (None (list-reverse acc)))))
+  (def source (str (string-join (list->vec lines) "\n") "\n"))
+  (match (format-source rewrite? source #:file "-")
+    ((Ok (Tuple text long))
+     (display (if diff?
+                  (unified-diff "-" "-" source text)
+                  text))
+     (loop (:for at long)
+           (:do (writeln (parameter-ref current-error-port) (noted "-" at))))
+     0)
+    ((Err why)
+     (writeln (parameter-ref current-error-port) #"bjo fmt: ${why}")
+     1)))
+
+;; The files `bjo fmt` lays out: those named, a directory's named, or with
+;; nothing named this project's src/, tests/ and benches/.
+(: (-> (List string) (Result string (List string))))
+(defun (fmt-targets named)
+  (match named
+    (Nil
+     (def (Ok project) (project-here "fmt") :propagate)
+     ;; TODO: this is not how to build a list :(
+     (Ok (loop (:for dir (list "src" "tests" "benches"))
+               (:acc out (folding
+                          Nil
+                          (list-append out (sources-under (path-combine (project-dir project) dir)))))
+           => out)))
+    (_
+     (defun (do-it name out)
+       (def (Ok so-far) out :propagate)
+       (cond
+         ((directory-exists? name) (Ok (list-append so-far (sources-under name))))
+         ((file-exists? name) (Ok (list-append so-far (list name))))
+         (else (Err #"bjo fmt: no such file or directory '${name}'."))))
+
+     (loop (:for name named)
+           (:acc out (folding (Ok Nil) (do-it name out)))
+       => out))))
+
+(: (-> void))
+(defun (usage)
+  (println "bjo - the Bjolang command")
+  (println "")
+  (println "Usage:")
+  (println "  bjo init [name] [--lib]                 Make a project here. The name defaults to")
+  (println "                                          this directory's; --lib makes a library.")
+  (println
+   "  bjo fetch [--locked]                    Fetch what the manifest names. Compiles nothing.")
+  (println "  bjo dep add NAME --git URL [--version V] [--dev | --task]")
+  (println "                                          Add a dependency to the manifest. Without")
+  (println "                                          --version, the newest tag is the least.")
+  (println "  bjo dep add NAME --path DIR [--version V] [--dev | --task]")
+  (println "                                          Add a dependency on a directory.")
+  (println "  bjo dep add --nuget ID [--version V]    Add a NuGet package, by default the newest.")
+  (println "  bjo dep remove NAME [--dev | --task]    Remove a dependency from the manifest.")
+  (println "  bjo dep remove --nuget ID               Remove a NuGet package.")
+  (println "  bjo dep list                            The dependencies, what they want, and the")
+  (println "                                          versions the build uses.")
+  (println "  bjo run [-d] [-c] [args...]             Build this project and run it.")
+  (println "  bjo run . [args...]                     The same, when the program takes arguments.")
+  (println "  bjo run [-d] [-c] <file.bjo> [args...]  Compile one file if it needs it, then run it.")
+  (println "                                          Arguments after the file go to the program.")
+  (println "  bjo build [-d] [-c] [--locked]          Build this project.")
+  (println "  bjo build [-d] [-c] [--lib] <file.bjo>  Compile one file if it needs it, and stop.")
+  (println "  bjo check [<file.bjo>...]               Report errors without building anything.")
+  (println "                                          With no file, every module of this project.")
+  (println "  bjo raises <file.bjo>...                What each definition can raise that a")
+  (println "                                          caller could rescue, and from where, and")
+  (println "                                          the .NET calls that no import declares.")
+  (println "  bjo test [-d] [-c] [files...] [names...]")
+  (println "                                          Build and run test files: those named, or")
+  (println "                                          every one under tests/. A name that is not")
+  (println "                                          a file runs only the tests that contain it.")
+  (println "  bjo bench [-c] [files...] [names...] [flags...]")
+  (println "                                          Build benchmark files in Release and run them:")
+  (println "                                          those named, or every one under benches/.")
+  (println "                                          At a terminal with nothing named, a menu asks")
+  (println "                                          what to run. The flags are the benchmark")
+  (println "                                          programs': --all, --quick, --save FILE, ...")
+  (println "  bjo publish [-c] [-o dir] [<file.bjo>]  Build a program for release, and copy it with")
+  (println "                                          everything it loads into one directory that")
+  (println
+   "                                          runs from anywhere. Default: publish/ beside it.")
+  (println "  bjo publish --android [-c] [-o dir]     Make an Android app (an APK) of this project's")
+  (println "                                          program, which shows itself with bjogui's")
+  (println "                                          run-app. The manifest needs (android-id ...).")
+  (println "                                          Default: publish-android/ in the project.")
+  (println "  bjo run --android [-c]                  Build this project's app for the connected")
+  (println
+   "                                          device, install it, start it, and show its log.")
+  (println "  bjo fmt [--rewrite] [--check] [--diff] [files or dirs...]")
+  (println "                                          Lay source out: the files named,")
+  (println "                                          or every file under src/, tests/ and benches/.")
+  (println "                                          --rewrite also rewrites ifs and lets as conds")
+  (println "                                          and defs, and (case k ((5) ...)) as (5 ...).")
+  (println "                                          --check writes nothing and names what is not")
+  (println "                                          laid out; --diff writes nothing and prints the")
+  (println
+   "                                          changes as a diff. bjo fmt - reads standard input.")
+  (println "  bjo task [-d] [-c] [task] [args...]    Run a task of this project's tasks.bjo, with")
+  (println "                                          its arguments. With no task, list them.")
+  (println "                                          'bjo task NAME --help' shows a task's help.")
+  (println
+   "  bjo sz COMMAND [args...]                Read samizdat documents and write them as HTML or")
+  (println "                                          Markdown, check them, or show their outline.")
+  (println
+   "                                          'bjo sz --help' lists the commands. A project's")
+  (println "                                          sz.bjo adds its own samizdat commands.")
+  (println "  bjo repl                                Start a REPL.")
+  (println "  bjo rebjo                               Rebuild the compiler and bjo itself.")
+  (println "  bjo version, bjo --version              Show the versions of bjo and .NET, and where")
+  (println "                                          bjo is installed.")
+  (println "  bjo completions bash|fish|zsh           Print a completion script for the shell.")
+  (println "                                          The script says how to install it.")
+  (println "  bjo help                                Show this message.")
+  (println "")
+  (println "Flags:")
+  (println "  -d, --debug    Unoptimized, for a debugger.")
+  (println "                 Always recompiles, since the dumps are made by compiling.")
+  (println "  -c, --compile  Compile even when nothing has changed.")
+  (println "  --lib          Build a .dll. A file with no main builds one anyway.")
+  (println "  --locked       Refuse to change bjo.lock or packages.lock.json: any difference")
+  (println "                 from them is an error. For a build that must be the one the")
+  (println "                 locks describe.")
+  (println "  -o <dir>       Where publish writes. An existing directory is replaced only")
+  (println "                 when an earlier publish made it.")
+  (println "  --whole-stdlib For publish: copy all of the standard library, sources and")
+  (println "                 documentation included, for a program that reads Bjolang's")
+  (println "                 own modules at run time. Otherwise only what it links.")
+  (println "  -q, --quiet    Before the command: say nothing about building bjo itself")
+  (println "                 unless that fails. For a tool reading what bjo writes.")
+  (println "  --             End of flags, for a file whose name begins with a dash.")
+  (println "")
+  (println "A project is a directory with a manifest.bjodat in it, found by looking")
+  (println "upward from where you stand. Its modules are in src/: src/lexer.bjo of a")
+  (println "package called (myapp) is the module (myapp lexer). Outside a project every")
+  (println "command works on the file it is given, as it always has.")
+  (println "")
+  (println "Nothing is rebuilt when the artefact is newer than everything the last")
+  (println "build read: the compiler records that, and bjo compares timestamps.")
+  (println "")
+  (println "The compiler is not one of the things bjo keeps current: it is not asked")
+  (println "whether it is behind its own sources, on the way to anything. Editing it")
+  (println "is 'bjo rebjo', which builds it and this command — and that makes every")
+  (println "artefact stale the way any other edit does."))
+
+;; Every name resolved, or the first that names nothing. Resolved here rather
+;; than left to the compiler, so that a misspelling is reported as one by the
+;; command that was given it.
+(: (-> string (List string) (Result string (List string))))
+(defun (resolve-all command names)
+  (with-return ret
+    (Ok (loop (:for name names)
+              (:let resolved (resolve-source name))
+              ;; The one exit a loop cannot take by itself: not the end of the
+              ;; loop but the end of the command. `ret` is a statement here
+              ;; because that is the only place it may stand.
+              (:do (unless (some? resolved)
+                     (ret (Err #"bjo ${command}: no such file '${name}'."))))
+              (:when-let (Some file) resolved)
+              (:acc out (listing file))
+          => out))))
+
+;; The version of bjo: what `git describe` says of the checkout at `root`,
+;; without the `v` of the tag, as 0.3.1-76-gd0463fa. "unknown" when git is
+;; missing or `root` is not a checkout.
+(: bjo-version (-> string) #:sync)
+(defun (bjo-version)
+  (def errors (path-combine (temp-directory) "bjo-version-errors"))
+  (def (Ok (Tuple 0 out)) (run/output '(errors-into-file ,errors
+                                                         (git ,(list->vec (list "-C" root "describe"
+                                                                                "--tags" "--always"
+                                                                                "--dirty")))))
+    :leave-with "unknown")
+  (def v (string-trim out))
+  (if (string-starts-with? v "v") (string-drop v 1) v))
+
+;; `bjo version`: the versions of bjo and .NET, the system, and where bjo is.
+(: cmd-version (-> int) #:sync)
+(defun (cmd-version)
+  (println (str "bjo " (bjo-version)))
+  (println (str (dotnet-description) " on " (os-description) " (" (runtime-identifier) ")"))
+  (println (str "Installed at " root))
+  0)
+
+;; `bjo completions --tasks`: the names that the project's tasks.bjo exports,
+;; one per line, types left out. Prints nothing when there is no tasks.bjo or
+;; it cannot be read. Compiles nothing.
+(: (-> int))
+(defun (print-task-names)
+  (def dir
+    (match (find-project-dir (current-directory))
+      ((Some d) d)
+      (None (current-directory))))
+  (match (file-read-text (path-combine dir tasks-file-name))
+    ((Ok source)
+     (match (export-names source)
+       ((Ok names)
+        (loop (:for n names)
+              (:do (def first (string-take n 1))
+                   (unless (and (= first (string-upcase first))
+                                (not (= first (string-downcase first))))
+                     (println n)))))
+       ((Err _) (ignore 0))))
+    ((Err _) (ignore 0)))
+  0)
+
+(: dispatch (-> string Cmdline int) #:sync)
+(defun (dispatch command line)
+  (def* (debug? (record-ref line debug))
+        (force? (record-ref line force))
+        (lib? (record-ref line lib))
+        (locked? (record-ref line locked))
+        (rest (record-ref line rest)))
+
+  (case command
+    ("init"
+     (with-return ret
+       (when (or debug? force? locked?)
+         (ret (fail "bjo init: writes files and compiles nothing, so it takes no build flags.")))
+       (cmd-init rest lib?)))
+
+    ;; Resolve, fetch and write the roots file, and stop there. What `build`
+    ;; does first, for a checkout that is about to be built offline or by
+    ;; something that is not `bjo`.
+    ("fetch"
+     (with-return ret
+       (when (or debug? force? lib?)
+         (ret (fail "bjo fetch: compiles nothing, so it takes no build flags.")))
+       (unless (empty? rest)
+         (ret (fail "bjo fetch: takes no arguments.")))
+       (def (Ok project) (project-here "fetch")
+         :leave ((Err why) (fail why)))
+       (def (Ok ready) (prepare project locked?)
+         :leave ((Err why) (fail why)))
+       (println (str (package-name-of project)
+                     ": "
+                     (int->string (prepared-dependencies ready))
+                     " dependencies ready."))
+       0))
+
+    ;; Edits to the manifest. See `dep.bjo`.
+    ("dep"
+     (with-return ret
+       (when (or debug? force? lib? locked?)
+         (ret (fail "bjo dep: edits the manifest and compiles nothing, so it takes no build flags.")))
+       (def (Ok project) (project-here "dep")
+         :leave ((Err why) (fail why)))
+       (cmd-dep project rest)))
+
+    ("run"
+     (with-return ret
+       (when lib?
+         (ret (fail "bjo run: --lib builds a library, and a library does not run.")))
+       ;; No file names this project. So does `.`, which exists only so that
+       ;; arguments can follow it: everything after the file belongs to the
+       ;; program, and a project with no file named has nothing to put them
+       ;; after.
+       (when (record-ref line android)
+         (ret (cond
+                ((or (empty? rest) (= rest (list ".")))
+                 (match (project-here "run")
+                   ((Err why) (fail why))
+                   ((Ok project) (run-android-project project line))))
+                (else
+                 (fail
+                  "bjo run --android: runs this project's app, so it takes no file or arguments.")))))
+       (def (Cons name args) rest
+         :leave (Nil
+                 (match (project-here "run")
+                   ((Err why) (fail why))
+                   ((Ok project) (run-project project line Nil)))))
+       (when (= name ".")
+         (ret (match (project-here "run")
+                ((Err why) (fail why))
+                ((Ok project) (run-project project line args)))))
+       (def (Some file) (resolve-source name)
+         :leave-with (fail #"bjo run: no such file '${name}'."))
+       (def (Ok roots) (roots-for-file file locked?)
+         :leave ((Err why) (fail why)))
+       (cmd-run file args debug? force? roots)))
+
+    ("build"
+     (with-return ret
+       (def (Cons name more) rest
+         :leave (Nil
+                 (match (project-here "build")
+                   ((Err why) (fail why))
+                   ((Ok project) (build-and-say project line)))))
+       (when (= name ".")
+         (ret (cond
+                ((not (empty? more))
+                 (fail "bjo build: '.' is the whole project, so nothing may follow it."))
+                (else
+                 (match (project-here "build")
+                   ((Err why) (fail why))
+                   ((Ok project) (build-and-say project line)))))))
+       (unless (empty? more)
+         (ret (fail "bjo build: takes one source file.")))
+       (def (Some file) (resolve-source name)
+         :leave-with (fail #"bjo build: no such file '${name}'."))
+       (def (Ok roots) (roots-for-file file locked?)
+         :leave ((Err why) (fail why)))
+       (cmd-build file debug? lib? force? roots)))
+
+    ("check"
+     (with-return ret
+       (when (or debug? force? lib?)
+         (ret (fail "bjo check: builds nothing, so it takes no build flags.")))
+       (when (empty? rest)
+         (ret (match (project-here "check")
+                ((Err why) (fail why))
+                ((Ok project) (check-project project line)))))
+       (def (Ok resolved) (resolve-all "check" rest)
+         :leave ((Err message) (fail message)))
+       (def (Cons first _) resolved
+         :leave-with (fail "bjo check: no source file. Try 'bjo help'."))
+       (def (Ok roots) (roots-for-file first locked?)
+         :leave ((Err why) (fail why)))
+       (cmd-check resolved roots)))
+
+    ("raises"
+     (with-return ret
+       (when (or debug? force? lib?)
+         (ret (fail "bjo raises: builds nothing, so it takes no build flags.")))
+       (def (Ok resolved) (resolve-all "raises" rest)
+         :leave ((Err message) (fail message)))
+       (def (Cons first _) resolved
+         :leave-with (fail "bjo raises: no source file. Try 'bjo help'."))
+       (def (Ok roots) (roots-for-file first locked?)
+         :leave ((Err why) (fail why)))
+       (cmd-raises resolved roots)))
+
+    ;; The test files named, or every one under the project's tests/. An
+    ;; argument that is not a file is a filter on test names.
+    ("test"
+     (with-return ret
+       (when lib?
+         (ret (fail "bjo test: a test file is a program, so it takes no --lib.")))
+       (def named (list-filter #(some? (resolve-source &)) rest))
+       (def filters (list-filter #(none? (resolve-source &)) rest))
+       (def found
+         (if (empty? named)
+             (match (project-here "test")
+               ((Err why) (Err why))
+               ((Ok project) (Ok (sources-under (path-combine (project-dir project) "tests")))))
+             (Ok (loop (:for name named)
+                       (:when-let (Some file) (resolve-source name))
+                       (:acc out (listing file))))))
+       (def (Ok files) found
+         :leave ((Err why) (fail why)))
+       (when (empty? files)
+         (ret (fail "bjo test: there are no test files. Put them under tests/, or name them.")))
+       (cmd-test files (not (empty? named)) filters debug? force? locked?)))
+
+    ;; The benchmark files named, or every one under the project's benches/.
+    ;; Always a Release build: a Debug one measures code the JIT did not
+    ;; optimise.
+    ("bench"
+     (with-return ret
+       (when lib?
+         (ret (fail "bjo bench: a benchmark file is a program, so it takes no --lib.")))
+       (when debug?
+         (println "bjo bench: -d is ignored: benchmarks are always built in Release."))
+       (def (Tuple named passed) (split-bench-args resolve-source rest))
+       (def found
+         (if (empty? named)
+             (match (project-here "bench")
+               ((Err why) (Err why))
+               ((Ok project) (Ok (sources-under (path-combine (project-dir project) "benches")))))
+             (Ok named)))
+       (def (Ok files) found
+         :leave ((Err why) (fail why)))
+       (when (empty? files)
+         (ret (fail
+               "bjo bench: there are no benchmark files. Put them under benches/, or name them.")))
+       (cmd-bench (bench-tools force? locked?) files passed)))
+
+    ;; A release build of a program, and a copy of everything it loads in one
+    ;; directory that can be moved anywhere. See `publish.bjo`.
+    ("publish"
+     (with-return ret
+       (when (or debug? lib?)
+         (ret (fail
+               "bjo publish: publishes a release build of a program, so it takes no -d or --lib.")))
+       (when (record-ref line android)
+         (ret (cond
+                ((or (empty? rest) (= rest (list ".")))
+                 (match (project-here "publish")
+                   ((Err why) (fail why))
+                   ((Ok project) (publish-android-project project line))))
+                (else
+                 (fail
+                  "bjo publish --android: makes an app of this project, so it takes no file.")))))
+       (cond
+         ((or (empty? rest) (= rest (list ".")))
+          (match (project-here "publish")
+            ((Err why) (fail why))
+            ((Ok project) (publish-project project line))))
+         ((= (length rest) 1)
+          (def (Cons name _) rest
+            :leave-with 1)
+          (def (Some file) (resolve-source name)
+            :leave-with (fail #"bjo publish: no such file '${name}'."))
+          (publish-file file line))
+         (else (fail "bjo publish: takes one source file, or none for this project.")))))
+
+    ("repl"
+     (with-return ret
+       (when (or debug? force? lib?)
+         (ret (fail "bjo repl: takes no build flags.")))
+       (unless (empty? rest)
+         (ret (fail "bjo repl: takes no arguments.")))
+       ;; Inside a project the prompt sees the project's packages, which is
+       ;; what makes `(import (myapp lexer))` work there.
+       (def (Ok roots) (roots-near (current-directory) locked?)
+         :leave ((Err why) (fail why)))
+       (cmd-repl roots)))
+
+    ;; Reached only when this binary was started directly. The launcher takes
+    ;; `rebjo` before it gets here, and has to: the command rebuilds `bjo.exe`,
+    ;; which is the file this process is running from.
+    ("rebjo"
+     (fail "bjo rebjo: run it through the bjo launcher — it rebuilds this binary, which is running."))
+
+    ;; Source laid out as bjo-mode lays it out. See `format.bjo`.
+    ("fmt"
+     (with-return ret
+       (when (or debug? force? lib?)
+         (ret (fail "bjo fmt: builds nothing, so it takes no build flags.")))
+       (def check? (not (empty? (list-filter #(= & "--check") rest))))
+       (def diff? (not (empty? (list-filter #(= & "--diff") rest))))
+       (def rewrite? (list-contains? rest "--rewrite"))
+       (def named (list-filter #(not (list-contains? (list "--check" "--diff" "--rewrite") &)) rest))
+       (when (= named (list "-"))
+         (ret (if check?
+                  (fail "bjo fmt: - writes what it lays out, so it takes no --check.")
+                  (fmt-stdin rewrite? diff?))))
+       (match (list-filter #(string-starts-with? & "-") named)
+         ((Cons flag _) (ret (fail #"bjo fmt: unknown flag '${flag}'.")))
+         (Nil (ignore 0)))
+       (def (Ok files) (fmt-targets named)
+         :leave ((Err why) (fail why)))
+       (cmd-fmt files rewrite? check? diff?)))
+
+    ;; Everything after the task's name is the task's: bjo's own flags come
+    ;; before it, and parse-flags stopped there.
+    ("task"
+     (with-return ret
+       (when lib?
+         (ret (fail "bjo task: runs a task, so it takes no --lib.")))
+       (cmd-task rest debug? force? locked?)))
+
+    ;; Everything after `sz` is the samizdat program's, as for `task`.
+    ("sz"
+     (with-return ret
+       (when lib?
+         (ret (fail "bjo sz: runs the samizdat tool, so it takes no --lib.")))
+       (cmd-sz rest debug? force? locked?)))
+
+    (("help" "-h" "--help")
+     (usage)
+     0)
+
+    (("version" "--version")
+     (if (and (empty? rest) (not (or debug? force? lib? locked?)))
+         (cmd-version)
+         (fail "bjo version: takes no arguments.")))
+
+    ;; `--tasks` is for the completion scripts: the task names, one per line.
+    ("completions"
+     (cond
+       ((or debug? force? lib? locked?)
+        (fail "bjo completions: builds nothing, so it takes no build flags."))
+       ((= rest (list "--tasks")) (print-task-names))
+       (else
+        (def (Some script) (match rest
+                             ((Cons shell Nil) (completion-script shell))
+                             (_ None))
+          :leave-with (fail "bjo completions: name the shell: bash, fish or zsh."))
+        (print script)
+        0)))
+
+    (else (fail #"bjo: '${command}' is not a command. Try 'bjo help'."))))
+
+(defun (main args)
+  ;; Before any git process is started. `(std run)` redirects a child's stdin
+  ;; in order to write to it, so a repository that wants a password would read
+  ;; from a pipe nobody writes to and wait there forever. With this set, git
+  ;; fails instead, and says what it wanted.
+  (set-environment-variable! "GIT_TERMINAL_PROMPT" "0")
+
+  ;; The command comes first and is never a flag, so the flags of the command
+  ;; are what follows it.
+  (def (Cons command rest) (vec->list args)
+    :leave (Nil
+            (usage)
+            1))
+  (match (parse-flags rest
+                      (or (= command "test")
+                          (= command "bench")
+                          (= command "fmt")
+                          (= command "task")
+                          (= command "sz")
+                          (= command "completions")))
+    ((Err message) (fail message))
+    ((Ok line) #:when (and (some? (record-ref line output)) (not (= command "publish")))
+     (fail #"bjo ${command}: -o is for publish, which writes a directory; ${command} does not."))
+    ((Ok line) #:when (and (record-ref line android)
+                           (not (or (= command "publish") (= command "run"))))
+     (fail
+      #"bjo ${command}: --android is for publish and run, which make the app; ${command} does not."))
+    ((Ok line) (dispatch command line))))
