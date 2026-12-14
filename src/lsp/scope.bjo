@@ -1,0 +1,465 @@
+;; This Source Code Form is subject to the terms of the Mozilla Public
+;; License, v. 2.0. If a copy of the MPL was not distributed with this
+;; file, You can obtain one at http://mozilla.org/MPL/2.0/.
+;;
+;; As a special exception to the Mozilla Public License, version 2.0, if you
+;; compile your application source code and portions of this software are
+;; embedded into the generated object code or executable form as a normal
+;; consequence of the compilation process (such as inline functions,
+;; templates, generics, or macros), you may redistribute such embedded portions
+;; in such object code or executable form without complying with the source code
+;; availability requirements or notice obligations of Section 3 of the MPL 2.0.
+
+;; (bjoc lsp scope) — the local names in scope at a position: parameters,
+;; `let` bindings, pattern variables, loop variables, and definitions inside
+;; a body (`Scope.fs` in BjolangLsp).
+;;
+;; - Read off the forms as the reader gives them, with the scoping rules of
+;;   the forms the parser knows.
+;; - A name a macro binds is not seen: a macro's binding forms are not known.
+;; - A top-level definition is not a local: `(bjoc lsp symbols)` has those.
+
+(export Binder binder-name binder-range binder-shown binder-description scope-at scope-find)
+
+(import (std prelude))
+(import (only (bjoc parse-forms) ident? ident-sym? upper-initial?))
+(import (bjoc lsp text))
+(import (only (bjoc lsp symbols) rng-of ident-text named))
+
+;; A local binding.
+;; - `range`: where the name is written in its binding form.
+;; - `shown`: what a hover shows of the binding: the parameter with its type,
+;;   the `let` binding with its value, the pattern.
+;; - `description`: what binds it, for a hover: "a parameter of `f`".
+(type (: Binder (Record (: name string)
+                        (: range Rng)
+                        (: shown Rng)
+                        (: description string))))
+
+(: (-> Binder string)) (defun (binder-name b) (record-ref b name))
+(: (-> Binder Rng)) (defun (binder-range b) (record-ref b range))
+(: (-> Binder Rng)) (defun (binder-shown b) (record-ref b shown))
+(: (-> Binder string)) (defun (binder-description b) (record-ref b description))
+
+(: (-> string Rng Rng string Binder))
+(defun (binder name range shown description)
+  (Binder (name name) (range range) (shown shown) (description description)))
+
+;; Whether `r` holds the position. The end is included, so a cursor right
+;; after a name is in it, as it is while the name is being typed.
+(: (-> int int Rng bool))
+(defun (holds line column r)
+  (rng-contains? r line column))
+
+(: (-> (-> %a (List %b)) (List %a) (List %b)))
+(defun (collect f xs)
+  (loop (:for x xs) (:subloop) (:for y (f x)) (:acc out (listing y)) => out))
+
+;; The first `Some` `f` returns for `xs`.
+(: (-> (-> %a (Option %b)) (List %a) (Option %b)))
+(defun (pick f xs)
+  (loop (:for x xs) (:let y (f x)) (:finish (some? y) y) => None))
+
+;; The first of `xs` that `ok?` holds for.
+(: (-> (-> %a bool) (List %a) (Option %a)))
+(defun (find-first ok? xs)
+  (loop (:for x xs) (:finish (ok? x) (Some x)) => None))
+
+;; The first `n` of `xs`.
+(: (-> (List %a) int (List %a)))
+(defun (first-n xs n)
+  (loop (:for x xs) (:with i 0 (+ i 1)) (:while (< i n)) (:acc out (listing x)) => out))
+
+;; Whether `s` is the keyword of a comparison pattern, which binds nothing.
+(: (-> Syntax bool))
+(defun (comparison? s)
+  (match s
+    ((SKey #:at-least) #t)
+    ((SKey #:at-most) #t)
+    ((SKey #:greater-than) #t)
+    ((SKey #:less-than) #t)
+    ((SKey #:between) #t)
+    (_ #f)))
+
+;; The names a pattern binds: every lowercase name that is not the head of a
+;; list, as the head is the constructor.
+;; - A `(:view step p)` binds what `p` binds: `step` is an expression.
+;; - A comparison, `(:between lo hi)` and its kin, binds nothing.
+(: (-> string Rng Syntax (List Binder)))
+(defun (pattern-names description shown s)
+  (match s
+    ((SList (List (SKey #:view) _ inner)) (pattern-names description shown inner))
+    ((SList (Cons k _)) #:when (comparison? k) '())
+    ((SList (Cons h args)) #:when (ident? h) (collect #(pattern-names description shown &) args))
+    ((SList items) (collect #(pattern-names description shown &) items))
+    (_
+     (match (named s)
+       ((Some (Tuple n r)) #:when (not (or (= n "_") (= n "else") (upper-initial? n)))
+        (list (binder n r shown description)))
+       (_ '())))))
+
+;; The parameters of an argument list: `x`, `(: x Type)`, `#:rest xs`, and a
+;; keyword parameter `(#:key default)` or `#:key default`, which binds `key`.
+(: (-> string (List Syntax) (List Binder)))
+(defun (parameters owner args)
+  (def description (if (= owner "") "a parameter" (str "a parameter of `" owner "`")))
+  (let go ((args args))
+    (match args
+      (Nil '())
+      ((Cons (SList (List (SPunct ":") n _)) rest) #:when (ident? n)
+       (Cons (binder (option-ref-or (ident-text n) "") (rng-of n) (rng-of (list-ref args 0)) description) (go rest)))
+      ((Cons (SList (List (SKey k) _)) rest)
+       (def whole (list-ref args 0))
+       (def key (match whole ((SList (Cons key _)) key) (_ whole)))
+       (Cons (binder (keyword->string k) (rng-of key) (rng-of whole) (str description ", by keyword")) (go rest)))
+      ((Cons (SKey #:rest) (Cons n rest)) #:when (ident? n)
+       (Cons (binder (option-ref-or (ident-text n) "") (rng-of n) (rng-of n) (str description ", the rest of the arguments"))
+             (go rest)))
+      ((Cons (SKey k) (Cons value rest))
+       (def key (list-ref args 0))
+       (Cons (binder (keyword->string k) (rng-of key) (rng-of value) (str description ", by keyword")) (go rest)))
+      ;; A pattern, `(Tuple a b)`, and a typed one, `(: (Tuple a b) T)`.
+      ((Cons (SList (Cons h _)) rest)
+       #:when (match (ident-text h) ((Some t) (upper-initial? t)) (None #f))
+       (def pattern (list-ref args 0))
+       (list-append (pattern-names (str description ", from its pattern") (rng-of pattern) pattern) (go rest)))
+      ((Cons (SList (List (SPunct ":") (SList p) _)) rest)
+       (def whole (list-ref args 0))
+       (def pattern (match whole ((SList (List _ p _)) p) (_ whole)))
+       (list-append (pattern-names (str description ", from its pattern") (rng-of whole) pattern) (go rest)))
+      ((Cons s rest)
+       (match (named s)
+         ((Some (Tuple n r)) (Cons (binder n r r description) (go rest)))
+         (None (go rest)))))))
+
+;; The names of a list of plain names, `(a b)` or `(Tuple a b)`, which `let`
+;; and `def` read as a tuple. None for any other form. The head is `Tuple`
+;; or lowercase, as the compiler's `plain-def-binder?` reads it.
+(: (-> string Rng Syntax (Option (List Binder))))
+(defun (plain-names description shown s)
+  (: (-> Syntax bool))
+  (defun (plain? s)
+    (match s
+      ((SPunct ",") #t)
+      (_ (ident? s))))
+  (match s
+    ((SList (Cons h rest))
+     #:when (and (match (ident-text h) ((Some t) (or (= t "Tuple") (not (upper-initial? t)))) (None #f))
+                 (all? plain? rest))
+     (Some (loop (:for x (Cons h rest))
+                 (:when-let (Some (Tuple n r)) (named x))
+                 (:when (not (or (= n "Tuple") (= n "_"))))
+                 (:acc out (listing (binder n r shown description)))
+             => out)))
+    (_ None)))
+
+;; The names a `def` binder binds: a name, `(: name T)`, a tuple of plain
+;; names, or a pattern.
+(: (-> string Rng Syntax (List Binder)))
+(defun (def-binder-names description shown target)
+  (match target
+    ((SList (Cons (SPunct ":") (Cons n _))) #:when (ident? n)
+     (list (binder (option-ref-or (ident-text n) "") (rng-of n) shown description)))
+    (_
+     (match (named target)
+       ((Some (Tuple n r)) (list (binder n r shown description)))
+       (None
+        (match (plain-names description shown target)
+          ((Some names) names)
+          (None (pattern-names description shown target))))))))
+
+;; What a body form defines for the forms after it: `(def x ...)`,
+;; `(def (: x T) ...)`, a `def` of a tuple or a pattern, each clause of a
+;; `def*`, and `(defun (f ...) ...)` and its kin.
+(: (-> Syntax (List Binder)))
+(defun (defined-by form)
+  (match form
+    ((SList (Cons h (Cons target _))) #:when (or (ident-sym? h 'def) (ident-sym? h 'def/mutable))
+     (def-binder-names "defined in this body" (rng-of form) target))
+    ((SList (Cons h clauses)) #:when (ident-sym? h 'def*)
+     (collect (fun (c)
+                (match c
+                  ((SList (Cons target (Cons _ _))) (def-binder-names "defined by a `def*` in this body" (rng-of c) target))
+                  (_ '())))
+              clauses))
+    ((SList (Cons h (Cons (SList (Cons n _)) _)))
+     #:when (and (or (ident-sym? h 'defun) (ident-sym? h 'defbjo) (ident-sym? h 'defbjouble)) (ident? n))
+     (def sig (list-ref (match form ((SList items) items) (_ '())) 1))
+     (list (binder (option-ref-or (ident-text n) "") (rng-of n) (rng-of sig)
+                   (str "a `" (option-ref-or (ident-text h) "") "` in this body"))))
+    (_ '())))
+
+;; The bindings of a `let`'s list, each as its names and its value.
+(: (-> string (List Syntax) (List (Tuple (List Binder) (Option Syntax)))))
+(defun (let-bindings description bindings)
+  (loop (:for b bindings)
+        (:acc out
+              (listing
+               (match b
+                 ((SList (List n value)) #:when (ident? n)
+                  (Tuple (list (binder (option-ref-or (ident-text n) "") (rng-of n) (rng-of b) description)) (Some value)))
+                 ((SList (List (SList (Cons (SPunct ":") (Cons n _))) value)) #:when (ident? n)
+                  (Tuple (list (binder (option-ref-or (ident-text n) "") (rng-of n) (rng-of b) description)) (Some value)))
+                 ((SList (List pattern value))
+                  (Tuple (match (plain-names description (rng-of b) pattern)
+                           ((Some names) names)
+                           (None (pattern-names description (rng-of b) pattern)))
+                         (Some value)))
+                 (other (Tuple '() (Some other))))))
+    => out))
+
+;; Whether `s` is one of the keywords of the loop clauses that bind a
+;; pattern, and its name.
+(: (-> Syntax (Option string)))
+(defun (binding-clause s)
+  (match s
+    ((SKey k)
+     (def name (keyword->string k))
+     (if (list-contains? '("for" "with" "let" "when-let" "finish-let" "break-let" "as") name) (Some name) None))
+    (_ None)))
+
+;; The names a loop's clauses bind, which its other clauses, its `=>` and,
+;; in a comprehension, the expression before them see. A loop variable is in
+;; scope across the whole form rather than only after its clause: more than
+;; the loop allows, and enough to find a name by.
+(: (-> (List Syntax) (List Binder)))
+(defun (loop-names items)
+  (collect (fun (item)
+             (match item
+               ((SList (Cons k (Cons pattern _))) #:when (some? (binding-clause k))
+                (pattern-names (str "bound by a `:" (option-ref-or (binding-clause k) "") "` clause") (rng-of item) pattern))
+               ((SList (Cons (SKey #:acc) (Cons n _))) #:when (ident? n)
+                (list (binder (option-ref-or (ident-text n) "") (rng-of n) (rng-of item) "a loop accumulator")))
+               ;; A `:subloop` form's `=> (name expr)` is its last two forms.
+               ((SList (Cons (SKey #:subloop) inner))
+                (match (list-reverse inner)
+                  ((Cons (SList (List n v)) (Cons arrow clauses)) #:when (and (ident? n) (ident-sym? arrow '=>))
+                   (def result (list-ref (list-reverse inner) 0))
+                   (list-append (loop-names (list-reverse clauses))
+                                (list (binder (option-ref-or (ident-text n) "") (rng-of n) (rng-of result) "a subloop's result"))))
+                  (_ (loop-names inner))))
+               (_ '())))
+           items))
+
+;; Whether a `def`'s failure part has `:leave`, after which every form is an
+;; arm.
+(: (-> (List Syntax) bool))
+(defun (has-leave? tail)
+  (any? (fun (s) (match s ((SKey #:leave) #t) (_ #f))) tail))
+
+;; The forms of a definition run, with each non-empty `(begin ...)` spliced
+;; in, as the compiler reads a body.
+(: (-> (List Syntax) (List Syntax)))
+(defun (spliced forms)
+  (collect (fun (form)
+             (match form
+               ((SList (Cons h (Cons a rest))) #:when (ident-sym? h 'begin) (spliced (Cons a rest)))
+               (_ (list form))))
+           forms))
+
+;; Whether a body form is in a run of definitions that the compiler makes one
+;; recursive group: `(def name value)`, `(def (: name T) value)`,
+;; `(defun (f ...) ...)`, and a declaration `(: name T)`.
+(: (-> Syntax bool))
+(defun (in-run? form)
+  (match form
+    ((SList (List h n _)) #:when (and (ident-sym? h 'def) (ident? n)) #t)
+    ((SList (List h (SList (List (SPunct ":") n _)) _)) #:when (and (ident-sym? h 'def) (ident? n)) #t)
+    ((SList (Cons h (Cons (SList (Cons n _)) _))) #:when (and (ident-sym? h 'defun) (ident? n)) #t)
+    ((SList (Cons (SPunct ":") (Cons n _))) #:when (ident? n) #t)
+    (_ #f)))
+
+;; The names in scope at the position, innermost last, inside `s`. None when
+;; the position is not in it.
+(: (-> int int (List Binder) Syntax (Option (List Binder))))
+(defun (in-form line column env s)
+  (if (not (holds line column (rng-of s)))
+      None
+      (match s
+        ((SList items) (Some (in-list line column env items)))
+        (_ (Some env)))))
+
+(: (-> int int (List Binder) (List Syntax) (List Binder)))
+(defun (in-list line column env items)
+  (: (-> (List Binder) (List Syntax) (List Binder)))
+  (defun (body env forms)
+    (in-body line column env forms))
+  (def head (match items ((Cons h _) (option-ref-or (ident-text h) "")) (_ "")))
+  (match items
+    ;; `(defun (f x y) body...)`: the parameters over the whole form, the
+    ;; head included, so that a parameter is found where it is written.
+    ((Cons _ (Cons (SList (Cons name args)) _))
+     #:when (and (string-starts-with? head "def") (not (list-contains? '("def" "def/mutable" "def*") head)) (ident? name))
+     (body (list-append env (parameters (option-ref-or (ident-text name) "") args)) items))
+    ((Cons _ (Cons (SList args) _)) #:when (or (= head "fun") (= head "bjoroutine"))
+     (body (list-append env (parameters "" args)) items))
+    ;; `(def pattern scrutinee ... :leave arm ...)`: an arm binds its pattern
+    ;; over its body, as a `match` arm does. A `def*` clause the same.
+    ((Cons _ (Cons _ (Cons _ tail))) #:when (and (= head "def") (has-leave? tail))
+     (match (in-leave-arms line column env tail)
+       ((Some found) found)
+       (None (body env items))))
+    ((Cons _ clauses) #:when (= head "def*")
+     (match (pick (fun (c)
+                    (match c
+                      ((SList (Cons _ (Cons _ tail))) #:when (and (has-leave? tail) (holds line column (rng-of c)))
+                       (in-leave-arms line column env tail))
+                      (_ None)))
+                  clauses)
+       ((Some found) found)
+       (None (body env items))))
+    ;; `(let/mono name value body ...)`, which the compiler writes.
+    ((Cons _ (Cons n (Cons value body-forms))) #:when (and (= head "let/mono") (ident? n))
+     (match (in-form line column env value)
+       ((Some found) found)
+       (None
+        (def own (binder (option-ref-or (ident-text n) "") (rng-of n) (rng-of n) "bound by `let/mono`"))
+        (if (holds line column (rng-of n))
+            (list-append env (list own))
+            (body (list-append env (list own)) body-forms)))))
+    ;; `(loop name clause ...)`: the name is called in the last `:do`.
+    ((Cons _ (Cons n rest)) #:when (and (= head "loop") (ident? n) (not (ident-sym? n '=>)))
+     (body (list-append env
+                        (Cons (binder (option-ref-or (ident-text n) "") (rng-of n) (rng-of n)
+                                      "the name of a named `loop`, called to go on")
+                              (loop-names rest)))
+           items))
+    ((Cons _ rest) #:when (list-contains? '("let" "let*" "letrec" "let/mono" "with-open") head)
+     (def (Tuple named binding-list body-forms)
+       (match rest
+         ((Cons n (Cons (SList bs) forms)) #:when (ident? n)
+          (Tuple (list (binder (option-ref-or (ident-text n) "") (rng-of n) (rng-of n) "the name of a named `let`, called to loop"))
+                 bs
+                 forms))
+         ((Cons (SList bs) forms) (Tuple '() bs forms))
+         (forms (Tuple '() '() forms))))
+     (def bindings (let-bindings (str "bound by `" head "`") binding-list))
+     (def all (list-append named (collect (fun ((Tuple bs _)) bs) bindings)))
+     ;; A value sees what is around the `let`, and in a `let*` or a `letrec`
+     ;; the bindings before it, or all of them.
+     (def in-value
+       (loop (:for (Tuple _ value) bindings)
+             (:with i 0 (+ i 1))
+             (:when-let (Some v) value)
+             (:let seen
+                   (case head
+                     ("letrec" (list-append env all))
+                     ("let*" (list-append env (list-append named (collect (fun ((Tuple bs _)) bs) (first-n bindings i)))))
+                     ("with-open" (list-append env (list-append named (collect (fun ((Tuple bs _)) bs) (first-n bindings i)))))
+                     (else env)))
+             (:let found (in-form line column seen v))
+             (:finish (some? found) found)
+         => None))
+     (match in-value
+       ((Some found) found)
+       (None
+        (if (any? #(holds line column (binder-range &)) all)
+            (list-append env all)
+            (body (list-append env all) body-forms)))))
+    ((Cons _ (Cons n forms)) #:when (and (= head "with-return") (ident? n))
+     (body (list-append env (list (binder (option-ref-or (ident-text n) "") (rng-of n) (rng-of n)
+                                          "the escape of a `with-return`, called to return")))
+           forms))
+    ((Cons _ (Cons scrutinee arms)) #:when (= head "match")
+     (match (in-form line column env scrutinee)
+       ((Some found) found)
+       (None
+        (option-ref-or (pick (fun (arm)
+                               (match arm
+                                 ((SList (Cons pattern _))
+                                  (in-form line column
+                                           (list-append env (pattern-names "bound by a `match` pattern" (rng-of pattern) pattern))
+                                           arm))
+                                 (_ (in-form line column env arm))))
+                             arms)
+                       env))))
+    ((Cons _ rest) #:when (list-contains? '("loop" "seql" "comprehension") head)
+     (body (list-append env (loop-names rest)) items))
+    (_ (body env items))))
+
+;; The names in scope at the position in the arms after a `def`'s `:leave`.
+;; None when it is not in one.
+(: (-> int int (List Binder) (List Syntax) (Option (List Binder))))
+(defun (in-leave-arms line column env tail)
+  (def arms
+    (let skip ((xs tail))
+      (match xs
+        (Nil '())
+        ((Cons (SKey #:leave) arms) arms)
+        ((Cons _ rest) (skip rest)))))
+  (pick (fun (arm)
+          (match arm
+            ((SList (Cons pattern _))
+             (in-form line column
+                      (list-append env (pattern-names "bound by a `:leave` arm's pattern" (rng-of pattern) pattern))
+                      arm))
+            (_ None)))
+        arms))
+
+;; The run of definitions `forms` starts with, and the forms after it. A
+;; name defined twice ends the run.
+(: (-> (List string) (List Syntax) (Tuple (List Syntax) (List Syntax))))
+(defun (take-run seen forms)
+  (match forms
+    ((Cons form rest) #:when (in-run? form)
+     (def names (loop (:for b (defined-by form)) (:acc out (listing (record-ref b name))) => out))
+     (if (any? #(list-contains? seen &) names)
+         (Tuple '() forms)
+         (let ()
+           (def (Tuple run after) (take-run (list-append seen names) rest))
+           (Tuple (Cons form run) after))))
+    (_ (Tuple '() forms))))
+
+;; The names in scope in a body at the position.
+;; - A definition scopes over the forms after it.
+;; - A run of `def`s and `defun`s is one recursive group, as the compiler
+;;   makes it: each sees every name of the run, a `def`'s value all but its
+;;   own.
+;; - A `(begin ...)` is spliced into the body.
+(: (-> int int (List Binder) (List Syntax) (List Binder)))
+(defun (in-body line column env forms)
+  (: (-> Binder bool))
+  (defun (here? b)
+    (holds line column (record-ref b range)))
+  (let go ((env env) (forms (spliced forms)))
+    (match forms
+      (Nil env)
+      ((Cons form _) #:when (in-run? form)
+       (def (Tuple run rest) (take-run '() forms))
+       (def defined (collect defined-by run))
+       (match (find-first here? defined)
+         ((Some own) (list-append env (list own)))
+         (None
+          (match (pick (fun (member)
+                         (def seen
+                           (match member
+                             ((SList (Cons h _)) #:when (ident-sym? h 'def)
+                              (def own (loop (:for b (defined-by member)) (:acc out (listing (record-ref b name))) => out))
+                              (list-filter #(not (list-contains? own (record-ref & name))) defined))
+                             (_ defined)))
+                         (in-form line column (list-append env seen) member))
+                       run)
+            ((Some found) found)
+            (None (go (list-append env defined) rest))))))
+      ;; On a name the form defines, that is where the name is bound.
+      ;; Anywhere else in the form, the name is not in scope yet.
+      ((Cons form rest)
+       (def defined (defined-by form))
+       (match (find-first here? defined)
+         ((Some own) (list-append env (list own)))
+         (None
+          (match (in-form line column env form)
+            ((Some found) found)
+            (None (go (list-append env defined) rest)))))))))
+
+;; The local names in scope at `line` (from 1) and `column` among a file's
+;; top-level forms, innermost last.
+(: (-> (List Syntax) int int (List Binder)))
+(defun (scope-at forms line column)
+  (option-ref-or (pick #(in-form line column '() &) forms) '()))
+
+;; The local binding `name` refers to at the position: the innermost of that
+;; name. None when it is not a local.
+(: (-> (List Syntax) int int string (Option Binder)))
+(defun (scope-find forms line column name)
+  (find-first #(= (record-ref & name) name) (list-reverse (scope-at forms line column))))

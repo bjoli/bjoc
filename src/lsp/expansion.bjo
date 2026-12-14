@@ -1,0 +1,265 @@
+;; This Source Code Form is subject to the terms of the Mozilla Public
+;; License, v. 2.0. If a copy of the MPL was not distributed with this
+;; file, You can obtain one at http://mozilla.org/MPL/2.0/.
+;;
+;; As a special exception to the Mozilla Public License, version 2.0, if you
+;; compile your application source code and portions of this software are
+;; embedded into the generated object code or executable form as a normal
+;; consequence of the compilation process (such as inline functions,
+;; templates, generics, or macros), you may redistribute such embedded portions
+;; in such object code or executable form without complying with the source code
+;; availability requirements or notice obligations of Section 3 of the MPL 2.0.
+
+;; (bjoc lsp expansion) — the macro expansions of each file's last check, and
+;; the expansion of one call, printed: one step, or all the way down
+;; (`Expansion.fs` in BjolangLsp).
+;;
+;; - The compiler reports each expansion while it checks
+;;   (`(bjoc expansion-observer)`). `expansions-recording` turns them into
+;;   `Form`s on the thread that checks, where an identifier's hygienic name
+;;   can be read; `store-expansions!` and `expansion-json` run on the thread
+;;   that serves requests.
+;; - A call is found again by its range, which is its call site. A
+;;   template's own nodes carry that range too, so a call whose expansion is
+;;   another macro call expands again at the same site, and the form expanded
+;;   is what tells those steps apart.
+
+(export Form Expansion expansions-recording store-expansions! expansion-json)
+
+(import (std prelude))
+(import (std mutable map))
+(import (std atomic))
+(import (only (text json) Json))
+(import (only (bjoc marks) name-of))
+(import (only (bjoc expansion-observer) set-expansion-observer! clear-expansion-observer!))
+(import (bjoc lsp rpc))
+(import (bjoc lsp text))
+
+(import/class
+  (SrcRange (: Bjolang.Runtime.SrcRange)))
+
+(import/extern
+  (full-path (: System.IO.Path.GetFullPath (-> string string))))
+
+;; A form as it is printed.
+;; - `FAtom`: an atom as source writes it, and as hygiene named it, which
+;;   differ for an identifier a template introduced.
+;; - `FKey`: a keyword's name. At the head of a list it is a clause's,
+;;   `:for`; anywhere else an argument's, `#:when`.
+;; - `FList`: a list, and its range.
+(type-rec (: Form (Union (: FAtom string string)
+                         (: FKey string)
+                         (: FList (List Form) Rng))))
+
+;; One expansion: the macro, the call site, the form expanded and what it
+;; expanded to.
+(type (: Expansion (Record (: macro string) (: site Rng) (: input Form) (: output Form))))
+
+;; Each file's expansions, from its last check, in the order they were made.
+(: (MutableMap string (List Expansion)))
+(def by-file (mutablemap))
+
+(: (-> SrcRange Rng))
+(defun (rng-of-range r)
+  (Rng (file (.-File r)) (sl (.-StartLine r)) (sc (.-StartColumn r)) (el (.-EndLine r)) (ec (.-EndColumn r))))
+
+(: (-> Rng Rng bool))
+(defun (same-range? a b)
+  (and (= (record-ref a file) (record-ref b file))
+       (= (record-ref a sl) (record-ref b sl)) (= (record-ref a sc) (record-ref b sc))
+       (= (record-ref a el) (record-ref b el)) (= (record-ref a ec) (record-ref b ec))))
+
+;; `s` as a string literal.
+(: (-> string string))
+(defun (escaped s)
+  (def sb (stringbuilder-empty))
+  (stringbuilder-add! sb #\")
+  (loop (:for c (string->list s))
+        (:do (cond
+               ((char=? c #\") (stringbuilder-add-string! sb "\\\""))
+               ((char=? c #\\) (stringbuilder-add-string! sb "\\\\"))
+               ((char=? c #\newline) (stringbuilder-add-string! sb "\\n"))
+               ((char=? c #\tab) (stringbuilder-add-string! sb "\\t"))
+               (else (stringbuilder-add! sb c)))))
+  (stringbuilder-add! sb #\")
+  (stringbuilder->string sb))
+
+;; A character literal.
+(: (-> char string))
+(defun (character c)
+  (case (char->int c)
+    (32 "#\\space")
+    (10 "#\\newline")
+    (9 "#\\tab")
+    (else (str "#\\" (list->string (list c))))))
+
+;; `s` as a form. Runs on the thread that expanded it: the hygienic name of
+;; an identifier is the one the compiler gives it there.
+(: (-> Syntax Form))
+(defun (form-of s)
+  (match s
+    ((SSym n) (FAtom (symbol->string n) (symbol->string (name-of n (.-Mark s)))))
+    ((SDatum n) (let ((t (str "'" (symbol->string n)))) (FAtom t t)))
+    ((SInt t) (FAtom t t))
+    ((SStr t) (let ((e (escaped t))) (FAtom e e)))
+    ((SChar c) (let ((t (character c))) (FAtom t t)))
+    ((SKey k) (FKey (keyword->string k)))
+    ((SPunct p) (FAtom p p))
+    ((SList items) (FList (loop (:for x items) (:acc out (listing (form-of x))) => out) (rng-of-range (.-Range s))))))
+
+;; Runs `check` of `path` with the compiler reporting its expansions.
+;; Returns what `check` returns, and the expansions made in `path`.
+;; - A form can be expanded more than once in one check, as a declaration is
+;;   checked again in a copy; the first is kept.
+;; - Raises what `check` raises, once the observer is removed.
+(: expansions-recording (-> string (-> %a) (Tuple %a (List Expansion))) #:sync)
+(defun (expansions-recording path check)
+  (def full (full-path path))
+  (def seen (: (make-atomic '()) (Atomic (List Expansion))))
+  (set-expansion-observer!
+   (fun (macro site input output)
+     (def f (.-File site))
+     (when (and (not (= f "")) (= (full-path f) full))
+       (def e (Expansion (macro macro) (site (rng-of-range site)) (input (form-of input)) (output (form-of output))))
+       (ignore (atomic-update! seen #(Cons e &))))))
+  (def result (try (check) #:catch (System.Exception)))
+  (clear-expansion-observer!)
+  (def kept
+    (loop (:for e (list-reverse (atomic-ref seen)))
+          (:acc out (folding '()
+                             (if (any? #(and (same-range? (record-ref & site) (record-ref e site))
+                                             (= (flat #f #f (record-ref & input)) (flat #f #f (record-ref e input))))
+                                       out)
+                                 out
+                                 (Cons e out))))
+      => (list-reverse out)))
+  (match result
+    ((Ok r) (Tuple r kept))
+    ((Err e) (raise e))))
+
+;; Keeps `expansions` as those of `path`'s last check.
+(: (-> string (List Expansion) void))
+(defun (store-expansions! path expansions)
+  (mutablemap-set! by-file (full-path path) expansions))
+
+;; ---------------------------------------------------------------------------
+;; Printing
+;; ---------------------------------------------------------------------------
+
+;; A form on one line. `hygienic?`: identifiers as hygiene named them.
+(: (-> bool bool Form string))
+(defun (flat hygienic? at-head? f)
+  (match f
+    ((FAtom plain fresh) (if hygienic? fresh plain))
+    ((FKey k) (if at-head? (str ":" k) (str "#:" k)))
+    ((FList items _)
+     (str "(" (string-join-list (loop (:for x items) (:with i 0 (+ i 1)) (:acc out (listing (flat hygienic? (= i 0) x))) => out) " ")
+          ")"))))
+
+;; The heads whose first argument stays on their line and whose body is
+;; indented by two: a binding form or a definition, as Emacs indents them.
+(: (List string))
+(def body-forms
+  '("let" "let*" "letrec" "let/mono" "when" "unless" "fun" "bjoroutine" "defun" "defbjo"
+    "def" "match" "case" "with-open" "with-return" "loop" "seql" "if" "begin" "parameterize"
+    "try" "def/macro"))
+
+(: int)
+(def width 78)
+
+;; `text` without a trailing `__N`, which a hygienic name has.
+(: (-> string string))
+(defun (unmarked text)
+  (def parts (string-split text "__"))
+  (def n (vec-length parts))
+  (if (and (> n 1) (all? char-numeric? (string->list (vec-ref parts (- n 1)))) (not (= (vec-ref parts (- n 1)) "")))
+      (string-join (vec-slice parts 0 (- n 1)) "__")
+      text))
+
+;; `n` spaces.
+(: (-> int string))
+(defun (spaces n)
+  (string-join-list (loop (:for _ (range 0 n)) (:acc out (listing " ")) => out) ""))
+
+;; A form, indented as a reader of Lisp expects: on one line if it fits,
+;; else its head and first argument on the first line and the rest beneath,
+;; two in for a body form and under the first argument for a call.
+(: (-> bool int bool Form string))
+(defun (pretty hygienic? indent at-head? f)
+  (def one (flat hygienic? at-head? f))
+  (match f
+    ((FList (Cons head args) _) #:when (and (> (+ indent (string-length one)) width) (not (list-empty? args)))
+     (def head-text (flat hygienic? #t head))
+     (match head
+       ;; A list headed by a list, such as a `let`'s bindings or a `match`
+       ;; arm, keeps its items in a column.
+       ((FList _ _)
+        (def inner (+ indent 1))
+        (str "(" (pretty hygienic? inner #t head)
+             (string-join-list (loop (:for a args) (:acc out (listing (str "\n" (spaces inner) (pretty hygienic? inner #f a)))) => out) "")
+             ")"))
+       (_
+        ;; A template's `match` can arrive as `match__12`, which is still a
+        ;; match.
+        (def body? (match head ((FAtom _ fresh) (list-contains? body-forms (unmarked fresh))) (_ #f)))
+        (def first (pretty hygienic? (+ indent (string-length head-text) 2) #f (list-head args)))
+        (def rest-indent (if body? (+ indent 2) (+ indent (string-length head-text) 2)))
+        (str "(" head-text " " first
+             (string-join-list (loop (:for a (list-tail args))
+                                     (:acc out (listing (str "\n" (spaces rest-indent) (pretty hygienic? rest-indent #f a))))
+                                 => out)
+                               "")
+             ")"))))
+    (_ one)))
+
+;; ---------------------------------------------------------------------------
+;; One call's expansion
+;; ---------------------------------------------------------------------------
+
+(: (-> Rng int))
+(defun (size r)
+  (+ (* (- (record-ref r el) (record-ref r sl)) 100000) (- (record-ref r ec) (record-ref r sc))))
+
+;; The `bjolang/expandMacro` result for the innermost macro call at `line`
+;; (from 0) and `character` of `path`, from its last check: the macro's name
+;; and the expansion as text, or null where there is no call.
+;; - `full?`: every macro call in what the macro made is expanded too, as
+;;   the compiler went on to; else one step.
+;; - `hygienic?`: the names hygiene made, `tmp__37`, rather than as the
+;;   template wrote them, which is what tells a template's name from the
+;;   caller's of the same spelling.
+(: (-> string int int bool bool Json))
+(defun (expansion-json path line character full? hygienic?)
+  (def records (option-ref-or (mutablemap-try-ref by-file (full-path path)) '()))
+  (def at-line (+ line 1))
+  (def innermost
+    (loop (:for e records)
+          (:let r (record-ref e site))
+          (:when (rng-contains? r at-line character))
+          (:acc best (folding None
+                              (match best
+                                ((Some b) #:when (<= (size (record-ref b site)) (size r)) best)
+                                (_ (Some e)))))))
+  (match innermost
+    (None JsonNull)
+    ((Some inner)
+     ;; The first expansion at a site is of the call as written; any after
+     ;; it are of what that made.
+     (def call
+       (loop (:for e records)
+             (:finish (same-range? (record-ref e site) (record-ref inner site)) e)
+         => inner))
+     (: (-> int Form Form))
+     (defun (expand depth f)
+       (match f
+         ((FList items r) #:when (< depth 200)
+          (def key (flat #f #f f))
+          (match (loop (:for e records)
+                       (:finish (and (same-range? (record-ref e site) r) (= (flat #f #f (record-ref e input)) key)) (Some e))
+                   => None)
+            ((Some e) (expand (+ depth 1) (record-ref e output)))
+            (None (FList (loop (:for x items) (:acc out (listing (expand depth x))) => out) r))))
+         (_ f)))
+     (def result (if full? (expand 0 (record-ref call output)) (record-ref call output)))
+     (jobj (list (Tuple "macro" (jstr (record-ref call macro)))
+                 (Tuple "text" (jstr (pretty hygienic? 0 #f result))))))))

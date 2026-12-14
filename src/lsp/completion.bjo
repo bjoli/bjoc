@@ -1,0 +1,226 @@
+;; This Source Code Form is subject to the terms of the Mozilla Public
+;; License, v. 2.0. If a copy of the MPL was not distributed with this
+;; file, You can obtain one at http://mozilla.org/MPL/2.0/.
+;;
+;; As a special exception to the Mozilla Public License, version 2.0, if you
+;; compile your application source code and portions of this software are
+;; embedded into the generated object code or executable form as a normal
+;; consequence of the compilation process (such as inline functions,
+;; templates, generics, or macros), you may redistribute such embedded portions
+;; in such object code or executable form without complying with the source code
+;; availability requirements or notice obligations of Section 3 of the MPL 2.0.
+
+;; (bjoc lsp completion) — what can be written at a position
+;; (`Completion.fs` in BjolangLsp).
+;;
+;; - The candidates: the locals in scope, the top-level names of every module
+;;   the file sees, nearest first, the compiler's builtins, and the special
+;;   forms. Each name once, the nearest winning.
+;; - The client filters them as the word is typed. Only names that start
+;;   with the word's first letter are sent: every name at once is two
+;;   thousand of them.
+;; - A local's doc is sent with it. Any other's is found when the client asks
+;;   (`completionItem/resolve`, `resolve-json`).
+
+(export word-start in-text? completion-json resolve-json)
+
+(import (std prelude))
+(import (std mutable map))
+(import (std hashset))
+(import (only (text json) Json))
+(import (only (bjoc lexer) symbol-char-code?))
+(import (only (bjoc prelude) builtin-names))
+(import (bjoc lsp rpc))
+(import (bjoc lsp text))
+(import (bjoc lsp symbols))
+(import (bjoc lsp scope))
+(import (only (bjoc lsp types) bound-at))
+(import (only (bjoc lsp hover) describe local-text))
+
+;; The heads the parsers recognise themselves, which no module defines.
+(: (List string))
+(def special-forms
+  '("->" "and" "begin" "bjo" "bjoroutine" "by-colour" "case" "cast" "def" "def*" "def/hash-extend"
+    "def/acc-clause" "def/dimension" "def/grammar" "def/loop-clause" "def/prefix" "def/unit"
+    "def/macro" "def/mutable" "def/pattern" "def/trait" "defbjo" "defbjouble" "defun" "dyn"
+    "export" "fun" "if" "impl" "impl/extern" "import" "import/class" "import/extern" "include"
+    "let" "let/mono" "letrec" "loop" "match" "module" "or" "parameterize" "re-export"
+    "record" "record-ref" "record-set" "record-set!" "seq" "seql" "set!" "spawn" "spawn-evt"
+    "spawn/daemon" "spawn/detached" "struct" "struct-ref" "struct-set" "struct-set!" "task->event"
+    "try" "type" "type-rec" "unless" "when" "with-open" "with-return" "yield" "yield-from"))
+
+;; LSP's `CompletionItemKind`: the members used here.
+(: int) (def item-method 2)
+(: int) (def item-function 3)
+(: int) (def item-field 5)
+(: int) (def item-variable 6)
+(: int) (def item-class 7)
+(: int) (def item-interface 8)
+(: int) (def item-keyword 14)
+(: int) (def item-enum-member 20)
+(: int) (def item-constant 21)
+(: int) (def item-struct 22)
+
+;; A candidate. `from`: where it comes from, a module's file name, `local`,
+;; `builtin` or `special form`.
+(type (: Item (Record (: label string) (: kind int) (: from string))))
+
+;; The item kind of a symbol kind.
+(: (-> int int))
+(defun (item-kind k)
+  (cond
+    ((= k kind-function) item-function)
+    ((= k kind-class) item-class)
+    ((= k kind-interface) item-interface)
+    ((= k kind-method) item-method)
+    ((= k kind-field) item-field)
+    ((= k kind-enum-member) item-enum-member)
+    ((= k kind-struct) item-struct)
+    ((= k kind-constant) item-constant)
+    (else item-variable)))
+
+;; The start column of the word `column` ends on `chars`, a line. A word is
+;; what the lexer reads as one name, so `list-` and `string->` are words and
+;; the item replaces all of it.
+(: (-> (Vec char) int int))
+(defun (word-start chars column)
+  (let go ((i (min column (vec-length chars))))
+    (if (and (> i 0) (symbol-char-code? (char->int (vec-ref chars (- i 1)))))
+        (go (- i 1))
+        i)))
+
+;; Whether `column` of `chars`, a line, is in a comment or a string, where
+;; nothing is offered. Read off the line alone, so a string that began on an
+;; earlier line is not seen.
+(: (-> (Vec char) int bool))
+(defun (in-text? chars column)
+  (def n (vec-length chars))
+  (def stop (min column n))
+  (let go ((i 0) (in-string? #f))
+    (cond
+      ((>= i stop) in-string?)
+      (:def c (vec-ref chars i))
+      ((and in-string? (char=? c #\\)) (go (+ i 2) #t))
+      ((and (not in-string?) (char=? c #\#) (< (+ i 1) n) (char=? (vec-ref chars (+ i 1)) #\\)) (go (+ i 3) #f))
+      ((char=? c #\") (go (+ i 1) (not in-string?)))
+      ((and (not in-string?) (char=? c #\;)) #t)
+      (else (go (+ i 1) in-string?)))))
+
+;; Adds `key` to `seen`. Returns whether it was not there before.
+(: (-> (MutableMap string bool) string bool))
+(defun (add-new! seen key)
+  (if (mutablemap-contains? seen key)
+      #f
+      (let ()
+        (mutablemap-set! seen key #t)
+        #t)))
+
+;; Everything that can be written in the file of `text` but its locals, each
+;; name once, the nearest definition of it winning.
+(: (-> string string (MutableMap string bool) (List Item)))
+(defun (items path text seen)
+  (def from-modules
+    (loop (:for m (all-visible path text))
+          (:let from (file-name (module-file m)))
+          (:subloop)
+          (:for s (module-symbols m))
+          ;; An `impl` is not a name, and a field is read with `record-ref`
+          ;; rather than written on its own.
+          (:when (and (not (= (sym-kind s) kind-module)) (not (= (sym-kind s) kind-field)) (add-new! seen (sym-name s))))
+          (:acc out (listing (Item (label (sym-name s)) (kind (item-kind (sym-kind s))) (from from))))
+      => out))
+  (def builtins
+    (loop (:for name (list-sort (loop (:for n (hashset->list builtin-names)) (:acc out (listing (symbol->string n))) => out)))
+          (:when (add-new! seen name))
+          ;; `Cons`, `None`, `Err`: the builtin constructors.
+          (:acc out (listing (Item (label name)
+                                   (kind (if (char-upper-case? (list-head (string->list name))) item-enum-member item-function))
+                                   (from "builtin"))))
+      => out))
+  (def special
+    (loop (:for name special-forms)
+          (:when (add-new! seen name))
+          (:acc out (listing (Item (label name) (kind item-keyword) (from "special form"))))
+      => out))
+  (list-append from-modules (list-append builtins special)))
+
+;; The `textDocument/completion` result at the LSP position in the file at
+;; `uri`, whose text is `text`.
+(: (-> string string int int Json))
+(defun (completion-json uri text line character)
+  (def path (uri->path uri))
+  (def lines (text-lines text))
+  (def chars (if (< line (vec-length lines)) (string->vec (vec-ref lines line)) (string->vec "")))
+  (def column (min character (vec-length chars)))
+  (def start (word-start chars column))
+  (def word (list->string (vec->list (vec-slice chars start (- column start)))))
+  (def own (file-name path))
+  (: (-> Item int))
+  (defun (rank item)
+    (def from (record-ref item from))
+    (cond
+      ((= from "local") 0)
+      ((= from own) 1)
+      ((= from "builtin") 3)
+      ((= from "special form") 4)
+      (else 2)))
+  (def replace (rng-json line start line column))
+  ;; The locals in scope, innermost first and each name once: an inner
+  ;; binding hides an outer one, and both hide a top-level name. The word
+  ;; being typed is not yet a name in scope, unless it is the binder itself,
+  ;; which is not worth offering either.
+  (def seen (: (mutablemap) (MutableMap string bool)))
+  (def locals
+    (match (forms-of path text)
+      ((Some forms)
+       (loop (:for b (list-reverse (scope-at forms (+ line 1) column)))
+             (:when (add-new! seen (binder-name b)))
+             (:when (not (and (= (record-ref (binder-range b) sl) (+ line 1)) (= (record-ref (binder-range b) sc) start))))
+             (:acc out (listing b))
+         => out))
+      (None '())))
+  (def candidates
+    (if (in-text? chars column)
+        '()
+        (list-append (loop (:for b locals) (:acc out (listing (Item (label (binder-name b)) (kind item-variable) (from "local")))) => out)
+                     (items path text seen))))
+  (def local-docs
+    (loop (:for b locals)
+          (:acc m (folding (map-empty)
+                           (map-set m (binder-name b)
+                                    (local-text b (bound-at path (binder-name b) (binder-range b)) (slice-of text (binder-shown b))))))))
+  (def first (string-downcase (string-take word 1)))
+  (def sent
+    (loop (:for item candidates)
+          (:when (or (= word "") (= (string-downcase (string-take (record-ref item label) 1)) first)))
+          (:acc out
+                (listing
+                 (jobj (list-append
+                        (list (Tuple "label" (jstr (record-ref item label)))
+                              (Tuple "kind" (jint (record-ref item kind)))
+                              (Tuple "labelDetails" (jobj (list (Tuple "description" (jstr (record-ref item from))))))
+                              (Tuple "sortText" (jstr (str (int->string (rank item)) (record-ref item label))))
+                              (Tuple "textEdit" (jobj (list (Tuple "range" replace) (Tuple "newText" (jstr (record-ref item label)))))))
+                        (match (Tuple (record-ref item from) (map-try-ref local-docs (record-ref item label)))
+                          ((Tuple "local" (Some doc))
+                           (list (Tuple "documentation" (markdown-json doc))))
+                          (_
+                           (list (Tuple "data" (jobj (list (Tuple "uri" (jstr uri)) (Tuple "name" (jstr (record-ref item label)))))))))))))
+      => out))
+  (jobj (list (Tuple "isIncomplete" (jbool #f)) (Tuple "items" (jarr sent)))))
+
+;; Markdown as LSP's `MarkupContent`.
+(: (-> string Json))
+(defun (markdown-json text)
+  (jobj (list (Tuple "kind" (jstr "markdown")) (Tuple "value" (jstr text)))))
+
+;; A completion item with its doc, which is the hover of its name.
+;; `text-of` returns the text of a file by URI.
+(: resolve-json (-> (-> string string) Json Json) #:sync)
+(defun (resolve-json text-of item)
+  (match (Tuple item (jstring-at item '("data" "uri")) (jstring-at item '("data" "name")))
+    ((Tuple (JsonObj fields) (Some uri) (Some name))
+     (match (describe (uri->path uri) (text-of uri) name)
+       ((Some text) (JsonObj (map-set fields "documentation" (markdown-json text))))
+       (None item)))
+    (_ item)))

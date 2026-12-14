@@ -1,0 +1,209 @@
+;; This Source Code Form is subject to the terms of the Mozilla Public
+;; License, v. 2.0. If a copy of the MPL was not distributed with this
+;; file, You can obtain one at http://mozilla.org/MPL/2.0/.
+;;
+;; As a special exception to the Mozilla Public License, version 2.0, if you
+;; compile your application source code and portions of this software are
+;; embedded into the generated object code or executable form as a normal
+;; consequence of the compilation process (such as inline functions,
+;; templates, generics, or macros), you may redistribute such embedded portions
+;; in such object code or executable form without complying with the source code
+;; availability requirements or notice obligations of Section 3 of the MPL 2.0.
+
+;; (bjoc lsp rpc) — JSON-RPC over standard input and output, framed as the
+;; Language Server Protocol frames it: a `Content-Length` header, a blank
+;; line, and that many bytes of UTF-8 JSON (`Rpc.fs`).
+;;
+;; - The streams are the process's raw ones. Everything else that writes to
+;;   the console is sent to standard error (`lsp-main`), so nothing but the
+;;   protocol reaches standard output.
+;; - `read-message` is called by the reading thread only. Everything that
+;;   writes is called by the thread that serves requests only.
+;; - Builds JSON with `jobj`, `jarr`, `jstr` and `jint`, and reads it with
+;;   `jref` and the `j…-at` functions.
+
+(export read-message respond respond-error notify request log!
+        jobj jarr jstr jint jbool jref jstring-at jint-at jbool-at)
+
+(import (std prelude))
+(import (text json))
+
+(import/class
+  (Stream (: System.IO.Stream)))
+
+(import/extern
+  (standard-input (: System.Console.OpenStandardInput (-> Stream)))
+  (standard-output (: System.Console.OpenStandardOutput (-> Stream)))
+  (standard-error (: System.Console.OpenStandardError (-> Stream)))
+  (stream-read-byte (: System.IO.Stream.ReadByte (-> Stream int) #:blocking))
+  (stream-read (: System.IO.Stream.Read (-> Stream (Array byte) int int int) #:blocking))
+  (stream-write (: System.IO.Stream.Write (-> Stream (Array byte) int int void) #:blocking))
+  (stream-flush (: System.IO.Stream.Flush (-> Stream void) #:blocking)))
+
+(: Stream)
+(def input (standard-input))
+
+(: Stream)
+(def output (standard-output))
+
+(: Stream)
+(def errors (standard-error))
+
+;; ---------------------------------------------------------------------------
+;; JSON
+;; ---------------------------------------------------------------------------
+
+(: (-> (List (Tuple string Json)) Json))
+(defun (jobj fields)
+  (JsonObj (list->map fields)))
+
+(: (-> (List Json) Json))
+(defun (jarr items)
+  (JsonArr (list->iarray items)))
+
+(: (-> string Json))
+(defun (jstr s)
+  (JsonStr s))
+
+(: (-> int Json))
+(defun (jint n)
+  (JsonInt (cast long n)))
+
+(: (-> bool Json))
+(defun (jbool b)
+  (JsonBool b))
+
+;; The value at `path`, a key per level, in `j`. None where a level is not
+;; an object or has no such key.
+(: (-> Json (List string) (Option Json)))
+(defun (jref j path)
+  (match path
+    (Nil (Some j))
+    ((Cons key rest)
+     (match (json-object-ref j key)
+       ((Some inner) (jref inner rest))
+       (None None)))))
+
+(: (-> Json (List string) (Option string)))
+(defun (jstring-at j path)
+  (match (jref j path)
+    ((Some (JsonStr s)) (Some s))
+    (_ None)))
+
+(: (-> Json (List string) (Option int)))
+(defun (jint-at j path)
+  (match (jref j path)
+    ((Some (JsonInt n)) (Some (cast int n)))
+    ((Some (JsonFloat d)) (Some (cast int d)))
+    (_ None)))
+
+(: (-> Json (List string) (Option bool)))
+(defun (jbool-at j path)
+  (match (jref j path)
+    ((Some (JsonBool b)) (Some b))
+    (_ None)))
+
+;; ---------------------------------------------------------------------------
+;; Reading
+;; ---------------------------------------------------------------------------
+
+;; One header line, without its line ending. None at the end of the input.
+(: (-> (Option string)))
+(defun (read-header-line)
+  (def line (stringbuilder-empty))
+  (let go ((any? #f))
+    (def b (stream-read-byte input))
+    (cond
+      ((= b -1) (if any? (Some (string-trim-right (stringbuilder->string line))) None))
+      ((= b 10) (Some (string-trim-right (stringbuilder->string line))))
+      (else
+       (stringbuilder-add! line (int->char b))
+       (go #t)))))
+
+;; The length the headers of the next message give, after reading them.
+;; - None at the end of the input, and for a frame with no length: there is
+;;   no way to find the next one, so it ends the session as the end does.
+(: (-> (Option int)))
+(defun (read-length)
+  (let go ((length None))
+    (match (read-header-line)
+      (None None)
+      ((Some "") length)
+      ((Some line)
+       (match (string-split-once line ":")
+         ((Some (Tuple name value)) #:when (= (string-downcase (string-trim name)) "content-length")
+          (go (string->int (string-trim value))))
+         (_ (go length)))))))
+
+;; The next message. None when the client has closed standard input, also
+;; inside a message, or the message is not JSON.
+(: (-> (Option Json)))
+(defun (read-message)
+  (match (read-length)
+    (None None)
+    ((Some length)
+     (def body (make-array length))
+     (def complete?
+       (let go ((got 0))
+         (cond
+           ((>= got length) #t)
+           (:def n (stream-read input body got (- length got)))
+           ((= n 0) #f)
+           (else (go (+ got n))))))
+     (cond
+       ((not complete?)
+        (log! "standard input closed inside a message")
+        None)
+       (else
+        (match (parse-json (bytes->string/lossy body))
+          ((Ok j) (Some j))
+          ((Err why)
+           (log! (str "a message that is not JSON: " why))
+           None)))))))
+
+;; ---------------------------------------------------------------------------
+;; Writing
+;; ---------------------------------------------------------------------------
+
+(: (-> (List (Tuple string Json)) void))
+(defun (write-message fields)
+  (def body (string->bytes (json->string (jobj (Cons (Tuple "jsonrpc" (jstr "2.0")) fields)))))
+  (def header (string->bytes (str "Content-Length: " (int->string (array-length body)) "\r\n\r\n")))
+  (stream-write output header 0 (array-length header))
+  (stream-write output body 0 (array-length body))
+  (stream-flush output))
+
+;; The answer to the request `id`.
+(: (-> Json Json void))
+(defun (respond id result)
+  (write-message (list (Tuple "id" id) (Tuple "result" result))))
+
+;; An error answer to the request `id`.
+(: (-> Json int string void))
+(defun (respond-error id code message)
+  (write-message (list (Tuple "id" id)
+                       (Tuple "error" (jobj (list (Tuple "code" (jint code)) (Tuple "message" (jstr message))))))))
+
+;; A notification to the client.
+(: (-> string Json void))
+(defun (notify method params)
+  (write-message (list (Tuple "method" (jstr method)) (Tuple "params" params))))
+
+(def/mutable next-request 0)
+
+;; A request to the client. Its answer arrives as a message with no method,
+;; which the server passes over: nothing it asks for needs one.
+(: (-> string Json void))
+(defun (request method params)
+  (set! next-request (+ next-request 1))
+  (write-message (list (Tuple "id" (jstr (str "bjolang-" (int->string next-request))))
+                       (Tuple "method" (jstr method))
+                       (Tuple "params" params))))
+
+;; A line for the server's log, which is standard error: a client shows it,
+;; and it never mixes with the protocol.
+(: (-> string void))
+(defun (log! message)
+  (def b (string->bytes (str message "\n")))
+  (stream-write errors b 0 (array-length b))
+  (stream-flush errors))

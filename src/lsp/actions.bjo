@@ -1,0 +1,168 @@
+;; This Source Code Form is subject to the terms of the Mozilla Public
+;; License, v. 2.0. If a copy of the MPL was not distributed with this
+;; file, You can obtain one at http://mozilla.org/MPL/2.0/.
+;;
+;; As a special exception to the Mozilla Public License, version 2.0, if you
+;; compile your application source code and portions of this software are
+;; embedded into the generated object code or executable form as a normal
+;; consequence of the compilation process (such as inline functions,
+;; templates, generics, or macros), you may redistribute such embedded portions
+;; in such object code or executable form without complying with the source code
+;; availability requirements or notice obligations of Section 3 of the MPL 2.0.
+
+;; (bjoc lsp actions) — code actions: edits the compiler has worked out,
+;; offered where the code they are for is (`Actions.fs` in BjolangLsp).
+;;
+;; - Add the clauses a match lacks, each with a hole for its body, after its
+;;   last clause and lined up with it. The next check then says what each
+;;   body has to be.
+;; - Fill a hole with a binding in scope that fits it, a constructor of its
+;;   type with holes for what it takes, or, for a function type, a `fun`
+;;   with a hole for its body.
+;; - Write the signature of a function that has none, on a line of its own
+;;   above the definition: the type its body gives it.
+;; - What is offered is from the file's last check (`(bjoc lsp fixes)`), and
+;;   only while the text is still what was checked.
+
+(export actions-json)
+
+(import (std prelude))
+(import (only (text json) Json))
+(import (only (bjoc parse-forms) ident-sym?))
+(import (bjoc lsp rpc))
+(import (bjoc lsp text))
+(import (only (bjoc lsp symbols) rng-of forms-of))
+(import (only (bjoc lsp types) checked-text))
+(import (bjoc lsp fixes))
+
+;; An edit to offer. `range`: the text to replace, or an empty range to
+;; insert at.
+(type (: Action (Record (: title string) (: range Rng) (: new-text string))))
+
+;; How many bindings that fit a hole are offered. The hole's message names
+;; the rest of them.
+(: int)
+(def fits-offered 12)
+
+;; Whether the position at `l` and `c` is before the one at `l2` and `c2`.
+(: (-> int int int int bool))
+(defun (before? l c l2 c2)
+  (or (< l l2) (and (= l l2) (< c c2))))
+
+;; Whether `r` and the span from `first` to `last`, each a line from 1 and a
+;; column, share a position, ends included, so that a cursor right after a
+;; hole is at it.
+(: (-> Rng (Tuple int int) (Tuple int int) bool))
+(defun (touches? r first last)
+  (match (Tuple first last)
+    ((Tuple (Tuple fl fc) (Tuple ll lc))
+     (not (or (before? (record-ref r el) (record-ref r ec) fl fc)
+              (before? ll lc (record-ref r sl) (record-ref r sc)))))))
+
+;; `r` emptied at its start, or at its end.
+(: (-> Rng Rng)) (defun (at-start r) (record-set r (el (record-ref r sl)) (ec (record-ref r sc))))
+(: (-> Rng Rng)) (defun (at-end r) (record-set r (sl (record-ref r el)) (sc (record-ref r ec))))
+
+;; The `(match ...)` form that starts at line `l` and column `c`: its
+;; scrutinee, its clauses and where it is.
+(: (-> int int (List Syntax) (Option (Tuple Syntax (List Syntax) Rng))))
+(defun (match-at l c forms)
+  (loop (:for form forms)
+        (:let found
+              (match form
+                ((SList (Cons h (Cons scrutinee clauses)))
+                 #:when (and (ident-sym? h 'match) (= (record-ref (rng-of form) sl) l) (= (record-ref (rng-of form) sc) c))
+                 (Some (Tuple scrutinee clauses (rng-of form))))
+                ((SList items) (match-at l c items))
+                (_ None)))
+        (:finish (some? found) found)
+    => None))
+
+;; The parameters a `fun` of `n` of them is written with.
+(: (-> int (List string)))
+(defun (parameter-names n)
+  (if (<= n 3)
+      (loop (:for p '("x" "y" "z")) (:with i 0 (+ i 1)) (:while (< i n)) (:acc out (listing p)) => out)
+      (loop (:for i (range 1 (+ n 1))) (:acc out (listing (str "x" (int->string i)))) => out)))
+
+;; `n` spaces.
+(: (-> int string))
+(defun (spaces n)
+  (string-join-list (loop (:for _ (range 0 n)) (:acc out (listing " ")) => out) ""))
+
+;; `xs` with each element once, the first kept.
+(: (-> (List string) (List string)))
+(defun (distinct xs)
+  (list-reverse (loop (:for x xs) (:acc out (folding '() (if (list-contains? out x) out (Cons x out)))))))
+
+;; The actions for the code from `first` to `last`, each a line from 1 and
+;; a column, of `path`, whose text is `text`, as the last check left it.
+(: (-> string string (Tuple int int) (Tuple int int) (List Action)))
+(defun (actions-at path text first last)
+  (def facts (fixes-of path))
+  (def forms (option-ref-or (forms-of path text) '()))
+  (def clauses
+    (loop (:for m (record-ref facts missing))
+          (:let r (missing-range m))
+          (:when (touches? r first last))
+          (:when-let (Some (Tuple scrutinee existing whole)) (match-at (record-ref r sl) (record-ref r sc) forms))
+          (:let (Tuple after column)
+                (match (list-reverse existing)
+                  ((Cons clause _) (Tuple (at-end (rng-of clause)) (record-ref (rng-of clause) sc)))
+                  (Nil (Tuple (at-end (rng-of scrutinee)) (+ (record-ref whole sc) 2)))))
+          (:let patterns (missing-patterns m))
+          (:acc out (listing (Action (title (match patterns
+                                               ((List one) (str "Add the missing clause " one))
+                                               (several (str "Add the " (int->string (list-length several)) " missing clauses"))))
+                                     (range after)
+                                     (new-text (string-join-list (loop (:for p patterns)
+                                                                       (:acc out (listing (str "\n" (spaces column) "(" p " _)")))
+                                                                   => out)
+                                                                 "")))))
+      => out))
+  (def fills
+    (loop (:for h (record-ref facts holes))
+          (:let r (hole-range h))
+          (:when (and (touches? r first last) (string-starts-with? (slice-of text r) "_")))
+          (:let functions
+                (match (hole-parameters h)
+                  ((Some n) (list (str "(fun (" (string-join-list (parameter-names n) " ") ") _)")))
+                  (None '())))
+          (:let fits (loop (:for f (hole-fits h)) (:with i 0 (+ i 1)) (:while (< i fits-offered)) (:acc out (listing f)) => out))
+          (:subloop)
+          (:for filler (distinct (list-append fits (list-append (hole-constructors h) functions))))
+          (:acc out (listing (Action (title (str "Fill with " filler)) (range r) (new-text filler))))
+      => out))
+  ;; Offered on the definition's first line, where the diagnostic is, and
+  ;; not in its body.
+  (def signatures
+    (loop (:for s (record-ref facts signatures))
+          (:let r (signature-range s))
+          (:when (and (touches? r first last)
+                      (= (match first ((Tuple l _) l)) (record-ref r sl))
+                      (string-starts-with? (slice-of text r) "(")))
+          (:acc out (listing (Action (title (str "Write the signature " (signature-text s)))
+                                     (range (at-start r))
+                                     (new-text (str (signature-text s) "\n" (spaces (record-ref r sc)))))))
+      => out))
+  (list-append clauses (list-append fills signatures)))
+
+;; The `textDocument/codeAction` result for the span from `first` to `last`,
+;; LSP positions as a line from 0 and a character, of the file at `uri`,
+;; whose text is `text`. Nothing while the text is not what was checked.
+(: (-> string string (Tuple int int) (Tuple int int) Json))
+(defun (actions-json uri text first last)
+  (def path (uri->path uri))
+  (: (-> (Tuple int int) (Tuple int int)))
+  (defun (from-1 p) (match p ((Tuple l c) (Tuple (+ l 1) c))))
+  (def actions
+    (match (checked-text path)
+      ((Some seen) #:when (= seen text) (actions-at path text (from-1 first) (from-1 last)))
+      (_ '())))
+  (jarr (loop (:for a actions)
+              (:let edit (jobj (list (Tuple "range" (range->json (record-ref a range)))
+                                     (Tuple "newText" (jstr (record-ref a new-text))))))
+              (:acc out (listing (jobj (list (Tuple "title" (jstr (record-ref a title)))
+                                             (Tuple "kind" (jstr "quickfix"))
+                                             (Tuple "edit" (jobj (list (Tuple "changes" (jobj (list (Tuple uri (jarr (list edit)))))))))))))
+          => out)))

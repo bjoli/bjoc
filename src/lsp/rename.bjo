@@ -1,0 +1,366 @@
+;; This Source Code Form is subject to the terms of the Mozilla Public
+;; License, v. 2.0. If a copy of the MPL was not distributed with this
+;; file, You can obtain one at http://mozilla.org/MPL/2.0/.
+;;
+;; As a special exception to the Mozilla Public License, version 2.0, if you
+;; compile your application source code and portions of this software are
+;; embedded into the generated object code or executable form as a normal
+;; consequence of the compilation process (such as inline functions,
+;; templates, generics, or macros), you may redistribute such embedded portions
+;; in such object code or executable form without complying with the source code
+;; availability requirements or notice obligations of Section 3 of the MPL 2.0.
+
+;; (bjoc lsp rename) — renaming a local binding, or a top-level `def` or
+;; `defun` the module does not export (`Rename.fs` in BjolangLsp).
+;;
+;; - The places to rename are the name's uses in the module, as
+;;   `(bjoc lsp uses)` finds them.
+;; - A rename is rejected where it could change what the program means:
+;;   - the new name would capture a use of another binding;
+;;   - a keyword parameter, whose name its callers write;
+;;   - a name another module may use.
+;; - The server also checks the renamed text before it returns the edit, and
+;;   rejects a rename that gives the program an error it did not have
+;;   (`renamed-texts`, `renamed-message`).
+;; - `text-of` returns a file's text by full path: the editor's where it has
+;;   the file open, else what is on disk.
+
+(export Plan plan-old plan-edits rename-plan capture renamed-texts renamed-message
+        prepare-json edits-json)
+
+(import (std prelude))
+(import (only (text json) Json))
+(import (only (bjoc lexer) Tok Token tokenize symbol-char-code?))
+(import (only (bjoc name) name-text))
+(import (only (bjoc parse-forms) ident-sym?))
+(import (bjoc lsp rpc))
+(import (bjoc lsp text))
+(import (bjoc lsp symbols))
+(import (bjoc lsp scope))
+(import (bjoc lsp uses))
+(import (only (bjoc lsp hover) builtin-declaration))
+
+(import/extern
+  (full-path (: System.IO.Path.GetFullPath (-> string string))))
+
+;; What a rename renames, and every place it is written.
+(type (: Plan (Record (: old string) (: edits (List Rng)))))
+
+(: (-> Plan string)) (defun (plan-old p) (record-ref p old))
+(: (-> Plan (List Rng))) (defun (plan-edits p) (record-ref p edits))
+
+(: (-> (-> %a (List %b)) (List %a) (List %b)))
+(defun (collect f xs)
+  (loop (:for x xs) (:subloop) (:for y (f x)) (:acc out (listing y)) => out))
+
+;; The first `Some` `f` returns for `xs`.
+(: (-> (-> %a (Option %b)) (List %a) (Option %b)))
+(defun (pick f xs)
+  (loop (:for x xs) (:let y (f x)) (:finish (some? y) y) => None))
+
+;; Where `r` is, as `file.bjo:line:column`, the column from 1.
+(: (-> Rng string))
+(defun (at r)
+  (str (file-name (record-ref r file)) ":" (int->string (record-ref r sl)) ":" (int->string (+ (record-ref r sc) 1))))
+
+;; Why `name` cannot be what something is renamed to, if it cannot.
+(: (-> string string (Option string)))
+(defun (invalid-name path name)
+  (def b (string->bytes name))
+  (def toks
+    (match (try (tokenize path b 0 (array-length b)) #:catch (System.Exception))
+      ((Ok (Ok toks)) (vec->list (array->vec toks)))
+      (_ '())))
+  (match toks
+    ((List t) #:when (match (record-ref t tok) ((TSymbol id) (= (name-text id) name)) (_ #f))
+     (cond
+       ((= name "_") (Some "'_' binds nothing."))
+       ((char-upper-case? (list-head (string->list name)))
+        (Some (str "'" name "' starts with an upper case letter, which is a type's or a constructor's.")))
+       ((string-contains? name ".") (Some (str "'" name "' has a '.', which makes it a member access.")))
+       (else None)))
+    (_ (Some (str "'" name "' is not a name: it does not read as one symbol.")))))
+
+;; Where the top-level `name` is exported, if it is.
+(: (-> (List (Tuple string string (List Syntax))) string (Option Rng)))
+(defun (exported-at files name)
+  (pick (fun (form)
+          (match form
+            ((SList (Cons h names))
+             #:when (and (or (ident-sym? h 'export) (ident-sym? h 're-export))
+                         (any? #(match & ((SSym n) (= (symbol->string n) name)) (_ #f)) names))
+             (Some (rng-of form)))
+            (_ None)))
+        (collect (fun (f) (match f ((Tuple _ _ fs) fs))) files)))
+
+;; The function a parameter belongs to, from its binder's description:
+;; "a parameter of `f`...".
+(: (-> string (Option string)))
+(defun (owner-of description)
+  (def prefix "a parameter of `")
+  (if (string-starts-with? description prefix)
+      (let ()
+        (def rest (string-drop description (string-length prefix)))
+        (if (string-contains? rest "`")
+            (Some (vec-ref (string-split rest "`") 0))
+            None))
+      None))
+
+;; The `(arg name ...)` and `(rest name ...)` clauses that name the
+;; parameter `name` in the `(:doc fname ...)` of the module's files.
+(: (-> (List (Tuple string string (List Syntax))) string string (List Rng)))
+(defun (documented files fname name)
+  (loop (:for (Tuple _ t fs) files)
+        (:subloop)
+        (:for form fs)
+        (:when-let (SList (Cons (SKey #:doc) (Cons (SSym f) clauses))) form)
+        (:when (= (symbol->string f) fname))
+        (:subloop)
+        (:for clause clauses)
+        (:when-let (SList (Cons h (Cons n _))) clause)
+        (:when (or (ident-sym? h 'arg) (ident-sym? h 'rest)))
+        (:when-let (SSym s) n)
+        (:let r (rng-of n))
+        (:when (and (= (symbol->string s) name) (written? t name r)))
+        (:acc out (listing r))
+    => out))
+
+;; The places to rename for the name at `line` (from 1) and `column` of
+;; `path`, or why it cannot be renamed.
+(: rename-plan (-> (-> string string) string int int (Result string Plan)) #:sync)
+(defun (rename-plan text-of path line column)
+  (def full (full-path path))
+  (def text (text-of full))
+  (match (Tuple (name-at full text line column) (forms-of full text))
+    ((Tuple None _) (Err "There is no name here to rename."))
+    ((Tuple _ None) (Err "This file does not read, so its names cannot be found."))
+    ((Tuple (Some (Tuple name _)) (Some forms))
+     (match (scope-find forms line column name)
+       ((Some binder) #:when (string-contains? (binder-description binder) "by keyword")
+        (Err (str "'" name "' is a keyword parameter, and its callers write it as #:" name
+                  ". Renaming one is not supported yet.")))
+       ((Some binder)
+        ;; Every symbol of that name that this binding is what it means.
+        (def edits
+          (loop (:for u (of-local text forms binder))
+                (:when (written? text name (use-range u)))
+                (:acc out (listing (use-range u)))
+            => out))
+        ;; A parameter of a top-level function is also named by the
+        ;; function's doc: `(arg x "...")` and `(rest xs "...")`.
+        (def in-doc
+          (match (owner-of (binder-description binder))
+            ((Some fname) #:when (any? #(= (sym-name &) fname) (option-ref-or (symbols-of full text) '()))
+             (documented (module-files text-of full) fname name))
+            (_ '())))
+        (Ok (Plan (old name) (edits (list-append edits in-doc)))))
+       (None
+        (def files (module-files text-of full))
+        (def own
+          (pick (fun (f)
+                  (match f
+                    ((Tuple file t _)
+                     (pick #(if (= (sym-name &) name) (Some &) None) (option-ref-or (symbols-of file t) '())))))
+                files))
+        (match own
+          (None
+           (match (definition full text name)
+             ((Some found)
+              (Err (str "'" name "' is defined in " (file-name (module-file (definition-module found)))
+                        ", not here. Rename it there.")))
+             (None (Err (str "'" name "' is not defined in this module: it is built into the compiler, or nothing defines it.")))))
+          ((Some s) #:when (not (or (= (sym-kind s) kind-function) (= (sym-kind s) kind-variable)))
+           (Err (str "'" name "' is a " (sym-detail s) ", and only a local binding, a def or a defun can be renamed so far.")))
+          ((Some s) #:when (and (string-starts-with? (sym-detail s) "def/") (not (= (sym-detail s) "def/mutable")))
+           (Err (str "'" name "' is defined by " (sym-detail s)
+                     ", and is published with the module. Renaming one is not supported yet.")))
+          ((Some _) #:when (= name "main")
+           (Err "'main' is the program's entry point, which is found by its name."))
+          ((Some _)
+           (match (exported-at files name)
+             ((Some r)
+              (Err (str "'" name "' is exported at " (at r)
+                        ", so other modules may use it. Renaming an exported name is not supported yet.")))
+             (None
+              ;; Every symbol of that name that no local binding takes.
+              (Ok (Plan (old name)
+                        (edits (loop (:for (Tuple _ t fs) files)
+                                     (:subloop)
+                                     (:for r (collect #(symbols-named name &) fs))
+                                     (:when (and (written? t name r)
+                                                 (none? (scope-find fs (record-ref r sl) (record-ref r sc) name))))
+                                     (:acc out (listing r))
+                                 => out)))))))))))))
+
+;; The index of the last of `xs` that `ok?` holds for.
+(: (-> (-> %a bool) (List %a) (Option int)))
+(defun (last-index ok? xs)
+  (loop (:for x xs) (:with i 0 (+ i 1))
+        (:acc found (folding None (if (ok? x) (Some i) found)))))
+
+;; Why renaming by `p` to `new` would change what the program means, if it
+;; would: a use of `new` the renamed binding would take over, or a binding of
+;; `new` that would take over a renamed use.
+(: capture (-> (-> string string) string Plan string (Option string)) #:sync)
+(defun (capture text-of path p new)
+  (def old (plan-old p))
+  (: (-> string (List Syntax)))
+  (defun (forms-in file) (option-ref-or (forms-of file (text-of file)) '()))
+  ;; A renamed use that a binding of the new name inside the renamed one
+  ;; would take. One outside it is shadowed, which is a rename's business.
+  (: (-> (Option string)))
+  (defun (taken)
+    (pick (fun (e)
+            ;; Innermost last.
+            (def scope (scope-at (forms-in (record-ref e file)) (record-ref e sl) (record-ref e sc)))
+            (def ours (last-index #(= (binder-name &) old) scope))
+            (def theirs (last-index #(= (binder-name &) new) scope))
+            (def b
+              (match (Tuple theirs ours)
+                ((Tuple (Some t) (Some o)) #:when (> t o) (Some (list-ref scope t)))
+                ((Tuple (Some t) None) (Some (list-ref scope t)))
+                (_ None)))
+            (match b
+              ((Some b)
+               (Some (str "'" new "' is bound at " (at (binder-range b)) ", so the use of '" old "' at " (at e)
+                          " would mean that instead.")))
+              (None None)))
+          (plan-edits p)))
+  ;; The binding renamed, when it is a local one.
+  (: (-> (Option (Tuple (List Syntax) string Binder))))
+  (defun (local)
+    (pick (fun (e)
+            (def fs (forms-in (record-ref e file)))
+            (match (scope-find fs (record-ref e sl) (record-ref e sc) old)
+              ((Some b) #:when (rng=? (binder-range b) e) (Some (Tuple fs (text-of (record-ref e file)) b)))
+              (_ None)))
+          (plan-edits p)))
+  (: (-> string (List Syntax) (List Rng)))
+  (defun (uses-of-new text fs)
+    (loop (:for r (collect #(symbols-named new &) fs)) (:when (written? text new r)) (:acc out (listing r)) => out))
+  (def full (full-path path))
+  (cond
+    (:def invalid (invalid-name full new))
+    ((some? invalid) invalid)
+    ((= new old) (Some (str "'" new "' is already its name.")))
+    (:def t (taken))
+    ((some? t) t)
+    (else
+     (match (local)
+       ((Some (Tuple fs text binder))
+        (pick (fun (r)
+                (if (any? #(rng=? (binder-range &) (binder-range binder)) (scope-at fs (record-ref r sl) (record-ref r sc)))
+                    (Some (str "'" new "' is used at " (at r) ", where '" old
+                               "' is in scope, and it would mean the renamed binding there."))
+                    None))
+              (uses-of-new text fs)))
+       ;; A top-level name: the new one must not be another definition the
+       ;; module sees, and no use of it in the module may become this one.
+       (None
+        (match (definition full (text-of full) new)
+          ((Some found)
+           (Some (str "'" new "' is already defined, in " (file-name (module-file (definition-module found))) ".")))
+          (None
+           (if (some? (builtin-declaration new))
+               (Some (str "'" new "' is built into the compiler, and every use of it in this module would mean this instead."))
+               (pick (fun (f)
+                       (match f
+                         ((Tuple _ text fs)
+                          (match (uses-of-new text fs)
+                            ((Cons r _) (Some (str "'" new "' is used at " (at r) ", and would mean the renamed definition there.")))
+                            (Nil None)))))
+                     (module-files text-of full))))))))))
+
+;; `text` with each of `edits` replaced by `new`.
+(: (-> string (List Rng) string string))
+(defun (apply-edits text edits new)
+  (def chars (string->vec (string-replace text "\r\n" "\n")))
+  (def offsets
+    (list-sort (loop (:for e edits)
+                     (:acc out (listing (Tuple (offset-of chars (record-ref e sl) (record-ref e sc))
+                                               (offset-of chars (record-ref e el) (record-ref e ec)))))
+                 => out)))
+  (def sb (stringbuilder-empty))
+  (def stop
+    (loop (:for (Tuple start end) offsets)
+          (:acc at (folding 0
+                            (let ()
+                              (stringbuilder-add-string! sb (list->string (vec->list (vec-slice chars at (- start at)))))
+                              (stringbuilder-add-string! sb new)
+                              end)))))
+  (stringbuilder-add-string! sb (list->string (vec->list (vec-slice chars stop (- (vec-length chars) stop)))))
+  (stringbuilder->string sb))
+
+;; The text of every file `p` renames, by full path, with the rename to
+;; `new` made, on top of `buffers`, the open files' texts by full path.
+(: renamed-texts (-> (-> string string) (Map string string) Plan string (Map string string)) #:sync)
+(defun (renamed-texts text-of buffers p new)
+  (def files
+    (loop (:for e (plan-edits p))
+          (:acc out (folding '() (if (list-contains? out (record-ref e file)) out (Cons (record-ref e file) out))))))
+  (loop (:for file files)
+        (:acc m (folding buffers
+                         (map-set m file (apply-edits (text-of file)
+                                                      (loop (:for e (plan-edits p))
+                                                            (:when (= (record-ref e file) file))
+                                                            (:acc out (listing e))
+                                                        => out)
+                                                      new))))))
+
+;; A message about the old name, as it reads about the new one. Only the
+;; whole name is replaced: `n` is in "not" too.
+(: (-> string string string string))
+(defun (renamed-message message old new)
+  (def chars (string->vec message))
+  (def target (string->vec old))
+  (def n (vec-length chars))
+  (def m (vec-length target))
+  (: (-> int bool))
+  (defun (symbol-char? i)
+    (and (>= i 0) (< i n) (symbol-char-code? (char->int (vec-ref chars i)))))
+  (: (-> int bool))
+  (defun (matches? i)
+    (and (<= (+ i m) n)
+         (loop (:for j (range 0 m)) (:finish (not (char=? (vec-ref chars (+ i j)) (vec-ref target j))) #f) => #t)
+         (not (symbol-char? (- i 1)))
+         (not (symbol-char? (+ i m)))))
+  (def sb (stringbuilder-empty))
+  (let go ((i 0))
+    (cond
+      ((>= i n) unit)
+      ((and (> m 0) (matches? i)) (stringbuilder-add-string! sb new) (go (+ i m)))
+      (else (stringbuilder-add! sb (vec-ref chars i)) (go (+ i 1)))))
+  (stringbuilder->string sb))
+
+;; The `textDocument/prepareRename` result: the range of the name at the LSP
+;; position and the name, or why it cannot be renamed.
+(: prepare-json (-> (-> string string) string int int (Result string Json)) #:sync)
+(defun (prepare-json text-of path line character)
+  (def full (full-path path))
+  (match (rename-plan text-of full (+ line 1) character)
+    ((Err why) (Err why))
+    ((Ok p)
+     (match (name-at full (text-of full) (+ line 1) character)
+       ((Some (Tuple _ r))
+        (Ok (jobj (list (Tuple "range" (range->json r)) (Tuple "placeholder" (jstr (plan-old p)))))))
+       (None (Ok JsonNull))))))
+
+;; The `textDocument/rename` result: a `WorkspaceEdit` that writes `new` at
+;; each place `p` renames. `uri` is the URI the client gave for `path`.
+(: (-> string string Plan string Json))
+(defun (edits-json uri path p new)
+  (def full (full-path path))
+  (def files
+    (loop (:for e (plan-edits p))
+          (:acc out (folding '() (if (list-contains? out (record-ref e file)) out (list-append out (list (record-ref e file))))))))
+  (jobj (list (Tuple "changes"
+                     (jobj (loop (:for file files)
+                                 (:acc out
+                                       (listing
+                                        (Tuple (if (= file full) uri (path->uri file))
+                                               (jarr (loop (:for e (plan-edits p))
+                                                           (:when (= (record-ref e file) file))
+                                                           (:acc out (listing (jobj (list (Tuple "range" (range->json e))
+                                                                                          (Tuple "newText" (jstr new))))))
+                                                       => out)))))
+                             => out))))))

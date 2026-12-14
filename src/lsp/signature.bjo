@@ -1,0 +1,337 @@
+;; This Source Code Form is subject to the terms of the Mozilla Public
+;; License, v. 2.0. If a copy of the MPL was not distributed with this
+;; file, You can obtain one at http://mozilla.org/MPL/2.0/.
+;;
+;; As a special exception to the Mozilla Public License, version 2.0, if you
+;; compile your application source code and portions of this software are
+;; embedded into the generated object code or executable form as a normal
+;; consequence of the compilation process (such as inline functions,
+;; templates, generics, or macros), you may redistribute such embedded portions
+;; in such object code or executable form without complying with the source code
+;; availability requirements or notice obligations of Section 3 of the MPL 2.0.
+
+;; (bjoc lsp signature) — signature help: the parameters of the function
+;; whose call the cursor is in, and which of them is being written
+;; (`SignatureHelp.fs` in BjolangLsp).
+;;
+;; - The text as far as the cursor is read as tokens, not as forms, so that a
+;;   call that is not closed yet, the usual case, has help.
+;; - A definition shows its head as written. A function with no head to show,
+;;   such as a .NET member's import, a trait method or a builtin, shows its
+;;   type.
+
+(export signature-help-json)
+
+(import (std prelude))
+(import (only (text json) Json))
+(import (only (bjoc lexer) Tok Token tokenize))
+(import (only (bjoc name) name-text))
+(import (only (bjoc parse-forms) ident? ident-sym?))
+(import (bjoc lsp rpc))
+(import (bjoc lsp text))
+(import (bjoc lsp symbols))
+(import (only (bjoc lsp hover) builtin-declaration describe))
+
+;; A call around the cursor.
+;; - `head`: the name at the head of the form.
+;; - `before`: the arguments before the one being written: for `#:name` its
+;;   name, for any other argument None.
+;; - `writing`: the argument being written, when the cursor is at the end of
+;;   `#:name`: that name.
+(type (: Call (Record (: head string)
+                      (: before (List (Option string)))
+                      (: writing (Option string)))))
+
+;; A form open at the cursor. `items` are its arguments, the last first.
+(type (: Frame (Record (: paren? bool)
+                       (: head-seen? bool #:mutable)
+                       (: head (Option string) #:mutable)
+                       (: items (List (Option string)) #:mutable))))
+
+;; The calls around the end of `prefix`, the text of a file as far as the
+;; cursor, the innermost first. A form whose head is not a name, and a
+;; `[...]` or `{...}`, is not a call: it is the argument being written of the
+;; call around it.
+(: (-> string string (List Call)))
+(defun (calls path prefix)
+  (def b (string->bytes prefix))
+  ;; Empty when the cursor is in a string that is not closed, or in text
+  ;; the tokenizer rejects.
+  (def toks
+    (match (try (tokenize path b 0 (array-length b)) #:catch (System.Exception))
+      ((Ok (Ok toks)) toks)
+      (_ (: (make-array 0) (Array Token)))))
+  (def/mutable frames (: '() (List Frame)))
+  ;; Whether the last token is an argument the cursor can be at the end of,
+  ;; and of the innermost form.
+  (def/mutable last-is-argument? #f)
+  (: (-> (Option string) (Option string) void))
+  (defun (item! kind name)
+    (match frames
+      ((Cons f _)
+       (if (not (record-ref f head-seen?))
+           (let ()
+             (record-set! f (head-seen? #t))
+             (record-set! f (head name))
+             (set! last-is-argument? #f))
+           (let ()
+             (record-set! f (items (Cons kind (record-ref f items))))
+             (set! last-is-argument? #t))))
+      (Nil unit)))
+  (: (-> bool void))
+  (defun (open! paren?)
+    (set! frames (Cons (Frame (paren? paren?) (head-seen? #f) (head None) (items '())) frames))
+    (set! last-is-argument? #f))
+  (: (-> void))
+  (defun (close!)
+    (match frames
+      ;; A closed form is one argument of the form around it, and the cursor
+      ;; after it starts the next one.
+      ((Cons _ rest)
+       (set! frames rest)
+       (item! None None)
+       (set! last-is-argument? #f))
+      (Nil unit)))
+  (loop (:for t toks)
+        (:do (match (record-ref t tok)
+               (TLParen (open! #t))
+               (TLBracket (open! #f))
+               (TLBrace (open! #f))
+               (TRParen (close!))
+               (TRBracket (close!))
+               (TRBrace (close!))
+               ;; A prefix of the form after it.
+               (THash unit)
+               (TQuote unit)
+               (TSynQuote unit)
+               (TComma unit)
+               (TCommaAt unit)
+               (TSpread unit)
+               ((TKeyword k) (item! (Some (name-text k)) None))
+               ((TSymbol n) (item! None (Some (name-text n))))
+               (_ (item! None None)))))
+  ;; The cursor is at the end of the last token when no space is between
+  ;; them.
+  (def lines (text-lines prefix))
+  (def n (array-length toks))
+  (def at-end-of-last?
+    (and last-is-argument?
+         (> n 0)
+         (let ()
+           (def t (array-ref toks (- n 1)))
+           (and (= (record-ref t el) (vec-length lines))
+                (= (record-ref t ec) (string-length (vec-ref lines (- (vec-length lines) 1))))))))
+  (loop (:for f frames)
+        (:with depth 0 (+ depth 1))
+        (:when (record-ref f paren?))
+        (:when-let (Some head) (record-ref f head))
+        (:let items (list-reverse (record-ref f items)))
+        ;; Only the innermost form has an argument the cursor is at the end
+        ;; of. In each form around it, the form inside is the argument being
+        ;; written.
+        (:acc out (listing (if (and (= depth 0) at-end-of-last? (not (list-empty? items)))
+                               (Call (head head)
+                                     (before (list-reverse (list-tail (list-reverse items))))
+                                     (writing (list-head (list-reverse items))))
+                               (Call (head head) (before items) (writing None)))))
+    => out))
+
+;; The parameters of a function, as a label that shows them, and where each
+;; is in it.
+;; - `parameters`: where each starts in the label and where it ends.
+;; - `positional`: the positional ones, as indexes of `parameters`.
+;; - `keywords`: the keyword ones, by name, as indexes of `parameters`.
+;; - `rest`: the `#:rest` one, as an index of `parameters`.
+(type (: Shape (Record (: label string)
+                       (: parameters (List (Tuple int int)))
+                       (: positional (List int))
+                       (: keywords (Map string int))
+                       (: rest (Option int)))))
+
+;; A parameter as the label shows it.
+(type (: Part (Union (: Positional string)
+                     (: Keyword string string)
+                     (: Rest string))))
+
+;; `text` on one line: trimmed, each run of white space one space.
+(: (-> string string))
+(defun (one-line text)
+  (def words (string-split (string-replace (string-replace (string-trim text) "\n" " ") "\t" " ") " "))
+  (string-join-list (loop (:for w words) (:when (not (= w ""))) (:acc out (listing w)) => out) " "))
+
+;; The shape of `parts` between `before` and `after`.
+(: (-> string (List Part) string Shape))
+(defun (shape before parts after)
+  (let go ((parts parts) (index 0) (label before) (parameters '()) (positional '())
+           (keywords (: (map-empty) (Map string int))) (rest (: None (Option int))))
+    (match parts
+      (Nil
+       (Shape (label (str label after)) (parameters (list-reverse parameters)) (positional (list-reverse positional))
+              (keywords keywords) (rest rest)))
+      ((Cons part more)
+       (def text (match part ((Positional t) t) ((Keyword _ t) t) ((Rest t) t)))
+       (def start (+ (string-length label) 1))
+       (def label* (str label " " text))
+       (def span (Tuple start (string-length label*)))
+       (match part
+         ((Positional _) (go more (+ index 1) label* (Cons span parameters) (Cons index positional) keywords rest))
+         ((Keyword name _) (go more (+ index 1) label* (Cons span parameters) positional (map-set keywords name index) rest))
+         ((Rest _) (go more (+ index 1) label* (Cons span parameters) positional keywords (Some index))))))))
+
+;; The shape of a definition's head, `(name a (: b int) #:key default #:rest
+;; more)`, each parameter as written. `slice` returns the source of a range.
+(: (-> (-> Rng string) Syntax (Option Shape)))
+(defun (of-head slice head)
+  (: (-> Syntax string))
+  (defun (text s)
+    (one-line (slice (rng-of s))))
+  (: (-> (List Syntax) (List Part)))
+  (defun (parts items)
+    (match items
+      ((Cons (SKey #:rest) (Cons more tail)) (Cons (Rest (str "#:rest " (text more))) (parts tail)))
+      ((Cons (SKey k) (Cons fallback tail))
+       (Cons (Keyword (keyword->string k) (str "#:" (keyword->string k) " " (text fallback))) (parts tail)))
+      ((Cons one tail) (Cons (Positional (text one)) (parts tail)))
+      (Nil '())))
+  (match head
+    ((SList (Cons name items)) #:when (ident? name)
+     (Some (shape (str "(" (option-ref-or (ident-text name) "")) (parts items) ")")))
+    (_ None)))
+
+;; Whether `s` is a function arrow: `->`, `-bjo->` or `-?->`.
+(: (-> Syntax bool))
+(defun (arrow? s)
+  (or (ident-sym? s '->) (ident-sym? s '-bjo->) (ident-sym? s '-?->)))
+
+;; The shape of a function type, `(-> a (#:key T) #:rest T result)`, for a
+;; function with no head to show. None for a type that is not a function's.
+(: (-> (-> Rng string) string Syntax (Option Shape)))
+(defun (of-type slice name function-type)
+  (: (-> Syntax string))
+  (defun (text s)
+    (one-line (slice (rng-of s))))
+  (: (-> (List Syntax) (List Part)))
+  (defun (parts items)
+    (match items
+      ((Cons (SKey #:rest) (Cons more tail)) (Cons (Rest (str "#:rest " (text more))) (parts tail)))
+      ((Cons (SList (Cons (SKey k) _)) tail)
+       (def one (list-head items))
+       (Cons (Keyword (keyword->string k) (text one)) (parts tail)))
+      ((Cons one tail) (Cons (Positional (text one)) (parts tail)))
+      (Nil '())))
+  (match function-type
+    ((SList (Cons arrow (Cons i is))) #:when (arrow? arrow)
+     (def items (Cons i is))
+     (def reversed (list-reverse items))
+     (def result (list-head reversed))
+     (Some (shape (str "(: " name " (" (option-ref-or (ident-text arrow) ""))
+                  (parts (list-reverse (list-tail reversed)))
+                  (str " " (text result) "))"))))
+    (_ None)))
+
+;; The first function type in `form`, outermost first.
+(: (-> Syntax (Option Syntax)))
+(defun (function-type-in form)
+  (match form
+    ((SList (Cons h _)) #:when (arrow? h) (Some form))
+    ((SList items) (loop (:for i items) (:let found (function-type-in i)) (:finish (some? found) found) => None))
+    (_ None)))
+
+;; The form among `forms`, at any depth, whose range is `r`.
+(: (-> Rng (List Syntax) (Option Syntax)))
+(defun (form-with-range r forms)
+  (loop (:for form forms)
+        (:let found (if (= (rng-of form) r)
+                        (Some form)
+                        (match form
+                          ((SList items) (form-with-range r items))
+                          (_ None))))
+        (:finish (some? found) found)
+    => None))
+
+;; The parameter of `shape` that `call` is writing, as an index of the
+;; shape's parameters. None when the call has more arguments than the
+;; function has parameters, or a keyword the function does not have.
+(: (-> Shape Call (Option int)))
+(defun (active shape call)
+  ;; The arguments before: how many are positional, and the keyword whose
+  ;; value is not written yet, if the last of them is one.
+  (def (Tuple positional pending)
+    (let go ((items (record-ref call before)) (positional 0))
+      (match items
+        ((List (Some k)) (Tuple positional (Some k)))
+        ((Cons (Some _) (Cons _ tail)) (go tail positional))
+        ((Cons None tail) (go tail (+ positional 1)))
+        (_ (Tuple positional None)))))
+  (match (Tuple pending (record-ref call writing))
+    ((Tuple (Some k) _) (map-try-ref (record-ref shape keywords) k))
+    ((Tuple None (Some k)) (map-try-ref (record-ref shape keywords) k))
+    (_
+     (match (loop (:for p (record-ref shape positional)) (:with i 0 (+ i 1)) (:finish (= i positional) (Some p)) => None)
+       ((Some index) (Some index))
+       (None (record-ref shape rest))))))
+
+;; The shape of the function `name` names in the file at `path`, whose text
+;; is `text`.
+(: (-> string string string (Option Shape)))
+(defun (shape-of path text name)
+  (match (definition path text name)
+    ((Some found)
+     (def m (definition-module found))
+     (def s (definition-sym found))
+     (match (form-with-range (sym-signature s) (module-forms m))
+       ((Some form)
+        (if (and (= (sym-kind s) kind-function) (string-starts-with? (sym-detail s) "def"))
+            (of-head #(module-slice m &) form)
+            (match (function-type-in form)
+              ((Some t) (of-type #(module-slice m &) name t))
+              (None None))))
+       (None None)))
+    (None
+     (match (builtin-declaration name)
+       ((Some declared)
+        (match (forms-of "" declared)
+          ((Some (Cons form _))
+           (match (function-type-in form)
+             ((Some t) (of-type #(slice-of declared &) name t))
+             (None None)))
+          (_ None)))
+       (None None)))))
+
+;; The `textDocument/signatureHelp` result at the LSP position in the file at
+;; `path`, whose text is `text`, or null.
+(: (-> string string int int Json))
+(defun (signature-help-json path text line character)
+  (def lines (text-lines text))
+  ;; The text as far as the position.
+  (def prefix
+    (if (>= line (vec-length lines))
+        text
+        (let ()
+          (def last (string->vec (vec-ref lines line)))
+          (str (string-join-list (loop (:for i (range 0 line)) (:acc out (listing (str (vec-ref lines i) "\n"))) => out) "")
+               (list->string (vec->list (vec-slice last 0 (min character (vec-length last)))))))))
+  (def found
+    (loop (:for call (calls path prefix))
+          (:let s (shape-of path text (record-ref call head)))
+          (:finish (some? s) (Some (Tuple call (option-ref s))))
+      => None))
+  (match found
+    (None JsonNull)
+    ((Some (Tuple call sh))
+     (def parameters
+       (loop (:for (Tuple first last) (record-ref sh parameters))
+             (:acc out (listing (jobj (list (Tuple "label" (jarr (list (jint first) (jint last))))))))
+         => out))
+     (def signature
+       (jobj (list-append (list (Tuple "label" (jstr (record-ref sh label))) (Tuple "parameters" (jarr parameters)))
+                          (match (describe path text (record-ref call head))
+                            ((Some doc) (list (Tuple "documentation" (jobj (list (Tuple "kind" (jstr "markdown"))
+                                                                                  (Tuple "value" (jstr doc)))))))
+                            (None '())))))
+     ;; With no parameter to mark, as for an argument too many, the field is
+     ;; left out. A client then marks the first one.
+     (jobj (list-append (list (Tuple "signatures" (jarr (list signature))) (Tuple "activeSignature" (jint 0)))
+                        (match (active sh call)
+                          ((Some index) (list (Tuple "activeParameter" (jint index))))
+                          (None '())))))))

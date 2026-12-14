@@ -1,0 +1,353 @@
+;; This Source Code Form is subject to the terms of the Mozilla Public
+;; License, v. 2.0. If a copy of the MPL was not distributed with this
+;; file, You can obtain one at http://mozilla.org/MPL/2.0/.
+;;
+;; As a special exception to the Mozilla Public License, version 2.0, if you
+;; compile your application source code and portions of this software are
+;; embedded into the generated object code or executable form as a normal
+;; consequence of the compilation process (such as inline functions,
+;; templates, generics, or macros), you may redistribute such embedded portions
+;; in such object code or executable form without complying with the source code
+;; availability requirements or notice obligations of Section 3 of the MPL 2.0.
+
+;; (bjoc lsp check) — checking one file in this process, and its diagnostics
+;; as LSP diagnostics (`Check.fs` in BjolangLsp).
+;;
+;; - `check-file` checks a file as `--check` does, with the editor's unsaved
+;;   text of every open file in place of what is on disk.
+;; - A diagnostic is marked at the compiler's range when it has one. One
+;;   with only a location in its message is marked at the form that starts
+;;   there (`form-at`). A diagnostic in another file is on the first line of
+;;   the checked one, with its place as related information.
+
+(export Found found-error? Checked check-file publish-params note)
+
+(import (std prelude))
+(import (only (text json) Json))
+(import (only (bjoc diagnostics) Diagnostic Severity))
+(import (only (bjoc text) set-source-overrides!))
+(import (only (bjoc driver) check-in-process Built Plan))
+(import (bjoc lsp rpc))
+(import (bjoc lsp text))
+(import (only (bjoc lsp types) TypesIndex empty-index types-recording))
+(import (only (bjoc lsp fixes) Facts no-facts fixes-recording))
+(import (only (bjoc lsp expansion) Expansion expansions-recording))
+
+(import/class
+  (SrcRange (: Bjolang.Runtime.SrcRange)))
+
+;; A diagnostic as the client gets it: lines and columns from 0, end
+;; exclusive.
+;; - `elsewhere`: for a diagnostic in another file, such as an imported
+;;   module, where it is there.
+(type (: Found (Record (: line int)
+                       (: column int)
+                       (: end-line int)
+                       (: end-column int)
+                       (: error? bool)
+                       (: message string)
+                       (: elsewhere (Option Rng)))))
+
+(: (-> Found bool))
+(defun (found-error? f)
+  (record-ref f error?))
+
+;; A note on the first line of a file: a warning, as what `Project` says of
+;; a file's packages.
+(: (-> string Found))
+(defun (note message)
+  (Found (line 0) (column 0) (end-line 1) (end-column 0) (error? #f) (message message) (elsewhere None)))
+
+;; A place to mark: lines and columns from 0.
+(type (: Mark (Tuple int int int int)))
+
+;; ---------------------------------------------------------------------------
+;; Locations in messages
+;; ---------------------------------------------------------------------------
+
+;; A location as `file.bjo:12:3` or `file.bjo:12`: the file, the line, and
+;; the column from 1.
+(type (: Written (Record (: file string) (: line int) (: column (Option int)))))
+
+;; The location `text` is, whole.
+(: (-> string (Option Written)))
+(defun (written-location text)
+  (def parts (vec->list (string-split text ":")))
+  (match parts
+    ((List f l c)
+     (match (Tuple (string->int l) (string->int c))
+       ((Tuple (Some l) (Some c)) #:when (not (= f "")) (Some (Written (file f) (line l) (column (Some c)))))
+       (_ None)))
+    ((List f l)
+     (match (string->int l)
+       ((Some l) #:when (not (= f "")) (Some (Written (file f) (line l) (column None))))
+       (_ None)))
+    (_ None)))
+
+;; The first location in `message`, written after a whole word `at`.
+(: (-> string (Option Written)))
+(defun (first-location message)
+  (def words (vec->list (string-split (string-replace (string-replace message "\n" " ") "\t" " ") " ")))
+  (let go ((ws words))
+    (match ws
+      ((Cons "at" (Cons w rest))
+       ;; A location in prose ends with the message's own colon:
+       ;; `Type Error at f.bjo:3:5: ...`.
+       (def trimmed (if (string-ends-with? w ":") (string-drop-right w 1) w))
+       (match (written-location trimmed)
+         ((Some l) (Some l))
+         (None (go (Cons w rest)))))
+      ((Cons _ rest) (go rest))
+      (Nil None))))
+
+;; `message` without the lines that are only a location, `  at f.bjo:3:5`,
+;; and without a location that ends its last line: the client shows the
+;; location as the diagnostic's range.
+(: (-> string string))
+(defun (without-locations message)
+  (def kept
+    {listing line
+             (:for line (vec->list (string-split message "\n")))
+             (:let t (string-trim line))
+             (:when (not (and (string-starts-with? t "at ")
+                              (some? (written-location (string-trim (string-drop t 3)))))))})
+  (string-trim-right (string-join-list kept "\n")))
+
+;; ---------------------------------------------------------------------------
+;; What to mark
+;; ---------------------------------------------------------------------------
+
+(: (-> char bool))
+(defun (break? c)
+  (or (char-whitespace? c) (string-contains? "()[]{}\"';" (char->string c))))
+
+;; The end of the atom that starts at `i` on `l`.
+(: (-> (Vec char) int int))
+(defun (atom-end l i)
+  (let go ((j i))
+    (if (and (< j (vec-length l)) (not (break? (vec-ref l j)))) (go (+ j 1)) j)))
+
+;; What to mark of the form that starts at `line` and `column`, both from 0:
+;; a string or an atom whole, a bracketed form to its closing bracket.
+;; - A form over several lines is marked as far as its head, `(defun` or
+;;   `(match`, so that an error in a definition does not mark all of it.
+;; - None where the text has no form there.
+(: (-> string int int (Option Mark)))
+(defun (form-at text line column)
+  (def lines (vec-map string->vec (text-lines text)))
+  (cond
+    ((or (>= line (vec-length lines)) (>= column (vec-length (vec-ref lines line)))) None)
+    (:def here (vec-ref lines line))
+    (:def n (vec-length here))
+    (:def single #(Some (Tuple line column line (max (+ column 1) &))))
+    (:def c (vec-ref here column))
+    ((char=? c #\")
+     ;; To the closing quote, past escapes; to the end of the line when the
+     ;; string goes on.
+     (def j
+       (let go ((j (+ column 1)))
+         (cond
+           ((>= j n) j)
+           ((char=? (vec-ref here j) #\") j)
+           ((char=? (vec-ref here j) #\\) (go (+ j 2)))
+           (else (go (+ j 1))))))
+     (single (min n (+ j 1))))
+    ((string-contains? "([{" (char->string c))
+     ;; The closing bracket, counting brackets outside strings, comments and
+     ;; character literals.
+     (def closed-at
+       (let lines-from ((l line) (i column) (depth 0))
+         (cond
+           ((>= l (vec-length lines)) None)
+           (else
+            (def s (vec-ref lines l))
+            (def m (vec-length s))
+            (def result
+              (let go ((i i) (depth depth) (in-string? #f))
+                (cond
+                  ((>= i m) (Err depth))
+                  (:def ch (vec-ref s i))
+                  (in-string?
+                   (cond
+                     ((char=? ch #\\) (go (+ i 2) depth #t))
+                     ((char=? ch #\") (go (+ i 1) depth #f))
+                     (else (go (+ i 1) depth #t))))
+                  ((char=? ch #\") (go (+ i 1) depth #t))
+                  ((char=? ch #\;) (Err depth))
+                  ((and (char=? ch #\#) (< (+ i 1) m) (char=? (vec-ref s (+ i 1)) #\\)) (go (+ i 3) depth #f))
+                  ((string-contains? "([{" (char->string ch)) (go (+ i 1) (+ depth 1) #f))
+                  ((string-contains? ")]}" (char->string ch))
+                   (if (= depth 1) (Ok (+ i 1)) (go (+ i 1) (- depth 1) #f)))
+                  (else (go (+ i 1) depth #f)))))
+            (match result
+              ((Ok end) (Some (Tuple l end)))
+              ((Err depth) (lines-from (+ l 1) 0 depth)))))))
+     (match closed-at
+       ((Some (Tuple end-line end-column)) #:when (= end-line line) (single end-column))
+       (_
+        ;; Over several lines, or never closed: the bracket and the head
+        ;; after it.
+        (def j (let go ((j (+ column 1)))
+                 (if (and (< j n) (char-whitespace? (vec-ref here j))) (go (+ j 1)) j)))
+        (single (if (and (< j n) (not (break? (vec-ref here j)))) (atom-end here j) (+ column 1))))))
+    ((char-whitespace? c) None)
+    (else (single (atom-end here column)))))
+
+;; Whether `other` names `file`: a range carries the full path, a location
+;; read from a message only the file's name.
+(: (-> string string bool))
+(defun (same-file? other file)
+  (if (path-absolute? other)
+      (= (path-absolute other) (path-absolute file))
+      (= other (file-name file))))
+
+;; Where a diagnostic is, if it is in `file`. Elsewhere, such as in an
+;; imported module, None.
+;; - The compiler's range of it, where it has one: it has the end, which a
+;;   location in the message does not.
+;; - A range with no width marks the form there, else the rest of its line.
+;;   A range over several lines, a whole declaration's, marks as far as the
+;;   form's head.
+;; - A location with no range behind it, as the tokenizer's, is read from
+;;   the message, and the form that starts there is marked.
+(: (-> (Option string) string Diagnostic (Option Mark)))
+(defun (place-in text file d)
+  (: (-> int int (Option Mark)))
+  (defun (mark-from line column)
+    (match text
+      ((Some t) (form-at t line column))
+      (None None)))
+  (match (record-ref d where)
+    ((Some r) #:when (same-file? (.-File r) file)
+     ;; The compiler's lines count from 1 and its columns from 0.
+     (def line (max 0 (- (.-StartLine r) 1)))
+     (def column (.-StartColumn r))
+     (def end-line (max line (- (.-EndLine r) 1)))
+     (def end-column (.-EndColumn r))
+     (cond
+       ((and (= end-line line) (<= end-column column))
+        (match (mark-from line column)
+          ((Some m) (Some m))
+          (None (Some (Tuple line column (+ line 1) 0)))))
+       ((> end-line line)
+        (match (mark-from line column)
+          ((Some m) (Some m))
+          (None (Some (Tuple line column end-line end-column)))))
+       (else (Some (Tuple line column end-line end-column)))))
+    ((Some _) None)
+    (None
+     (match (first-location (record-ref d message))
+       ((Some w) #:when (same-file? (record-ref w file) file)
+        (def line (max 0 (- (record-ref w line) 1)))
+        (match (record-ref w column)
+          ((Some c)
+           (def column (max 0 (- c 1)))
+           (match (mark-from line column)
+             ((Some m) (Some m))
+             (None (Some (Tuple line column (+ line 1) 0)))))
+          (None (Some (Tuple line 0 (+ line 1) 0)))))
+       (_ None)))))
+
+(: (-> SrcRange string))
+(defun (range-text r)
+  (str (file-name (.-File r)) ":" (int->string (.-StartLine r)) ":" (int->string (+ (.-StartColumn r) 1))))
+
+(: (-> (Option string) string Diagnostic Found))
+(defun (found text file d)
+  (def error? (match (record-ref d severity) (Error #t) (Warning #f)))
+  (match (place-in text file d)
+    ((Some (Tuple l c el ec))
+     (Found (line l) (column c) (end-line el) (end-column ec) (error? error?)
+            (message (without-locations (record-ref d message))) (elsewhere None)))
+    (None
+     (def where
+       (match (record-ref d where)
+         ((Some r) (str "\n  at " (range-text r)))
+         (None "")))
+     ;; A range of another file, with a path that a client can open.
+     (def elsewhere
+       (match (record-ref d where)
+         ((Some r) #:when (and (path-absolute? (.-File r)) (not (same-file? (.-File r) file)))
+          (Some (Rng (file (path-absolute (.-File r))) (sl (.-StartLine r)) (sc (.-StartColumn r))
+                     (el (.-EndLine r)) (ec (.-EndColumn r)))))
+         (_ None)))
+     (Found (line 0) (column 0) (end-line 1) (end-column 0) (error? error?)
+            (message (str (record-ref d message) where)) (elsewhere elsewhere)))))
+
+;; What a check of a file returns.
+;; - `found`: its diagnostics.
+;; - `types`: the types it inferred for the file's names.
+;; - `text`: the file's text as the check read it.
+(type (: Checked (Record (: found (List Found))
+                         (: types TypesIndex)
+                         (: fixes Facts)
+                         (: expansions (List Expansion))
+                         (: text string))))
+
+;; Checks `path` as `--check` does, against the package roots `roots`,
+;; reading each file of `buffers`, by full path, from there rather than from
+;; disk: the editor's unsaved text.
+;; - `build` builds a module (`build-program`), and `begin` starts a
+;;   compile in a process that ran compiles before (`begin-compile!`).
+;; - A check that fails with no error collected reports what it said, so
+;;   that a fault in the compiler does not fail silently.
+;; - Returns the types the check inferred for the file (`types-recording`)
+;;   what the compiler offered to write in it (`fixes-recording`) and the
+;;   macro expansions it made in it (`expansions-recording`), with what it
+;;   found, and the text it read.
+(: check-file (-> (-> string string (Option string) Plan Built) (-> void) (Option string)
+                  (Map string string) string Checked)
+   #:sync)
+(defun (check-file build begin roots buffers path)
+  (def full (path-absolute path))
+  (def text
+    (match (map-try-ref buffers full)
+      ((Some t) (Some t))
+      (None (match (file-read-text full) ((Ok t) (Some t)) ((Err _) None)))))
+  (begin)
+  (set-source-overrides! buffers)
+  (def (Tuple (Tuple (Tuple diagnostics types) fixes) expansions)
+    (match (try (expansions-recording
+                 full #(fixes-recording full #(types-recording full #(check-in-process roots full build))))
+                #:catch (System.Exception))
+      ((Ok result) result)
+      ((Err e)
+       (Tuple (Tuple (Tuple (list (Diagnostic (severity Error) (message (str "The check failed: " (.-Message e))) (where None)
+                                              (phase "build")))
+                            empty-index)
+                     no-facts)
+              '()))))
+  (set-source-overrides! (map-empty))
+  (Checked (found {listing (found text full d) (:for d diagnostics)})
+           (types types)
+           (fixes fixes)
+           (expansions expansions)
+           (text (option-ref-or text ""))))
+
+;; The `textDocument/publishDiagnostics` parameters for `uri`.
+(: (-> string (List Found) Json))
+(defun (publish-params uri found)
+  (: (-> Found Json))
+  (defun (diagnostic f)
+    (def fields
+      (list (Tuple "range" (rng-json (record-ref f line) (record-ref f column)
+                                     (record-ref f end-line) (record-ref f end-column)))
+            (Tuple "severity" (jint (if (record-ref f error?) 1 2)))
+            (Tuple "source" (jstr "bjolang"))
+            (Tuple "message" (jstr (record-ref f message)))))
+    (jobj
+     (match (record-ref f elsewhere)
+       ((Some r)
+        (def line (max 0 (- (record-ref r sl) 1)))
+        (def end-line (max line (- (record-ref r el) 1)))
+        (def end-column (if (= end-line line) (max (+ (record-ref r sc) 1) (record-ref r ec)) (record-ref r ec)))
+        (Cons (Tuple "relatedInformation"
+                     (jarr (list (jobj (list (Tuple "location"
+                                                    (jobj (list (Tuple "uri" (jstr (path->uri (record-ref r file))))
+                                                                (Tuple "range" (rng-json line (record-ref r sc)
+                                                                                         end-line end-column)))))
+                                             (Tuple "message" (jstr "The compiler found it here.")))))))
+              fields))
+       (None fields))))
+  (jobj (list (Tuple "uri" (jstr uri))
+              (Tuple "diagnostics" (jarr {listing (diagnostic f) (:for f found)})))))

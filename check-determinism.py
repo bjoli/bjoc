@@ -3,7 +3,7 @@
 # bytes in one process as on worker processes, new or kept from an earlier
 # build.
 #
-# - Copies src/*.bjo and manifest.bjodat to a new temporary directory, and
+# - Copies the .bjo files under src, and manifest.bjodat, to a new temporary directory, and
 #   builds the dependencies of src/main.bjo there from scratch with COMPILER:
 #   - BJOC_GRAPH_WORKERS=1: one process, in graph order;
 #   - BJOC_GRAPH_WORKERS=4: new worker processes, each building the modules
@@ -42,9 +42,9 @@ def build(work, workers, run_dir=None):
     With `run_dir`, the build runs on the compile server whose socket is
     under it."""
     src = os.path.join(work, "src")
-    for f in os.listdir(src):
-        if not f.endswith(".bjo"):
-            os.remove(os.path.join(src, f))
+    for f in glob.glob(os.path.join(src, "**", "*"), recursive=True):
+        if os.path.isfile(f) and not f.endswith(".bjo"):
+            os.remove(f)
     env = dict(os.environ, BJOLANG_HOME=tree, BJOLANG_SERVE="0", BJOC_GRAPH_WORKERS=str(workers))
     if run_dir:
         env.update(BJOLANG_SERVE="wait", XDG_RUNTIME_DIR=run_dir)
@@ -57,9 +57,10 @@ def build(work, workers, run_dir=None):
         print(f"the build with {workers} worker(s){' on a server' if run_dir else ''} failed:\n{run.stdout[-4000:]}")
         sys.exit(2)
     out = {}
-    for path in glob.glob(os.path.join(src, "*.dll")) + glob.glob(os.path.join(src, "*.bjoi")):
+    for path in (glob.glob(os.path.join(src, "**", "*.dll"), recursive=True)
+                 + glob.glob(os.path.join(src, "**", "*.bjoi"), recursive=True)):
         with open(path, "rb") as f:
-            out[os.path.basename(path)] = f.read()
+            out[os.path.relpath(path, src)] = f.read()
     return out
 
 
@@ -68,8 +69,10 @@ run_dir = tempfile.mkdtemp(prefix="bjoc-run-")
 try:
     os.makedirs(os.path.join(work, "src"))
     os.makedirs(os.path.join(work, ".bjo"))
-    for f in glob.glob(os.path.join(here, "src", "*.bjo")):
-        shutil.copy(f, os.path.join(work, "src"))
+    for f in glob.glob(os.path.join(here, "src", "**", "*.bjo"), recursive=True):
+        target = os.path.join(work, "src", os.path.relpath(f, os.path.join(here, "src")))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copy(f, target)
     shutil.copy(os.path.join(here, "manifest.bjodat"), work)
     with open(os.path.join(work, ".bjo", "roots"), "w") as f:
         f.write(f'(roots\n  (root (bjoc) "{os.path.join(work, "src")}"))\n')

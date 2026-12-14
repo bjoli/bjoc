@@ -1,0 +1,453 @@
+;; This Source Code Form is subject to the terms of the Mozilla Public
+;; License, v. 2.0. If a copy of the MPL was not distributed with this
+;; file, You can obtain one at http://mozilla.org/MPL/2.0/.
+;;
+;; As a special exception to the Mozilla Public License, version 2.0, if you
+;; compile your application source code and portions of this software are
+;; embedded into the generated object code or executable form as a normal
+;; consequence of the compilation process (such as inline functions,
+;; templates, generics, or macros), you may redistribute such embedded portions
+;; in such object code or executable form without complying with the source code
+;; availability requirements or notice obligations of Section 3 of the MPL 2.0.
+
+;; (bjoc lsp hover) — what a hover shows for a name: its signature as
+;; written, its doc from the module's `(:doc ...)` forms as Markdown, and the
+;; type the last check inferred for it (`Hover.fs` in BjolangLsp).
+;;
+;; - `hover-json` returns the `textDocument/hover` result at an LSP
+;;   position, or null.
+;; - Doc texts use `@code{...}`, `@strong`, `@em`, `@sup` and
+;;   `@itemlist{@item{...} ...}`, which `markdown` converts.
+
+(export markdown docs-of doc-text builtin-declaration describe local-text hover-json)
+
+(import (std prelude))
+(import (std mutable map))
+(import (only (text json) Json))
+(import (only (bjoc docs) Subject Clause DocEntry parse-entry))
+(import (only (bjoc prelude) prelude-env))
+(import (only (bjoc types) Scheme Binding make-cells))
+(import (only (bjoc type-show) show-type))
+(import (bjoc lsp rpc))
+(import (bjoc lsp text))
+(import (bjoc lsp symbols))
+(import (bjoc lsp scope))
+(import (bjoc lsp types))
+(import (only (bjoc lsp navigate) local-at))
+
+;; `text`'s doc markup as Markdown. Anything after an `@` other than the
+;; commands it knows is left as it is.
+(: (-> string string))
+(defun (markdown text)
+  (def chars (string->vec text))
+  (def n (vec-length chars))
+  ;; The index of the brace that closes the one at `start`, or -1.
+  (: (-> int int))
+  (defun (closing start)
+    (let go ((i start) (depth 0))
+      (cond
+        ((>= i n) -1)
+        ((char=? (vec-ref chars i) #\{) (go (+ i 1) (+ depth 1)))
+        ((char=? (vec-ref chars i) #\}) (if (= depth 1) i (go (+ i 1) (- depth 1))))
+        (else (go (+ i 1) depth)))))
+  (: (-> int int string))
+  (defun (piece from until)
+    (list->string (vec->list (vec-slice chars from (- until from)))))
+  ;; The Markdown of the characters from `from` to `until`.
+  (: (-> int int string))
+  (defun (go from until)
+    (let step ((i from) (start from) (out ""))
+      (cond
+        ((>= i until) (str out (piece start until)))
+        ((char=? (vec-ref chars i) #\@)
+         (def j (let letters ((j (+ i 1)))
+                  (if (and (< j until) (char-alphabetic? (vec-ref chars j))) (letters (+ j 1)) j)))
+         (def command (piece (+ i 1) j))
+         (def close (if (and (< j until) (char=? (vec-ref chars j) #\{) (not (= command ""))) (closing j) -1))
+         (if (< close 0)
+             (step (+ i 1) start out)
+             (let ()
+               (def inner (go (+ j 1) close))
+               (def wrapped
+                 (case command
+                   ("code" (str "`" inner "`"))
+                   ("strong" (str "**" inner "**"))
+                   ("em" (str "*" inner "*"))
+                   ("sup" (str "^" inner))
+                   ("item" (str "\n- " inner))
+                   ("itemlist" (str inner "\n"))
+                   (else (str "@" command "{" inner "}"))))
+               (step (+ close 1) (+ close 1) (str out (piece start i) wrapped)))))
+        (else (step (+ i 1) start out)))))
+  ;; The space between two `@item`s is left at the end of a line.
+  (def lines (string-split (go 0 n) "\n"))
+  (string-join (vec-map #(string-trim-right-spaces &) lines) "\n"))
+
+;; `line` without the spaces at its end.
+(: (-> string string))
+(defun (string-trim-right-spaces line)
+  (let go ((s line))
+    (if (string-ends-with? s " ") (go (string-drop-right s 1)) s)))
+
+;; The first `Some` `f` returns for `xs`.
+(: (-> (-> %a (Option %b)) (List %a) (Option %b)))
+(defun (pick f xs)
+  (loop (:for x xs) (:let y (f x)) (:finish (some? y) y) => None))
+
+;; The form that defines `name`: `(def name ...)`, `(defun (name ...) ...)`.
+(: (-> string Syntax bool))
+(defun (defines? name form)
+  (match form
+    ((SList (Cons h (Cons binder _)))
+     (and (match (ident-text h) ((Some t) (string-starts-with? t "def")) (None #f))
+          (match binder
+            ((SList (Cons (SPunct ":") (Cons n _))) (= (ident-text n) (Some name)))
+            ((SList (Cons n _)) (= (ident-text n) (Some name)))
+            (_ (= (ident-text binder) (Some name))))))
+    (_ #f)))
+
+;; Where a nameless declaration `(: Type)` is, with what may follow the
+;; type: a keyword such as `#:sync`, or a `(where (Trait %a))`.
+(: (-> Syntax (Option Rng)))
+(defun (nameless form)
+  (: (-> Syntax bool))
+  (defun (trailer? s)
+    (match s
+      ((SKey _) #t)
+      ((SList (Cons h _)) (= (ident-text h) (Some "where")))
+      (_ #f)))
+  (match form
+    ((SList (Cons (SPunct ":") (Cons t rest)))
+     #:when (and (match t ((SList _) #t) ((SSym _) #t) ((SDatum _) #t) (_ #f)) (all? trailer? rest))
+     (Some (rng-of form)))
+    (_ None)))
+
+;; The declaration of `name` among `forms`, as it reads with the name in it:
+;; a `(: name Type)`, or a `(: Type)` written just above the definition,
+;; shown as `(: name Type)`.
+(: (-> Module string (List Syntax) (Option string)))
+(defun (declaration m name forms)
+  (: (-> Rng string))
+  (defun (with-name r)
+    (def written (module-slice m r))
+    (match (string-split-once written ":")
+      ((Some (Tuple before after)) (str before ": " name after))
+      (None written)))
+  (def named
+    (pick (fun (form)
+            (match form
+              ((SList (Cons (SPunct ":") (Cons n (Cons _ _)))) #:when (= (ident-text n) (Some name))
+               (Some (module-slice m (rng-of form))))
+              ((SList (Cons h rest)) #:when (or (= (ident-text h) (Some "begin")) (= (ident-text h) (Some "module")))
+               (declaration m name rest))
+              (_ None)))
+          forms))
+  (match named
+    ((Some d) (Some d))
+    (None
+     (let go ((fs forms))
+       (match fs
+         ((Cons before (Cons form rest))
+          (match (if (defines? name form) (nameless before) None)
+            ((Some r) (Some (with-name r)))
+            (None (go (Cons form rest)))))
+         (_ None))))))
+
+;; Whether `form` is a `(:doc ...)`.
+(: (-> Syntax bool))
+(defun (doc-form? form)
+  (match form
+    ((SList (Cons (SKey #:doc) _)) #t)
+    (_ #f)))
+
+;; The `(:doc ...)` entries among `forms`. One that does not read is left
+;; out: the compiler reports it, and a hover has nothing to say about it.
+(: (-> (List Syntax) (List DocEntry)))
+(defun (docs-of forms)
+  (loop (:for f forms)
+        (:when (doc-form? f))
+        (:when-let (Ok e) (try (parse-entry f) #:catch (System.Exception)))
+        (:acc out (listing e))
+    => out))
+
+(: int)
+(def longest 20)
+
+;; At most `longest` lines of `text`.
+(: (-> string string))
+(defun (clip text)
+  (def lines (string-split text "\n"))
+  (if (<= (vec-length lines) longest)
+      text
+      (str (string-join (vec-slice lines 0 longest) "\n") "\n…")))
+
+(: (-> string string))
+(defun (fence code)
+  (str "```lisp\n" code "\n```"))
+
+;; The entry of `entries` about `name`.
+(: (-> (List DocEntry) string (Option DocEntry)))
+(defun (entry-named entries name)
+  (loop (:for e entries)
+        (:finish (match (record-ref e subject) ((DocNamed n) (= n name)) (_ #f)) (Some e))
+    => None))
+
+;; The doc of `entry` as Markdown. `member`: a case or field hovered over,
+;; documented in its type's doc, which is picked out.
+(: (-> DocEntry (Option string) string))
+(defun (doc-text entry member)
+  (def clauses (loop (:for (Tuple c _) (record-ref entry clauses)) (:acc out (listing c)) => out))
+  (: (-> string (List string) (List string)))
+  (defun (section title items)
+    (if (list-empty? items) '() (list (str "**" title "**\n\n" (string-join-list items "\n")))))
+  (: (-> string string string))
+  (defun (item name text)
+    (str "- `" name "`: " (markdown text)))
+  (: (-> (-> Clause (Option string)) (List string)))
+  (defun (each f)
+    (loop (:for c clauses) (:when-let (Some x) (f c)) (:acc out (listing x)) => out))
+  (def parts
+    (list (each (fun (c) (match c ((CSummary t) (Some (markdown t))) (_ None))))
+          (match member
+            ((Some name)
+             (each (fun (c)
+                     (match c
+                       ((CCase n t) #:when (= n name) (Some (str "`" name "`: " (markdown t))))
+                       ((CField n t) #:when (= n name) (Some (str "`" name "`: " (markdown t))))
+                       (_ None)))))
+            (None '()))
+          (section "Parameters"
+                   (each (fun (c)
+                           (match c
+                             ((CArg n t) (Some (item n t)))
+                             ((CRest n t) (Some (item (str ". " n) t)))
+                             ((CKey n t) (Some (item (str "#:" n) t)))
+                             ((CTParam n t) (Some (item (str "%" n) t)))
+                             (_ None)))))
+          (if (none? member)
+              (list-append (section "Cases" (each (fun (c) (match c ((CCase n t) (Some (item n t))) (_ None)))))
+                           (section "Fields" (each (fun (c) (match c ((CField n t) (Some (item n t))) (_ None))))))
+              '())
+          (each (fun (c) (match c ((CReturns t) (Some (str "**Returns** " (markdown t)))) (_ None))))
+          (section "Raises" (each (fun (c) (match c ((CRaises n t) (Some (item n t))) (_ None)))))
+          (each (fun (c) (match c ((CExample t) (Some (fence (string-trim t)))) (_ None))))
+          (each (fun (c) (match c ((CReference t) (Some (markdown t))) (_ None))))
+          (each (fun (c)
+                  (match c
+                    ((CSee names)
+                     (Some (str "See " (string-join-list (loop (:for n names) (:acc out (listing (str "`" n "`"))) => out) ", ") ".")))
+                    (_ None))))))
+  (string-join-list (loop (:for p parts) (:subloop) (:for x p) (:acc out (listing x)) => out) "\n\n"))
+
+;; The doc of what `found` is: its own, or for a constructor or field, its
+;; type's, with the member's line picked out.
+(: (-> Definition (Option string)))
+(defun (doc found)
+  (def s (definition-sym found))
+  (def entries (docs-of (module-forms (definition-module found))))
+  (match (entry-named entries (sym-name s))
+    ((Some e) (Some (doc-text e None)))
+    (None
+     (if (or (= (sym-kind s) kind-enum-member) (= (sym-kind s) kind-field))
+         (match (entry-named entries (sym-detail s))
+           ((Some e) (Some (doc-text e (Some (sym-name s)))))
+           (None None))
+         None))))
+
+;; The signature: the `(: name Type)` declaration if there is one, or else
+;; the type the compiler inferred, and the form's head with its parameters,
+;; as written.
+(: (-> Definition (Option string) string))
+(defun (signature found inferred)
+  (def s (definition-sym found))
+  (def m (definition-module found))
+  (def declared
+    (match (declaration m (sym-name s) (module-forms m))
+      ((Some d) (Some d))
+      (None (match inferred ((Some t) (Some (str "(: " (sym-name s) " " t ")"))) (None None)))))
+  (def shape (module-slice m (sym-signature s)))
+  (def head
+    (cond
+      ((and (= (sym-kind s) kind-function) (string-starts-with? (sym-detail s) "def")) (str "(" (sym-detail s) " " shape ")"))
+      ((= (sym-kind s) kind-variable) (str "(" (sym-detail s) " " shape ")"))
+      (else shape)))
+  (fence (string-join-list (match declared ((Some d) (list d (clip head))) (None (list (clip head)))) "\n")))
+
+;; The hover for `found`: its signature, where it is, and its doc.
+(: (-> Definition (Option string) string))
+(defun (definition-text found inferred)
+  (def s (definition-sym found))
+  (def file (file-name (record-ref (sym-name-range s) file)))
+  (def where
+    (cond
+      ((= (sym-kind s) kind-enum-member) (str "A case of `" (sym-detail s) "`, in " file "."))
+      ((= (sym-kind s) kind-field) (str "A field of `" (sym-detail s) "`, in " file "."))
+      ((= (sym-kind s) kind-method) (str "A method of the trait `" (sym-detail s) "`, in " file "."))
+      (else (str "In " file "."))))
+  (string-join-list (list-append (Cons (signature found inferred) (match (doc found) ((Some d) (list d)) (None '())))
+                                 (list (str "*" where "*")))
+                    "\n\n"))
+
+;; The hover for a local name: its type, if the last check inferred one, its
+;; binding as written, and what binds it.
+(: (-> Binder (Option string) string string))
+(defun (local-text b inferred shown)
+  (def what (binder-description b))
+  (def sentence (str (string-upcase (string-take what 1)) (string-drop what 1)))
+  (def declared (match inferred ((Some t) (list (str "(: " (binder-name b) " " t ")"))) (None '())))
+  (str (fence (string-join-list (list-append declared (list (clip shown))) "\n")) "\n\n*" sentence ".*"))
+
+;; What a hover over a use of a generic binding adds: the type it has there.
+(: (-> string string string))
+(defun (instantiated name t)
+  (str "*At this use:*\n\n" (fence (str "(: " name " " t ")"))))
+
+;; The builtins' bindings, made once.
+(def/mutable builtins (: None (Option (Map Symbol Binding))))
+
+;; The type of a builtin, one the compiler defines rather than a module, as a
+;; declaration: `(: seq-unfold (-> ...))`. None for a name that is not one.
+(: (-> string (Option string)))
+(defun (builtin-declaration name)
+  (def bindings
+    (match builtins
+      ((Some b) b)
+      (None
+       (def b (record-ref (prelude-env) bindings))
+       (set! builtins (Some b))
+       b)))
+  (match (map-try-ref bindings (string->symbol name))
+    ((Some b)
+     (def t (match (record-ref b scheme) ((Mono t) t) ((Poly _ _ t) t)))
+     (Some (str "(: " name " " (show-type (make-cells) t) ")")))
+    (None None)))
+
+;; The hover for a builtin: its type, and its doc, which the prelude's docs
+;; hold although the prelude does not define it.
+(: (-> string (Option string)))
+(defun (builtin-text name)
+  (match (builtin-declaration name)
+    ((Some declared)
+     (def entry
+       (match (prelude-module)
+         ((Some m) (entry-named (docs-of (module-forms m)) name))
+         (None None)))
+     (Some (string-join-list (list-append (Cons (fence declared) (match entry ((Some e) (list (doc-text e None))) (None '())))
+                                          (list "*Built into the compiler.*"))
+                             "\n\n")))
+    (None None)))
+
+;; The hover for a field read, `(.x r)`: the field's type at this read, the
+;; field as its type declares it, with its doc, and whose field it is.
+;; `declared` is the record's or struct's definition, if it is found.
+(: (-> string string string (Option Definition) string))
+(defun (field-text name t record declared)
+  (def declared-field
+    (match declared
+      ((Some d)
+       (match (loop (:for c (sym-children (definition-sym d))) (:finish (= (sym-name c) name) (Some c)) => None)
+         ((Some c) (Some (Definition (sym c) (module (definition-module d)))))
+         (None None)))
+      (None None)))
+  (def file
+    (match declared
+      ((Some d) (str ", in " (file-name (record-ref (sym-name-range (definition-sym d)) file))))
+      (None "")))
+  (string-join-list
+   (list-append (Cons (fence (str "(: ." name " " t ")"))
+                      (match declared-field
+                        ((Some f)
+                         (Cons (fence (clip (module-slice (definition-module f) (sym-signature (definition-sym f)))))
+                               (match (doc f) ((Some d) (list d)) (None '()))))
+                        (None '())))
+                (list (str "*A field of `" record "`" file ".*")))
+   "\n\n"))
+
+;; What a hover says about `name`: of its definition, or of the builtin it
+;; is. A definition the last check saw shows the type the compiler inferred
+;; where no signature is written.
+(: (-> string string string (Option string)))
+(defun (describe path text name)
+  (match (definition path text name)
+    ((Some found)
+     (def at (sym-name-range (definition-sym found)))
+     (Some (definition-text found (bound-at (record-ref at file) name at))))
+    (None (builtin-text name))))
+
+;; The type the last check inferred for the local `b`: at the use written at
+;; `at`, or where it is bound.
+(: (-> string Binder Rng (Option string)))
+(defun (local-type path b at)
+  (match (use-at path (binder-name b) at)
+    ((Some u) (Some (use-type u)))
+    (None (bound-at path (binder-name b) (binder-range b)))))
+
+;; The record, struct or union a type as shown names, if the file sees its
+;; definition: `Leg`, `module/Leg`, `(Pair int)`.
+(: (-> string string string (Option Definition)))
+(defun (type-definition path text shown)
+  (def head
+    (if (string-starts-with? shown "(")
+        (let ()
+          (def words (string-split (string-replace (string-drop shown 1) ")" " ") " "))
+          (loop (:for w words) (:finish (not (= w "")) (Some w)) => None))
+        (Some shown)))
+  (match head
+    ((Some h)
+     (def name (match (string-split-once-last h "/") ((Some (Tuple _ after)) after) (None h)))
+     (if (and (not (= name "")) (char-upper-case? (list-head (string->list name))))
+         (match (definition path text name)
+           ((Some found) #:when (or (= (sym-kind (definition-sym found)) kind-struct)
+                                    (= (sym-kind (definition-sym found)) kind-class))
+            (Some found))
+           (_ None))
+         None))
+    (None None)))
+
+;; `text` after the last `sep` in it, and what is before.
+(: (-> string string (Option (Tuple string string))))
+(defun (string-split-once-last text sep)
+  (def parts (string-split text sep))
+  (def n (vec-length parts))
+  (if (< n 2)
+      None
+      (Some (Tuple (string-join (vec-slice parts 0 (- n 1)) sep) (vec-ref parts (- n 1))))))
+
+;; The `textDocument/hover` result at the LSP position, or null.
+(: (-> string string int int Json))
+(defun (hover-json path text line character)
+  (: (-> string Rng Json))
+  (defun (answer value at)
+    (jobj (list (Tuple "contents" (jobj (list (Tuple "kind" (jstr "markdown")) (Tuple "value" (jstr value)))))
+                (Tuple "range" (range->json at)))))
+  (match (local-at path text line character)
+    ((Some (Tuple b at))
+     (def inferred (local-type path b at))
+     ;; A record's or a struct's definition beside a local of its type.
+     (def of-type
+       (match inferred
+         ((Some t) (match (type-definition path text t)
+                     ((Some found) (list (definition-text found None)))
+                     (None '())))
+         (None '())))
+     (answer (string-join-list (Cons (local-text b inferred (slice-of text (binder-shown b))) of-type) "\n\n---\n\n") at))
+    (None
+     (match (name-at path text (+ line 1) character)
+       (None JsonNull)
+       ((Some (Tuple name at))
+        (def field
+          (if (and (> (string-length name) 1) (string-starts-with? name "."))
+              (field-at path (string-drop name 1) at)
+              None))
+        (match field
+          ;; `(.x r)`: the field read, with its type there.
+          ((Some f)
+           (answer (field-text (field-name f) (field-type f) (field-record f) (type-definition path text (field-record f))) at))
+          (None
+           (def here
+             (match (use-at path name at)
+               ((Some u) #:when (use-generic? u) (list (instantiated name (use-type u))))
+               (_ '())))
+           (match (describe path text name)
+             (None (if (list-empty? here) JsonNull (answer (string-join-list here "\n\n") at)))
+             ((Some described) (answer (string-join-list (Cons described here) "\n\n") at))))))))))

@@ -1,0 +1,344 @@
+;; This Source Code Form is subject to the terms of the Mozilla Public
+;; License, v. 2.0. If a copy of the MPL was not distributed with this
+;; file, You can obtain one at http://mozilla.org/MPL/2.0/.
+;;
+;; As a special exception to the Mozilla Public License, version 2.0, if you
+;; compile your application source code and portions of this software are
+;; embedded into the generated object code or executable form as a normal
+;; consequence of the compilation process (such as inline functions,
+;; templates, generics, or macros), you may redistribute such embedded portions
+;; in such object code or executable form without complying with the source code
+;; availability requirements or notice obligations of Section 3 of the MPL 2.0.
+
+;; (bjoc lsp types) — the types the compiler inferred for a file, from its
+;; last check (`Types.fs` in BjolangLsp).
+;;
+;; - The compiler hands each program it checked to the observer of
+;;   `(bjoc typed-observer)`. The names in it are read off with their types:
+;;   each use of a name, at the type it has there, and each binding, at the
+;;   type it binds.
+;; - A declaration that failed to check has no types, so a name in it has
+;;   none until it checks.
+;; - Types are shown as text when the check ends: the checker's metavariables
+;;   do not outlive it.
+;; - `types-recording` runs on the thread that checks and returns the index.
+;;   `store-types!` keeps it, on the thread that serves requests, which is
+;;   the only one that reads the indexes.
+
+(export Use use-name use-range use-type use-generic?
+        FieldUse field-name field-range field-type field-record
+        Bound TypesIndex empty-index types-recording store-types! use-at bound-at field-at checked-text)
+
+(import (std prelude))
+(import (std mutable map))
+(import (only (bjoc types) HMType tcon tfun))
+(import (only (bjoc typed-ast) TypedExpr TypedPattern TPatternNode TExprNode TDecl TMatchClause TDefMatchArm LocalFun))
+(import (only (bjoc typed-visit) typed-fold))
+(import (only (bjoc unify) prune))
+(import (only (bjoc check-env) Ctx ctx-checker ctx-cells))
+(import (only (bjoc env) Env))
+(import (only (bjoc type-show) show-type))
+(import (only (bjoc typed-observer) set-typed-observer! clear-typed-observer!))
+(import (bjoc lsp text))
+
+(import/class
+  (SrcRange (: Bjolang.Runtime.SrcRange)))
+
+(import/extern
+  (full-path (: System.IO.Path.GetFullPath (-> string string)))
+  (file-stem (: System.IO.Path.GetFileNameWithoutExtension (-> string string))))
+
+;; A name as an expression, and the type it has there. `generic?` when it is
+;; a generic binding, which this use instantiated.
+(type (: Use (Record (: name string)
+                     (: range Rng)
+                     (: type string)
+                     (: generic? bool))))
+
+(: (-> Use string)) (defun (use-name u) (record-ref u name))
+(: (-> Use Rng)) (defun (use-range u) (record-ref u range))
+(: (-> Use string)) (defun (use-type u) (record-ref u type))
+(: (-> Use bool)) (defun (use-generic? u) (record-ref u generic?))
+
+;; A name a form binds, and the type it binds it at. `within` is the binding
+;; form: where the name is written in it is the reader's business.
+(type (: Bound (Record (: name string)
+                       (: within Rng)
+                       (: type string))))
+
+;; A field read, `(.x r)` or `(record-ref r x)`: the field, the form, the
+;; field's type there, and the record's type.
+(type (: FieldUse (Record (: field string)
+                          (: range Rng)
+                          (: type string)
+                          (: record string))))
+
+(: (-> FieldUse string)) (defun (field-name f) (record-ref f field))
+(: (-> FieldUse Rng)) (defun (field-range f) (record-ref f range))
+(: (-> FieldUse string)) (defun (field-type f) (record-ref f type))
+(: (-> FieldUse string)) (defun (field-record f) (record-ref f record))
+
+;; The names of one file with their types, from one check.
+(type (: TypesIndex (Record (: uses (List Use))
+                            (: bounds (List Bound))
+                            (: fields (List FieldUse)))))
+
+;; The index of a file no check typed.
+(: TypesIndex)
+(def empty-index (TypesIndex (uses '()) (bounds '()) (fields '())))
+
+(: (-> SrcRange Rng))
+(defun (rng-of-range r)
+  (Rng (file (.-File r)) (sl (.-StartLine r)) (sc (.-StartColumn r)) (el (.-EndLine r)) (ec (.-EndColumn r))))
+
+;; Whether the compiler invented `name` in place of one the program wrote: a
+;; generated suspending copy `f__bjo`, `unused__4` for `_`.
+(: (-> string bool))
+(defun (invented? name)
+  (or (string-ends-with? name "__bjo") (string-starts-with? name "unused__") (string-starts-with? name "#")))
+
+;; What the program wrote: a renamed binder without its `__12`.
+(: (-> string string))
+(defun (as-written name)
+  (def chars (string->list name))
+  (def digits (loop (:for c (list-reverse chars)) (:while (char-numeric? c)) (:acc n (summing 1)) => n))
+  (def n (string-length name))
+  (if (and (> digits 0)
+           (>= n (+ digits 2))
+           (string-ends-with? (string-take name (- n digits)) "__"))
+      (string-take name (- n (+ digits 2)))
+      name))
+
+;; `text` without each `stem/` that does not follow a word character, `.`,
+;; `/` or `-`: a file's own types by the names it writes, `Leg` rather than
+;; `fields/Leg`.
+(: (-> string string string))
+(defun (unqualified stem text)
+  (def prefix (str stem "/"))
+  (def parts (string-split text prefix))
+  (if (= (vec-length parts) 1)
+      text
+      (loop (:for i (range 1 (vec-length parts)))
+            (:acc out (folding (vec-ref parts 0)
+                               (let ()
+                                 (def before (string-take-right out 1))
+                                 (def joined? (and (not (= before ""))
+                                                   (let ()
+                                                     (def c (list-head (string->list before)))
+                                                     (or (char-alphabetic? c) (char-numeric? c) (char=? c #\_)
+                                                         (char=? c #\.) (char=? c #\/) (char=? c #\-)))))
+                                 (str out (if joined? prefix "") (vec-ref parts i)))))
+        => out)))
+
+;; Reads `decls` into an index of the names in `file`, showing each type as
+;; the check left it.
+(: read-index (-> Ctx Env string (List TDecl) TypesIndex) #:sync)
+(defun (read-index cx env file decls)
+  (def ch (ctx-checker cx))
+  (def reg (record-ref env registry))
+  (def cells (ctx-cells cx))
+  (def stem (file-stem file))
+  (def uses (: (mutablemap) (MutableMap int Use)))
+  (def bounds (: (mutablemap) (MutableMap int Bound)))
+  (def fields (: (mutablemap) (MutableMap int FieldUse)))
+  (: (-> (MutableMap int %a) %a void))
+  (defun (add! m x)
+    (mutablemap-set! m (mutablemap-length m) x))
+  (: (-> SrcRange bool))
+  (defun (in-file? r)
+    (def f (.-File r))
+    (and (not (= f "")) (= (full-path f) file)))
+  (: (-> HMType string))
+  (defun (show t)
+    (def settled (match (try (prune ch reg t) #:catch (System.Exception)) ((Ok p) p) ((Err _) t)))
+    (unqualified stem (show-type cells settled)))
+  (: (-> Symbol SrcRange HMType void))
+  (defun (bind! name within t)
+    (def text (symbol->string name))
+    (when (and (in-file? within) (not (invented? text)))
+      (add! bounds (Bound (name (as-written text)) (within (rng-of-range within)) (type (show t))))))
+  (: (-> TypedPattern void))
+  (defun (pattern p)
+    (match (record-ref p node)
+      ((TPIdent n) (bind! n (record-ref p range) (record-ref p type)))
+      ((TPAs inner n)
+       (bind! n (record-ref p range) (record-ref p type))
+       (pattern inner))
+      ((TPList ps rest) (list-for-each pattern ps) (match rest ((Some q) (pattern q)) (None unit)))
+      ((TPVec ps rest) (list-for-each pattern ps) (match rest ((Some q) (pattern q)) (None unit)))
+      ((TPArray ps rest) (list-for-each pattern ps) (match rest ((Some q) (pattern q)) (None unit)))
+      ((TPTuple ps) (list-for-each pattern ps))
+      ((TPConstruct _ ps) (list-for-each pattern ps))
+      ((TPOr ps) (list-for-each pattern ps))
+      ((TPAnd ps) (list-for-each pattern ps))
+      ((TPRecord _ fs) (loop (:for (Tuple _ q) fs) (:do (pattern q))))
+      ((TPApp _ inner) (pattern inner))
+      (_ unit)))
+  (: (-> (List Symbol) HMType SrcRange void))
+  (defun (parameters names t within)
+    (match (prune ch reg t)
+      ((TFun args _ _ _) #:when (= (list-length args) (list-length names))
+       (loop (:for n names) (:for a args) (:do (bind! n within a))))
+      (_ unit)))
+  (: (-> int TypedExpr int))
+  (defun (node _ e)
+    (def r (record-ref e range))
+    (match (record-ref e node)
+      ((TIdent name targs) #:when (and (in-file? r) (not (invented? (symbol->string name))))
+       (add! uses (Use (name (as-written (symbol->string name))) (range (rng-of-range r)) (type (show (record-ref e type)))
+                       (generic? (not (list-empty? targs))))))
+      ((TGetField target field) #:when (in-file? r)
+       (add! fields (FieldUse (field (symbol->string field)) (range (rng-of-range r)) (type (show (record-ref e type)))
+                              (record (show (record-ref target type))))))
+      ((TLet name _ _ value _) (bind! name r (record-ref value type)))
+      ((TLetMutable name value _) (bind! name r (record-ref value type)))
+      ((TLetRec bindings _) (loop (:for (Tuple name _ _ value) bindings) (:do (bind! name r (record-ref value type)))))
+      ((TLetTuple names value _)
+       (match (prune ch reg (record-ref value type))
+         ((TTuple items _) #:when (= (list-length items) (list-length names))
+          (loop (:for n names) (:for t items) (:do (bind! n r t))))
+         (_ unit)))
+      ((TLambda names _) (parameters names (record-ref e type) r))
+      ((TMatch _ clauses) (loop (:for c clauses) (:do (pattern (record-ref c pattern)))))
+      ((TDefMatch binder _ _ arms)
+       (pattern binder)
+       (loop (:for a arms) (:do (pattern (record-ref a pattern)))))
+      (_ unit))
+    0)
+  (: (-> TypedExpr void))
+  (defun (expr e)
+    (ignore (typed-fold node 0 e)))
+  (: (-> TDecl void))
+  (defun (decl d)
+    (match d
+      ((TModule _ inner _) (list-for-each decl inner))
+      ((TImpl _ _ _ _ _ _ methods _) (list-for-each decl methods))
+      ((TDefun name _ _ _ _ _ _ _ _) #:when (invented? (symbol->string name)) unit)
+      ((TDefun name _ mandatory keywords rest ret effect body r)
+       (def rest-array (match rest ((Some (Tuple _ t)) (list (tcon (string->symbol "Array") (list t)))) (None '())))
+       (def params
+         (list-append (loop (:for (Tuple _ t) mandatory) (:acc out (listing t)) => out)
+                      (list-append (loop (:for (Tuple _ t _) keywords) (:acc out (listing t)) => out) rest-array)))
+       (bind! name r (tfun params ret effect))
+       (loop (:for (Tuple n t) mandatory) (:do (bind! n r t)))
+       (loop (:for (Tuple n t value) keywords) (:do (bind! n r t) (expr value)))
+       (match rest
+         ((Some (Tuple n t)) (bind! n r (tcon (string->symbol "Array") (list t))))
+         (None unit))
+       (expr body))
+      ((TDef name value t r) (bind! name r t) (expr value))
+      ((TDefMutable name value t r) (bind! name r t) (expr value))
+      ((TDefTuple names value t r)
+       (match (prune ch reg t)
+         ((TTuple items _) #:when (= (list-length items) (list-length names))
+          (loop (:for n names) (:for x items) (:do (bind! n r x))))
+         (_ unit))
+       (expr value))
+      ((TDefPattern p value _ _) (pattern p) (expr value))
+      (_ unit)))
+  (list-for-each decl decls)
+  (: (-> (MutableMap int %a) (List %a)))
+  (defun (listed m)
+    (loop (:for i (range 0 (mutablemap-length m))) (:acc out (listing (mutablemap-ref m i))) => out))
+  (TypesIndex (uses (listed uses)) (bounds (listed bounds)) (fields (listed fields))))
+
+;; Each file's index, from its last check, by full path.
+(def by-file (: (mutablemap) (MutableMap string TypesIndex)))
+
+;; Each file's text as its last check read it: where an index's ranges are.
+(def checked-texts (: (mutablemap) (MutableMap string string)))
+
+;; The text of `path` its last check read, if it was checked.
+(: (-> string (Option string)))
+(defun (checked-text path)
+  (mutablemap-try-ref checked-texts (full-path path)))
+
+;; Runs `check` with the compiler handing over what it checked. Returns what
+;; `check` returns, and the index of the names in `path` it typed.
+;; - The first program with names in the file is the file's: one checked
+;;   before it is a dependency's.
+;; - A check that got no further than the reader returns `empty-index`.
+;; - Raises what `check` raises, once the observer is removed.
+(: types-recording (-> string (-> %a) (Tuple %a TypesIndex)) #:sync)
+(defun (types-recording path check)
+  (def full (full-path path))
+  (def found (: (mutablemap) (MutableMap int TypesIndex)))
+  (set-typed-observer!
+   (fun (cx env decls)
+     (unless (mutablemap-contains? found 0)
+       (def index (read-index cx env full decls))
+       (unless (and (list-empty? (record-ref index uses)) (list-empty? (record-ref index bounds))
+                    (list-empty? (record-ref index fields)))
+         (mutablemap-set! found 0 index)))))
+  (def result (try (check) #:catch (System.Exception)))
+  (clear-typed-observer!)
+  (match result
+    ((Ok r) (Tuple r (option-ref-or (mutablemap-try-ref found 0) empty-index)))
+    ((Err e) (raise e))))
+
+;; Keeps `index` as the types of `path`, whose text the check read was
+;; `text`.
+(: (-> string string TypesIndex void))
+(defun (store-types! path text index)
+  (def full (full-path path))
+  (mutablemap-set! by-file full index)
+  (mutablemap-set! checked-texts full text))
+
+;; Whether `inner` is within `outer`.
+(: (-> Rng Rng bool))
+(defun (holds? inner outer)
+  (and (or (> (record-ref inner sl) (record-ref outer sl))
+           (and (= (record-ref inner sl) (record-ref outer sl)) (>= (record-ref inner sc) (record-ref outer sc))))
+       (or (< (record-ref inner el) (record-ref outer el))
+           (and (= (record-ref inner el) (record-ref outer el)) (<= (record-ref inner ec) (record-ref outer ec))))))
+
+(: (-> Rng int))
+(defun (size r)
+  (+ (* (- (record-ref r el) (record-ref r sl)) 100000) (- (record-ref r ec) (record-ref r sc))))
+
+(: (-> string (Option TypesIndex)))
+(defun (index-of path)
+  (mutablemap-try-ref by-file (full-path path)))
+
+;; The use of `name` written at `at`, if the last check typed it.
+(: (-> string string Rng (Option Use)))
+(defun (use-at path name at)
+  (match (index-of path)
+    ((Some index)
+     (loop (:for u (record-ref index uses))
+           (:finish (and (= (record-ref u name) name)
+                         (= (record-ref (record-ref u range) sl) (record-ref at sl))
+                         (= (record-ref (record-ref u range) sc) (record-ref at sc)))
+                    (Some u))
+       => None))
+    (None None)))
+
+;; The type `name`, written at `at` in its binding form, is bound at: the
+;; innermost binding of that name that holds it.
+(: (-> string string Rng (Option string)))
+(defun (bound-at path name at)
+  (match (index-of path)
+    ((Some index)
+     (loop (:for b (record-ref index bounds))
+           (:when (and (= (record-ref b name) name) (holds? at (record-ref b within))))
+           (:acc best (folding (: None (Option Bound))
+                               (match best
+                                 ((Some x) #:when (<= (size (record-ref x within)) (size (record-ref b within))) best)
+                                 (_ (Some b)))))
+       => (match best ((Some b) (Some (record-ref b type))) (None None))))
+    (None None)))
+
+;; The field read written at `at`: the innermost one of `field` whose form
+;; holds it.
+(: (-> string string Rng (Option FieldUse)))
+(defun (field-at path field at)
+  (match (index-of path)
+    ((Some index)
+     (loop (:for f (record-ref index fields))
+           (:when (and (= (record-ref f field) field) (holds? at (record-ref f range))))
+           (:acc best (folding (: None (Option FieldUse))
+                               (match best
+                                 ((Some x) #:when (<= (size (record-ref x range)) (size (record-ref f range))) best)
+                                 (_ (Some f)))))
+       => best))
+    (None None)))
