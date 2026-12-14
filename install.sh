@@ -191,7 +191,8 @@ build() {
 # - The seed must run on the runtime it compiles against: bjoc shares the
 #   runtime with the modules it loads, and .NET does not load a second copy
 #   of an assembly. A seed carries its runtime as runtime.NAME.dll beside
-#   main.exe.
+#   main.exe. An install's are rewritten into its composite image, so the
+#   runtime it was built on is compared instead: the copy in its home.
 # - When those copies differ from the tree's runtime, stage 0 is a copy of
 #   the seed with the tree's runtime in their place. It runs with
 #   ReadyToRun off: a composite image rejects a changed component, and the
@@ -217,7 +218,9 @@ fi
 seed_dir=$(dirname "$seed")
 runtime_names=(BjolangRuntime SchemeList BjoString BjoRx)
 for name in "${runtime_names[@]}"; do
-    if [ -f "$seed_dir/runtime.$name.dll" ] && ! cmp -s "$seed_dir/runtime.$name.dll" "$tree/runtime/$name.dll"; then
+    carried="$seed_dir/home/runtime/$name.dll"
+    [ -f "$carried" ] || carried="$seed_dir/runtime.$name.dll"
+    if [ -f "$carried" ] && ! cmp -s "$carried" "$tree/runtime/$name.dll"; then
         cp -a "$seed_dir/." "$work/stage0"
         for n in "${runtime_names[@]}"; do cp "$tree/runtime/$n.dll" "$work/stage0/runtime.$n.dll"; done
         seed="$work/stage0/main.exe"
