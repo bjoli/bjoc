@@ -1639,6 +1639,44 @@ def run_server_matches_alone():
                           f"{(alone_gone[2] + alone_gone[3])[-300:]!r}")
     shutil.rmtree(gone, ignore_errors=True)
 
+    # Two projects built in turn in one server, one of them edited between.
+    # Each graph build must report what it built as a build alone does: a
+    # server that found a build stale only after it had written its modules
+    # once refused it, and the client built again and found them current.
+    turns = work / "turns"
+
+    def turns_case(env):
+        shutil.rmtree(turns, ignore_errors=True)
+        for p in ("one", "two"):
+            (turns / p).mkdir(parents=True)
+            (turns / p / "a.bjo").write_text('(export a)\n(: a (-> int))\n(defun (a) 1)\n')
+            (turns / p / "b.bjo").write_text('(import "a.bjo")\n(export b)\n(: b (-> int))\n(defun (b) (+ (a) 1))\n')
+
+        def build(p):
+            res = subprocess.run(["dotnet", str(COMPILER_DLL), "--build-graph", str(turns / p / "a.bjo"),
+                                  str(turns / p / "b.bjo")], env=env, capture_output=True, text=True)
+            return (p, res.returncode, sorted(line.replace(str(turns), "") for line in res.stdout.splitlines()
+                                              if str(turns) in line))
+
+        COMPILER_SLOTS.acquire(1)
+        try:
+            said = [build("one"), build("two"), build("one")]
+            time.sleep(0.01)
+            (turns / "one" / "a.bjo").write_text('(export a)\n(: a (-> int))\n(defun (a) 2)\n')
+            said += [build("one"), build("two")]
+        finally:
+            COMPILER_SLOTS.release()
+        return said
+
+    alone_turns = turns_case(dict(os.environ, BJOLANG_SERVE="0"))
+    served_turns = turns_case(dict(os.environ, BJOLANG_SERVE="wait", BJOLANG_SERVE_IDLE="5",
+                                   BJOLANG_TEST_SERVER=str(os.getpid())))
+    s_total += 1
+    if alone_turns != served_turns:
+        s_failed += 1
+        s_failures.append(f"two projects in turn: the server said {served_turns!r}, builds alone said {alone_turns!r}")
+    shutil.rmtree(turns, ignore_errors=True)
+
     return "serversame", s_total, s_failed, s_failures
 
 def run_staleness():
