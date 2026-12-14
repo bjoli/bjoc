@@ -183,12 +183,13 @@ cleanup() {
 trap cleanup EXIT
 
 # Builds the commit in a new worktree NAME with COMPILER (empty: the F#
-# compiler), and FALLBACK (empty: the F# fallback stays on). The caller's
-# BJOLANG_COMPILER and BJOC_FALLBACK are not passed on.
+# compiler), and FALLBACK (empty: the F# fallback stays on). REV, if given,
+# is built instead of the commit. The caller's BJOLANG_COMPILER and
+# BJOC_FALLBACK are not passed on.
 build() {
-    local name=$1 compiler=$2 fallback=$3
+    local name=$1 compiler=$2 fallback=$3 rev=${4:-$commit}
     local dir="$work/$name"
-    git -C "$here" worktree add --quiet --detach "$dir" "$commit"
+    git -C "$here" worktree add --quiet --detach "$dir" "$rev"
     worktrees+=("$dir")
     local start=$SECONDS
     local vars=(-u BJOLANG_COMPILER -u BJOC_FALLBACK)
@@ -201,9 +202,26 @@ build() {
     say "$name built in $((SECONDS - start)) s"
 }
 
+# Stage 1 is built by the installed bjoc. A bjoc types externs against the
+# runtime it runs on, and the installed one carries its own, so it cannot
+# build sources that call what the tree's runtime added since. When the
+# tree's runtime differs from that copy, the installed bjoc first builds its
+# own commit as stage 0, which runs on the tree's runtime, and stage 0
+# builds stage 1.
 seed=""
-if [ -n "$current" ]; then seed="$installs/$current/main.exe"; fi
-say "installing $short with Bjolang $(git -C "$tree" rev-parse --short HEAD) (stage 1 is built by ${current:-the F# compiler})"
+seeded_by="the F# compiler"
+stage0=""
+if [ -n "$current" ]; then
+    seed="$installs/$current/main.exe"
+    seeded_by=$current
+    if ! cmp -s "$installs/$current/home/bin/compiler/BjolangRuntime.dll" "$tree/bin/compiler/BjolangRuntime.dll"; then
+        stage0=$installed
+        [ -n "$stage0" ] && [ "$stage0" != unknown ] \
+            || die "the runtime differs from the one $current carries, and its commit is unknown, so there is no stage 0 to build"
+        seeded_by="$current through stage 0, its commit on the tree's runtime"
+    fi
+fi
+say "installing $short with Bjolang $(git -C "$tree" rev-parse --short HEAD) (stage 1 is built by $seeded_by)"
 nofallback=/nonexistent/Bjolang.dll
 
 # 2. The installation it carries.
@@ -221,7 +239,11 @@ done
 printf '%s\n' "$fsharp" > "$staged/fallback-compiler"
 say "copied the library and runtime of $tree"
 
-# Stage 1 and stage 2.
+# Stage 0, stage 1 and stage 2.
+if [ -n "$stage0" ]; then
+    build stage0 "$seed" "$fsharp" "$stage0"
+    seed="$work/stage0/src/main.exe"
+fi
 build stage1 "$seed" "$fsharp"
 build stage2 "$work/stage1/src/main.exe" "$nofallback"
 
