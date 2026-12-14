@@ -1792,6 +1792,7 @@ def test_runtime(work, c):
     c.says("which then has workstation GC", run_bjo(app, "run"), "workstation")
     c.that("and a runtimeconfig with only the defaults",
            "System.GC.Server" not in runtimeconfig_of(app)
+           and "CallCountThreshold" not in runtimeconfig_of(app)
            and '"System.Runtime.TieredCompilation.CallCountingDelayMs": 0' in runtimeconfig_of(app),
            runtimeconfig_of(app))
 
@@ -1799,6 +1800,12 @@ def test_runtime(work, c):
     c.worked("build with .NET's call-counting delay", run_bjo(app, "build"))
     c.that("the delay the manifest gives replaces the default",
            '"System.Runtime.TieredCompilation.CallCountingDelayMs": 100' in runtimeconfig_of(app),
+           runtimeconfig_of(app))
+
+    runtime_manifest(app, "(call-count-threshold 200)")
+    c.worked("build with a call-count threshold", run_bjo(app, "build"))
+    c.that("the runtimeconfig has the threshold",
+           '"System.Runtime.TieredCompilation.CallCountThreshold": 200' in runtimeconfig_of(app),
            runtimeconfig_of(app))
 
     # The standard library is precompiled, and without tiering its code is
