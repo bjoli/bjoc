@@ -31,15 +31,18 @@
 ;; - `submit!` and `next-done` are called from one thread.
 ;; - The workers end with the graph build (`release-workers`), but in a
 ;;   compile server: there they wait for its next graph build
-;;   (`acquire-workers`), which keeps their JIT-compiled code. A kept
-;;   worker forgets every module assembly it read before it takes a job of
-;;   another build (`reset-line`).
+;;   (`acquire-workers`), which keeps their JIT-compiled code, and are
+;;   stopped when none comes within `kept-workers-idle`
+;;   (`stop-idle-workers!`). A kept worker forgets every module assembly it
+;;   read, and returns the memory to the system, as soon as the build ends
+;;   (`reset-line`).
 
 (export Workers
         graph-worker?
         set-pool-key!
         acquire-workers
         release-workers
+        stop-idle-workers!
         submit!
         next-done
         graph-worker-main)
@@ -62,6 +65,7 @@
   (ThreadStart (: System.Threading.ThreadStart))
   (Thread (: System.Threading.Thread (-> ThreadStart Thread)))
   (TimeSpan (: System.TimeSpan))
+  (GCCollectionMode (: System.GCCollectionMode))
   ((Queue %a) (: System.Collections.Concurrent.BlockingCollection)))
 
 (import/extern
@@ -92,6 +96,8 @@
   (thread-start! (: System.Threading.Thread.Start (-> Thread void)))
   (set-background! (: System.Threading.Thread.IsBackground (-> Thread bool void) #:set))
   (working-set (: System.Environment.WorkingSet (-> long) #:get))
+  (tick-ms (: System.Environment.TickCount64 (-> long) #:get))
+  (gc-collect (: System.GC.Collect (-> int GCCollectionMode bool bool void)))
   (jit-count (: System.Runtime.JitInfo.GetCompiledMethodCount (-> bool long)))
   (jit-ms (: System.Runtime.JitInfo.GetCompilationTime (-> bool TimeSpan))))
 
@@ -114,6 +120,12 @@
 ;; The memory above which a worker exits instead of starting another build.
 (: long)
 (def worker-memory-limit 1610612736L)
+
+;; The milliseconds kept workers wait for another graph build before they
+;; are stopped (`stop-idle-workers!`). An idle worker holds hundreds of
+;; megabytes.
+(: long)
+(def kept-workers-idle 60000L)
 
 ;; Whether this process is a worker (`graph-worker-main`).
 (def/mutable worker? #f)
@@ -223,27 +235,36 @@
 ;; The workers the last graph build left, and the key it ran under.
 (def/mutable kept (: None (Option (Tuple string Workers))))
 
+;; When the workers of `kept` were kept, in `tick-ms`.
+(def/mutable kept-at 0L)
+
 ;; Notes the key of the request a compile server runs: a graph build of a
 ;; request with the same key may take the workers of an earlier one.
 (: (-> string void))
 (defun (set-pool-key! key)
   (set! pool-key (Some key)))
 
-;; Whether the idle worker `p` forgot what it read and answered: it is
-;; alive, and below `worker-memory-limit`.
+;; Asks the idle worker `p` to forget what it read (`reset-line`). It does
+;; so while it waits for the next build, and answers `done` (`reset?`).
+;; - A worker that has exited is left to `reset?`.
+(: (-> Process void) #:sync)
+(defun (send-reset! p)
+  (ignore (try (let ()
+                 (def input (process-input p))
+                 (write-line input reset-line)
+                 (writer-flush input))
+               #:catch (System.Exception))))
+
+;; Whether the worker `p`, sent `reset-line` (`send-reset!`), answered
+;; `done`: it is alive, and was below `worker-memory-limit`.
 (: (-> Process bool) #:sync)
 (defun (reset? p)
-  (match (try (let ()
-                (def input (process-input p))
-                (write-line input reset-line)
-                (writer-flush input)
-                (await-line (process-output p) done-line))
-              #:catch (System.Exception))
+  (match (try (await-line (process-output p) done-line) #:catch (System.Exception))
     ((Ok answered) answered)
     ((Err _) #f)))
 
-;; `ws`, the kept workers, ready for another build: each is reset
-;; (`reset?`), and one that does not answer is replaced by a new worker.
+;; `ws`, the kept workers, ready for another build: each answered its reset
+;; (`reset?`), or is replaced by a new worker.
 (: (-> Workers Workers))
 (defun (refreshed ws)
   (def done (record-ref ws done))
@@ -269,8 +290,8 @@
            (given (mutablemap)) (busy (mutablemap)) (owners (mutablemap))))
 
 ;; `n` workers for a graph build: those the last build of a request with
-;; this key left (`release-workers`), reset, if there were `n`; else new
-;; ones (`start-workers`).
+;; this key left (`release-workers`), once reset, if there were `n`; else
+;; new ones (`start-workers`).
 (: (-> int Workers))
 (defun (acquire-workers n)
   (def found kept)
@@ -285,12 +306,27 @@
     (_ (start-workers n))))
 
 ;; Ends a graph build's use of `ws`: a compile server keeps them for its
-;; next graph build; any other process stops them.
+;; next graph build, and resets them now (`send-reset!`), so that they hold
+;; little memory while they wait; any other process stops them.
 (: (-> Workers void))
 (defun (release-workers ws)
   (match pool-key
-    ((Some key) (set! kept (Some (Tuple key ws))))
+    ((Some key)
+     (loop (:for p (record-ref ws processes)) (:do (send-reset! p)))
+     (set! kept (Some (Tuple key ws)))
+     (set! kept-at tick-ms))
     (None (stop-workers ws))))
+
+;; Stops the kept workers when no graph build has taken them for
+;; `kept-workers-idle`. A compile server calls it while it waits for a
+;; compile, on the thread that runs them.
+(: (-> void))
+(defun (stop-idle-workers!)
+  (match kept
+    ((Some (Tuple _ ws)) #:when (>= (- tick-ms kept-at) kept-workers-idle)
+     (set! kept None)
+     (stop-workers ws))
+    (_ unit)))
 
 ;; Stops the workers of `ws`, and waits for their processes to exit.
 (: (-> Workers void))
@@ -350,7 +386,8 @@
 ;; input with `run`, and writes `done` to standard output after it.
 ;; - Writes `ready` first, once it has loaded bjoc's module assemblies
 ;;   (`load-module-assemblies`).
-;; - On `reset-line`, calls `reset` and writes `done`; above
+;; - On `reset-line`, calls `reset`, returns the memory it freed to the
+;;   system with a compacting collection, and writes `done`; above
 ;;   `worker-memory-limit` it exits instead.
 ;; - What a command line writes to standard output goes to standard error,
 ;;   which the worker shares with the graph build.
@@ -373,6 +410,7 @@
          ((> working-set worker-memory-limit) 0)
          (else
           (reset)
+          (gc-collect 2 GCCollectionMode.Aggressive #t #t)
           (write-string out (str done-line "\n"))
           (flush-port out)
           (next))))
