@@ -17,6 +17,7 @@
 #   ./build_runtime.sh           publish it if any of its sources is newer
 #   ./build_runtime.sh --force   publish it, and let MSBuild decide what is current
 #   ./build_runtime.sh --path    print where it is, and build nothing
+#   ./build_runtime.sh --rid     print the platform, as linux-x64, and build nothing
 #
 # - Each assembly is precompiled with ReadyToRun on its own, not in a
 #   composite image: `bjo publish` copies the runtime without an image beside
@@ -31,11 +32,6 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUNTIME_DIR="$ROOT/runtime"
 RUNTIME_DLL="$RUNTIME_DIR/BjolangRuntime.dll"
 PROJECT="$ROOT/BjolangRuntime/BjolangRuntime.csproj"
-
-if [ "$1" = "--path" ]; then
-    echo "$RUNTIME_DIR"
-    exit 0
-fi
 
 # The portable runtime identifier for this machine, which is what ReadyToRun
 # needs: it precompiles for one platform, with a crossgen package that exists
@@ -61,6 +57,21 @@ portable_rid() {
 
     echo "$os-$arch"
 }
+
+if [ "$1" = "--path" ]; then
+    echo "$RUNTIME_DIR"
+    exit 0
+fi
+
+if [ "$1" = "--rid" ]; then
+    portable_rid || { echo "build_runtime.sh: no runtime identifier for $(uname -s) $(uname -m)" >&2; exit 1; }
+    exit 0
+fi
+
+# A release has the runtime published and not its sources.
+if [ ! -f "$PROJECT" ]; then
+    exit 0
+fi
 
 # Whether a C# source or project of the runtime is newer than it. `obj` and
 # `bin` are skipped: a build writes generated C# into them.

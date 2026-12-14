@@ -23,15 +23,17 @@
 #
 # The steps. Any that fails leaves bin/ as it was.
 # 1. Rejects REV unless the installed commit is an ancestor of it (--force
-#    skips the check). An install with no commit recorded may be replaced
-#    by any.
+#    skips the check). An install with no commit recorded, or one this
+#    repository does not have (a release, in a shallow clone), may be
+#    replaced by any.
 # 2. The installation the install carries (`home`): a copy of this tree's
 #    lib/ and runtime/, with their file times, after build_runtime.sh has
 #    brought the runtime up to date. Every step below builds and tests
 #    against it (BJOLANG_HOME), so the standard library bjoc runs on is the
 #    one it compiles against.
 #    Stage 1: checks REV out in a worktree of its own, and builds it with
-#    the installed bjoc (or --seed).
+#    the installed bjoc (or --seed), moved onto the tree's runtime first if
+#    it carries another (stage 0).
 # 3. Stage 2: builds REV again, in a second worktree, with stage 1. This is
 #    what is installed.
 # 4. bundle.sh --r2r makes a copy of stage 2 that runs from any directory.
@@ -39,8 +41,8 @@
 # 6. The copy runs the full run_tests.py and run_bjo_tests.py in this tree.
 #    A run_tests.py failure, of a check or of a numbered test, must be
 #    listed in REV's install-known-failures.txt; run_bjo_tests.py must pass
-#    whole. The library in `home` must be current before them
-#    (build_std.sh makes it so), and they must leave it as it was.
+#    whole. The copy first builds what of the library in `home` is not
+#    current, and the tests must leave it as it was.
 # 7. The copy goes to installs/ID, with INSTALL-INFO, and bin becomes a
 #    symbolic link to it, in one rename.
 #
@@ -147,7 +149,8 @@ fi
 short=$(git rev-parse --short "$commit")
 installed=""
 if [ -n "$current" ]; then installed=$(info "$installs/$current" commit); fi
-if [ "$force" = 0 ] && [ -n "$installed" ] && [ "$installed" != unknown ]; then
+if [ "$force" = 0 ] && [ -n "$installed" ] && [ "$installed" != unknown ] \
+       && git cat-file -e "$installed^{commit}" 2>/dev/null; then
     if [ "$installed" = "$commit" ]; then
         die "$short is installed already (--force installs it again)"
     fi
@@ -167,31 +170,40 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Builds the commit in a new worktree NAME with the bjoc COMPILER. REV, if
-# given, is built instead of the commit. The caller's BJOLANG_COMPILER is not
-# passed on.
+# Builds the commit in a new worktree NAME with the bjoc COMPILER. Any
+# further arguments are VAR=VALUE settings for the build. The caller's
+# BJOLANG_COMPILER is not passed on.
 build() {
-    local name=$1 compiler=$2 rev=${3:-$commit}
+    local name=$1 compiler=$2
+    shift 2
     local dir="$work/$name"
-    git -C "$here" worktree add --quiet --detach "$dir" "$rev"
+    git -C "$here" worktree add --quiet --detach "$dir" "$commit"
     worktrees+=("$dir")
     local start=$SECONDS
-    if ! (cd "$dir" && env BJOLANG_COMPILER="$compiler" BJOLANG_HOME="$staged" "$bjo" build > "$logs/$name.log" 2>&1); then
+    if ! (cd "$dir" && env "$@" BJOLANG_COMPILER="$compiler" BJOLANG_HOME="$staged" "$bjo" build > "$logs/$name.log" 2>&1); then
         die "$name failed to build; see $logs/$name.log"
     fi
     [ -f "$dir/src/main.exe" ] || die "$name built no src/main.exe; see $logs/$name.log"
     say "$name built in $((SECONDS - start)) s"
 }
 
-# Stage 1 is built by the installed bjoc, or --seed. A bjoc types externs
-# against the runtime it runs on, and the installed one carries its own, so
-# it cannot build sources that call what the tree's runtime added since. When
-# the tree's runtime differs from that copy, the installed bjoc first builds
-# its own commit as stage 0, which runs on the tree's runtime, and stage 0
-# builds stage 1.
+# Stage 1 is built by the installed bjoc, or --seed: the seed.
+# - The seed must run on the runtime it compiles against: bjoc shares the
+#   runtime with the modules it loads, and .NET does not load a second copy
+#   of an assembly. A seed carries its runtime as runtime.NAME.dll beside
+#   main.exe.
+# - When those copies differ from the tree's runtime, stage 0 is a copy of
+#   the seed with the tree's runtime in their place. It runs with
+#   ReadyToRun off: a composite image rejects a changed component, and the
+#   component assemblies keep their IL.
+# - Stage 0 works while the tree's runtime keeps what the seed calls. A
+#   runtime that removed or changed it needs a seed built from a commit
+#   between the two.
+(cd "$tree" && ./build_runtime.sh) > "$logs/build_runtime.log" 2>&1 \
+    || die "build_runtime.sh failed; see $logs/build_runtime.log"
 seed=""
 seeded_by=""
-stage0=""
+seed_env=()
 if [ -n "$seed_arg" ]; then
     [ -f "$seed_arg" ] || die "--seed: $seed_arg is not there"
     seed=$seed_arg
@@ -199,38 +211,36 @@ if [ -n "$seed_arg" ]; then
 elif [ -n "$current" ]; then
     seed="$installs/$current/main.exe"
     seeded_by=$current
-    (cd "$tree" && ./build_runtime.sh) > "$logs/build_runtime.log" 2>&1 \
-        || die "build_runtime.sh failed; see $logs/build_runtime.log"
-    if ! cmp -s "$installs/$current/home/runtime/BjolangRuntime.dll" "$tree/runtime/BjolangRuntime.dll"; then
-        stage0=$installed
-        [ -n "$stage0" ] && [ "$stage0" != unknown ] \
-            || die "the runtime differs from the one $current carries, and its commit is unknown, so there is no stage 0 to build"
-        seeded_by="$current through stage 0, its commit on the tree's runtime"
-    fi
 else
     die "there is no installed bjoc to build stage 1; run ./bootstrap.sh, or pass --seed"
 fi
+seed_dir=$(dirname "$seed")
+runtime_names=(BjolangRuntime SchemeList BjoString BjoRx)
+for name in "${runtime_names[@]}"; do
+    if [ -f "$seed_dir/runtime.$name.dll" ] && ! cmp -s "$seed_dir/runtime.$name.dll" "$tree/runtime/$name.dll"; then
+        cp -a "$seed_dir/." "$work/stage0"
+        for n in "${runtime_names[@]}"; do cp "$tree/runtime/$n.dll" "$work/stage0/runtime.$n.dll"; done
+        seed="$work/stage0/main.exe"
+        seed_env=(DOTNET_ReadyToRun=0)
+        seeded_by="$seeded_by on the tree's runtime (stage 0)"
+        break
+    fi
+done
 say "installing $short (stage 1 is built by $seeded_by)"
 
 # 2. The installation it carries.
-(cd "$tree" && ./build_runtime.sh) > "$logs/build_runtime.log" 2>&1 \
-    || die "build_runtime.sh failed; see $logs/build_runtime.log"
 staged="$work/home"
 mkdir -p "$staged/runtime"
 cp -a "$tree/lib" "$staged/lib"
-for name in BjolangRuntime SchemeList BjoString BjoRx; do
+for name in "${runtime_names[@]}"; do
     for ext in dll pdb xml; do
         if [ -f "$tree/runtime/$name.$ext" ]; then cp -a "$tree/runtime/$name.$ext" "$staged/runtime/"; fi
     done
 done
 say "copied the library and runtime of $tree"
 
-# Stage 0, stage 1 and stage 2.
-if [ -n "$stage0" ]; then
-    build stage0 "$seed" "$stage0"
-    seed="$work/stage0/src/main.exe"
-fi
-build stage1 "$seed"
+# Stage 1 and stage 2.
+build stage1 "$seed" "${seed_env[@]}"
 build stage2 "$work/stage1/src/main.exe"
 
 # 4. The copy.
@@ -246,11 +256,12 @@ staged="$candidate/home"
 build stage3 "$candidate/main.exe"
 
 # 6. The tests. The library the install carries is the one its main.exe
-# links, so it must be current before them, and nothing may change it.
-dotnet "$candidate/main.exe" --build-graph "$staged/lib" --dry-run > "$logs/std-check.log" 2>&1 \
-    || die "the library check failed; see $logs/std-check.log"
-grep -q '^Graph: [0-9]* modules, 0 to build' "$logs/std-check.log" \
-    || die "the library copied from $tree is not current: $(grep -m1 '^Graph:' "$logs/std-check.log"); run build_std.sh there first"
+# links: main.exe builds what of it is not current first, and the tests
+# must not change it.
+start=$SECONDS
+BJOLANG_HOME="$staged" BJOLANG_SERVE=0 dotnet "$candidate/main.exe" --build-graph "$staged/lib" --quiet \
+    > "$logs/std.log" 2>&1 || die "the library failed to build; see $logs/std.log"
+say "the library is current ($((SECONDS - start)) s)"
 library() { (cd "$staged" && find lib runtime -type f -printf '%p %s %T@\n' | sort | md5sum); }
 before=$(library)
 start=$SECONDS
