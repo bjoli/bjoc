@@ -1,0 +1,974 @@
+;; (bjoc typed-interface) — the typed section of a module's interface file:
+;; what the module publishes, as resolved and keyed data instead of source
+;; text (typed-bjoi-design.org).
+;;
+;; - `TypedInterface` holds the section. `library-metadata` fills it in from
+;;   the module's checked `Env` and `Registry`.
+;; - `encode-typed` writes it, with names as indices into the metadata
+;;   section's string table. `decode-typed` reads it back.
+;; - `ground` replaces each solved cell of a type by its solution, as the
+;;   published text does: an unsolved type cell becomes `object`, an unsolved
+;;   effect cell `EPoly`, and an unsolved unit cell is dropped.
+;; - The section starts with its own version, `typed-section-version`. A
+;;   reader skips a section of another version.
+
+(export TypedKind
+        TypedTypeDef
+        TypeRef
+        ClassAlias
+        TypedTrait
+        TypedImpl
+        TypedDef
+        TypedGrammar
+        TypedInterface
+        typed-section-version
+        empty-typed-interface
+        ground
+        encode-typed
+        decode-typed
+        check-typed-roundtrip?
+        check-roundtrip)
+
+(import (std prelude))
+(import (std mutable map))
+(import (bjoc ast))
+(import (bjoc types))
+(import (bjoc registry))
+(import (only (bjoc env) FunMeta))
+(import (only (bjoc unit-table) Factor Quantity Dimension UnitEntry PrefixEntry factor-of-texts))
+(import (only (std rational) rational-num rational-den))
+(import (only (bjoc fail) fail))
+
+(import/class
+  (MemoryStream (: System.IO.MemoryStream (-> MemoryStream)))
+  (ClrString (: System.String))
+  (SrcRange (: Bjolang.Runtime.SrcRange (-> ClrString int int int int ClrString int int SrcRange) #:no-raise)))
+
+(import/extern
+  (clr-string (: BjolangRuntime.StringToClr (-> string ClrString) #:no-raise))
+  (from-clr (: BjolangRuntime.StringFromClr (-> ClrString string) #:no-raise)))
+
+;; ---------------------------------------------------------------------------
+;; The section
+;; ---------------------------------------------------------------------------
+
+;; The version of the section's layout. Raise it with every change to the
+;; encoding.
+(: typed-section-version int)
+(def typed-section-version 1)
+
+;; What a type is, as the registry holds it.
+;; - `TkRecord`: the fields, whether it is a struct, and the mutable fields.
+;; - `TkUnion`: each case by its key, with its arguments.
+(type (: TypedKind (Union (: TkAlias HMType)
+                          (: TkNewtype HMType)
+                          (: TkRecord (List (Tuple Symbol HMType)) bool (List Symbol))
+                          (: TkUnion (List (Tuple Symbol (List HMType)))))))
+
+;; A type the module declares and exports.
+;; - `key`: its key. `name`: its bare name.
+;; - `params`: its parameters, as the registry holds them (`'a`).
+;; - `opaque`: who may use its representation, when it is `#:opaque`.
+;; - `carries`: the .NET exceptions of `#:carries`.
+(type (: TypedTypeDef (Record (: key Symbol)
+                              (: name Symbol)
+                              (: params (List Symbol))
+                              (: rec bool)
+                              (: kind TypedKind)
+                              (: opaque (Option (List AccessScope)))
+                              (: carries (List string)))))
+
+;; Another module's type the module passes on, by its key and origin
+;; module. `visible` is the name a re-export gives it, or "" for a type it
+;; only carries.
+(type (: TypeRef (Record (: visible string)
+                         (: key Symbol)
+                         (: origin-module string))))
+
+;; An exported `import/class` alias: the .NET type it names, over its
+;; parameters.
+(type (: ClassAlias (Record (: alias Symbol)
+                            (: type-params (List Symbol))
+                            (: clr-name string))))
+
+;; An exported trait. `info` has no `defaults`: they stay code. Each
+;; deprecated method is given by its key, with its replacement.
+(type (: TypedTrait (Record (: key Symbol)
+                            (: info TraitInfo)
+                            (: deprecations (List (Tuple Symbol string))))))
+
+;; A published implementation, by its trait and key.
+(type (: TypedImpl (Record (: trait Symbol)
+                           (: key string)
+                           (: target HMType)
+                           (: assocs (Map Symbol HMType))
+                           (: impl-target (Option ImplTarget)))))
+
+;; An exported binding (`PubDef`): its scheme and, for a function with
+;; keyword or rest parameters, their types.
+(type (: TypedDef (Record (: name Symbol)
+                          (: scheme Scheme)
+                          (: meta (Option FunMeta))
+                          (: origin (Option (Tuple string string)))
+                          (: method bool)
+                          (: mutable bool)
+                          (: implicit bool)
+                          (: deprecated string))))
+
+;; An exported grammar's productions, by their type keys, its own first.
+(type (: TypedGrammar (Record (: name Symbol)
+                              (: productions (List (Tuple Symbol GrammarProduction))))))
+
+;; The typed section.
+;; - `classes`: the `import/class` declarations published for bodies.
+;; - `externs`: the `import/extern` declarations, exported or published for
+;;   bodies.
+;; - `dimensions`, `units`, `prefixes`: the module's own unit declarations.
+(type (: TypedInterface (Record (: types (List TypedTypeDef))
+                                (: type-refs (List TypeRef))
+                                (: class-aliases (List ClassAlias))
+                                (: classes (List ClrClassInfo))
+                                (: externs (List ClrExternInfo))
+                                (: traits (List TypedTrait))
+                                (: impls (List TypedImpl))
+                                (: defs (List TypedDef))
+                                (: grammars (List TypedGrammar))
+                                (: dimensions (List Dimension))
+                                (: units (List UnitEntry))
+                                (: prefixes (List PrefixEntry)))))
+
+(: (-> TypedInterface))
+(defun (empty-typed-interface)
+  (TypedInterface (types '()) (type-refs '()) (class-aliases '()) (classes '()) (externs '()) (traits '())
+                  (impls '()) (defs '()) (grammars '()) (dimensions '()) (units '()) (prefixes '())))
+
+;; ---------------------------------------------------------------------------
+;; Grounding
+;; ---------------------------------------------------------------------------
+
+(def object-sym (string->symbol "object"))
+
+;; `t` with each solved cell replaced by its solution. See the module's
+;; comment for unsolved cells.
+(: (-> Cells HMType HMType))
+(defun (ground c t)
+  (: (-> HMType HMType))
+  (defun (go t)
+    (match (resolve-head c t)
+      ((TCon n args _) (tcon n {listing (go a) (:for a args)}))
+      ((TFun args ret eff _) (tfun {listing (go a) (:for a args)} (go ret) (ground-effect* c eff)))
+      ((TTuple ts _) (ttuple {listing (go x) (:for x ts)}))
+      ((TVar n) (TVar n))
+      ((TMeta _) (tcon object-sym '()))
+      ((TAssoc tr a impl _) (tassoc tr a (go impl)))
+      ((TNum carrier u _) (tnum c (go carrier) (ground-unit c u)))))
+  (go t))
+
+(: (-> Cells Effect Effect))
+(defun (ground-effect* c e)
+  (match (prune-effect c e)
+    ((EMeta _) EPoly)
+    (other other)))
+
+(: (-> Cells UnitTerm UnitTerm))
+(defun (ground-unit c u)
+  (def pruned (unit-prune c u))
+  (UnitTerm (exps {listing e (:for e (record-ref pruned exps)) (:when (match e ((Tuple (UMeta _) _) #f) (_ #t)))})))
+
+;; ---------------------------------------------------------------------------
+;; The writer
+;; ---------------------------------------------------------------------------
+
+;; The state of one `encode-typed`: the string table's index of a name, and
+;; what each type is grounded with.
+(type (: Enc (Record (: intern (-> string int))
+                     (: fix (-> HMType HMType))
+                     (: out MemoryStream))))
+
+(: (-> Enc int void))
+(defun (put-byte w b)
+  (.WriteByte (record-ref w out) (cast byte b)))
+
+;; An unsigned LEB128 varint.
+(: (-> Enc int void))
+(defun (put-uint w n)
+  (if (>= n 128)
+      (let ()
+        (put-byte w (bitwise-ior (bitwise-and n 127) 128))
+        (put-uint w (shift-right n 7)))
+      (put-byte w n)))
+
+;; A signed int, zigzagged: 0, -1, 1, -2 become 0, 1, 2, 3.
+(: (-> Enc int void))
+(defun (put-int w n)
+  (put-uint w (if (>= n 0) (* 2 n) (- (* -2 n) 1))))
+
+(: (-> Enc bool void))
+(defun (put-flag w b)
+  (put-byte w (if b 1 0)))
+
+(: (-> Enc string void))
+(defun (put-str w s)
+  (put-uint w ((record-ref w intern) s)))
+
+(: (-> Enc Symbol void))
+(defun (put-sym w s)
+  (put-str w (symbol->string s)))
+
+(: (-> Enc (-> %a void) (List %a) void))
+(defun (put-list w put items)
+  (put-uint w (list-length items))
+  (loop (:for x items) (:do (put x))))
+
+(: (-> Enc (-> %a void) (Option %a) void))
+(defun (put-opt w put o)
+  (match o
+    ((Some x) (put-flag w #t) (put x))
+    (None (put-flag w #f))))
+
+;; A map by its keys' text, so that equal maps give equal bytes.
+(: (-> Enc (-> %v void) (Map Symbol %v) void))
+(defun (put-map w put m)
+  (def entries (vec->list (vec-sort-by (fun (a b) (compare (symbol->string (fst a)) (symbol->string (fst b))))
+                                       (list->vec (map->list m)))))
+  (put-list w (fun (e) (put-sym w (fst e)) (put (snd e))) entries))
+
+(: (-> Enc HMType void))
+(defun (put-type w t)
+  (put-type-raw w ((record-ref w fix) t)))
+
+(: (-> Enc HMType void))
+(defun (put-type-raw w t)
+  (match t
+    ((TCon n args _) (put-byte w 0) (put-sym w n) (put-list w #(put-type-raw w &) args))
+    ((TFun args ret eff _) (put-byte w 1) (put-list w #(put-type-raw w &) args) (put-type-raw w ret) (put-effect w eff))
+    ((TTuple ts _) (put-byte w 2) (put-list w #(put-type-raw w &) ts))
+    ((TVar n) (put-byte w 3) (put-sym w n))
+    ((TMeta i) (fail (str "bjoc: a type cell (" (int->string i) ") is left in a published type")))
+    ((TAssoc tr a impl _) (put-byte w 4) (put-sym w tr) (put-sym w a) (put-type-raw w impl))
+    ((TNum carrier u _) (put-byte w 5) (put-type-raw w carrier) (put-unit w u))))
+
+(: (-> Enc Effect void))
+(defun (put-effect w e)
+  (match e
+    (ESync (put-byte w 0))
+    (EAsync (put-byte w 1))
+    (EPoly (put-byte w 2))
+    ((EEffVar n) (put-byte w 3) (put-int w n))
+    ((EMeta i) (fail (str "bjoc: an effect cell (" (int->string i) ") is left in a published type")))))
+
+(: (-> Enc long void))
+(defun (put-long w n)
+  (put-str w (long->string n)))
+
+(: (-> Enc UnitTerm void))
+(defun (put-unit w u)
+  (put-list w
+            (fun (e)
+              (def (Tuple atom q) e)
+              (match atom
+                ((UName n) (put-byte w 0) (put-str w n))
+                ((UVar n) (put-byte w 1) (put-str w n))
+                ((UMeta i) (fail (str "bjoc: a unit cell (" (int->string i) ") is left in a published type"))))
+              (put-long w (record-ref q num))
+              (put-long w (record-ref q den)))
+            (record-ref u exps)))
+
+(: (-> Enc TraitConstraint void))
+(defun (put-constraint w k)
+  (put-sym w (record-ref k trait))
+  (put-type w (record-ref k target))
+  (put-list w (fun (p) (put-sym w (fst p)) (put-type w (snd p))) (record-ref k pins)))
+
+(: (-> Enc Scheme void))
+(defun (put-scheme w s)
+  (match s
+    ((Mono t) (put-byte w 0) (put-type w t))
+    ((Poly vars cs t) (put-byte w 1) (put-list w #(put-sym w &) vars) (put-list w #(put-constraint w &) cs) (put-type w t))))
+
+(: (-> Enc RaisesDecl void))
+(defun (put-raises w r)
+  (match r
+    (Undeclared (put-byte w 0))
+    (NoRaise (put-byte w 1))
+    ((Raises ts) (put-byte w 2) (put-list w #(put-str w &) ts))))
+
+(: (-> Enc SrcRange void))
+(defun (put-range w r)
+  (put-str w (from-clr (.-File r)))
+  (put-int w (.-StartLine r))
+  (put-int w (.-StartColumn r))
+  (put-int w (.-EndLine r))
+  (put-int w (.-EndColumn r))
+  (put-str w (from-clr (.-Module r))))
+
+(: (-> Enc (Tuple int HMType) void))
+(defun (put-indexed-type w e)
+  (put-int w (fst e))
+  (put-type w (snd e)))
+
+(: (-> Enc TypedTypeDef void))
+(defun (put-type-def w d)
+  (put-sym w (record-ref d key))
+  (put-sym w (record-ref d name))
+  (put-list w #(put-sym w &) (record-ref d params))
+  (put-flag w (record-ref d rec))
+  (match (record-ref d kind)
+    ((TkAlias t) (put-byte w 0) (put-type w t))
+    ((TkNewtype t) (put-byte w 1) (put-type w t))
+    ((TkRecord fields struct? mutables)
+     (put-byte w 2)
+     (put-list w (fun (f) (put-sym w (fst f)) (put-type w (snd f))) fields)
+     (put-flag w struct?)
+     (put-list w #(put-sym w &) mutables))
+    ((TkUnion cases)
+     (put-byte w 3)
+     (put-list w (fun (k) (put-sym w (fst k)) (put-list w #(put-type w &) (snd k))) cases)))
+  (put-opt w
+           (fun (scopes)
+             (put-list w
+                       (fun (s)
+                         (match s
+                           ((ScopeModule m) (put-byte w 0) (put-str w m))
+                           ((ScopeTree m) (put-byte w 1) (put-str w m))))
+                       scopes))
+           (record-ref d opaque))
+  (put-list w #(put-str w &) (record-ref d carries)))
+
+(: (-> Enc TypeRef void))
+(defun (put-type-ref w r)
+  (put-str w (record-ref r visible))
+  (put-sym w (record-ref r key))
+  (put-str w (record-ref r origin-module)))
+
+(: (-> Enc ClassAlias void))
+(defun (put-class-alias w a)
+  (put-sym w (record-ref a alias))
+  (put-list w #(put-sym w &) (record-ref a type-params))
+  (put-str w (record-ref a clr-name)))
+
+(: (-> Enc ClrClassInfo void))
+(defun (put-class w i)
+  (put-sym w (record-ref i alias))
+  (put-str w (record-ref i clr-name))
+  (put-list w #(put-sym w &) (record-ref i type-params))
+  (put-opt w #(put-type w &) (record-ref i ctor-type))
+  (put-list w #(put-str w &) (record-ref i ctor-exceptions))
+  (put-flag w (record-ref i defect))
+  (put-raises w (record-ref i raises)))
+
+(: (-> Enc ClrExternInfo void))
+(defun (put-extern w i)
+  (put-sym w (record-ref i alias))
+  (put-str w (record-ref i clr-type))
+  (put-str w (record-ref i member-name))
+  (match (record-ref i kind)
+    (ExternMethod (put-byte w 0))
+    (ExternGet (put-byte w 1))
+    (ExternSet (put-byte w 2))
+    ((ExternEvent add) (put-byte w 3) (put-flag w add)))
+  (put-flag w (record-ref i instance))
+  (put-opt w #(put-type w &) (record-ref i declared-type))
+  (put-list w #(put-str w &) (record-ref i exceptions))
+  (put-flag w (record-ref i async))
+  (put-flag w (record-ref i uncancellable))
+  (put-flag w (record-ref i cancellable))
+  (put-flag w (record-ref i blocking))
+  (put-flag w (record-ref i uses-type))
+  (put-flag w (record-ref i copy))
+  (put-raises w (record-ref i raises))
+  (put-opt w (fun (ts) (put-list w #(put-type w &) ts)) (record-ref i generic-type-args))
+  (put-list w #(put-type w &) (record-ref i declaring-type-args))
+  (put-opt w
+           (fun (o)
+             (put-list w #(put-int w &) (record-ref o positions))
+             (put-list w #(put-type w &) (record-ref o types))
+             (put-byte w (match (record-ref o form) (OutOption 0) (OutTuple 1)))
+             (put-flag w (record-ref o keeps-return))
+             (put-type w (record-ref o method-return))
+             (put-list w #(put-indexed-type w &) (record-ref o string-ins)))
+           (record-ref i outs))
+  (put-list w #(put-indexed-type w &) (record-ref i string-ins))
+  (put-opt w #(put-type w &) (record-ref i string-result)))
+
+(: (-> Enc TplType void))
+(defun (put-tpl w t)
+  (match t
+    ((TplCon n args) (put-byte w 0) (put-sym w n) (put-list w #(put-tpl w &) args))
+    ((TplHole args) (put-byte w 1) (put-list w #(put-tpl w &) args))
+    ((TplVar n) (put-byte w 2) (put-sym w n))
+    ((TplFun args ret eff) (put-byte w 3) (put-list w #(put-tpl w &) args) (put-tpl w ret) (put-effect w eff))
+    ((TplTuple args) (put-byte w 4) (put-list w #(put-tpl w &) args))))
+
+(: (-> Enc TypedTrait void))
+(defun (put-trait w tr)
+  (def info (record-ref tr info))
+  (put-sym w (record-ref tr key))
+  (put-sym w (record-ref info implementor-var))
+  (put-list w #(put-sym w &) (record-ref info associated-types))
+  (put-map w #(put-type w &) (record-ref info signatures))
+  (put-byte w (match (record-ref info kind) (InterfaceTrait 0) (InlineTrait 1)))
+  (put-int w (record-ref info hole-arity))
+  (put-map w #(put-tpl w &) (record-ref info templates))
+  (put-opt w
+           (fun (k)
+             (put-str w (record-ref k interface-name))
+             (put-list w #(put-type w &) (record-ref k args))
+             (put-map w (fun (b) (put-str w (record-ref b member-name)) (put-flag w (record-ref b static))) (record-ref k members)))
+           (record-ref info clr-constraint))
+  (put-map w (fun (cs) (put-list w #(put-constraint w &) cs)) (record-ref info member-wheres))
+  (put-list w #(put-constraint w &) (record-ref info superclasses))
+  (match (record-ref info dyn-safe)
+    ((Ok _) (put-byte w 0))
+    ((Err why) (put-byte w 1) (put-str w why)))
+  (put-list w (fun (d) (put-sym w (fst d)) (put-str w (snd d))) (record-ref tr deprecations)))
+
+(: (-> Enc TypedImpl void))
+(defun (put-impl w i)
+  (put-sym w (record-ref i trait))
+  (put-str w (record-ref i key))
+  (put-type w (record-ref i target))
+  (put-map w #(put-type w &) (record-ref i assocs))
+  (put-opt w
+           (fun (it)
+             (put-sym w (record-ref it ctor))
+             (put-str w (record-ref it key))
+             (put-opt w #(put-type w &) (record-ref it via))
+             (put-list w #(put-type w &) (record-ref it fixed-prefix))
+             (put-int w (record-ref it hole-arity))
+             (put-list w #(put-constraint w &) (record-ref it constraints)))
+           (record-ref i impl-target)))
+
+(: (-> Enc TypedDef void))
+(defun (put-def w d)
+  (put-sym w (record-ref d name))
+  (put-scheme w (record-ref d scheme))
+  (put-opt w
+           (fun (m)
+             (put-int w (record-ref m mandatory-count))
+             (put-list w (fun (k) (put-sym w (fst k)) (put-type w (snd k))) (record-ref m keyword-params))
+             (put-opt w #(put-type w &) (record-ref m rest-param)))
+           (record-ref d meta))
+  (put-opt w (fun (o) (put-str w (fst o)) (put-str w (snd o))) (record-ref d origin))
+  (put-flag w (record-ref d method))
+  (put-flag w (record-ref d mutable))
+  (put-flag w (record-ref d implicit))
+  (put-str w (record-ref d deprecated)))
+
+(: (-> Enc GrammarItem void))
+(defun (put-item w i)
+  (match i
+    ((GrType t) (put-byte w 0) (put-type w t))
+    ((GrSpliceOnly t) (put-byte w 1) (put-type w t))
+    ((GrKeyword k) (put-byte w 2) (put-sym w k))
+    ((GrList kw es) (put-byte w 3) (put-opt w #(put-sym w &) kw) (put-list w #(put-element w &) es))
+    ((GrVec es) (put-byte w 4) (put-list w #(put-element w &) es))
+    ((GrOpt inner) (put-byte w 5) (put-item w inner))
+    ((GrOr alts) (put-byte w 6) (put-list w (fun (a) (put-sym w (fst a)) (put-item w (snd a))) alts))
+    ((GrEach fs) (put-byte w 7) (put-list w (fun (a) (put-sym w (fst a)) (put-item w (snd a))) fs))))
+
+(: (-> Enc GrammarElement void))
+(defun (put-element w e)
+  (put-opt w #(put-sym w &) (record-ref e label))
+  (put-item w (record-ref e item))
+  (put-byte w (match (record-ref e rep) (GOne 0) (GStar 1) (GPlus 2)))
+  (put-range w (record-ref e range)))
+
+(: (-> Enc GrammarProduction void))
+(defun (put-production w p)
+  (put-sym w (record-ref p name))
+  (put-sym w (record-ref p grammar))
+  (put-list w #(put-sym w &) (record-ref p type-params))
+  (match (record-ref p shape)
+    ((GsUnion alts) (put-byte w 0) (put-list w (fun (a) (put-sym w (fst a)) (put-item w (snd a))) alts))
+    ((GsAlias i) (put-byte w 1) (put-item w i))
+    ((GsNested i) (put-byte w 2) (put-item w i))
+    ((GsSequence es) (put-byte w 3) (put-list w #(put-element w &) es))
+    ((GsChecked t check home) (put-byte w 4) (put-type w t) (put-sym w check) (put-str w home)))
+  (put-range w (record-ref p range)))
+
+(: (-> Enc TypedGrammar void))
+(defun (put-grammar w g)
+  (put-sym w (record-ref g name))
+  (put-list w (fun (p) (put-sym w (fst p)) (put-production w (snd p))) (record-ref g productions)))
+
+(: (-> Enc Factor void))
+(defun (put-factor w f)
+  (put-str w (bigint->string (rational-num (record-ref f rat))))
+  (put-str w (bigint->string (rational-den (record-ref f rat))))
+  (put-int w (record-ref f pi)))
+
+(: (-> Enc Dimension void))
+(defun (put-dimension w d)
+  (put-str w (record-ref d name))
+  (put-str w (record-ref d owner))
+  (put-str w (record-ref d base))
+  (put-str w (record-ref d key))
+  (put-opt w #(put-str w &) (record-ref d carrier)))
+
+(: (-> Enc UnitEntry void))
+(defun (put-unit-entry w u)
+  (put-str w (record-ref u name))
+  (put-str w (record-ref u owner))
+  (put-factor w (record-ref (record-ref u value) factor))
+  (put-unit w (record-ref (record-ref u value) term)))
+
+(: (-> Enc PrefixEntry void))
+(defun (put-prefix w p)
+  (put-str w (record-ref p name))
+  (put-str w (record-ref p owner))
+  (put-factor w (record-ref p factor)))
+
+;; Writes `ti` to `out`: each name as its index in the string table
+;; (`intern`), each type grounded by `fix` first.
+;; - Raises for a cell `fix` leaves in a type.
+(: (-> (-> string int) (-> HMType HMType) MemoryStream TypedInterface void))
+(defun (encode-typed intern fix out ti)
+  (def w (Enc (intern intern) (fix fix) (out out)))
+  (put-uint w typed-section-version)
+  (put-list w #(put-type-def w &) (record-ref ti types))
+  (put-list w #(put-type-ref w &) (record-ref ti type-refs))
+  (put-list w #(put-class-alias w &) (record-ref ti class-aliases))
+  (put-list w #(put-class w &) (record-ref ti classes))
+  (put-list w #(put-extern w &) (record-ref ti externs))
+  (put-list w #(put-trait w &) (record-ref ti traits))
+  (put-list w #(put-impl w &) (record-ref ti impls))
+  (put-list w #(put-def w &) (record-ref ti defs))
+  (put-list w #(put-grammar w &) (record-ref ti grammars))
+  (put-list w #(put-dimension w &) (record-ref ti dimensions))
+  (put-list w #(put-unit-entry w &) (record-ref ti units))
+  (put-list w #(put-prefix w &) (record-ref ti prefixes)))
+
+;; ---------------------------------------------------------------------------
+;; The reader
+;; ---------------------------------------------------------------------------
+
+(type (: Dec (Record (: bytes (Array byte))
+                     (: pos int #:mutable)
+                     (: limit int)
+                     (: strings (Array string)))))
+
+(: (-> %a))
+(defun (malformed)
+  (fail "Malformed typed interface. Rebuild the module with this compiler version."))
+
+(: (-> Dec int))
+(defun (get-byte r)
+  (def p (record-ref r pos))
+  (when (>= p (record-ref r limit)) (malformed))
+  (record-set! r (pos (+ p 1)))
+  (cast int (array-ref (record-ref r bytes) p)))
+
+(: (-> Dec int))
+(defun (get-uint r)
+  (defun (go result shift)
+    (when (> shift 28) (malformed))
+    (def b (get-byte r))
+    (def value (bitwise-ior result (shift-left (bitwise-and b 127) shift)))
+    (cond
+      ((not (= (bitwise-and b 128) 0)) (go value (+ shift 7)))
+      ((< value 0) (malformed))
+      (else value)))
+  (go 0 0))
+
+(: (-> Dec int))
+(defun (get-int r)
+  (def z (get-uint r))
+  (if (= (bitwise-and z 1) 0) (shift-right z 1) (- 0 (+ (shift-right z 1) 1))))
+
+(: (-> Dec bool))
+(defun (get-flag r)
+  (not (= (get-byte r) 0)))
+
+(: (-> Dec string))
+(defun (get-str r)
+  (def i (get-uint r))
+  (def strings (record-ref r strings))
+  (when (>= i (array-length strings)) (malformed))
+  (array-ref strings i))
+
+(: (-> Dec Symbol))
+(defun (get-sym r)
+  (string->symbol (get-str r)))
+
+(: (-> Dec (-> %a) (List %a)))
+(defun (get-list r get-item)
+  (def n (get-uint r))
+  {listing (get-item) (:for _ (range 0 n))})
+
+(: (-> Dec (-> %a) (Option %a)))
+(defun (get-opt r get-item)
+  (if (get-flag r) (Some (get-item)) None))
+
+(: (-> Dec (-> %v) (Map Symbol %v)))
+(defun (get-map r get-item)
+  (list->map (get-list r (fun () (def k (get-sym r)) (Tuple k (get-item))))))
+
+(: (-> Dec HMType))
+(defun (get-type r)
+  (match (get-byte r)
+    (0 (def n (get-sym r)) (tcon n (get-list r #(get-type r))))
+    (1 (def args (get-list r #(get-type r))) (def ret (get-type r)) (tfun args ret (get-effect r)))
+    (2 (ttuple (get-list r #(get-type r))))
+    (3 (TVar (get-sym r)))
+    (4 (def tr (get-sym r)) (def a (get-sym r)) (tassoc tr a (get-type r)))
+    (5 (def carrier (get-type r)) (make-tnum carrier (get-unit r)))
+    (_ (malformed))))
+
+(: (-> Dec Effect))
+(defun (get-effect r)
+  (match (get-byte r)
+    (0 ESync)
+    (1 EAsync)
+    (2 EPoly)
+    (3 (EEffVar (get-int r)))
+    (_ (malformed))))
+
+(: (-> Dec long))
+(defun (get-long r)
+  (string->long/raise (get-str r)))
+
+(: (-> Dec UnitTerm))
+(defun (get-unit r)
+  (UnitTerm (exps (get-list r (fun ()
+                                (def atom (match (get-byte r)
+                                            (0 (UName (get-str r)))
+                                            (1 (UVar (get-str r)))
+                                            (_ (malformed))))
+                                (def num (get-long r))
+                                (Tuple atom (Rational (num num) (den (get-long r)))))))))
+
+(: (-> Dec TraitConstraint))
+(defun (get-constraint r)
+  (def trait (get-sym r))
+  (def target (get-type r))
+  (TraitConstraint (trait trait) (target target)
+                   (pins (get-list r (fun () (def n (get-sym r)) (Tuple n (get-type r)))))))
+
+(: (-> Dec Scheme))
+(defun (get-scheme r)
+  (match (get-byte r)
+    (0 (Mono (get-type r)))
+    (1 (def vars (get-list r #(get-sym r)))
+       (def cs (get-list r #(get-constraint r)))
+       (Poly vars cs (get-type r)))
+    (_ (malformed))))
+
+(: (-> Dec RaisesDecl))
+(defun (get-raises r)
+  (match (get-byte r)
+    (0 Undeclared)
+    (1 NoRaise)
+    (2 (Raises (get-list r #(get-str r))))
+    (_ (malformed))))
+
+(: (-> Dec SrcRange))
+(defun (get-range r)
+  (def file (get-str r))
+  (def sl (get-int r))
+  (def sc (get-int r))
+  (def el (get-int r))
+  (def ec (get-int r))
+  (SrcRange. (clr-string file) sl sc el ec (clr-string (get-str r)) -1 -1))
+
+(: (-> Dec (Tuple int HMType)))
+(defun (get-indexed-type r)
+  (def i (get-int r))
+  (Tuple i (get-type r)))
+
+(: (-> Dec TypedTypeDef))
+(defun (get-type-def r)
+  (def key (get-sym r))
+  (def name (get-sym r))
+  (def params (get-list r #(get-sym r)))
+  (def rec (get-flag r))
+  (def kind
+    (match (get-byte r)
+      (0 (TkAlias (get-type r)))
+      (1 (TkNewtype (get-type r)))
+      (2 (def fields (get-list r (fun () (def f (get-sym r)) (Tuple f (get-type r)))))
+         (def struct? (get-flag r))
+         (TkRecord fields struct? (get-list r #(get-sym r))))
+      (3 (TkUnion (get-list r (fun () (def k (get-sym r)) (Tuple k (get-list r #(get-type r)))))))
+      (_ (malformed))))
+  (def opaque
+    (get-opt r #(get-list r (fun ()
+                              (match (get-byte r)
+                                (0 (ScopeModule (get-str r)))
+                                (1 (ScopeTree (get-str r)))
+                                (_ (malformed)))))))
+  (TypedTypeDef (key key) (name name) (params params) (rec rec) (kind kind) (opaque opaque)
+                (carries (get-list r #(get-str r)))))
+
+(: (-> Dec TypeRef))
+(defun (get-type-ref r)
+  (def visible (get-str r))
+  (def key (get-sym r))
+  (TypeRef (visible visible) (key key) (origin-module (get-str r))))
+
+(: (-> Dec ClassAlias))
+(defun (get-class-alias r)
+  (def alias (get-sym r))
+  (def params (get-list r #(get-sym r)))
+  (ClassAlias (alias alias) (type-params params) (clr-name (get-str r))))
+
+(: (-> Dec ClrClassInfo))
+(defun (get-class r)
+  (def alias (get-sym r))
+  (def clr-name (get-str r))
+  (def params (get-list r #(get-sym r)))
+  (def ctor-type (get-opt r #(get-type r)))
+  (def exceptions (get-list r #(get-str r)))
+  (def defect (get-flag r))
+  (ClrClassInfo (alias alias) (clr-name clr-name) (type-params params) (ctor-type ctor-type)
+                (ctor-exceptions exceptions) (defect defect) (raises (get-raises r))))
+
+(: (-> Dec ClrExternInfo))
+(defun (get-extern r)
+  (def alias (get-sym r))
+  (def clr-type (get-str r))
+  (def member-name (get-str r))
+  (def kind
+    (match (get-byte r)
+      (0 ExternMethod)
+      (1 ExternGet)
+      (2 ExternSet)
+      (3 (ExternEvent (get-flag r)))
+      (_ (malformed))))
+  (def instance (get-flag r))
+  (def declared-type (get-opt r #(get-type r)))
+  (def exceptions (get-list r #(get-str r)))
+  (def async (get-flag r))
+  (def uncancellable (get-flag r))
+  (def cancellable (get-flag r))
+  (def blocking (get-flag r))
+  (def uses-type (get-flag r))
+  (def copy (get-flag r))
+  (def raises (get-raises r))
+  (def generic-type-args (get-opt r #(get-list r #(get-type r))))
+  (def declaring-type-args (get-list r #(get-type r)))
+  (def outs
+    (get-opt r (fun ()
+                 (def positions (get-list r #(get-int r)))
+                 (def types (get-list r #(get-type r)))
+                 (def form (match (get-byte r) (0 OutOption) (1 OutTuple) (_ (malformed))))
+                 (def keeps-return (get-flag r))
+                 (def method-return (get-type r))
+                 (ExternOuts (positions positions) (types types) (form form) (keeps-return keeps-return)
+                             (method-return method-return) (string-ins (get-list r #(get-indexed-type r)))))))
+  (def string-ins (get-list r #(get-indexed-type r)))
+  (ClrExternInfo (alias alias) (clr-type clr-type) (member-name member-name) (kind kind) (instance instance)
+                 (declared-type declared-type) (exceptions exceptions) (async async) (uncancellable uncancellable)
+                 (cancellable cancellable) (blocking blocking) (uses-type uses-type) (copy copy) (raises raises)
+                 (generic-type-args generic-type-args) (declaring-type-args declaring-type-args) (outs outs)
+                 (string-ins string-ins) (string-result (get-opt r #(get-type r)))))
+
+(: (-> Dec TplType))
+(defun (get-tpl r)
+  (match (get-byte r)
+    (0 (def n (get-sym r)) (TplCon n (get-list r #(get-tpl r))))
+    (1 (TplHole (get-list r #(get-tpl r))))
+    (2 (TplVar (get-sym r)))
+    (3 (def args (get-list r #(get-tpl r))) (def ret (get-tpl r)) (TplFun args ret (get-effect r)))
+    (4 (TplTuple (get-list r #(get-tpl r))))
+    (_ (malformed))))
+
+(: (-> Dec TypedTrait))
+(defun (get-trait r)
+  (def key (get-sym r))
+  (def implementor-var (get-sym r))
+  (def assocs (get-list r #(get-sym r)))
+  (def signatures (get-map r #(get-type r)))
+  (def kind (match (get-byte r) (0 InterfaceTrait) (1 InlineTrait) (_ (malformed))))
+  (def hole-arity (get-int r))
+  (def templates (get-map r #(get-tpl r)))
+  (def clr
+    (get-opt r (fun ()
+                 (def iface (get-str r))
+                 (def args (get-list r #(get-type r)))
+                 (ClrConstraintInfo (interface-name iface) (args args)
+                                    (members (get-map r (fun ()
+                                                          (def member (get-str r))
+                                                          (ClrMemberBinding (member-name member) (static (get-flag r))))))))))
+  (def member-wheres (get-map r #(get-list r #(get-constraint r))))
+  (def superclasses (get-list r #(get-constraint r)))
+  (def dyn-safe (match (get-byte r) (0 (Ok unit)) (1 (Err (get-str r))) (_ (malformed))))
+  (def info (TraitInfo (implementor-var implementor-var) (associated-types assocs) (signatures signatures) (kind kind)
+                       (hole-arity hole-arity) (templates templates) (defaults (map-empty)) (clr-constraint clr)
+                       (member-wheres member-wheres) (superclasses superclasses) (dyn-safe dyn-safe)))
+  (TypedTrait (key key) (info info)
+              (deprecations (get-list r (fun () (def m (get-sym r)) (Tuple m (get-str r)))))))
+
+(: (-> Dec TypedImpl))
+(defun (get-impl r)
+  (def trait (get-sym r))
+  (def key (get-str r))
+  (def target (get-type r))
+  (def assocs (get-map r #(get-type r)))
+  (def impl-target
+    (get-opt r (fun ()
+                 (def ctor (get-sym r))
+                 (def k (get-str r))
+                 (def via (get-opt r #(get-type r)))
+                 (def fixed (get-list r #(get-type r)))
+                 (def hole-arity (get-int r))
+                 (ImplTarget (ctor ctor) (key k) (via via) (fixed-prefix fixed) (hole-arity hole-arity)
+                             (constraints (get-list r #(get-constraint r)))))))
+  (TypedImpl (trait trait) (key key) (target target) (assocs assocs) (impl-target impl-target)))
+
+(: (-> Dec TypedDef))
+(defun (get-def r)
+  (def name (get-sym r))
+  (def scheme (get-scheme r))
+  (def meta
+    (get-opt r (fun ()
+                 (def mandatory (get-int r))
+                 (def keywords (get-list r (fun () (def k (get-sym r)) (Tuple k (get-type r)))))
+                 (FunMeta (mandatory-count mandatory) (keyword-params keywords) (rest-param (get-opt r #(get-type r)))))))
+  (def origin (get-opt r (fun () (def m (get-str r)) (Tuple m (get-str r)))))
+  (def method (get-flag r))
+  (def mutable (get-flag r))
+  (def implicit (get-flag r))
+  (TypedDef (name name) (scheme scheme) (meta meta) (origin origin) (method method) (mutable mutable)
+            (implicit implicit) (deprecated (get-str r))))
+
+(: (-> Dec GrammarItem))
+(defun (get-item r)
+  (: (-> (List (Tuple Symbol GrammarItem))))
+  (defun (keyed) (get-list r (fun () (def k (get-sym r)) (Tuple k (get-item r)))))
+  (match (get-byte r)
+    (0 (GrType (get-type r)))
+    (1 (GrSpliceOnly (get-type r)))
+    (2 (GrKeyword (get-sym r)))
+    (3 (def kw (get-opt r #(get-sym r))) (GrList kw (get-list r #(get-element r))))
+    (4 (GrVec (get-list r #(get-element r))))
+    (5 (GrOpt (get-item r)))
+    (6 (GrOr (keyed)))
+    (7 (GrEach (keyed)))
+    (_ (malformed))))
+
+(: (-> Dec GrammarElement))
+(defun (get-element r)
+  (def label (get-opt r #(get-sym r)))
+  (def item (get-item r))
+  (def rep (match (get-byte r) (0 GOne) (1 GStar) (2 GPlus) (_ (malformed))))
+  (GrammarElement (label label) (item item) (rep rep) (range (get-range r))))
+
+(: (-> Dec GrammarProduction))
+(defun (get-production r)
+  (def name (get-sym r))
+  (def grammar (get-sym r))
+  (def params (get-list r #(get-sym r)))
+  (: (-> (List (Tuple Symbol GrammarItem))))
+  (defun (keyed) (get-list r (fun () (def k (get-sym r)) (Tuple k (get-item r)))))
+  (def shape
+    (match (get-byte r)
+      (0 (GsUnion (keyed)))
+      (1 (GsAlias (get-item r)))
+      (2 (GsNested (get-item r)))
+      (3 (GsSequence (get-list r #(get-element r))))
+      (4 (def t (get-type r)) (def check (get-sym r)) (GsChecked t check (get-str r)))
+      (_ (malformed))))
+  (GrammarProduction (name name) (grammar grammar) (type-params params) (shape shape) (range (get-range r))))
+
+(: (-> Dec TypedGrammar))
+(defun (get-grammar r)
+  (def name (get-sym r))
+  (TypedGrammar (name name) (productions (get-list r (fun () (def k (get-sym r)) (Tuple k (get-production r)))))))
+
+(: (-> Dec Factor))
+(defun (get-factor r)
+  (def num (get-str r))
+  (def den (get-str r))
+  (factor-of-texts num den (get-int r)))
+
+(: (-> Dec Dimension))
+(defun (get-dimension r)
+  (def name (get-str r))
+  (def owner (get-str r))
+  (def base (get-str r))
+  (def key (get-str r))
+  (Dimension (name name) (owner owner) (base base) (key key) (carrier (get-opt r #(get-str r)))))
+
+(: (-> Dec UnitEntry))
+(defun (get-unit-entry r)
+  (def name (get-str r))
+  (def owner (get-str r))
+  (def factor (get-factor r))
+  (UnitEntry (name name) (owner owner) (value (Quantity (factor factor) (term (get-unit r))))))
+
+(: (-> Dec PrefixEntry))
+(defun (get-prefix r)
+  (def name (get-str r))
+  (def owner (get-str r))
+  (PrefixEntry (name name) (owner owner) (factor (get-factor r))))
+
+;; The section in `bytes` from `start` to `limit`, with names from `strings`,
+;; or None when it was written in another layout (`typed-section-version`).
+;; - Raises for a malformed section.
+(: (-> (Array byte) int int (Array string) (Option TypedInterface)))
+(defun (decode-typed bytes start limit strings)
+  (def r (Dec (bytes bytes) (pos start) (limit limit) (strings strings)))
+  (if (not (= (get-uint r) typed-section-version))
+      None
+      (let ()
+        (def types (get-list r #(get-type-def r)))
+        (def type-refs (get-list r #(get-type-ref r)))
+        (def class-aliases (get-list r #(get-class-alias r)))
+        (def classes (get-list r #(get-class r)))
+        (def externs (get-list r #(get-extern r)))
+        (def traits (get-list r #(get-trait r)))
+        (def impls (get-list r #(get-impl r)))
+        (def defs (get-list r #(get-def r)))
+        (def grammars (get-list r #(get-grammar r)))
+        (def dimensions (get-list r #(get-dimension r)))
+        (def units (get-list r #(get-unit-entry r)))
+        (def prefixes (get-list r #(get-prefix r)))
+        (unless (= (record-ref r pos) limit) (malformed))
+        (Some (TypedInterface (types types) (type-refs type-refs) (class-aliases class-aliases) (classes classes)
+                              (externs externs) (traits traits) (impls impls) (defs defs) (grammars grammars)
+                              (dimensions dimensions) (units units) (prefixes prefixes))))))
+
+;; ---------------------------------------------------------------------------
+;; The round trip
+;; ---------------------------------------------------------------------------
+
+;; Whether `library-metadata` checks each section it writes with
+;; `check-roundtrip`: `BJOC_CHECK_TYPED_ROUNDTRIP=1`.
+(: check-typed-roundtrip? bool)
+(def check-typed-roundtrip? (= (get-environment-variable "BJOC_CHECK_TYPED_ROUNDTRIP") (Some "1")))
+
+;; A string table of its own, for `check-roundtrip`.
+(type (: Table (Record (: indices (MutableMap string int))
+                       (: names (List string) #:mutable))))
+
+;; Checks that `ti` reads back as it was written: encodes it, decodes the
+;; bytes, encodes the result again and compares the two encodings.
+;; - Raises for a difference, or for a cell `fix` leaves in a type.
+(: (-> (-> HMType HMType) TypedInterface void))
+(defun (check-roundtrip fix ti)
+  (def table (Table (indices (mutablemap)) (names '())))
+  (: (-> string int))
+  (defun (intern s)
+    (match (mutablemap-try-ref (record-ref table indices) s)
+      ((Some i) i)
+      (None
+       (def i (mutablemap-length (record-ref table indices)))
+       (mutablemap-set! (record-ref table indices) s i)
+       (record-set! table (names (Cons s (record-ref table names))))
+       i)))
+  (def first (MemoryStream.))
+  (encode-typed intern fix first ti)
+  (def written (.ToArray first))
+  (def strings (vec->array (list->vec (list-reverse (record-ref table names)))))
+  (match (decode-typed written 0 (array-length written) strings)
+    ((Some back)
+     (def second (MemoryStream.))
+     (encode-typed intern (fun (t) t) second back)
+     (def again (.ToArray second))
+     (unless (and (= (array-length written) (array-length again))
+                  (loop (:for i (range 0 (array-length written)))
+                        (:finish (not (= (array-ref written i) (array-ref again i))) #f)
+                    => #t))
+       (fail "bjoc: a typed interface does not read back as it was written")))
+    (None (fail "bjoc: a typed interface was written in a layout its reader skips"))))
