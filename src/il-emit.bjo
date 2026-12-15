@@ -236,6 +236,17 @@
 ;; A signature blob, and its bytes as text to key a cache with.
 (type (: Sig (Record (: s-handle BlobHandle) (: s-key string))))
 
+;; A token `method-token` or `field-token` returned: for the member
+;; `member` on `parent` at `targs`, with the class's and the method's type
+;; parameters in scope then, which a type parameter in `parent` or `targs`
+;; is encoded by.
+(type (: TokenUse (Record (: member ClrObject)
+                          (: parent IrType)
+                          (: targs (List IrType))
+                          (: class-scope (List string))
+                          (: method-scope (List string))
+                          (: token int))))
+
 ;; A method this module defines: its token, name, signature, whether it is
 ;; static, its parameters and result, and the type parameters of its class
 ;; and its own, which they are written with.
@@ -328,6 +339,11 @@
                     (: linked (MutableMap string string))
                     ;; The signature of each method `method-sig` encoded.
                     (: method-sigs (MutableMap (Tuple int string) (List (Tuple ClrObject Sig))))
+                    ;; The token of each method and field `method-token` and
+                    ;; `field-token` returned (`TokenUse`), by the member's
+                    ;; metadata token.
+                    (: method-tokens (MutableMap (Tuple int string) (List TokenUse)))
+                    (: field-tokens (MutableMap (Tuple int string) (List TokenUse)))
                     ;; The parameter names of each method row, for its `Param`
                     ;; rows, the kinds of those that are not plain, and what
                     ;; the PDB says of each body, by row.
@@ -886,38 +902,6 @@
                ((Some i) (wb b 19) (wc b i))
                (None (fail! (str "type parameter " n " out of scope; class " (string-join-list (record-ref em class-params) ",") " method " (string-join-list (record-ref em method-params) ","))))))))))
 
-;; Writes a .NET type as a member's definition has it.
-(: (-> Em BlobBuilder ClrType Unit))
-(defun (encode-clr em b t)
-  (cond
-    ((.-IsGenericParameter t)
-     (wb b (if (eq? (.-DeclaringMethod t) (clr-default)) 19 30))
-     (wc b (.-GenericParameterPosition t)))
-    ((.-IsByRef t) (wb b 16) (encode-clr em b (.GetElementType t)))
-    ((.-IsPointer t) (wb b 15) (encode-clr em b (.GetElementType t)))
-    ((.-IsSZArray t) (wb b 29) (encode-clr em b (.GetElementType t)))
-    ((.-IsArray t)
-     (def rank (.GetArrayRank t))
-     (wb b 20) (encode-clr em b (.GetElementType t))
-     (wc b rank) (wc b 0) (wc b rank)
-     (loop (:for _ (range 0 rank)) (:do (wc b 0))))
-    ((.-IsGenericType t)
-     (def d (if (.-IsGenericTypeDefinition t) t (.GetGenericTypeDefinition t)))
-     (def args (array-list (.GetGenericArguments t)))
-     (wb b 21) (wb b (class-byte d)) (wc b (coded (type-ref em d))) (wc b (list-length args))
-     (loop (:for a args) (:do (encode-clr em b a))))
-    (else
-     (def code (primitive-code (.-FullName t)))
-     (cond
-       ((> code 0) (wb b code))
-       (else (wb b (class-byte t)) (wc b (coded (type-ref em t))))))))
-
-;; Writes the custom modifiers of a parameter, required then optional.
-(: (-> Em BlobBuilder ParamInfo Unit))
-(defun (encode-modifiers em b p)
-  (loop (:for m (array-list (.GetRequiredCustomModifiers p))) (:do (wb b 31) (wc b (coded (type-ref em m)))))
-  (loop (:for m (array-list (.GetOptionalCustomModifiers p))) (:do (wb b 32) (wc b (coded (type-ref em m))))))
-
 (: (-> Em IrType int))
 (defun (own-class-token em t)
   (if (= (canonical-type t) (record-ref em cls))
@@ -1167,6 +1151,115 @@
     ((Some r) (ir-subst (record-ref shape names) (list-append (type-args parent) targs) r))
     (None (fail (str "no result type of " (.-Name m))))))
 
+;; A part of a signature blob, read from reflection once per process
+;; (`method-recipe`, `field-recipe`) and written in each assembly
+;; (`write-recipe`):
+;; - `SigByte`: a byte;
+;; - `SigCount`: a compressed integer;
+;; - `SigTypeRef`: the coded TypeRef of a type that is not constructed, a
+;;   row of the assembly being written.
+(type (: SigItem (Union (: SigByte int) (: SigCount int) (: SigTypeRef ClrType))))
+
+;; Adds the items that write `t` as a member's definition has it to `acc`,
+;; newest first. A type parameter is written by its position.
+(: (-> ClrType (List SigItem) (List SigItem)))
+(defun (clr-items t acc)
+  (cond
+    ((.-IsGenericParameter t)
+     (Cons (SigCount (.-GenericParameterPosition t))
+           (Cons (SigByte (if (eq? (.-DeclaringMethod t) (clr-default)) 19 30)) acc)))
+    ((.-IsByRef t) (clr-items (.GetElementType t) (Cons (SigByte 16) acc)))
+    ((.-IsPointer t) (clr-items (.GetElementType t) (Cons (SigByte 15) acc)))
+    ((.-IsSZArray t) (clr-items (.GetElementType t) (Cons (SigByte 29) acc)))
+    ((.-IsArray t)
+     (def rank (.GetArrayRank t))
+     (def elem (clr-items (.GetElementType t) (Cons (SigByte 20) acc)))
+     (loop (:for _ (range 0 rank))
+           (:acc out (folding (Cons (SigCount rank) (Cons (SigCount 0) (Cons (SigCount rank) elem)))
+                              (Cons (SigCount 0) out)))
+       => out))
+    ((.-IsGenericType t)
+     (def d (if (.-IsGenericTypeDefinition t) t (.GetGenericTypeDefinition t)))
+     (def args (array-list (.GetGenericArguments t)))
+     (loop (:for a args)
+           (:acc out (folding (Cons (SigCount (list-length args))
+                                    (Cons (SigTypeRef d) (Cons (SigByte (class-byte d)) (Cons (SigByte 21) acc))))
+                              (clr-items a out)))
+       => out))
+    (else
+     (def code (primitive-code (.-FullName t)))
+     (if (> code 0)
+         (Cons (SigByte code) acc)
+         (Cons (SigTypeRef t) (Cons (SigByte (class-byte t)) acc))))))
+
+;; Adds the items that write the custom modifiers of `p`, required then
+;; optional, to `acc`, newest first.
+(: (-> ParamInfo (List SigItem) (List SigItem)))
+(defun (modifier-items p acc)
+  (def required
+    (loop (:for m (array-list (.GetRequiredCustomModifiers p)))
+          (:acc out (folding acc (Cons (SigTypeRef m) (Cons (SigByte 31) out))))
+      => out))
+  (loop (:for m (array-list (.GetOptionalCustomModifiers p)))
+        (:acc out (folding required (Cons (SigTypeRef m) (Cons (SigByte 32) out))))
+    => out))
+
+;; Writes `items` to `b`, each type's TypeRef a row of `em`'s assembly.
+(: (-> Em BlobBuilder (List SigItem) Unit))
+(defun (write-recipe em b items)
+  (loop (:for item items)
+        (:do (match item
+               ((SigByte x) (wb b x))
+               ((SigCount x) (wc b x))
+               ((SigTypeRef t) (wc b (coded (type-ref em t))))))))
+
+;; The signature items of each method and field definition, by its metadata
+;; token, for the whole process.
+(: (SharedMap (Tuple int string) (List (Tuple ClrObject (List SigItem)))))
+(def method-recipes (shared-map))
+(: (SharedMap (Tuple int string) (List (Tuple ClrObject (List SigItem)))))
+(def field-recipes (shared-map))
+
+;; The signature items of the definition `m`, read once per definition.
+(: (-> MethodBase (List SigItem)))
+(defun (method-recipe m)
+  (def o (cast ClrObject m))
+  (def k (.-MetadataToken m))
+  (match (remembered-ref method-recipes o k "")
+    ((Some items) items)
+    (None
+     (def generic (.-IsGenericMethodDefinition m))
+     (def ps (array-list (.GetParameters m)))
+     (def head
+       (list-append (list (SigByte (+ (if (.-IsStatic m) 0 32) (if generic 16 0))))
+                    (list-append (if generic (list (SigCount (list-length (method-param-names m)))) '())
+                                 (list (SigCount (list-length ps))))))
+     (def ret
+       (if (.-IsConstructor m)
+           (list (SigByte 1))
+           (let ()
+             (def mi (cast MethodInfo m))
+             (list-reverse (clr-items (.-ReturnType mi) (modifier-items (.-ReturnParameter mi) '()))))))
+     (def params
+       (list-reverse (loop (:for p ps)
+                           (:acc out (folding '() (clr-items (.-ParameterType p) (modifier-items p out))))
+                       => out)))
+     (remember! method-recipes o k "" (list-append head (list-append ret params))))))
+
+;; The signature items of the field definition `f`, read once per field.
+(: (-> FieldInfo (List SigItem)))
+(defun (field-recipe f)
+  (def o (cast ClrObject f))
+  (def k (.-MetadataToken f))
+  (match (remembered-ref field-recipes o k "")
+    ((Some items) items)
+    (None
+     (def mods
+       (loop (:for m (array-list (.GetRequiredCustomModifiers f)))
+             (:acc out (folding (list (SigByte 6)) (Cons (SigTypeRef m) (Cons (SigByte 31) out))))
+         => out))
+     (remember! field-recipes o k "" (list-reverse (clr-items (.-FieldType f) mods))))))
+
 ;; The signature of the definition `m`.
 ;; - Remembers each answer in the emitter (`method-sigs`): a signature is a
 ;;   blob of one assembly.
@@ -1182,19 +1275,7 @@
 (: (-> Em MethodBase Sig))
 (defun (encoded-method-sig em m)
   (def b (BlobBuilder. 32))
-  (def generic (.-IsGenericMethodDefinition m))
-  (wb b (+ (if (.-IsStatic m) 0 32) (if generic 16 0)))
-  (when generic (wc b (list-length (method-param-names m))))
-  (def ps (array-list (.GetParameters m)))
-  (wc b (list-length ps))
-  (cond
-    ((.-IsConstructor m) (wb b 1))
-    (else (def mi (cast MethodInfo m))
-          (encode-modifiers em b (.-ReturnParameter mi))
-          (encode-clr em b (.-ReturnType mi))))
-  (loop (:for p ps)
-        (:do (encode-modifiers em b p)
-             (encode-clr em b (.-ParameterType p))))
+  (write-recipe em b (method-recipe m))
   (sig-of em b))
 
 ;; A MemberRef for `name` with `s` on the type `parent`.
@@ -1221,18 +1302,45 @@
                   (ignore (.AddMethodSpecification (record-ref em md) (entity-handle m) (record-ref s s-handle)))
                   (token-of table-method-spec (add-row! em table-method-spec)))))))
 
+;; The token `table` holds for `member` on `parent` at `targs` in the
+;; current type-parameter scope, else the one `make` returns, remembered.
+;; - Keyed by the member's metadata token, the member compared by reference
+;;   within it: no identity hash is asked for.
+(: (-> Em (MutableMap (Tuple int string) (List TokenUse)) ClrObject int IrType (List IrType) (-> int) int))
+(defun (token-use em table member k parent targs make)
+  (def key (Tuple k ""))
+  (def class-scope (record-ref em class-params))
+  (def method-scope (record-ref em method-params))
+  (def uses (match (mutablemap-try-ref table key) ((Some us) us) (None '())))
+  (match (loop (:for u uses)
+               (:finish (and (eq? (record-ref u member) member)
+                             (= (record-ref u parent) parent)
+                             (= (record-ref u targs) targs)
+                             (= (record-ref u class-scope) class-scope)
+                             (= (record-ref u method-scope) method-scope))
+                        (Some (record-ref u token)))
+           => None)
+    ((Some t) t)
+    (None
+     (def t (make))
+     (mutablemap-set! table key (Cons (TokenUse (member member) (parent parent) (targs targs)
+                                                (class-scope class-scope) (method-scope method-scope) (token t))
+                                      uses))
+     t)))
+
 ;; The token of the definition `m` on `parent`, at `targs`.
 (: (-> Em MethodBase IrType (List IrType) int))
 (defun (method-token em m parent targs)
-  (method-spec em (member-ref em (type-token em parent) (.-Name m) (method-sig em m)) targs))
+  (token-use em (record-ref em method-tokens) (cast ClrObject m) (.-MetadataToken m) parent targs
+             (fun () (method-spec em (member-ref em (type-token em parent) (.-Name m) (method-sig em m)) targs))))
 
 (: (-> Em FieldInfo IrType int))
 (defun (field-token em f parent)
-  (def b (BlobBuilder. 16))
-  (wb b 6)
-  (loop (:for m (array-list (.GetRequiredCustomModifiers f))) (:do (wb b 31) (wc b (coded (type-ref em m)))))
-  (encode-clr em b (.-FieldType f))
-  (member-ref em (type-token em parent) (.-Name f) (sig-of em b)))
+  (token-use em (record-ref em field-tokens) (cast ClrObject f) (.-MetadataToken f) parent '()
+             (fun ()
+               (def b (BlobBuilder. 16))
+               (write-recipe em b (field-recipe f))
+               (member-ref em (type-token em parent) (.-Name f) (sig-of em b)))))
 
 (: (-> Em string OwnMethod))
 (defun (own-method em id)
@@ -4151,6 +4259,8 @@
               (method-params '())
               (linked (mutablemap))
               (method-sigs (mutablemap))
+              (method-tokens (mutablemap))
+              (field-tokens (mutablemap))
               (param-names (mutablemap))
               (param-kinds (mutablemap))
               (debug (mutablemap))))
