@@ -1,0 +1,202 @@
+;; (bjoc typed-imports) — the typed sections of a file's imports, looked up
+;; while its imports are checked (typed-bjoi-design.org, step 2).
+;;
+;; - `typed-lookup-of` decodes the typed section of each assembly of an
+;;   import graph once per process, and indexes the entries by key.
+;; - `with-typed-lookup` makes a lookup current while its function runs.
+;;   `check-imports` reads it through `current-typed-lookup`.
+;; - Modes, from the environment:
+;;   - `BJOC_CHECK_TYPED_IMPORTS=PATH`: each imported declaration that has a
+;;     typed entry is checked both ways. A difference is appended to PATH,
+;;     and the declaration's checked result is the one kept.
+;;   - `BJOC_TYPED_IMPORTS=1`: the typed entry is applied in place of the
+;;     check.
+;;   - Neither: no lookup is made.
+
+(export TypedLookup
+        typed-imports-mode?
+        typed-imports-apply?
+        typed-lookup-of
+        with-typed-lookup
+        current-typed-lookup
+        lookup-def
+        lookup-type
+        report-typed-difference!
+        typed-imports-summary)
+
+(import (std prelude))
+(import (bjoc shared-map))
+(import (std atomic))
+(import (bjoc metadata))
+(import (bjoc typed-interface))
+(import (bjoc typed-kind))
+(import (only (bjoc load-dll) assembly-key))
+(import (only (bjoc types) Scheme HMType tcon))
+(import (only (bjoc naming) type-key))
+(import (only (bjoc env) FunMeta))
+
+(import/extern
+  (write-time (: System.IO.File.GetLastWriteTimeUtc (-> string DateTime)))
+  (append-all-text (: System.IO.File.AppendAllText (-> string string void))))
+
+(import/class
+  (DateTime (: System.DateTime)))
+
+;; Where `BJOC_CHECK_TYPED_IMPORTS` reports differences, if it is set.
+(: (Option string))
+(def check-path
+  (match (get-environment-variable "BJOC_CHECK_TYPED_IMPORTS")
+    ((Some p) #:when (not (string-empty? p)) (Some p))
+    (_ None)))
+
+;; Whether `BJOC_TYPED_IMPORTS=1` applies typed entries in place of the check.
+(: bool)
+(def apply-typed? (= (get-environment-variable "BJOC_TYPED_IMPORTS") (Some "1")))
+
+;; Whether imports are checked against, or replaced by, their typed entries.
+(: (-> bool))
+(defun (typed-imports-mode?)
+  (or apply-typed? (some? check-path)))
+
+;; Whether a typed entry replaces the check. False in checking mode, which
+;; keeps the checked result.
+(: (-> bool))
+(defun (typed-imports-apply?)
+  (and apply-typed? (none? check-path)))
+
+;; That a file's imports have their typed entries in the indexes, which
+;; `with-typed-lookup` makes current while its imports are checked.
+(type (: TypedLookup (Record (: assemblies (List string)))))
+
+;; The typed section of each assembly, by path, with the time the file was
+;; written when it was read. None for an assembly without one.
+(: (SharedMap string (Tuple long (Option TypedInterface))))
+(def decoded (shared-map))
+
+;; The typed entries of every assembly decoded in this process.
+;; - `defs-index`: each exported binding by its module and name. Only the
+;;   module that defines a binding enters it: a facade's entry for one it
+;;   passes on has the same scheme.
+;; - `types-index`: each exported type's kind, by its key. An exported
+;;   `import/class` alias is an alias of its .NET type.
+;; - An assembly decoded again, because it was written again, replaces its
+;;   entries. An entry is only looked up for a declaration an import
+;;   carries, so one the new version dropped is not asked for.
+(: (SharedMap (Tuple string Symbol) TypedDef))
+(def defs-index (shared-map))
+(: (SharedMap Symbol TypedKind))
+(def types-index (shared-map))
+
+;; The typed section of the assembly at `dll`, decoded once per process
+;; until the file is written again, its entries added to the indexes.
+;; - Raises for metadata that cannot be read.
+(: (-> string void))
+(defun (index-assembly! dll)
+  (def written (.-Ticks (write-time dll)))
+  (match (shared-map-try-ref decoded dll)
+    ((Some (Tuple t _)) #:when (= t written) unit)
+    (_
+     (def ti
+       (match (read-metadata dll)
+         ((Ok meta)
+          (match (record-ref meta typed)
+            ((Some s) (decode-typed (record-ref s bytes) (record-ref s start) (record-ref s limit) (record-ref s strings)))
+            (None None)))
+         ((Err _) None)))
+     (match ti
+       ((Some ti)
+        (def key (assembly-key dll))
+        (loop (:for d (record-ref ti defs))
+              (:when (none? (record-ref d origin)))
+              (:do (shared-map-set! defs-index (Tuple key (record-ref d name)) d)))
+        (loop (:for t (record-ref ti types))
+              (:do (shared-map-set! types-index (record-ref t key) (record-ref t kind))))
+        (loop (:for a (record-ref ti class-aliases))
+              (:do (shared-map-set! types-index (string->symbol (type-key key (symbol->string (record-ref a alias))))
+                                    (TkAlias (class-alias-type a))))))
+       (None unit))
+     (shared-map-set! decoded dll (Tuple written ti)))))
+
+;; The typed entries of the assemblies `dlls`, indexed, or None when no mode
+;; is on.
+(: (-> (List string) (Option TypedLookup)))
+(defun (typed-lookup-of dlls)
+  (if (not (typed-imports-mode?))
+      None
+      (let ()
+        (loop (:for dll dlls) (:do (index-assembly! dll)))
+        (Some (TypedLookup (assemblies dlls))))))
+
+;; The .NET type an exported `import/class` alias names, over its parameters
+;; (`class-alias-target`).
+(: (-> ClassAlias HMType))
+(defun (class-alias-type a)
+  (tcon (string->symbol (record-ref a clr-name))
+        {listing (TVar (string->symbol (str "'" (if (string-starts-with? n "'") (string-drop n 1) n))))
+                 (:for p (record-ref a type-params))
+                 (:let n (symbol->string p))}))
+
+(: (Param (Option TypedLookup)))
+(def typed-lookup-param (make-parameter None))
+
+;; Calls `f` with `lookup` current, and returns what `f` returns.
+(: (-> (Option TypedLookup) (-> %a) %a))
+(defun (with-typed-lookup lookup f)
+  (parameterize ((typed-lookup-param lookup))
+    (f)))
+
+(: (-> (Option TypedLookup)))
+(defun (current-typed-lookup)
+  (parameter-ref typed-lookup-param))
+
+;; How many imported bindings were looked up while a lookup was current,
+;; and how many of them had no typed entry.
+(: (Atomic int)) (def defs-found (make-atomic 0))
+(: (Atomic int)) (def defs-missing (make-atomic 0))
+
+(: (Atomic int)) (def types-found (make-atomic 0))
+(: (Atomic int)) (def types-missing (make-atomic 0))
+
+;; The counts of lookups, for `BJOC_PHASES`.
+(: (-> string))
+(defun (typed-imports-summary)
+  (str "TYPED-IMPORTS defs found " (int->string (atomic-ref defs-found))
+       " missing " (int->string (atomic-ref defs-missing))
+       " types found " (int->string (atomic-ref types-found))
+       " missing " (int->string (atomic-ref types-missing))))
+
+;; The resolved kind of the type `key`, from its typed entry.
+(: (-> Symbol (Option TypedKind)))
+(defun (lookup-type key)
+  (match (current-typed-lookup)
+    ((Some _)
+     (match (shared-map-try-ref types-index key)
+       ((Some k) (ignore (atomic-increment! types-found)) (Some k))
+       (None
+        (ignore (atomic-increment! types-missing))
+        (report-typed-difference! (str "no typed entry for the type " (symbol->string key)))
+        None)))
+    (None None)))
+
+;; The scheme and the keyword and rest parameters of the binding `name` of
+;; the module `module`, from its typed entry.
+(: (-> string Symbol (Option (Tuple Scheme (Option FunMeta)))))
+(defun (lookup-def module name)
+  (match (current-typed-lookup)
+    ((Some _)
+     (match (shared-map-try-ref defs-index (Tuple module name))
+       ((Some d)
+        (ignore (atomic-increment! defs-found))
+        (Some (Tuple (record-ref d scheme) (record-ref d meta))))
+       (None
+        (ignore (atomic-increment! defs-missing))
+        (report-typed-difference! (str "no typed entry for the binding " module " " (symbol->string name)))
+        None)))
+    (None None)))
+
+;; Appends `what` to the checking mode's report.
+(: (-> string void))
+(defun (report-typed-difference! what)
+  (match check-path
+    ((Some p) (append-all-text p (str what "\n")))
+    (None unit)))
