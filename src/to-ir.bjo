@@ -109,15 +109,18 @@
 ;; What a module's lowering adds to it besides its functions: the closures
 ;; its functions make, newest first, and how many there are (iterator
 ;; classes are counted with them); the iterator classes, newest first; and
-;; each hoisted form's field and method, newest first; and the flat loops
-;; that get a vector part, by loop name.
+;; each hoisted form's field and method, newest first; the flat loops
+;; that get a vector part, by loop name; and the delegate type of each
+;; closure class with fields whose closures cache their delegate, by class
+;; name (`cached-instance-delegate`).
 (type (: Out (Record (: key string)
                      (: vectors (Map Symbol VectorLoop))
                      (: closures (List IrClosure) #:mutable)
                      (: count int #:mutable)
                      (: iterators (List IrClass) #:mutable)
                      (: hoists (List (Tuple IrStatic IrFunction)) #:mutable)
-                     (: lifted (List IrFunction) #:mutable))))
+                     (: lifted (List IrFunction) #:mutable)
+                     (: cached (Map string IrType) #:mutable))))
 
 ;; One function's lowering: the module's additions, the name its closures
 ;; are named after, the type variables in scope, its parameters' types, its
@@ -1784,7 +1787,11 @@
          ((Err why) (hole fx e why))))
      ;; A static method that takes what the member captures, else a
      ;; closure, as for a local function (`local-function`).
-     (match (lifted-of fx env r name ft (record-ref m locals) (list (record-ref m body)) own-names lower-member)
+     (match (if (and (captures-any? env (list-append (record-ref m locals) own-names) (record-ref m body))
+                     (or (used-as-value? name (record-ref m body))
+                         (match body ((Some b) (used-as-value? name b)) (None #f))))
+                (Err "a capturing function used as a value")
+                (lifted-of fx env r name ft (record-ref m locals) (list (record-ref m body)) own-names lower-member))
        ((Ok (Tuple meth caps own scope-targs))
         (def fenv (bind env name (BLifted meth caps ft own scope-targs)))
         (match body
@@ -2602,7 +2609,7 @@
                                     (delegate (if (and (list-empty? fields) (list-empty? own)
                                                        (<= (list-length ptypes) func-max-params))
                                                   (Some (irt fx ft))
-                                                  None))))
+                                                  (map-try-ref (record-ref out cached) (closure-name ct))))))
         (if shared?
             (add-shared-closure! out entry)
             (record-set! out (closures (Cons (IrClosure (name (closure-name ct))
@@ -3208,18 +3215,45 @@
                                              (delegate (match (record-ref k delegate) ((Some _) (Some dt)) (None None)))))))
 
 ;; The local function `m` of the closure class `ct`, held by `obj`, as a
-;; value of `e`'s type: a delegate bound to its closure, or for a closure
-;; with no fields, its class's cached delegate, but a new one for a generic
-;; method.
+;; value of `e`'s type.
+;; - A closure with fields: the delegate cached in the closure's own
+;;   cache field (`cached-instance-delegate`).
+;; - A closure with no fields: its class's cached delegate.
+;; - A generic method: a new delegate each time, since its type depends on
+;;   the type arguments.
 (: (-> Fx TypedExpr IrType IrMember (Option Bound) bool IrExpr))
 (defun (function-value fx e ct m obj generic?)
   (def t (irt fx (record-ref e type)))
   (def r (record-ref e range))
   (match obj
-    ((Some b) (mk t r (IDelegate t m (Some (read-bound r b ct)))))
+    ((Some b) (if generic?
+                  (mk t r (IDelegate t m (Some (read-bound r b ct))))
+                  (cached-instance-delegate fx r ct m t b)))
     (None (if generic?
               (mk t r (IDelegate t m (Some (closure-object r ct None))))
               (cached-delegate r ct m t)))))
+
+;; The delegate of type `t` for the method `m` of the closure that `b`
+;; holds, of class `ct`, kept in that closure's instance cache field
+;; (`cache-field-name`) and made the first time from the closure.
+;; - Marks the method's delegate type, so that its class declares the
+;;   field: in the module's closure classes, and in `cached` for a class
+;;   not made yet, as for a use in the function's own body.
+;; - Makes one delegate per closure rather than one per reference: a
+;;   recursive local function that passes itself to a walker otherwise
+;;   makes one at each node it visits.
+(: (-> Fx SrcRange IrType IrMember IrType Bound IrExpr))
+(defun (cached-instance-delegate fx r ct m t b)
+  (def out (record-ref fx out))
+  (record-set! out (cached (map-set (record-ref out cached) (closure-name ct) t)))
+  (update-closure-method! fx m (fun (k) (record-set k (delegate (Some t)))))
+  (def cache (closure-field ct (cache-field-name (member-name m))))
+  (def read (mk t r (IRead cache (list (read-bound r b ct)))))
+  (mk t r (IIf (mk (clr-named "System.Boolean") r (INonNull read))
+               read
+               (in-order r (list (mk void-type r (IWrite cache (list (read-bound r b ct)
+                                                                     (mk t r (IDelegate t m (Some (read-bound r b ct)))))))
+                                 read)))))
 
 ;; The function `e` names as a value, a module function, a builtin, a union
 ;; case: a lambda that calls it, as Codegen writes one.
@@ -3379,6 +3413,29 @@
           ((Tuple inner stores) (in-order r (list-append stores (list (lower ifx inner lbody))))))))
   (Tuple declared ps lower-function))
 
+;; Whether `e` names `name` other than as the function a call calls.
+;; - Counts each use of the name, less each call of it: shadowing is
+;;   ignored, so an inner binding of the name may count as a use.
+(: (-> Symbol TypedExpr bool))
+(defun (used-as-value? name e)
+  (> (typed-fold (fun (n x)
+                   (match (record-ref x node)
+                     ((TIdent m _) (if (= m name) (+ n 1) n))
+                     ((TApply target _ _)
+                      (match (record-ref target node)
+                        ((TIdent m _) (if (= m name) (- n 1) n))
+                        (_ n)))
+                     (_ n)))
+                 0 e)
+     0))
+
+;; Whether `body` names a variable `env` binds, other than those in `own`
+;; (its parameters, and the names it binds itself): what a closure of it
+;; would capture.
+(: (-> Env (List Symbol) TypedExpr bool))
+(defun (captures-any? env own body)
+  (loop (:for (Tuple n _) (captures env body)) (:finish (not (list-contains? own n)) #t) => #f))
+
 ;; `(let ((name value)) body)` of a local function: a join block where
 ;; `body` calls it only where its value is `body`'s, else a closure, which a
 ;; call calls directly.
@@ -3398,8 +3455,15 @@
        ((and plain? (join-point? fx name params value lbody body)) (join-local fx env e name params value lbody body))
        (else
         ;; A static method that takes what it captures as arguments: a call
-        ;; allocates nothing, and the JIT can inline it. Else a closure.
-        (match (if plain? (lifted-of fx env r name declared params (list lbody) '() lower-function) (Err "keyword or rest parameters"))
+        ;; allocates nothing, and the JIT can inline it. Else a closure:
+        ;; also for a function used as a value that captures something,
+        ;; whose closure caches its delegate (`cached-instance-delegate`),
+        ;; where each use of a lifted one makes a closure and a delegate.
+        (match (cond
+                 ((not plain?) (Err "keyword or rest parameters"))
+                 ((and (captures-any? env params lbody) (or (used-as-value? name lbody) (used-as-value? name body)))
+                  (Err "a capturing function used as a value"))
+                 (else (lifted-of fx env r name declared params (list lbody) '() lower-function)))
           ((Ok (Tuple m caps own scope-targs))
            (lower fx (bind env name (BLifted m caps declared own scope-targs)) body))
           ((Err _)
@@ -5560,7 +5624,7 @@
           (:for x ds)
           (:acc out (listing x))
       => out))
-  (def out (Out (key key) (vectors vectors) (closures '()) (count 0) (iterators '()) (hoists '()) (lifted '())))
+  (def out (Out (key key) (vectors vectors) (closures '()) (count 0) (iterators '()) (hoists '()) (lifted '()) (cached (map-empty))))
   (def functions {listing f (:for d inner) (:subloop) (:for f (lower-function c reg cx out d))})
   (def init (module-init c reg cx out key inner))
   (def properties (module-properties c reg cx out key inner))
