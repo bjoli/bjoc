@@ -352,6 +352,19 @@ def test_no_dependencies(work, c):
     c.says("a deleted import .dll is built again", gone, "kept")
     c.that("and is there afterwards", (duo / "src" / "util.dll").exists(), said(gone))
 
+    # An import the edited entry adds, which its record does not name, is
+    # built before the entry.
+    trio = work / "trio"
+    trio.mkdir(parents=True)
+    run_bjo(trio, "init")
+    c.says("a program with no import runs", run_bjo(trio, "run"), "hello from trio")
+    write(trio / "src" / "extra.bjo",
+          '(import (std prelude))\n(export more)\n(: more (-> string))\n(defun (more) "new")\n')
+    write(trio / "src" / "main.bjo",
+          '(import (std prelude))\n(import (trio extra))\n(defun (main) (println (more)) 0)\n')
+    added = run_bjo(trio, "run")
+    c.says("an import an edit adds is built first", added, "new")
+
 
 # --- 15. a library project --------------------------------------------------
 
