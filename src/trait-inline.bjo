@@ -22,6 +22,8 @@
         scheme-type-vars
         spell-type
         reach-trait-methods
+        instantiate-defun
+        function-key
         inline-copies-summary)
 
 (import (std prelude))
@@ -1502,9 +1504,21 @@
        (_ None)))
     (_ None)))
 
-(: (-> Inliner Ctx Env InlineTemplate (List (Tuple Symbol TypedExpr)) TypedExpr TemplateSource string TypedTemplate HMType
-       HMType Copy))
-(defun (instantiate-copy ix cx env tpl kws e source dll tt def-type callee-t)
+;; The typed entry `tt` of `source` instantiated at the type `callee-t`,
+;; with `def-type` its definition's type: the decoded template, and the
+;; function that settles a part of it.
+;; - Each scheme variable, placeholder cell and `EPoly` of the definition
+;;   gets a fresh cell. `def-type` is unified with `callee-t`, each scheme
+;;   variable `bindings` names with its type, and the type table is pruned
+;;   once, units erased, before the body is read with it.
+;; - Settling points a recursive call at `self-as`, or else gives it the
+;;   instantiation's type arguments, resolves every trait call at the
+;;   instantiation's types, and makes a `def*` clause that binds a plain
+;;   name the `TLet` a check of the text makes.
+;; - Raises when the types do not unify.
+(: (-> Ctx Env TemplateSource string TypedTemplate HMType HMType (List (Tuple Symbol HMType)) (Option Symbol)
+       (Tuple TypedTemplate (-> TypedExpr TypedExpr))))
+(defun (instantiate-template cx env source dll tt def-type callee-t bindings self-as)
   (def ch (ctx-checker cx))
   (def c (ctx-cells cx))
   (def reg (record-ref env registry))
@@ -1552,6 +1566,7 @@
   (def known (template-source-types source))
   (def instantiated (vec->array (list->vec {listing (inst t) (:for t known)})))
   (unify ch reg (erase-units (inst def-type)) (pruned callee-t))
+  (loop (:for (Tuple v t) bindings) (:do (unify ch reg (inst (TVar v)) (pruned t))))
   ;; A member-level constraint's dictionary parameter: the call passes
   ;; none, and its type pins the constraint's associated types, such as a
   ;; cursor type nothing else in the signature names.
@@ -1572,22 +1587,28 @@
   (def tt* (decode-template-with source (record-ref tt key) table inst-eff (Some dll)))
   (def self (record-ref tt* self))
   (def self-targs {listing (pruned (inst (TVar v))) (:for v (record-ref tt* self-vars))})
-  ;; - A recursive call takes the copy's types.
-  ;; - Every trait call is resolved at them.
-  ;; - A `def*` clause that binds a plain name becomes the `TLet` a copy of
-  ;;   the text has: the text writes it as `def`.
   (: (-> TypedExpr TypedExpr))
   (defun (settle x)
     (map-expr (fun (y)
                 (match (record-ref y node)
-                  ((TIdent n Nil) #:when (and (= n self) (not (list-empty? self-targs))) (with-node y (TIdent n self-targs)))
+                  ((TIdent n targs)
+                   #:when (= n self)
+                   (match self-as
+                     ((Some to) (with-node y (TIdent to Nil)))
+                     (None (if (and (list-empty? targs) (not (list-empty? self-targs))) (with-node y (TIdent n self-targs)) y))))
                   ((TDefMatch p value sequel Nil)
                    #:when (match (record-ref p node) ((TPIdent _) #t) (_ #f))
                    (def (TPIdent n) (record-ref p node) :panic)
                    (with-node y (TLet n #f (no-params '()) value sequel)))
-                  ((TTraitCall tref _ _) (ignore (resolution-at ix tref #t)) y)
+                  ((TTraitCall tref _ _) (ignore (resolve-ref-at ch reg c tref #t)) y)
                   (_ y)))
               x))
+  (Tuple tt* settle))
+
+(: (-> Inliner Ctx Env InlineTemplate (List (Tuple Symbol TypedExpr)) TypedExpr TemplateSource string TypedTemplate HMType
+       HMType Copy))
+(defun (instantiate-copy ix cx env tpl kws e source dll tt def-type callee-t)
+  (def (Tuple tt* settle) (instantiate-template cx env source dll tt def-type callee-t Nil None))
   (def params {listing n (:for (Tuple n _) (record-ref tt* params)) (:when (not (dictionary-param? n)))})
   (def keywords {listing n (:for (Tuple n _ _) (record-ref tt* keywords))})
   (def (Tuple fresh-body subst) (freshen-typed (list-append params keywords) (settle (record-ref tt* body))))
@@ -1612,6 +1633,44 @@
         (copy-roots (list-append fresh-params
                                  (list-append {listing (fresh-of k) (:for (Tuple k _) kws)}
                                               {listing n (:for (Tuple n _) missing)})))))
+
+;; Whether `(bjoc monomorphise)` instantiates an imported function's typed
+;; entry instead of checking its text: unless `BJOC_TYPED_MONO=0`.
+(: bool)
+(def typed-mono? (not (= (get-environment-variable "BJOC_TYPED_MONO") (Some "0"))))
+
+;; The imported function filed under the template key `key`, instantiated
+;; at the ground type `target-t` as the function `copy`
+;; (`(bjoc monomorphise)`): its parameters, result type, effect and body.
+;; - `bindings`: the type of each of its scheme variables, a variable only
+;;   a `where` clause names included.
+;; - A recursive call calls `copy`.
+;; - None for: no entry, a `(by-colour ...)` body, keyword or dictionary
+;;   parameters, a definition type `uninstantiable-type?` holds.
+;; - Raises when the types do not unify.
+(: (-> Ctx Env string Symbol HMType (List (Tuple Symbol HMType))
+       (Option (Tuple (List (Tuple Symbol HMType)) HMType Effect TypedExpr))))
+(defun (instantiate-defun cx env key copy target-t bindings)
+  (match (if typed-mono? (lookup-template key) None)
+    ((Some (Tuple dll en))
+     (def tt (force (record-ref en template)))
+     (def ps (record-ref tt params))
+     (def def-type (tfun {listing t (:for (Tuple _ t) ps)} (record-ref tt ret) (record-ref tt effect)))
+     (match (record-ref en source)
+       ((Some source) #:when (and (not (record-ref tt by-colour))
+                                  (list-empty? (record-ref tt keywords))
+                                  (not (any? #(dictionary-param? (fst &)) ps))
+                                  (not (uninstantiable-type? def-type)))
+        (def ch (ctx-checker cx))
+        (def reg (record-ref env registry))
+        (def (Tuple tt* settle) (instantiate-template cx env source dll tt def-type target-t bindings (Some copy)))
+        (defun (pruned t) (erase-units (prune ch reg t)))
+        (Some (Tuple {listing (Tuple n (pruned t)) (:for (Tuple n t) (record-ref tt* params))}
+                     (pruned (record-ref tt* ret))
+                     (record-ref tt* effect)
+                     (resolve-open-case-names cx (settle (record-ref tt* body))))))
+       (_ None)))
+    (None None)))
 
 ;; The copy of `tpl` for the call `e`: instantiated from its typed entry
 ;; where `typed-copy` can, else checked from its text (`check-copy`).
@@ -1786,11 +1845,15 @@
 ;;   for an empty list.
 (: (-> Inliner TraitRef bool (Option (Tuple string (List HMType)))))
 (defun (resolution-at ix tref by-head)
+  (resolve-ref-at (ctx-checker (record-ref ix cx)) (record-ref (record-ref ix ienv) registry) (cells-of ix) tref by-head))
+
+;; `resolution-at` under the checker `ch`, the registry `reg` and the cells
+;; `c`.
+(: (-> Checker Registry Cells TraitRef bool (Option (Tuple string (List HMType)))))
+(defun (resolve-ref-at ch reg c tref by-head)
   (match (record-ref tref resolved)
     ((Some found) (Some found))
     (None
-     (def reg (record-ref (record-ref ix ienv) registry))
-     (def ch (ctx-checker (record-ref ix cx)))
      (def trait (record-ref tref trait))
      ;; Pruned first: in a copy at a known type, a hole such as a loop
      ;; element's type is an associated type of the implementor, which
@@ -1798,7 +1861,7 @@
      (match {listing (prune ch reg h) (:for h (record-ref tref holes))}
        ((Cons hole Nil)
         #:when (and (not (clr-trait? reg trait))
-                    (if by-head (head-known? hole) (ground? (cells-of ix) hole)))
+                    (if by-head (head-known? hole) (ground? c hole)))
         (match (impls-for ch reg trait hole (fun (_ _) #t))
           ((Cons (Tuple target subst) Nil)
            (def vars (loop (:for t (record-ref target fixed-prefix))
