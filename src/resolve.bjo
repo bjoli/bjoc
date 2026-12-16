@@ -246,14 +246,16 @@
 ;; the IDs of their entries.
 ;; - Held per compilation: `own-by-id-state` is unbound outside a compilation
 ;;   on a thread of its own (`(bjoc compilation)`).
-(: (-> (MutableMap string OwnFunction)))
-(defun (new-own-by-id) (mutablemap))
+;; - `call-context` replaces the table: it starts from a copy of the
+;;   imports' table (`ImportedContext`).
+(: (-> (Box (MutableMap string OwnFunction))))
+(defun (new-own-by-id) (make-box (mutablemap)))
 
-(: (Param (MutableMap string OwnFunction)))
+(: (Param (Box (MutableMap string OwnFunction))))
 (def own-by-id-state (make-cold-parameter (new-own-by-id)))
 
 (: (-> (MutableMap string OwnFunction)))
-(defun (own-by-id) (parameter-ref own-by-id-state))
+(defun (own-by-id) (box-ref (parameter-ref own-by-id-state)))
 
 ;; The module function whose general or keyword-free entry has the ID
 ;; `id`, among those of the last `call-context`.
@@ -1251,9 +1253,13 @@
                    (_ (module-parts c reg all)))))))
 
 ;; The call context of the program `decls`.
+;; - Merges the leading imported modules once per list of their summaries
+;;   (`imported-context`), and the rest on each call.
 (: (-> Cells Registry (List TDecl) CallContext))
 (defun (call-context c reg decls)
   (def summaries {listing (decl-summary c reg d) (:for d decls)})
+  (def n-imported (imported-count decls))
+  (def rest (list-drop-n summaries n-imported))
   (def modules {listing k (:for s summaries) (:subloop) (:for k (record-ref s modules))})
   (set-own-modules! modules)
   (mutablemap-clear! (own-traits))
@@ -1268,12 +1274,12 @@
         (:do (mutablemap-set! (own-traits)
                               (str (trim-at (sanitize (symbol->string name))) "`" (int->string (+ 1 (list-length assoc))))
                               (namespace-of-key (module-class module)))))
-  (mutablemap-clear! (own-by-id))
+  (def base (imported-context (list-take-n summaries n-imported)))
   (def definitions
-    (loop (:for s summaries)
+    (loop (:for s rest)
           (:subloop)
-          (:for pair (record-ref s definitions))
-          (:acc acc (mapping pair #:into (map-empty)))
+          (:for (Tuple name origin) (record-ref s definitions))
+          (:acc acc (folding (record-ref base definitions) (map-set acc name origin)))
       => acc))
   (def bindings
     (loop (:for s summaries)
@@ -1288,18 +1294,17 @@
                                             (None (Tuple "" original-name)))))))
       => acc))
   (def methods
-    {hash-setting n (:for s summaries) (:subloop) (:for n (record-ref s methods))})
-  (def own (: (mutablemap) (MutableMap string OwnFunction)))
-  (def values (: (mutablemap) (MutableMap string IrType)))
-  (def classes (: (mutablemap) (MutableMap string OwnClass)))
-  (loop (:for s summaries)
-        (:let parts (force (record-ref s parts)))
-        (:do (loop (:for (Tuple k f) (record-ref parts functions))
-                   (:do (mutablemap-set! own k f)
-                        (mutablemap-set! (own-by-id) (record-ref f id) f)
-                        (match (record-ref f free-id) ((Some free) (mutablemap-set! (own-by-id) free f)) (None unit)))))
-        (:do (loop (:for (Tuple k t) (record-ref parts values)) (:do (mutablemap-set! values k t))))
-        (:do (loop (:for (Tuple k cl) (record-ref parts classes)) (:do (mutablemap-set! classes k cl)))))
+    (loop (:for s rest)
+          (:subloop)
+          (:for n (record-ref s methods))
+          (:acc acc (folding (record-ref base methods) (hashset-add acc n)))
+      => acc))
+  (def own (mutablemap-copy (record-ref base own)))
+  (def by-id (mutablemap-copy (record-ref base by-id)))
+  (def values (mutablemap-copy (record-ref base values)))
+  (def classes (mutablemap-copy (record-ref base classes)))
+  (box-set! (parameter-ref own-by-id-state) by-id)
+  (loop (:for s rest) (:do (add-parts! (force (record-ref s parts)) own by-id values classes)))
   (CallContext (bindings bindings)
                (methods methods)
                (own own)
@@ -1398,6 +1403,93 @@
                              (: aliases (List (Tuple Symbol string Symbol)))
                              (: methods (List Symbol))
                              (: parts (Lazy ModuleParts)))))
+
+;; What `call-context` takes from the leading declarations of a program
+;; that are modules of other compilations, merged in their order.
+;; - `summaries`: their summaries (`decl-summary`), which identify it.
+;; - `definitions`, `methods`: their definitions and methods.
+;; - `own`, `by-id`, `values`, `classes`: their parts, as `call-context`'s
+;;   tables hold them. Read only: `call-context` copies them.
+(type (: ImportedContext (Record (: summaries (List DeclSummary))
+                                 (: definitions (Map Symbol (Tuple string Symbol)))
+                                 (: methods (HashSet Symbol))
+                                 (: own (MutableMap string OwnFunction))
+                                 (: by-id (MutableMap string OwnFunction))
+                                 (: values (MutableMap string IrType))
+                                 (: classes (MutableMap string OwnClass)))))
+
+;; `imported-context`'s results, by the number of summaries.
+;; - Each entry holds the summaries themselves, compared by reference: a
+;;   start environment kept for reuse passes the same imported declarations
+;;   to each compilation, and `decl-summaries` the same summaries for them.
+(: (SharedMap int (List ImportedContext)))
+(def imported-contexts (shared-map))
+
+;; The most entries `imported-contexts` keeps for one count.
+(: int)
+(def imported-contexts-per-count 4)
+
+;; The number of leading declarations of `decls` that are modules other
+;; than the one being lowered, whose summaries `decl-summaries` keeps.
+(: (-> (List TDecl) int))
+(defun (imported-count decls)
+  (let go ((ds decls) (n 0))
+    (match ds
+      ((Cons (TModule m _ _) rest) #:when (not (lowering? m)) (go rest (+ n 1)))
+      (_ n))))
+
+;; Whether `xs` and `ys` are the same summaries, pair by pair.
+(: (-> (List DeclSummary) (List DeclSummary) bool))
+(defun (same-summaries? xs ys)
+  (match (Tuple xs ys)
+    ((Tuple Nil Nil) #t)
+    ((Tuple (Cons x xr) (Cons y yr)) (and (eq? (cast ClrObject x) (cast ClrObject y)) (same-summaries? xr yr)))
+    (_ #f)))
+
+;; The merged context of the imported summaries `summaries`
+;; (`ImportedContext`), made once per list of summaries
+;; (`imported-contexts`).
+;; - Forces the summaries' parts: call it after `set-own-modules!` and the
+;;   own traits are set, as `call-context` does.
+(: (-> (List DeclSummary) ImportedContext))
+(defun (imported-context summaries)
+  (def n (list-length summaries))
+  (def entries (match (shared-map-try-ref imported-contexts n) ((Some es) es) (None '())))
+  (match (loop (:for e entries) (:finish (same-summaries? (record-ref e summaries) summaries) (Some e)) => None)
+    ((Some e) e)
+    (None
+     (def own (: (mutablemap) (MutableMap string OwnFunction)))
+     (def by-id (: (mutablemap) (MutableMap string OwnFunction)))
+     (def values (: (mutablemap) (MutableMap string IrType)))
+     (def classes (: (mutablemap) (MutableMap string OwnClass)))
+     (loop (:for s summaries) (:do (add-parts! (force (record-ref s parts)) own by-id values classes)))
+     (def made
+       (ImportedContext (summaries summaries)
+                        (definitions (loop (:for s summaries)
+                                           (:subloop)
+                                           (:for pair (record-ref s definitions))
+                                           (:acc acc (mapping pair #:into (map-empty)))
+                                       => acc))
+                        (methods {hash-setting m (:for s summaries) (:subloop) (:for m (record-ref s methods))})
+                        (own own)
+                        (by-id by-id)
+                        (values values)
+                        (classes classes)))
+     (when (< (list-length entries) imported-contexts-per-count)
+       (shared-map-set! imported-contexts n (Cons made entries)))
+     made)))
+
+;; Adds the functions, values and classes of `parts` to the tables, a
+;; function under its key and under the IDs of its entries.
+(: (-> ModuleParts (MutableMap string OwnFunction) (MutableMap string OwnFunction)
+       (MutableMap string IrType) (MutableMap string OwnClass) Unit))
+(defun (add-parts! parts own by-id values classes)
+  (loop (:for (Tuple k f) (record-ref parts functions))
+        (:do (mutablemap-set! own k f)
+             (mutablemap-set! by-id (record-ref f id) f)
+             (match (record-ref f free-id) ((Some free) (mutablemap-set! by-id free f)) (None unit))))
+  (loop (:for (Tuple k t) (record-ref parts values)) (:do (mutablemap-set! values k t)))
+  (loop (:for (Tuple k cl) (record-ref parts classes)) (:do (mutablemap-set! classes k cl))))
 
 (: (-> Cells Registry (List (Tuple string TDecl)) ModuleParts))
 (defun (module-parts c reg pairs)
@@ -3073,6 +3165,7 @@
                (set! named-count -1)))
   (shared-map-clear! module-parts-cache)
   (shared-map-clear! decl-summaries)
+  (shared-map-clear! imported-contexts)
   (shared-map-clear! module-class-types)
   (shared-map-clear! declared-class-cache)
   (shared-map-clear! module-statics-by-key)
