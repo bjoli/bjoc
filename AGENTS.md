@@ -24,7 +24,7 @@ Smaller runs, for a change to the standard library:
   imports the prelude, so for a prelude change use `--only programs`.
 - Run the full suite before committing.
 
-A full run of run_tests.py takes about 90 seconds. Run it in the foreground with a timeout of about 300 seconds, and read the result when it finishes. If it takes much longer than 3 minutes, something is wrong: stop and find out why. The test task takes longer than a command may run: start it in the background and poll it as described below.
+A full run of run_tests.py takes about 90 seconds. Run it in the foreground with a timeout of about 120 seconds, and read the result when it finishes. If it takes much longer than 120 seconds, something is wrong: stop and find out why. The test task takes longer than a command may run: start it in the background and poll it as described below.
 
 If you change anything in BjolangRuntime, a C# project, rebuild it with ./build_runtime.sh, which publishes it to runtime/.
 
