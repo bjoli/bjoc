@@ -52,7 +52,11 @@
               pattern-names apply-qualification freshen-typed freshen-typed-with))
 (import (only (bjoc ast-util) mandatory-names free-names free-names-with rename-free base-name expr-children))
 (import (only (bjoc loop-desugar) expr-guard-free-size))
-(import (only (bjoc typed-map) map-children with-node map-decl map-pattern-children-with))
+(import (only (bjoc typed-map) map-children with-node map-decl map-pattern-children-with map-expr))
+(import (only (bjoc typed-interface) TypedTemplate TemplateEntry TemplateSource template-source-types
+              decode-template-with))
+(import (only (bjoc typed-imports) lookup-template))
+(import (only (std lazy) force))
 (import (only (bjoc typed-visit) typed-fold typed-fold-decl exists-child forall-children guard-nodes-at
               guard-free-size))
 (import (only (bjoc spawn-split) split-spawns))
@@ -1310,6 +1314,8 @@
 (: (Atomic int)) (def copies-kept (make-atomic 0))
 (: (Atomic int)) (def copies-not-ground (make-atomic 0))
 (: (Atomic int)) (def copies-open (make-atomic 0))
+(: (Atomic int)) (def copies-typed (make-atomic 0))
+(: (Atomic int)) (def copies-typed-failed (make-atomic 0))
 (: (Atomic long)) (def ticks-kept (make-atomic 0L))
 (: (Atomic long)) (def ticks-not-ground (make-atomic 0L))
 (: (Atomic long)) (def ticks-open (make-atomic 0L))
@@ -1347,7 +1353,231 @@
        " other-entry " (int->string (atomic-ref copies-other-entry))
        " kept " (int->string (atomic-ref copies-kept)) " (" (ms ticks-kept) " ms)"
        " not-ground " (int->string (atomic-ref copies-not-ground)) " (" (ms ticks-not-ground) " ms)"
-       " open " (int->string (atomic-ref copies-open)) " (" (ms ticks-open) " ms)"))
+       " open " (int->string (atomic-ref copies-open)) " (" (ms ticks-open) " ms)"
+       " typed " (int->string (atomic-ref copies-typed))
+       " typed-failed " (int->string (atomic-ref copies-typed-failed))))
+
+;; Whether imported templates are instantiated from their typed entries:
+;; unless `BJOC_TYPED_TEMPLATES=0`.
+(: bool)
+(def typed-templates? (not (= (get-environment-variable "BJOC_TYPED_TEMPLATES") (Some "0"))))
+
+
+;; Whether `t` holds a type that instantiation does not handle: an
+;; associated-type projection, which only a constraint's pins reduce, or
+;; `Procedure`, which stands for any function type.
+(: (-> HMType bool))
+(defun (uninstantiable-type? t)
+  (match t
+    ((TAssoc _ _ _ _) #t)
+    ((TCon n args _) (or (= n 'Procedure) (loop (:for a args) (:acc any (oring (uninstantiable-type? a))) => any)))
+    ((TFun args r _ _) (or (uninstantiable-type? r) (loop (:for a args) (:acc any (oring (uninstantiable-type? a))) => any)))
+    ((TTuple ts _) (loop (:for x ts) (:acc any (oring (uninstantiable-type? x))) => any))
+    ((TNum carrier _ _) (uninstantiable-type? carrier))
+    (_ #f)))
+
+;; Whether the arrow `t` takes an argument that holds a function type of an
+;; effect other than sync or an open cell: a callback that may suspend, for
+;; which the body must call the suspending twins of what it passes it to.
+(: (-> Cells HMType bool))
+(defun (suspending-argument? c t)
+  (: (-> HMType bool))
+  (defun (holds? x)
+    (match (resolve-head c x)
+      ((TFun args r eff _)
+       (or (match (prune-effect c eff)
+             ((or ESync (EMeta _)) #f)
+             (_ #t))
+           (holds? r)
+           (loop (:for a args) (:acc any (oring (holds? a))) => any)))
+      ((TCon _ args _) (loop (:for a args) (:acc any (oring (holds? a))) => any))
+      ((TTuple ts _) (loop (:for a ts) (:acc any (oring (holds? a))) => any))
+      (_ #f)))
+  (match (resolve-head c t)
+    ((TFun args _ _ _) (loop (:for a args) (:acc any (oring (holds? a))) => any))
+    (_ #f)))
+
+;; Whether unifying the definition's arrow `d` with the call's `t` would
+;; make an open effect cell of a callback sync: an arrow within an argument
+;; or the result of `d` declares sync where `t` has an open cell.
+;; `check-copy` leaves such a cell open; the definition was checked with it
+;; sync. The effect of the call itself is not compared.
+(: (-> Cells HMType HMType bool))
+(defun (fixes-open-effect? c d t)
+  (match (Tuple d (resolve-head c t))
+    ((Tuple (TFun das dr _ _) (TFun tas tr _ _))
+     (or (fixes-open-callback? c dr tr)
+         (loop (:for x das) (:for y tas) (:acc any (oring (fixes-open-callback? c x y))) => any)))
+    (_ #f)))
+
+(: (-> Cells HMType HMType bool))
+(defun (fixes-open-callback? c d t)
+  (: (-> (List HMType) (List HMType) bool))
+  (defun (all? ds ts)
+    (match (Tuple ds ts)
+      ((Tuple (Cons d1 dr) (Cons t1 tr)) (or (fixes-open-callback? c d1 t1) (all? dr tr)))
+      (_ #f)))
+  (match (Tuple d (resolve-head c t))
+    ((Tuple (TFun das dr de _) (TFun tas tr te _))
+     (or (match (Tuple de (prune-effect c te))
+           ((Tuple ESync (EMeta _)) #t)
+           (_ #f))
+         (fixes-open-callback? c dr tr)
+         (all? das tas)))
+    ((Tuple (TCon dn das _) (TCon tn tas _)) #:when (= dn tn) (all? das tas))
+    ((Tuple (TTuple ds _) (TTuple ts _)) (all? ds ts))
+    (_ #f)))
+
+;; The copy of the imported template `tpl` for the call `e`, instantiated
+;; from its typed entry instead of checked from its text
+;; (typed-templates-design.md), or None where `check-copy` must make it.
+;; - Each scheme variable, placeholder cell and `EPoly` of the definition
+;;   gets a fresh cell. The definition's type is unified with the callee's,
+;;   and the type table is pruned once, units erased, before the body is
+;;   read with it.
+;; - A recursive call gets the instantiation's type arguments; in the
+;;   definition it is monomorphic.
+;; - None for: no entry, a suspending copy, a `(by-colour ...)` body or an
+;;   argument `suspending-argument?` holds (the typed body is checked at the
+;;   ordinary colour), member-level constraints, a definition type
+;;   `uninstantiable-type?` holds, an open effect `fixes-open-effect?`
+;;   would make sync.
+;; - Raises when the types do not unify.
+(: (-> Inliner Ctx Env string InlineTemplate (List (Tuple Symbol TypedExpr)) TypedExpr bool (Option Copy)))
+(defun (typed-copy ix cx env key tpl kws e suspending)
+  (def entry (if (and typed-templates? (record-ref tpl imported) (not suspending))
+                 (lookup-template key)
+                 None))
+  (def callee-type
+    (match (record-ref e node)
+      ((TApply callee _ _) (Some (record-ref callee type)))
+      ((TTraitCall tref _ _) #:when (list-empty? (record-ref tref member-constraints)) (Some (record-ref tref method-type)))
+      (_ None)))
+  (match (Tuple entry callee-type)
+    ((Tuple (Some (Tuple dll en)) (Some callee-t)) #:when (not (suspending-argument? (ctx-cells cx) callee-t))
+     (def tt (force (record-ref en template)))
+     (def ps (record-ref tt params))
+     (def kps (record-ref tt keywords))
+     (def def-type (tfun (list-append {listing t (:for (Tuple _ t) ps)} {listing t (:for (Tuple _ t _) kps)})
+                         (record-ref tt ret) (record-ref tt effect)))
+     (match (record-ref en source)
+       ((Some source) #:when (and (not (record-ref tt by-colour)) (not (uninstantiable-type? def-type))
+                                  (not (fixes-open-effect? (ctx-cells cx) def-type callee-t)))
+        (Some (instantiate-copy ix cx env tpl kws e source dll tt def-type callee-t)))
+       (_ None)))
+    (_ None)))
+
+(: (-> Inliner Ctx Env InlineTemplate (List (Tuple Symbol TypedExpr)) TypedExpr TemplateSource string TypedTemplate HMType
+       HMType Copy))
+(defun (instantiate-copy ix cx env tpl kws e source dll tt def-type callee-t)
+  (def ch (ctx-checker cx))
+  (def c (ctx-cells cx))
+  (def reg (record-ref env registry))
+  (def bound (: (mutablemap) (MutableMap Symbol HMType)))
+  (def cells (: (mutablemap) (MutableMap int HMType)))
+  (def effects (: (mutablemap) (MutableMap int Effect)))
+  (def units (: (mutablemap) (MutableMap int UnitAtom)))
+  (def/mutable poly None)
+  (: (-> Effect Effect))
+  (defun (inst-eff eff)
+    (match eff
+      (EPoly (match poly
+               ((Some x) x)
+               (None (def x (fresh-effect! c)) (set! poly (Some x)) x)))
+      ((EMeta i) (match (mutablemap-try-ref effects i)
+                   ((Some x) x)
+                   (None (def x (fresh-effect! c)) (mutablemap-set! effects i x) x)))
+      (other other)))
+  (: (-> UnitTerm UnitTerm))
+  (defun (inst-unit u)
+    (UnitTerm (exps {listing (Tuple (match a
+                                      ((UMeta i) (match (mutablemap-try-ref units i)
+                                                   ((Some x) x)
+                                                   (None (def x (fresh-unit-cell! c (cells-level c)))
+                                                         (mutablemap-set! units i x) x)))
+                                      (other other))
+                                    q)
+                             (:for (Tuple a q) (record-ref u exps))})))
+  (: (-> HMType HMType))
+  (defun (inst t)
+    (match t
+      ((TVar n) (match (mutablemap-try-ref bound n)
+                  ((Some m) m)
+                  (None (def m (fresh-meta! c)) (mutablemap-set! bound n m) m)))
+      ((TMeta i) (match (mutablemap-try-ref cells i)
+                   ((Some m) m)
+                   (None (def m (fresh-meta! c)) (mutablemap-set! cells i m) m)))
+      ((TCon n args _) (tcon n {listing (inst a) (:for a args)}))
+      ((TFun args r ef _) (tfun {listing (inst a) (:for a args)} (inst r) (inst-eff ef)))
+      ((TTuple ts _) (ttuple {listing (inst x) (:for x ts)}))
+      ((TAssoc tr a impl _) (tassoc tr a (inst impl)))
+      ((TNum carrier u _) (tnum c (inst carrier) (inst-unit u)))))
+  (defun (pruned t)
+    (erase-units (prune ch reg t)))
+  (def known (template-source-types source))
+  (def instantiated (vec->array (list->vec {listing (inst t) (:for t known)})))
+  (unify ch reg (erase-units (inst def-type)) (pruned callee-t))
+  (def table (vec->array (list->vec {listing (pruned t) (:for t instantiated)})))
+  ;; Each range names the assembly, as the ranges of a copy of the text do:
+  ;; neither is a sequence point.
+  (def tt* (decode-template-with source (record-ref tt key) table inst-eff (Some dll)))
+  (def self (record-ref tt* self))
+  (def self-targs {listing (pruned (inst (TVar v))) (:for v (record-ref tt* self-vars))})
+  ;; - A recursive call takes the copy's types.
+  ;; - Every trait call is resolved at them.
+  ;; - A `def*` clause that binds a plain name becomes the `TLet` a copy of
+  ;;   the text has: the text writes it as `def`.
+  (: (-> TypedExpr TypedExpr))
+  (defun (settle x)
+    (map-expr (fun (y)
+                (match (record-ref y node)
+                  ((TIdent n Nil) #:when (and (= n self) (not (list-empty? self-targs))) (with-node y (TIdent n self-targs)))
+                  ((TDefMatch p value sequel Nil)
+                   #:when (match (record-ref p node) ((TPIdent _) #t) (_ #f))
+                   (def (TPIdent n) (record-ref p node) :panic)
+                   (with-node y (TLet n #f (no-params '()) value sequel)))
+                  ((TTraitCall tref _ _) (ignore (resolution-at ix tref #t)) y)
+                  (_ y)))
+              x))
+  (def params {listing n (:for (Tuple n _) (record-ref tt* params))})
+  (def keywords {listing n (:for (Tuple n _ _) (record-ref tt* keywords))})
+  (def (Tuple fresh-body subst) (freshen-typed (list-append params keywords) (settle (record-ref tt* body))))
+  (defun (fresh-of p)
+    (match (map-try-ref subst p)
+      ((Some q) q)
+      (None p)))
+  (defun (supplied? k)
+    (loop (:for (Tuple n _) kws) (:acc hit (oring (= n k))) => hit))
+  (def missing
+    {listing (Tuple (fresh-of k) (resolve-open-case-names cx (freshen-typed-with subst (settle d))))
+             (:for (Tuple k _ d) (record-ref tt* keywords))
+             (:when (not (supplied? k)))})
+  (def qual (record-ref tpl qualification))
+  (def body* (resolve-open-case-names cx fresh-body))
+  (def fresh-params {listing (fresh-of p) (:for p params)})
+  (Copy (copy-params fresh-params)
+        (copy-keywords (loop (:for k keywords) (:acc m (mapping (Tuple k (fresh-of k)))) => m))
+        (copy-body (apply-qualification qual body*))
+        (copy-checked body*)
+        (copy-defaults {listing (Tuple n (apply-qualification qual d)) (:for (Tuple n d) missing)})
+        (copy-roots (list-append fresh-params
+                                 (list-append {listing (fresh-of k) (:for (Tuple k _) kws)}
+                                              {listing n (:for (Tuple n _) missing)})))))
+
+;; The copy of `tpl` for the call `e`: instantiated from its typed entry
+;; where `typed-copy` can, else checked from its text (`check-copy`).
+;; - An instantiation that raises falls back to `check-copy`.
+(: (-> Inliner Ctx Env string InlineTemplate (List TypedExpr) (List (Tuple Symbol TypedExpr)) TypedExpr CallTypes bool
+       Copy))
+(defun (make-copy ix cx env key tpl args kws e types suspending)
+  (match (try (typed-copy ix cx env key tpl kws e suspending) #:catch (System.Exception))
+    ((Ok (Some copy))
+     (when copy-counts? (ignore (atomic-increment! copies-typed)))
+     copy)
+    ((Ok None) (check-copy cx env tpl args kws e types suspending))
+    ((Err _)
+     (when copy-counts? (ignore (atomic-increment! copies-typed-failed)))
+     (check-copy cx env tpl args kws e types suspending))))
 
 ;; The copy of `tpl` for this call: one kept from a call at the same ground
 ;; types, renamed, or a new one (`copyAt`).
@@ -1391,7 +1621,7 @@
           (None
            (unless (list-empty? entries) (count-copy! copies-other-entry None 0L))
            (def t0 (copy-clock))
-           (def copy (check-copy cx env tpl args kws e types suspending))
+           (def copy (make-copy ix cx env key tpl args kws e types suspending))
            (cond
              ((and (ground-copy? c (record-ref copy copy-body))
                    (loop (:for (Tuple _ d) (record-ref copy copy-defaults)) (:acc ok (anding (ground-copy? c d))) => ok))
@@ -1401,7 +1631,7 @@
            copy)))
       (let ()
         (def t0 (copy-clock))
-        (def copy (check-copy cx env tpl args kws e types suspending))
+        (def copy (make-copy ix cx env key tpl args kws e types suspending))
         (count-copy! copies-open (Some ticks-open) t0)
         copy)))
 
@@ -1487,6 +1717,29 @@
 ;; - Records the result on `tref`, so that lowering reads it too.
 (: (-> Inliner TraitRef (Option (Tuple string (List HMType)))))
 (defun (resolution-of ix tref)
+  (resolution-at ix tref #f))
+
+;; Whether `t` has no unsolved cell. A type variable counts as ground when
+;; `vars` holds: it is rigid in the definition being compiled.
+(: (-> Cells bool HMType bool))
+(defun (closed-type? c vars t)
+  (match t
+    ((TVar _) vars)
+    ((TMeta i) (and (meta-solved? c i) (closed-type? c vars (meta-value c i))))
+    ((TCon _ ts _) (loop (:for x ts) (:acc ok (anding (closed-type? c vars x))) => ok))
+    ((TTuple ts _) (loop (:for x ts) (:acc ok (anding (closed-type? c vars x))) => ok))
+    ((TFun ps r _ _) (and (closed-type? c vars r) (loop (:for x ps) (:acc ok (anding (closed-type? c vars x))) => ok)))
+    ((TAssoc _ _ implementor _) (closed-type? c vars implementor))
+    ((TNum carrier _ _) (closed-type? c vars carrier))))
+
+;; `resolution-of`, where `vars` also admits a hole with type variables.
+;; - A typed copy needs this: its definition leaves a trait call at a type
+;;   variable unresolved, and the call's types may decide it only up to the
+;;   caller's own type variables, as in `(= x y)` at `(Tuple %a %p)`. The
+;;   checker resolves such a call by the hole's head, which `impls-for`
+;;   matches too.
+(: (-> Inliner TraitRef bool (Option (Tuple string (List HMType)))))
+(defun (resolution-at ix tref vars)
   (match (record-ref tref resolved)
     ((Some found) (Some found))
     (None
@@ -1495,10 +1748,10 @@
      (def trait (record-ref tref trait))
      ;; Pruned first: in a copy at a known type, a hole such as a loop
      ;; element's type is an associated type of the implementor, which
-     ;; `prune` resolves and `ground?` rejects as it is written.
+     ;; `prune` resolves and `closed-type?` rejects as it is written.
      (match {listing (prune ch reg h) (:for h (record-ref tref holes))}
        ((Cons hole Nil)
-        #:when (and (not (clr-trait? reg trait)) (ground? (cells-of ix) hole))
+        #:when (and (not (clr-trait? reg trait)) (closed-type? (cells-of ix) vars hole))
         (match (impls-for ch reg trait hole (fun (_ _) #t))
           ((Cons (Tuple target subst) Nil)
            (def vars (loop (:for t (record-ref target fixed-prefix))
