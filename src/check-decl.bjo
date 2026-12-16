@@ -503,7 +503,10 @@
     ((DDefMutable name expr r) (check-def-mutable cx env sigs name expr r))
     ((DDefTuple names expr r) (check-def-tuple cx env sigs names expr r))
     ((DDefPattern pattern expr r) (check-def-pattern cx env sigs pattern expr r))
-    ((DDefun name args body colour r) (check-defun cx env sigs name args body colour r))
+    ((DDefun name args body colour r)
+     (def checked (check-defun cx env sigs name args body colour r))
+     (note-open-callback-body! cx env sigs None name args body colour r)
+     checked)
     ((DDefDouble name args sync-body bjo-body r) (check-def-double cx env sigs name args sync-body bjo-body r))
     ((DModule name decls r) (check-module cx env sigs name decls r))
     ((DImport paths r) (Tuple env sigs (list (TImport paths r))))
@@ -810,7 +813,7 @@
     (loop (:for a args) (:when-let (KeywordArg n d) a) (:acc out (listing (Tuple n d))) => out))
   (def rest-arg-name
     (loop (:for a args) (:when-let (RestArg n) a) (:finish #t (Some n)) => None))
-  (def mandatory-types
+  (def mandatory-written
     (if (> (list-length mandatory-ftypes) 0)
         (begin
           (unless (= (list-length mandatory-arg-names) (list-length mandatory-ftypes))
@@ -830,11 +833,29 @@
                       (:when (match a ((MandatoryArg _ _) #t) (_ #f)))
                       (:acc out (listing a))
                   => out))
-        (:for (Tuple _ t) mandatory-types)
+        (:for (Tuple _ t) mandatory-written)
         (:do (match a
                ((MandatoryArg _ (Some ft))
                 (located-at (ftype-range ft) #(unify ch reg t (resolve-type-annotation reg ft))))
                (_ unit))))
+  ;; With `open-callbacks` set, a `-?->` parameter's arrow is at an effect
+  ;; cell of its own, in the parameter's type and in the signature's. The
+  ;; signature says which parameters are `-?->`: an implementation's
+  ;; method has no written one.
+  (def sig-args (match sig-type ((Some (TFun sps _ _ _)) sps) (_ '())))
+  (def open-cells
+    {listing (match (Tuple (record-ref cx open-callbacks) (if (< i (list-length sig-args)) (list-ref sig-args i) t))
+               ((Tuple #t (TFun _ _ EPoly _)) (Some (fresh-effect! c)))
+               (_ None))
+             (:for (Tuple _ t) mandatory-written)
+             (:for i (range 0 (list-length mandatory-written)))})
+  (: (-> HMType (Option Effect) HMType))
+  (defun (opened t cell)
+    (match (Tuple t cell)
+      ((Tuple (TFun ps ret EPoly _) (Some e)) (tfun ps ret e))
+      (_ t)))
+  (def mandatory-types
+    {listing (Tuple n (opened t cell)) (:for (Tuple n t) mandatory-written) (:for cell open-cells)})
   ;; The defun's order of keywords is the one a default may rely on, so the
   ;; signature has to follow it.
   (def defun-keywords (loop (:for (Tuple kw _) keyword-arg-defs) (:acc out (listing kw)) => out))
@@ -879,6 +900,14 @@
                               (match rest-arg-type ((Some rt) (list (array-of rt))) (None '())))))
   (def fun-type (tfun all-arg-types expected-ret effect))
   (match sig-type
+    ((Some (TFun sps sret seff _))
+     #:when (any? some? open-cells)
+     (def opened-sps
+       (loop (:for p sps)
+             (:for i (range 0 (list-length sps)))
+             (:acc out (listing (if (< i (list-length open-cells)) (opened p (list-ref open-cells i)) p)))
+         => out))
+     (unify ch reg fun-type (tfun opened-sps sret seff)))
     ((Some st) (unify ch reg fun-type st))
     (None unit))
   (def fun-meta (FunMeta (mandatory-count (list-length mandatory-types))
@@ -1978,6 +2007,20 @@
                                  (pinned-assocs (list-append given-pins (record-ref reg pinned-assocs)))))
      (def method-env (record-set reg-env (impl-method (Some name)) (registry method-reg)))
      (def (Tuple _ _ tdecls) (check-decl cx method-env method-sigs method))
+     ;; The method's body once more with its `-?->` parameters open, under
+     ;; the trait's signature before `ordinary-half`. It is kept by the
+     ;; method's template key: a trait's default body is every
+     ;; implementation's.
+     (match (Tuple method (impl-key c target-type))
+       ((Tuple (DDefun _ margs mbody mcolour mr) (Some k))
+        (note-open-callback-body! cx method-env
+                                  (map-set (map-empty) name
+                                           (match (map-try-ref method-sigs name)
+                                             ((Some s) (record-set s (type (subst-type-vars fresh-subst expected*))))
+                                             (None (fail "the method has no signature"))))
+                                  (Some (str (text trait) "::" (text name) "::" k))
+                                  name margs mbody mcolour mr))
+       (_ unit))
      (def tdecl (with-member-dictionaries ch method-reg substitute-all member-cs (list-head tdecls)))
      (match tdecl
        ((TDefun _ _ _ _ _ _ _ typed-body _)
@@ -2094,6 +2137,41 @@
            (:when (= n name))
            (:do (mutablemap-set! (record-ref cx ordinary-bodies) (text name) d))))
     (None (rollback))))
+
+;; Checks the function `name` once more with `open-callbacks` set, if its
+;; signature has a `-?->` parameter, and keeps the result in
+;; `open-callback-bodies` under `key`, or else under its body's `start-key`:
+;; its inline template is that body, so a copy's calls of the parameter
+;; stay at the call's open colour.
+;; - Not for imported declarations, a suspending definition, or within such
+;;   a check.
+;; - Nothing the check records is kept: its diagnostics are dropped, and its
+;;   environment is not returned.
+;; - A body that does not check this way is not kept, and what its check
+;;   queued is dropped.
+(: (-> Ctx Env (Map Symbol Signature) (Option string) Symbol (List DefunArg) Expr Colour SrcRange void))
+(defun (note-open-callback-body! cx env sigs key name args body colour r)
+  (def poly-param?
+    (match (map-try-ref sigs name)
+      ((Some s) (match (record-ref s type)
+                  ((TFun ps _ _ _) (any? #(match & ((TFun _ _ EPoly _) #t) (_ #f)) ps))
+                  (_ #f)))
+      (None #f)))
+  (when (and poly-param?
+             (match colour (Ordinary #t) (_ #f))
+             (not (record-ref cx importing))
+             (not (record-ref cx open-callbacks)))
+    (def rollback (pending-rollback cx))
+    (match (attempt (record-ref cx diags)
+                    #(with-open-callbacks cx #(check-defun cx env sigs name args body colour r)))
+      ((Some (Tuple _ _ decls))
+       (loop (:for d decls)
+             (:when-let (TDefun n _ _ _ _ _ _ b _) d)
+             (:when (= n name))
+             (:do (mutablemap-set! (record-ref cx open-callback-bodies)
+                                   (match key ((Some k) k) (None (start-key (typed-range b))))
+                                   d))))
+      (None (rollback)))))
 
 ;; Checks the two bodies of a defbjouble, one per colour, against its one
 ;; signature, the suspending one repainted (`checkDefDouble`). Returns the
