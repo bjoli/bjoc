@@ -40,7 +40,7 @@
 (import (bjoc build-graph))
 (import (only (bjoc il-emit) write-runtime-config))
 (import (only (bjoc references) serving?))
-(import (only (bjoc board) with-posting finish-posted! remove-posted!))
+(import (only (bjoc board) with-posting finish-posted! remove-posted! watch-posts! board-entry))
 (import (bjoc graph-workers))
 (import (only (bjoc ready-to-run) precompile! ready-to-run?))
 (import (only (bjoc raise-graph) report-raises-for! take-raise-report! forget-raise-reports!))
@@ -1029,13 +1029,20 @@
                            (_ (Some d))))
             => None))
         ;; The outcome of `m` without building it, once what it imports has
-        ;; one; None when it must be built.
+        ;; one or, for a module in `behind`, has posted its interface
+        ;; (`build-on-workers`); None when it must be built.
+        ;; - While an import of it is still building, its old files are not
+        ;;   looked at: they could make it look current. A module in
+        ;;   `behind`, the only one that starts then, was not current.
         (: (-> string (Option GraphOutcome)))
         (defun (settled m)
           (cond
             ((not (list-contains? stale m)) (Some Current))
             (:def cause (failed-cause m))
             ((some? cause) (Some (SkippedLib (match cause ((Some c) c) (None "")))))
+            ((any? #(and (list-contains? order &) (not (mutablemap-contains? outcomes &)))
+                   (mutablemap-ref-or imports m '()))
+             None)
             ((and (not (list-contains? (record-ref graph unreadable) m)) (module-current? home m)) (Some Current))
             (else None)))
         ;; The outcome of `m`'s build, which `result` reports, also recorded
@@ -1063,7 +1070,11 @@
           (cond
             ((and (> workers 1) (not (= (get-environment-variable "BJOC_GRAPH_PROCESSES") (Some "1"))))
              (build-on-workers home req order imports outcomes workers settled built-outcome
-                               (fun (m o) (when (list-contains? stale m) (say m o)))))
+                               (fun (m o) (when (list-contains? stale m) (say m o)))
+                               ;; `BJOC_GRAPH_PIPELINE=0` starts nothing early.
+                               (if (= (get-environment-variable "BJOC_GRAPH_PIPELINE") (Some "0"))
+                                   (fun (m) #f)
+                                   #(list-contains? behind &))))
             (else
              (loop (:for m order)
                    (:do
@@ -1148,6 +1159,11 @@
 ;; - A module is ready once every module it imports has an outcome.
 ;;   `settled` gives the outcome of one that need not be built; any other
 ;;   is built by a worker, as `build-in-process` builds it in a new process.
+;; - A module `early?` accepts (one in `behind`) is ready sooner: once each
+;;   module it imports has an outcome or has posted its interface on the
+;;   board, and runs no code in its importers (`(bjoc board)`). Its build
+;;   waits for those imports before its back end (`await-built`). Only
+;;   worker threads post: on worker processes nothing starts early.
 ;; - A free worker takes the ready module with the highest priority
 ;;   (`chain-priorities`), the earlier in graph order on a tie: the modules
 ;;   that start the longest chains of imports go first.
@@ -1159,8 +1175,8 @@
 ;;   (`acquire-workers`, `release-workers`).
 (: build-on-workers (-> string Request (List string) (MutableMap string (List string)) (MutableMap string GraphOutcome) int
                         (-> string (Option GraphOutcome)) (-> string (Tuple int string) GraphOutcome)
-                        (-> string GraphOutcome void) void) #:sync)
-(defun (build-on-workers home req order imports outcomes count settled built-outcome report)
+                        (-> string GraphOutcome void) (-> string bool) void) #:sync)
+(defun (build-on-workers home req order imports outcomes count settled built-outcome report early?)
   (set-environment-variable! "BJOLANG_SERVE" "0")
   (def ws (acquire-workers count))
   (def in-graph (: (mutablemap) (MutableMap string bool)))
@@ -1174,6 +1190,11 @@
     (when trace?
       (writeln (parameter-ref current-error-port)
                (str "graph " (long->string (quotient (- (clr-ticks utc-now) started-at) 10000L)) " ms " what " " (file-name-of m)))))
+  ;; A module that posts its interface wakes the loop below.
+  (watch-posts! {listing (change-extension m ".dll") (:for m order)}
+                (fun (dll)
+                  (trace (change-extension dll ".bjo") "interface")
+                  (wake! ws)))
   (def priority (chain-priorities order imports in-graph))
   (def position (: (mutablemap) (MutableMap string int)))
   (loop (:for m order) (:do (mutablemap-set! position m (mutablemap-length position))))
@@ -1186,9 +1207,18 @@
   (def/mutable ready '())
   (def/mutable unreported order)
   (def/mutable next-id 0)
+  ;; Whether `m` may start on the interface of its import `d`, which has
+  ;; posted it and runs no code in its importers.
+  (defun (on-interface? m d)
+    (and (early? m)
+         (match (board-entry (change-extension d ".dll"))
+           ((Some e) (not (record-ref e runs-code)))
+           (None #f))))
   (defun (ready? m)
     (loop (:for d (mutablemap-ref-or imports m '()))
-          (:finish (and (mutablemap-contains? in-graph d) (not (mutablemap-contains? outcomes d))) #f)
+          (:finish (and (mutablemap-contains? in-graph d) (not (mutablemap-contains? outcomes d))
+                        (not (on-interface? m d)))
+                   #f)
       => #t))
   (defun (report-ready!)
     (let next ()
@@ -1232,11 +1262,14 @@
       (progress (step))
       ((> (mutablemap-length running) 0)
        (def id (next-done ws))
-       (def (Tuple m report-file) (mutablemap-ref running id))
-       (ignore (mutablemap-remove! running id))
-       (trace m "end")
-       (mutablemap-set! outcomes m (built-outcome m (report-result (read-report report-file) 0)))
-       (step))
+       (cond
+         ((= id woken-id) (step))
+         (else
+          (def (Tuple m report-file) (mutablemap-ref running id))
+          (ignore (mutablemap-remove! running id))
+          (trace m "end")
+          (mutablemap-set! outcomes m (built-outcome m (report-result (read-report report-file) 0)))
+          (step))))
       (else unit)))
   (when trace?
     (writeln (parameter-ref current-error-port)
