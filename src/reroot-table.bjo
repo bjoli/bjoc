@@ -1,0 +1,199 @@
+;; (bjoc reroot-table) — a persistent table whose newest version is written
+;; in place: a rerooting (Baker's) hash table over a frozen base
+;; (import-apply-design.org, Phase A).
+;;
+;; - A `Table` is persistent: `table-set` and `table-remove` return a new
+;;   version, and every older version still reads as it did.
+;; - A version is a frozen `base`, read-only, and a `node` over it. The
+;;   newest node holds the changes over the base in a mutable dictionary
+;;   (`TableRoot`): `(Some v)` for a key set to `v`, `None` for a key
+;;   removed. Each older node is a `TableDiff`: one key, its entry in that
+;;   older version, and the next newer node.
+;; - A write to the newest version changes the dictionary and turns the
+;;   old root into a diff: one dictionary write and one node, where a hash
+;;   trie copies a path. Reading or writing an older version first reroots:
+;;   it applies the diffs between that version and the root, reversing
+;;   them, so that version owns the dictionary.
+;; - *Not thread-safe below the base.* Rerooting changes nodes, even on a
+;;   read. A version with a node is used by one thread only; one that
+;;   another thread may read is frozen first (`table-freeze`), which copies
+;;   its entries into a new base and drops the node.
+
+(export Table
+        TableNode
+        TableState
+        table-empty
+        map->table
+        table-ref
+        table-has-key?
+        table-set
+        table-remove
+        table->map
+        table-freeze
+        table-reroot-summary)
+
+(import (std prelude))
+(import (std atomic))
+(import (std mutable map))
+
+;; A node of a table's versions.
+;; - `TableRoot`: the newest version's changes over the base.
+;; - `TableDiff`: an older version: the entry of one key in it (`None` when
+;;   the changes had no entry for the key), and the next newer node.
+(type-rec
+  (: (TableNode %k %v) #:opaque (Record (: state (TableState %k %v) #:mutable)))
+  (: (TableState %k %v)
+     #:opaque
+     (Union (: TableRoot (MutableMap %k (Option %v)))
+            (: TableDiff %k (Option (Option %v)) (TableNode %k %v)))))
+
+;; A version of a table: the frozen `base`, None when empty, and the node
+;; of the changes over it, None when there are none.
+(type (: (Table %k %v) #:opaque (Record (: base (Option (MutableMap %k %v)))
+                                        (: node (Option (TableNode %k %v))))))
+
+;; The table with no entries.
+(: (-> (Table %k %v)))
+(defun (table-empty)
+  (Table (base None) (node None)))
+
+;; A frozen table with the entries of `m`.
+(: (-> (Map %k %v) (Table %k %v)))
+(defun (map->table m)
+  (if (map-empty? m)
+      (table-empty)
+      (Table (base (Some (map->mutablemap m))) (node None))))
+
+;; How many reroots ran, and how many diffs they reversed, for
+;; `BJOC_PHASES`.
+(: (Atomic int)) (def reroot-calls (make-atomic 0))
+(: (Atomic int)) (def reroot-steps (make-atomic 0))
+
+;; The counts of reroots, for `BJOC_PHASES`.
+(: (-> string))
+(defun (table-reroot-summary)
+  (str "REROOT calls " (int->string (atomic-ref reroot-calls)) " steps " (int->string (atomic-ref reroot-steps))))
+
+;; Returns the changes dictionary of the version `n`, rerooting first when
+;; `n` is not the newest.
+;; - Collects the diffs from `n` to the root, then reverses them from the
+;;   root's end: each diff's key gets the entry the diff kept, and the node
+;;   that was newer becomes a diff that keeps the entry it replaced.
+(: (-> (TableNode %k %v) (MutableMap %k (Option %v))))
+(defun (reroot! n)
+  (match (record-ref n state)
+    ((TableRoot d) d)
+    (_
+     (def/mutable path Nil)
+     (def/mutable at n)
+     (def/mutable root None)
+     (loop (:while (none? root))
+           (:do (match (record-ref at state)
+                  ((TableRoot d) (set! root (Some d)))
+                  ((TableDiff _ _ next)
+                   (set! path (Cons at path))
+                   (set! at next)))))
+     (def (Some d) root :panic)
+     (ignore (atomic-increment! reroot-calls))
+     (ignore (atomic-add! reroot-steps (list-length path)))
+     (loop (:for m path)
+           (:do (match (record-ref m state)
+                  ((TableDiff k kept next)
+                   (def replaced (mutablemap-try-ref d k))
+                   (match kept
+                     ((Some e) (mutablemap-set! d k e))
+                     (None (ignore (mutablemap-remove! d k))))
+                   (record-set! next (state (TableDiff k replaced m)))
+                   (record-set! m (state (TableRoot d))))
+                  (_ unit))))
+     d)))
+
+;; Returns the entry of `k` in the base `b`.
+(: (-> (Option (MutableMap %k %v)) %k (Option %v)))
+(defun (base-ref b k)
+  (match b
+    ((Some m) (mutablemap-try-ref m k))
+    (None None)))
+
+;; Returns the value of `k` in `t`, or None.
+(: (-> (Table %k %v) %k (Option %v)))
+(defun (table-ref t k)
+  (match (record-ref t node)
+    ((Some n)
+     (match (mutablemap-try-ref (reroot! n) k)
+       ((Some e) e)
+       (None (base-ref (record-ref t base) k))))
+    (None (base-ref (record-ref t base) k))))
+
+;; Whether `t` has a value for `k`.
+(: (-> (Table %k %v) %k bool))
+(defun (table-has-key? t k)
+  (some? (table-ref t k)))
+
+;; Returns `t` with the entry `e` for `k`: `(Some v)` sets it, `None`
+;; removes it.
+;; - A version without a node gets a new root of its own.
+;; - Otherwise the version is rerooted, the dictionary written, and its
+;;   node becomes a diff that keeps the entry it had.
+(: (-> (Table %k %v) %k (Option %v) (Table %k %v)))
+(defun (table-write t k e)
+  (match (record-ref t node)
+    ((Some n)
+     (def d (reroot! n))
+     (def kept (mutablemap-try-ref d k))
+     (mutablemap-set! d k e)
+     (def fresh (TableNode (state (TableRoot d))))
+     (record-set! n (state (TableDiff k kept fresh)))
+     (Table (base (record-ref t base)) (node (Some fresh))))
+    (None
+     (def d (mutablemap))
+     (mutablemap-set! d k e)
+     (Table (base (record-ref t base)) (node (Some (TableNode (state (TableRoot d)))))))))
+
+;; Returns `t` with `k` set to `v`.
+(: (-> (Table %k %v) %k %v (Table %k %v)))
+(defun (table-set t k v)
+  (table-write t k (Some v)))
+
+;; Returns `t` without `k`; `t` itself when it has no value for `k`.
+(: (-> (Table %k %v) %k (Table %k %v)))
+(defun (table-remove t k)
+  (if (table-has-key? t k)
+      (table-write t k None)
+      t))
+
+;; The entries of `t` as a persistent map, which iterates in the order a
+;; map with these entries does.
+(: (-> (Table %k %v) (Map %k %v)))
+(defun (table->map t)
+  (def from-base
+    (match (record-ref t base)
+      ((Some b) (mutablemap->map b))
+      (None (map-empty))))
+  (match (record-ref t node)
+    ((Some n)
+     (loop (:for (Tuple k e) (mutablemap->list (reroot! n)))
+           (:acc acc (folding from-base
+                              (match e
+                                ((Some v) (map-set acc k v))
+                                (None (map-remove acc k)))))
+       => acc))
+    (None from-base)))
+
+;; `t` frozen: a table with the same entries, all in a base of its own and
+;; with no node, which any thread may read. `t` itself when it has no node.
+(: (-> (Table %k %v) (Table %k %v)))
+(defun (table-freeze t)
+  (match (record-ref t node)
+    ((Some n)
+     (def d (reroot! n))
+     (def merged
+       (match (record-ref t base)
+         ((Some b) (mutablemap-copy b))
+         (None (mutablemap-with-capacity (mutablemap-length d)))))
+     (loop (:for (Tuple k e) (mutablemap->list d))
+           (:do (match e
+                  ((Some v) (mutablemap-set! merged k v))
+                  (None (ignore (mutablemap-remove! merged k))))))
+     (Table (base (if (mutablemap-empty? merged) None (Some merged))) (node None)))
+    (None t)))
