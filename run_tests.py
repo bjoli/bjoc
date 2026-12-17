@@ -845,8 +845,8 @@ def run_package_tests():
     ]:
         roots = write(broken / f"{wanted.split()[0]}.roots.bjo", text)
         res = compile_with(roots, broken / "app.bjo")
-        check_that(f"{label} in a roots file is refused",
-                   res.returncode != 0 and wanted in (res.stdout + res.stderr),
+        check_that(f"{label} in a roots file is refused, with exit code 1 and no crash",
+                   res.returncode == 1 and wanted in (res.stdout + res.stderr),
                    (res.stdout + res.stderr)[-200:])
 
     # 10. Rotfilen är en indata i byggposten.
