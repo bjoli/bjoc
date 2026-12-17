@@ -1204,11 +1204,18 @@ def run_pipeline_tests():
         shutil.rmtree(d, ignore_errors=True)
         d.mkdir(parents=True)
 
+    # Med en rotfil, som bjoc:s eget träd: då söker emit också bland
+    # rotens assemblyer (`load-type`).
+    for tree, root in ((PIPE_DIR, "pipe"), (GRAMMAR_DIR, "gram")):
+        (tree / ".bjo").mkdir()
+        (tree / ".bjo" / "roots").write_text(f'(roots\n  (root ({root}) "{tree}"))\n')
+
     def graph(tree, pipeline=True):
         env = dict(os.environ, BJOC_GRAPH_WORKERS="4", BJOC_GRAPH_TRACE="1")
         if not pipeline:
             env["BJOC_GRAPH_PIPELINE"] = "0"
-        return subprocess.run(["dotnet", str(COMPILER_DLL), "--build-graph", str(tree)],
+        return subprocess.run(["dotnet", str(COMPILER_DLL), "--build-graph", "--roots", str(tree / ".bjo" / "roots"),
+                               str(tree)],
                               capture_output=True, text=True, env=env)
 
     def built(res, tree):
@@ -1241,7 +1248,13 @@ def run_pipeline_tests():
     # a ← b ← c, och d för sig själv. a har många funktioner, så att dess
     # bakände pågår en stund efter att den lämnat sitt gränssnitt vidare.
     filler = "".join(f"(: f{i} (-> int int))\n(defun (f{i} x) (+ x {i}))\n" for i in range(300))
-    a_ok = '(export one)\n(: one (-> int))\n(defun (one) 1)\n' + filler
+    # `with-flag` är generisk och sätter en parameter i a:s modulklass. a:s
+    # emit slår då upp sin egen klass, som inte får läsas från den gamla
+    # a.dll: den blev kvar i processen, och b byggdes mot den.
+    a_ok = ('(export one with-flag)\n(: one (-> int))\n(defun (one) 1)\n'
+            '(: table (List int))\n(def table (list 1))\n'
+            '(: flag (Param bool))\n(def flag (make-parameter #f))\n'
+            '(: with-flag (-> (-> %x) %x))\n(defun (with-flag f) (parameterize ((flag #t)) (f)))\n' + filler)
     # En yield i en try med catch avvisas först i bakänden.
     a_back = a_ok + '(defun (bad)\n  (seq (try (yield 1) #:catch (System.Exception))))\n'
     b_src = '(import "a.bjo")\n(export two)\n(: two (-> int))\n(defun (two) (+ (one) 1))\n'
