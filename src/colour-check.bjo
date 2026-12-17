@@ -168,17 +168,42 @@
 ;; The check
 ;; ---------------------------------------------------------------------------
 
-;; Raises at the first yield point in `e` that `site` does not allow
-;; (`checkExpr`).
-(: (-> Registry Cells Site TypedExpr void))
-(defun (check-expr reg c site e)
-  (: (-> TypedExpr void))
-  (defun (descend x)
-    (check-expr reg c site x))
+;; Where `check-expr` is: the registry, the cells and the site.
+;; - `unpinned`: the pin of a lambda nothing constrains here.
+;; - `descend`: checks a child at this site. It is made once per scope, not
+;;   once per node: a child at its parent's site shares its parent's scope
+;;   (`at`), so checking a node makes no closure.
+(type (: ColourScope (Record (: reg Registry)
+                             (: cells Cells)
+                             (: site Site)
+                             (: unpinned Pin)
+                             (: descend (-> TypedExpr void) #:mutable))))
+
+;; A scope of `site`.
+(: (-> Registry Cells Site ColourScope))
+(defun (colour-scope reg c site)
+  (def sc (ColourScope (reg reg) (cells c) (site site) (unpinned (Unpinned (allowed? site))) (descend (fun (_) unit))))
+  (record-set! sc (descend (fun (x) (check-expr sc x))))
+  sc)
+
+;; A scope of `site`, with the registry and cells of `sc`: `sc` itself when
+;; it has that site.
+(: (-> ColourScope Site ColourScope))
+(defun (at sc site)
+  (if (eq? site (record-ref sc site)) sc (colour-scope (record-ref sc reg) (record-ref sc cells) site)))
+
+;; Raises at the first yield point in `e` that the site of `sc` does not
+;; allow (`checkExpr`).
+;; - Makes no closure, except where the site changes.
+(: (-> ColourScope TypedExpr void))
+(defun (check-expr sc e)
+  (def c (record-ref sc cells))
+  (def site (record-ref sc site))
+  (def descend (record-ref sc descend))
   (match (typed-node e)
-    ((TLambda _ body) (check-lambda reg c (Unpinned (allowed? site)) e body))
-    ((TSeq body) (check-expr reg c InSeq body))
-    ((THoist body) (check-expr reg c InHoist body))
+    ((TLambda _ body) (check-lambda sc (record-ref sc unpinned) e body))
+    ((TSeq body) (check-expr (at sc InSeq) body))
+    ((THoist body) (check-expr (at sc InHoist) body))
     ;; The operands are evaluated here; the call is the body of an async
     ;; lambda.
     ((TBjo body _)
@@ -187,28 +212,28 @@
         (descend target)
         (loop (:for a args) (:do (descend a)))
         (loop (:for (Tuple _ v) kws) (:do (descend v)))
-        (check-apply reg c SiteAllowed (typed-range body) target '() '()))
-       (_ (check-expr reg c SiteAllowed body))))
+        (check-apply (at sc SiteAllowed) (typed-range body) target '() '()))
+       (_ (check-expr (at sc SiteAllowed) body))))
     ((TLoop members None) (loop (:for m members) (:do (descend (record-ref m body)))))
     ;; A member of a group that stays local functions is blamed on the loop
     ;; when the group was left ordinary in a member that may suspend.
     ((TLoop members (Some body))
      (def inlined (inlined-loop? members body))
      (loop (:for m members)
-           (:do (check-expr reg c
-                            (if (or inlined
-                                    (match (ground-effect c (record-ref m effect)) (EAsync #t) (_ #f))
-                                    (not (allowed? site)))
-                                site
-                                (InEscapingLoop (symbol->string (record-ref m loop-name)) members))
+           (:do (check-expr (at sc
+                                (if (or inlined
+                                        (match (ground-effect c (record-ref m effect)) (EAsync #t) (_ #f))
+                                        (not (allowed? site)))
+                                    site
+                                    (InEscapingLoop (symbol->string (record-ref m loop-name)) members)))
                             (record-ref m body))))
      (descend body))
     ((TLet name fun? _ value body)
-     (if fun? (descend-binding reg c site name value) (descend value))
+     (if fun? (descend-binding sc name value) (descend value))
      (descend body))
     ((TLetRec bindings body)
      (loop (:for (Tuple name fun? _ value) bindings)
-           (:do (if fun? (descend-binding reg c site name value) (descend value))))
+           (:do (if fun? (descend-binding sc name value) (descend value))))
      (descend body))
     ;; An `#:async` import compiles to an await.
     ((TForeignStaticCall clr-type method _ (Some meta))
@@ -231,13 +256,15 @@
                '()))
      (descend dict)
      (loop (:for a args) (:do (descend a))))
-    ((TApply target args kws) (check-apply reg c site (typed-range e) target args kws))
+    ((TApply target args kws) (check-apply sc (typed-range e) target args kws))
     (_ (iter-children descend e))))
 
 ;; A call: a yield point itself, then its callee, then its arguments, each
 ;; lambda told which parameter pinned it.
-(: (-> Registry Cells Site SrcRange TypedExpr (List TypedExpr) (List (Tuple Symbol TypedExpr)) void))
-(defun (check-apply reg c site r target args kws)
+(: (-> ColourScope SrcRange TypedExpr (List TypedExpr) (List (Tuple Symbol TypedExpr)) void))
+(defun (check-apply sc r target args kws)
+  (def c (record-ref sc cells))
+  (def site (record-ref sc site))
   (when (and (call-suspends? c (typed-type target)) (not (allowed? site)))
     (refuse c site r
             (str "calling "
@@ -246,60 +273,63 @@
                    (_ "this"))
                  " is a yield point")
             '()))
-  (check-expr reg c site target)
-  (def unpinned (Unpinned (allowed? site)))
+  (check-expr sc target)
+  (def unpinned (record-ref sc unpinned))
   (def params
     (match (Tuple (typed-type target) (typed-node target))
       ((Tuple (TFun ps _ _ _) (TIdent callee _)) (Some (Tuple (symbol->string callee) ps)))
       (_ None)))
-  (defun (pin-of p callee)
-    (match p
-      ;; Only a parameter declared `->` is described as one: an instantiated
-      ;; `-?->` is a cell.
-      ((TFun _ _ ESync _) (ByParameter callee p))
-      ((TFun _ _ (EMeta i) _)
-       (match (prune-effect c (EMeta i))
-         (ESync (ByPolyParameter callee (allowed? site)))
-         (_ unpinned)))
-      (_ unpinned)))
   (match params
     ((Some (Tuple callee ps))
      (loop (:for a args)
            (:with rest ps (match rest ((Cons _ t) t) (Nil Nil)))
-           (:do (descend-arg reg c site
+           (:do (descend-arg sc
                              (match rest
-                               ((Cons p _) (pin-of p callee))
+                               ((Cons p _) (pin-of sc p callee))
                                (Nil unpinned))
                              a))))
-    (None (loop (:for a args) (:do (descend-arg reg c site unpinned a)))))
-  (loop (:for (Tuple _ v) kws) (:do (descend-arg reg c site unpinned v))))
+    (None (loop (:for a args) (:do (descend-arg sc unpinned a)))))
+  (loop (:for (Tuple _ v) kws) (:do (descend-arg sc unpinned v))))
+
+;; What pins a lambda passed for the parameter of type `p` of `callee`.
+(: (-> ColourScope HMType string Pin))
+(defun (pin-of sc p callee)
+  (match p
+    ;; Only a parameter declared `->` is described as one: an instantiated
+    ;; `-?->` is a cell.
+    ((TFun _ _ ESync _) (ByParameter callee p))
+    ((TFun _ _ (EMeta i) _)
+     (match (prune-effect (record-ref sc cells) (EMeta i))
+       (ESync (ByPolyParameter callee (allowed? (record-ref sc site))))
+       (_ (record-ref sc unpinned))))
+    (_ (record-ref sc unpinned))))
 
 ;; A lambda's body, checked in the lambda's own colour.
-(: (-> Registry Cells Pin TypedExpr TypedExpr void))
-(defun (check-lambda reg c pin lam body)
-  (if (call-suspends? c (typed-type lam))
-      (check-expr reg c SiteAllowed body)
-      (check-expr reg c (InLambda pin) body)))
+(: (-> ColourScope Pin TypedExpr TypedExpr void))
+(defun (check-lambda sc pin lam body)
+  (if (call-suspends? (record-ref sc cells) (typed-type lam))
+      (check-expr (at sc SiteAllowed) body)
+      (check-expr (at sc (InLambda pin)) body)))
 
 ;; An argument: a lambda is told what pinned it.
-(: (-> Registry Cells Site Pin TypedExpr void))
-(defun (descend-arg reg c site pin arg)
+(: (-> ColourScope Pin TypedExpr void))
+(defun (descend-arg sc pin arg)
   (match (typed-node arg)
-    ((TLambda _ body) (check-lambda reg c pin arg body))
-    (_ (check-expr reg c site arg))))
+    ((TLambda _ body) (check-lambda sc pin arg body))
+    (_ (check-expr sc arg))))
 
 ;; A body-local function, checked as one: the message names it. In a
 ;; bjoroutine, one that does not suspend was pinned ordinary by a use as a
 ;; value.
-(: (-> Registry Cells Site Symbol TypedExpr void))
-(defun (descend-binding reg c site name value)
-  (def inner (if (allowed? site) (InPinnedLocalFun (symbol->string name)) (InLocalFun (symbol->string name))))
+(: (-> ColourScope Symbol TypedExpr void))
+(defun (descend-binding sc name value)
+  (def inner (at sc (if (allowed? (record-ref sc site)) (InPinnedLocalFun (symbol->string name)) (InLocalFun (symbol->string name)))))
   (match (typed-node value)
     ((TLambda _ body)
-     (if (call-suspends? c (typed-type value))
-         (check-expr reg c inner value)
-         (check-expr reg c inner body)))
-    (_ (check-expr reg c inner value))))
+     (if (call-suspends? (record-ref sc cells) (typed-type value))
+         (check-expr inner value)
+         (check-expr inner body)))
+    (_ (check-expr inner value))))
 
 ;; Each declaration with the expressions it holds directly, an inner
 ;; module's and an impl's methods included.
@@ -324,7 +354,7 @@
                ;; copied from: the message says the yield point is the copy's.
                ((TDefun name _ _ _ _ _ _ _ _)
                 (if (in-set? (record-ref reg generated-copies) name)
-                    (match (try (check-expr reg c site e) #:catch (System.Exception))
+                    (match (try (check-expr (colour-scope reg c site) e) #:catch (System.Exception))
                       ((Ok _) unit)
                       ((Err ex)
                        (def n (symbol->string name))
@@ -334,8 +364,8 @@
                                        "' can suspend there instead of blocking its thread. As written the definition is fine: the yield point exists only in the copy.\n  Change the construct in the way, since both copies are made from this one body.")
                                   (str (.-Message ex) "\n  This is the suspending copy of '" n
                                        "', which exists because its signature declares a -?-> parameter. As written the definition is fine: the yield point exists only in the copy.\n  If that parameter does not need to take both colours, declare it -> and there is only one copy. Otherwise change the construct in the way, since both copies are made from this one body.")))))
-                    (check-expr reg c site e)))
-               (_ (check-expr reg c site e))))))
+                    (check-expr (colour-scope reg c site) e)))
+               (_ (check-expr (colour-scope reg c site) e))))))
 
 ;; For each declaration in turn, the first misplaced yield point in it.
 (: (-> Registry Cells (List TDecl) (List string)))
