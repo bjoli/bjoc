@@ -110,9 +110,11 @@
 ;; its functions make, newest first, and how many there are (iterator
 ;; classes are counted with them); the iterator classes, newest first; and
 ;; each hoisted form's field and method, newest first; the flat loops
-;; that get a vector part, by loop name; and the delegate type of each
+;; that get a vector part, by loop name; the delegate type of each
 ;; closure class with fields whose closures cache their delegate, by class
-;; name (`cached-instance-delegate`).
+;; name (`cached-instance-delegate`); and the methods of closure classes not
+;; made yet, which `closure-of` adds after `Invoke`, by class name
+;; (`add-closure-method!`).
 (type (: Out (Record (: key string)
                      (: vectors (Map Symbol VectorLoop))
                      (: closures (List IrClosure) #:mutable)
@@ -120,7 +122,8 @@
                      (: iterators (List IrClass) #:mutable)
                      (: hoists (List (Tuple IrStatic IrFunction)) #:mutable)
                      (: lifted (List IrFunction) #:mutable)
-                     (: cached (Map string IrType) #:mutable))))
+                     (: cached (Map string IrType) #:mutable)
+                     (: pending (Map string (List IrClosureMethod)) #:mutable))))
 
 ;; One function's lowering: the module's additions, the name its closures
 ;; are named after, the type variables in scope, its parameters' types, its
@@ -1042,8 +1045,9 @@
   (match (map-try-ref (record-ref env names) name)
     ((Some (BMember _ _)) (hole fx e "a loop as a value"))
     ((Some (BEscape _ _)) (hole fx e "a block as a value"))
-    ;; A member of a group merged into one method: a lambda that calls it.
-    ((Some (BEntry _ _ _ _ _ _ _)) (eta fx env e))
+    ;; A member of a group merged into one method: the closure's cached
+    ;; delegate of a method that calls it.
+    ((Some (BEntry ct m obj state before after boxed?)) (entry-value fx env e ct m obj state before after boxed?))
     ;; A lifted function: a lambda that calls it, which captures its
     ;; captured values.
     ((Some (BLifted _ _ _ _ _)) (eta fx env e))
@@ -1162,16 +1166,10 @@
        ;; and the other members' slots at their defaults; a boxed result
        ;; cast back to the member's.
        ((Some (BEntry ct m obj state before after boxed?))
-        (defun (defaults ts) {listing (mk pt r (IDefault pt)) (:for pt ts)})
-        (def args
-          (Cons (closure-object r ct obj)
-                (Cons (int-const r state) (list-append (defaults before) (list-append (lowered) (defaults after))))))
-        (def t-object (clr-named "System.Object"))
         (suspending
-         (cond
-           ((not (list-empty? kws)) (hole fx e "keyword arguments"))
-           (boxed? (if (void? t) (discard (mk t-object r (ICall m args))) (mk t r (ICast t (mk t-object r (ICall m args))))))
-           (else (call t r m args)))))
+         (if (list-empty? kws)
+             (entry-call t r ct m obj state before after boxed? (lowered))
+             (hole fx e "keyword arguments"))))
        ;; The delegate, its keywords' defaults filled in.
        ((Some (BKeyed inner ps))
         (def dt (match inner ((BBox _ vt) vt) (_ (irt fx (record-ref callee type)))))
@@ -2517,6 +2515,38 @@
                                           c)
                                       (:for c (record-ref out closures))})))
 
+;; Whether `ks` has a method named `name`.
+(: (-> (List IrClosureMethod) string bool))
+(defun (has-closure-method? ks name)
+  (loop (:for k ks) (:finish (= (record-ref (record-ref k function) name) name) #t) => #f))
+
+;; Adds the method `k` to the closure class `cname`, unless the class has a
+;; method of its name.
+;; - A class `closure-of` has not made yet gets it when it is made: `k` is
+;;   kept in `pending` until then. A loop group's members are lowered
+;;   before their class is made.
+(: (-> Out string IrClosureMethod Unit))
+(defun (add-closure-method! out cname k)
+  (def kname (record-ref (record-ref k function) name))
+  (def cs (record-ref out closures))
+  (if (loop (:for c cs) (:finish (= (record-ref c name) cname) #t) => #f)
+      (record-set! out (closures {listing (if (and (= (record-ref c name) cname)
+                                                   (not (has-closure-method? (record-ref c methods) kname)))
+                                              (record-set c (methods (list-append (record-ref c methods) (list k))))
+                                              c)
+                                          (:for c cs)}))
+      (let ((ks (pending-methods out cname)))
+        (when (not (has-closure-method? ks kname))
+          (record-set! out (pending (map-set (record-ref out pending) cname (list-append ks (list k)))))))))
+
+;; The methods `add-closure-method!` keeps for the closure class `cname`
+;; until it is made, in the order they were added.
+(: (-> Out string (List IrClosureMethod)))
+(defun (pending-methods out cname)
+  (match (map-try-ref (record-ref out pending) cname)
+    ((Some ks) ks)
+    (None '())))
+
 ;; The closure class of a function of type `ft` with `params`, made where
 ;; `env` is in scope: registered with the module, with the values the
 ;; closure is made with, those it captures, and the type variables its
@@ -2621,7 +2651,7 @@
             (record-set! out (closures (Cons (IrClosure (name (closure-name ct))
                                                         (type-params type-params)
                                                         (fields fields)
-                                                        (methods (list entry)))
+                                                        (methods (Cons entry (pending-methods out (closure-name ct)))))
                                              (record-ref out closures)))))
         (Ok (Tuple ct method {listing v (:for (Tuple _ _ v) stored)} own)))))
     (_ (Err "a lambda of no function type"))))
@@ -3260,6 +3290,68 @@
                (in-order r (list (mk void-type r (IWrite cache (list (read-bound r b ct)
                                                                      (mk t r (IDelegate t m (Some (read-bound r b ct)))))))
                                  read)))))
+
+;; A call of the group method `m` of the closure class `ct`, that `obj`
+;; holds, for the member at `state` with the arguments `args`, of the type
+;; `t` the call has (`BEntry`).
+;; - The other members' slots, `before` and `after` its own, are at their
+;;   defaults.
+;; - With `boxed?`, the method returns `object`: the result is cast back to
+;;   `t`, or dropped for void.
+(: (-> IrType SrcRange IrType IrMember (Option Bound) int (List IrType) (List IrType) bool (List IrExpr) IrExpr))
+(defun (entry-call t r ct m obj state before after boxed? args)
+  (defun (defaults ts) {listing (mk pt r (IDefault pt)) (:for pt ts)})
+  (def all
+    (Cons (closure-object r ct obj)
+          (Cons (int-const r state) (list-append (defaults before) (list-append args (defaults after))))))
+  (def t-object (clr-named "System.Object"))
+  (cond
+    (boxed? (if (void? t) (discard (mk t-object r (ICall m all))) (mk t r (ICast t (mk t-object r (ICall m all))))))
+    (else (call t r m all))))
+
+;; The member at `state` of a loop group merged into the method `m` of the
+;; closure class `ct`, that `obj` holds, as a value (`BEntry`).
+;; - Returns the delegate of the closure's method `Entry<state>`, which calls
+;;   `m` at that state. The closure caches it in its field for the method,
+;;   so a member that passes itself makes one delegate per closure, not one
+;;   per use.
+;; - Adds the method to the class the first time (`add-closure-method!`).
+;; - A group with no closure object, one that suspends, and a member of more
+;;   parameters than a `System.Func` takes: a lambda that calls the member
+;;   (`eta`).
+(: (-> Fx Env TypedExpr IrType IrMember (Option Bound) int (List IrType) (List IrType) bool IrExpr))
+(defun (entry-value fx env e ct m obj state before after boxed?)
+  (def c (record-ref fx cells))
+  (def ft (record-ref e type))
+  (match (Tuple obj (followed c ft))
+    ((Tuple (Some b) (TFun ps _ _ _))
+     #:when (and (not (call-suspends? c ft)) (<= (list-length ps) func-max-params))
+     (def r (record-ref e range))
+     (def t (irt fx ft))
+     (def name (str "Entry" (int->string state)))
+     (def irps {listing (irt fx p) (:for p ps)})
+     (def type-params
+       (match ct
+         ((IrNested _ _ args) {listing (match a ((IrParam n) n) (_ (canonical-type a))) (:for a args)})
+         (_ '())))
+     (def method (IrOwnMethod ct name (own-method-doc-id (closure-path ct) type-params name '() irps) '()))
+     (def result (function-return fx ft))
+     (def body (entry-call result r ct m (Some BSelf) state before after boxed?
+                           {listing (mk pt r (IArg i)) (:for pt irps) (:with i 0 (+ i 1))}))
+     (add-closure-method! (record-ref fx out) (closure-name ct)
+                          (IrClosureMethod (function (IrFunction (async #f) (name name) (type-params '())
+                                                                 (params {listing (Tuple (str "arg" (int->string i)) pt)
+                                                                                  (:for pt irps) (:with i 0 (+ i 1))})
+                                                                 (result result) (locals '()) (body (fit result body))))
+                                           (delegate (Some t))))
+     (def cache (closure-field ct (cache-field-name name)))
+     (def read (mk t r (IRead cache (list (read-bound r b ct)))))
+     (mk t r (IIf (mk (clr-named "System.Boolean") r (INonNull read))
+                  read
+                  (in-order r (list (mk void-type r (IWrite cache (list (read-bound r b ct)
+                                                                        (mk t r (IDelegate t method (Some (read-bound r b ct)))))))
+                                    read)))))
+    (_ (eta fx env e))))
 
 ;; The function `e` names as a value, a module function, a builtin, a union
 ;; case: a lambda that calls it, as Codegen writes one.
@@ -5677,7 +5769,7 @@
           (:for x ds)
           (:acc out (listing x))
       => out))
-  (def out (Out (key key) (vectors vectors) (closures '()) (count 0) (iterators '()) (hoists '()) (lifted '()) (cached (map-empty))))
+  (def out (Out (key key) (vectors vectors) (closures '()) (count 0) (iterators '()) (hoists '()) (lifted '()) (cached (map-empty)) (pending (map-empty))))
   (def functions {listing f (:for d inner) (:subloop) (:for f (lower-function c reg cx out d))})
   (def init (module-init c reg cx out key inner))
   (def properties (module-properties c reg cx out key inner))
