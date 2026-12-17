@@ -18,6 +18,10 @@
 #   instantiates is precompiled too. It starts in about half the time of the
 #   IL (a cold compile of hello: 0.53 s against 0.93 s).
 #   `--codegenopt JitObjectStackAllocation=0`: see compile-speed-plan.org.
+# - The image is compiled with the profile in pgo/bjoc.mibc, which makes
+#   bjoc compile 3-6% faster (speed-15kloc-plan.org, step 1.2). The task
+#   `bjo task pgo-profile` makes a new one. BJOC_MIBC names another profile;
+#   BJOC_MIBC= (empty) compiles without one.
 # - OUT must not exist. The bundle is made beside it and moved to OUT when
 #   it is complete, so a failed run leaves nothing at OUT.
 # - The installation is $BJOLANG_HOME, else $BJO_ROOT, else this tree
@@ -83,9 +87,21 @@ if [ ! -x "$crossgen2" ]; then
     exit 1
 fi
 
+# The profile. A profile of an older bjoc still works: crossgen2 uses the
+# methods it finds and skips the others.
+mibc=${BJOC_MIBC-$(dirname "$0")/pgo/bjoc.mibc}
+profile=()
+if [ -n "$mibc" ]; then
+    if [ ! -f "$mibc" ]; then
+        echo "bundle.sh: no profile at $mibc (set BJOC_MIBC= to bundle without one)" >&2
+        exit 1
+    fi
+    profile=(--mibc "$mibc" --embed-pgo-data)
+fi
+
 start=$(date +%s.%N)
 mkdir "$stage/out"
-if ! "$crossgen2" -O --targetos linux --targetarch x64 --codegenopt JitObjectStackAllocation=0 \
+if ! "$crossgen2" -O --targetos linux --targetarch x64 --codegenopt JitObjectStackAllocation=0 "${profile[@]}" \
         -r "$framework/*.dll" --composite --inputbubble "$stage/in"/*.dll "$stage/in/main.exe" \
         -o "$stage/out/main.r2r.dll" > "$stage/crossgen2.log" 2>&1; then
     echo "bundle.sh: crossgen2 failed: $(grep -m1 -v '^\s*$' "$stage/crossgen2.log")" >&2
