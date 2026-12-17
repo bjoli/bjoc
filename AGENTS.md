@@ -30,6 +30,8 @@ If you change anything in BjolangRuntime, a C# project, rebuild it with ./build_
 
 To rebuild the standard library, please use ./build_std.sh
 
+Always ask me before writing new c# code in the bjolang repo. If things can be done in bjolang, they most probably should.
+
 ## Running and waiting for commands
 
 - Tool calls in one batch run at the same time, not in order. Put only
