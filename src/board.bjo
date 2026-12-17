@@ -12,14 +12,21 @@
 ;; - Each entry has a stamp, unique in the process and below zero, so that a
 ;;   cache keyed by a file's write time (which is above zero) never takes an
 ;;   entry for a file, or a file for an entry.
+;; - An entry is running until the graph build records the module's outcome
+;;   (`finish-posted!`): built, once its files are written, or failed.
+;;   `await-built` waits for that, before a module's back end reads the
+;;   assemblies of the modules it imports.
 ;; - The graph build removes its modules' entries when it ends
-;;   (`remove-posted!`): their files are written by then.
+;;   (`remove-posted!`): their files are written by then. A removed entry
+;;   still running counts as failed.
 
 (export BoardEntry
         with-posting
         posting?
         post-interface!
         board-entry
+        finish-posted!
+        await-built
         remove-posted!
         module-stamp
         module-there?)
@@ -28,7 +35,12 @@
 (import (std atomic))
 (import (bjoc shared-map))
 
+(import/class
+  (ResetEvent (: System.Threading.ManualResetEventSlim (-> ResetEvent))))
+
 (import/extern
+  (event-set! (: System.Threading.ManualResetEventSlim.Set (-> ResetEvent void)))
+  (event-wait! (: System.Threading.ManualResetEventSlim.Wait (-> ResetEvent void)))
   (write-time (: System.IO.File.GetLastWriteTimeUtc (-> string System.DateTime)))
   (file-exists? (: System.IO.File.Exists (-> string bool)))
   (full-path (: System.IO.Path.GetFullPath (-> string string))))
@@ -38,10 +50,21 @@
 ;; - `metadata`: its metadata section, as the `.bjoi` file holds it.
 ;; - `runs-code`: whether an importer's compile runs code of the module.
 ;; - `stamp`: unique in the process, below zero.
+;; - `state`: `running`, `built` or `failed`.
+;; - `finished`: set once `state` is no longer `running`.
 (type (: BoardEntry (Record (: key string)
                             (: metadata (Array byte))
                             (: runs-code bool)
-                            (: stamp long))))
+                            (: stamp long)
+                            (: state (Atomic int))
+                            (: finished ResetEvent))))
+
+(: int)
+(def running 0)
+(: int)
+(def built 1)
+(: int)
+(def failed 2)
 
 ;; The entries, by the full path of the module's `.dll`.
 (: (SharedMap string BoardEntry))
@@ -69,18 +92,49 @@
 (defun (post-interface! dll key metadata runs-code)
   (def stamp (- 0L (atomic-increment! last-stamp)))
   (shared-map-set! board (full-path dll)
-                   (BoardEntry (key key) (metadata metadata) (runs-code runs-code) (stamp stamp))))
+                   (BoardEntry (key key) (metadata metadata) (runs-code runs-code) (stamp stamp)
+                               (state (make-atomic running)) (finished (ResetEvent.)))))
 
 ;; The entry of the module whose `.dll` is `dll`, if it has one.
 (: (-> string (Option BoardEntry)))
 (defun (board-entry dll)
   (shared-map-try-ref board (full-path dll)))
 
-;; Removes the entries of the modules whose `.dll` files are `dlls`.
+;; Records the outcome of the module whose `.dll` is `dll`, if it posted
+;; its interface: whether it was built. Wakes what waits for it.
+(: (-> string bool void))
+(defun (finish-posted! dll ok?)
+  (match (board-entry dll)
+    ((Some e) (finish! e (if ok? built failed)))
+    (None unit)))
+
+(: (-> BoardEntry int void))
+(defun (finish! e state)
+  ;; The swap returns the state it found: only the first outcome counts.
+  (when (= (atomic-compare-and-swap! (record-ref e state) running state) running)
+    (event-set! (record-ref e finished))))
+
+;; Waits until each module of `dlls` that is on the board has an outcome.
+;; Returns the first of them that failed, if one did. A module that is not
+;; on the board has its files written already.
+(: (-> (List string) (Option string)))
+(defun (await-built dlls)
+  (loop (:for dll dlls)
+        (:when-let (Some e) (board-entry dll))
+        (:do (event-wait! (record-ref e finished)))
+        (:finish (= (atomic-ref (record-ref e state)) failed) (Some dll))
+    => None))
+
+;; Removes the entries of the modules whose `.dll` files are `dlls`. One
+;; still running counts as failed, so that nothing waits for it forever.
 (: (-> (List string) void))
 (defun (remove-posted! dlls)
   (loop (:for dll dlls)
-        (:do (ignore (shared-map-remove! board (full-path dll))))))
+        (:do (match (shared-map-try-ref board (full-path dll))
+               ((Some e)
+                (finish! e failed)
+                (ignore (shared-map-remove! board (full-path dll))))
+               (None unit)))))
 
 ;; A number that changes when the module at `dll` is built again: its
 ;; entry's stamp, or the write time of its `.dll` in ticks.
