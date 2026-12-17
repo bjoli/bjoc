@@ -88,10 +88,10 @@ fi
 if rid=$(portable_rid); then
     echo "Building the runtime (ReadyToRun, $rid)..."
     dotnet publish "$PROJECT" -c Release -r "$rid" --self-contained false \
-        -p:PublishReadyToRun=true -o "$RUNTIME_DIR" -v q --nologo
+        -p:PublishReadyToRun=true -o "$RUNTIME_DIR" -v q --nologo -nodeReuse:false
 else
     echo "Building the runtime (no ReadyToRun for $(uname -s) $(uname -m))..."
-    dotnet publish "$PROJECT" -c Release -o "$RUNTIME_DIR" -v q --nologo
+    dotnet publish "$PROJECT" -c Release -o "$RUNTIME_DIR" -v q --nologo -nodeReuse:false
 fi
 
 # MSBuild does not rewrite an output that comes out the same, so a touched

@@ -1144,7 +1144,7 @@ def pack(src, feed, package_id, version, code, items=""):
           '</Project>\n')
     write(project / "Code.cs", code)
     result = subprocess.run(
-        ["dotnet", "pack", str(project), "-o", str(feed), "-nologo",
+        ["dotnet", "pack", str(project), "-o", str(feed), "-nologo", "-nodeReuse:false",
          "-p:ImportDirectoryBuildProps=false", "-p:ImportDirectoryBuildTargets=false",
          "-p:ImportDirectoryPackagesProps=false"],
         capture_output=True, text=True, timeout=600)
