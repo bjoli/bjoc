@@ -1171,6 +1171,259 @@ def run_graph_tests():
     return "graph", g_total, g_failed, g_failures
 
 
+def run_pipeline_tests():
+    """`--build-graph` på trådar, där en modul börjar på sina importers
+    gränssnitt innan deras assemblyer är skrivna (`pipelined-build-design.org`).
+
+    - Ett fel i en imports bakände, efter att den lämnat sitt gränssnitt
+      vidare: det som importerar den hoppas över, utan filer, och byggs nästa
+      gång. Likaså ett fel i en imports framände.
+    - En ändrad signatur medan den gamla `.dll`:en finns kvar: en importör som
+      också ändrats läser det nya gränssnittet, och en som inte ändrats byggs
+      om och avvisas, i stället för att kallas aktuell. Det som byggs är samma
+      byte som en byggnad utan pipelining ger.
+    - En grammatik vars kontroll anropar en vanlig modul, och en literal i en
+      modul som importerar grammatiken.
+
+    Egna träd under `.test-logs`. `BJOC_GRAPH_WORKERS` sätts, eftersom ett
+    litet träd annars byggs i en tråd, i följd.
+    """
+    PIPE_DIR = (LOG_DIR / "pipeline").resolve()
+    GRAMMAR_DIR = (LOG_DIR / "pipeline-grammar").resolve()
+    p_total, p_failed = 0, 0
+    p_failures = []
+
+    def check_that(label, ok, detail=""):
+        nonlocal p_total, p_failed
+        p_total += 1
+        if not ok:
+            p_failed += 1
+            p_failures.append(f"{label}: {detail}" if detail else label)
+
+    for d in (PIPE_DIR, GRAMMAR_DIR):
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(parents=True)
+
+    def graph(tree, pipeline=True):
+        env = dict(os.environ, BJOC_GRAPH_WORKERS="4", BJOC_GRAPH_TRACE="1")
+        if not pipeline:
+            env["BJOC_GRAPH_PIPELINE"] = "0"
+        return subprocess.run(["dotnet", str(COMPILER_DLL), "--build-graph", str(tree)],
+                              capture_output=True, text=True, env=env)
+
+    def built(res, tree):
+        return sorted(Path(line.split(": ", 1)[1]).stem
+                      for line in res.stdout.splitlines()
+                      if line.startswith("Built library: ")
+                      and str(tree) in str(Path(line.split(": ", 1)[1]).resolve()))
+
+    def events(res):
+        """Spårets händelser för trädets moduler: (händelse, modul), i ordning."""
+        out = []
+        for line in res.stderr.splitlines():
+            m = re.match(r"graph \d+ ms (\w+) (?:\d+ ms )?(\S+)$", line)
+            if m:
+                out.append((m.group(1), Path(m.group(2)).stem))
+        return out
+
+    def before(res, first, then):
+        """Om händelsen `first` kom före `then` i spåret."""
+        ev = events(res)
+        return first in ev and then in ev and ev.index(first) < ev.index(then)
+
+    def say(res):
+        return (res.stdout + res.stderr)[-600:]
+
+    def write(tree, name, text):
+        time.sleep(0.01)
+        (tree / f"{name}.bjo").write_text(text)
+
+    # a ← b ← c, och d för sig själv. a har många funktioner, så att dess
+    # bakände pågår en stund efter att den lämnat sitt gränssnitt vidare.
+    filler = "".join(f"(: f{i} (-> int int))\n(defun (f{i} x) (+ x {i}))\n" for i in range(300))
+    a_ok = '(export one)\n(: one (-> int))\n(defun (one) 1)\n' + filler
+    # En yield i en try med catch avvisas först i bakänden.
+    a_back = a_ok + '(defun (bad)\n  (seq (try (yield 1) #:catch (System.Exception))))\n'
+    b_src = '(import "a.bjo")\n(export two)\n(: two (-> int))\n(defun (two) (+ (one) 1))\n'
+    c_src = '(import "b.bjo")\n(export three)\n(: three (-> int))\n(defun (three) (+ (two) 1))\n'
+    for name, text in (("a", a_back), ("b", b_src), ("c", c_src),
+                       ("d", '(export four)\n(: four (-> int))\n(defun (four) 4)\n')):
+        write(PIPE_DIR, name, text)
+
+    broken = graph(PIPE_DIR)
+    check_that("a module whose back end fails fails the graph",
+               broken.returncode != 0 and "a yield inside a try with a catch" in broken.stdout, say(broken))
+    check_that("and its importer started on its interface first",
+               before(broken, ("start", "b"), ("end", "a")), str(events(broken)))
+    skipped = [l for l in broken.stdout.splitlines() if l.startswith("Skipped:")]
+    check_that("and what imports it is skipped, naming the cause",
+               len(skipped) == 2 and all("a.bjo" in l for l in skipped)
+               and any("b.dll" in l for l in skipped) and any("c.dll" in l for l in skipped),
+               "\n".join(skipped) or say(broken))
+    check_that("with no file of theirs written",
+               not any((PIPE_DIR / f"{n}.{x}").exists() for n in "abc" for x in ("dll", "bjoi")),
+               str(sorted(p.name for p in PIPE_DIR.iterdir())))
+    check_that("and what does not import it is built", built(broken, PIPE_DIR) == ["d"], say(broken))
+
+    write(PIPE_DIR, "a", a_ok)
+    fixed = graph(PIPE_DIR)
+    check_that("the next build builds them",
+               fixed.returncode == 0 and built(fixed, PIPE_DIR) == ["a", "b", "c"], say(fixed))
+
+    # Ett fel i framänden: inget har lämnats vidare, så inget som importerar
+    # den börjar, och dess filer från förra byggnaden står kvar.
+    kept = {n: (PIPE_DIR / f"{n}.dll").read_bytes() for n in "bc"}
+    write(PIPE_DIR, "a", a_ok.replace("(defun (one) 1)", '(defun (one) "not an int")'))
+    early = graph(PIPE_DIR)
+    check_that("a module whose front end fails starts none of its importers",
+               early.returncode != 0 and "has the wrong type" in early.stdout
+               and ("start", "b") not in events(early) and ("start", "c") not in events(early), say(early))
+    check_that("and leaves their files alone",
+               all((PIPE_DIR / f"{n}.dll").read_bytes() == kept[n] for n in "bc"), say(early))
+    write(PIPE_DIR, "a", a_ok)
+    check_that("and is built once it compiles", graph(PIPE_DIR).returncode == 0)
+
+    # En ny signatur, med b ändrad i samma byggnad: b måste läsa a:s nya
+    # gränssnitt från tavlan, inte det gamla från a.dll.
+    a_wide = a_ok.replace("(: one (-> int))\n(defun (one) 1)", "(: one (-> int int))\n(defun (one x) (+ x 1))")
+    write(PIPE_DIR, "a", a_wide)
+    write(PIPE_DIR, "b", b_src.replace("(one)", "(one 5)"))
+    widened = graph(PIPE_DIR)
+    check_that("an importer edited with its import reads the import's new interface",
+               widened.returncode == 0 and built(widened, PIPE_DIR) == ["a", "b", "c"], say(widened))
+    pipelined = {n: (PIPE_DIR / f"{n}.dll").read_bytes() for n in "abc"}
+    for n in "abc":
+        write(PIPE_DIR, n, (PIPE_DIR / f"{n}.bjo").read_text())
+    plain = graph(PIPE_DIR, pipeline=False)
+    check_that("and builds the same bytes as a build without pipelining",
+               plain.returncode == 0 and built(plain, PIPE_DIR) == ["a", "b", "c"]
+               and all((PIPE_DIR / f"{n}.dll").read_bytes() == pipelined[n] for n in "abc"),
+               [n for n in "abc" if (PIPE_DIR / f"{n}.dll").read_bytes() != pipelined[n]] or say(plain))
+
+    # En ny signatur, med b oändrad: b är inaktuell och måste byggas om mot
+    # det nya gränssnittet, och avvisas.
+    write(PIPE_DIR, "a", a_wide.replace("(: one (-> int int))\n(defun (one x) (+ x 1))",
+                                        '(: one (-> int string))\n(defun (one x) "one")'))
+    narrowed = graph(PIPE_DIR)
+    check_that("an importer not edited is rebuilt against the new interface, and rejected",
+               narrowed.returncode != 0 and "Failed to build" in narrowed.stdout and "b.bjo" in narrowed.stdout
+               and not any(l.startswith("Up to date: ") and l.endswith("/b.dll")
+                           for l in narrowed.stdout.splitlines()), say(narrowed))
+
+    # chk är en vanlig modul: gram börjar på dess gränssnitt. gram har en
+    # kontroll, så user väntar tills gram är byggd, och kontrollen anropar
+    # chk när user kompileras.
+    write(GRAMMAR_DIR, "chk",
+          '(export port-problem)\n'
+          '(: (-> int (Option string)))\n'
+          '(defun (port-problem n)\n'
+          '  (if (and (>= n 0) (<= n 65535))\n'
+          '      None\n'
+          '      (Some (str "a port is from 0 to 65535, and this is " (int->string n)))))\n')
+    write(GRAMMAR_DIR, "gram",
+          '(import "chk.bjo")\n'
+          '(export Conn Port port conn-port)\n'
+          '(type (: Port #:opaque (Record (: number int))))\n'
+          '(: (-> int (Result string Port)))\n'
+          '(defun (port n)\n'
+          '  (match (port-problem n)\n'
+          '    ((Some why) (Err why))\n'
+          '    (None (Ok (Port (number n))))))\n'
+          '(def/grammar Conn (Conn (conn (: port Port))) (Port (int #:check port)))\n'
+          '(: (-> Conn int))\n'
+          '(defun (conn-port c) (record-ref (record-ref c port) number))\n')
+    user_src = ('(import "gram.bjo")\n(export remote-port)\n(: (-> int))\n'
+                '(defun (remote-port)\n  (def (: c Conn) \'(conn 8080))\n  (conn-port c))\n')
+    write(GRAMMAR_DIR, "user", user_src)
+    checked = graph(GRAMMAR_DIR)
+    check_that("a grammar check that calls a module built on its interface runs",
+               checked.returncode == 0 and built(checked, GRAMMAR_DIR) == ["chk", "gram", "user"], say(checked))
+    check_that("and the module with the check waits until it is built",
+               before(checked, ("end", "gram"), ("start", "user")), str(events(checked)))
+    write(GRAMMAR_DIR, "user", user_src.replace("8080", "70000"))
+    refused = graph(GRAMMAR_DIR)
+    check_that("and rejects a literal with the import's message",
+               refused.returncode != 0 and "a port is from 0 to 65535, and this is 70000" in refused.stdout,
+               say(refused))
+
+    return "pipeline", p_total, p_failed, p_failures
+
+
+def run_stub_tests():
+    """Att en moduls framände bara läser sina importers gränssnitt, inte
+    deras assemblyer, som en byggnad med pipelining kräver
+    (`pipelined-build-design.org`).
+
+    - Bygger en kopia av bjoc:s `src` under `.test-logs/stubs`.
+    - Kör steget `checks`, som slutar före `module-ir`, på varje källfil.
+    - Byter varje modul vars kod inte körs i det som importerar den
+      (`RUNS-CODE 0`) mot en stubbe med samma namn, version och MVID, men
+      inga typer (`tools/stubdll.bjo`), och kör `checks` igen.
+    - Båda körningarna ska ge samma utdata. En ny läsning av en importerad
+      assembly i framänden syns här, och inte som en kapplöpning i en
+      byggnad med pipelining.
+    """
+    STUB_DIR = (LOG_DIR / "stubs").resolve()
+    s_total, s_failed = 0, 0
+    s_failures = []
+
+    def check_that(label, ok, detail=""):
+        nonlocal s_total, s_failed
+        s_total += 1
+        if not ok:
+            s_failed += 1
+            s_failures.append(f"{label}: {detail}" if detail else label)
+
+    def say(res):
+        return (res.stdout + res.stderr)[-600:]
+
+    shutil.rmtree(STUB_DIR, ignore_errors=True)
+    (STUB_DIR / "tool").mkdir(parents=True)
+    (STUB_DIR / ".bjo").mkdir()
+    shutil.copytree("src", STUB_DIR / "src", ignore=lambda d, names: [n for n in names
+                                                                       if not n.endswith(".bjo")
+                                                                       and not (Path(d) / n).is_dir()])
+    shutil.copy("manifest.bjodat", STUB_DIR)
+    roots = STUB_DIR / ".bjo" / "roots"
+    roots.write_text(f'(roots\n  (root (bjoc) "{STUB_DIR / "src"}"))\n')
+    sources = sorted(str(p.relative_to(STUB_DIR)) for p in (STUB_DIR / "src").rglob("*.bjo"))
+
+    def bjoc(*args):
+        return subprocess.run(["dotnet", str(COMPILER_DLL), *args], cwd=STUB_DIR, capture_output=True, text=True)
+
+    built = bjoc("--build-graph", "--quiet", "--deps-only", "--roots", str(roots), "src/main.bjo")
+    check_that("the copy of bjoc's sources builds", built.returncode == 0, say(built))
+    shutil.copy("tools/stubdll.bjo", STUB_DIR / "tool")
+    tool = subprocess.run(["dotnet", str(COMPILER_DLL), "stubdll.bjo"], cwd=STUB_DIR / "tool",
+                          capture_output=True, text=True)
+    check_that("tools/stubdll.bjo compiles", tool.returncode == 0, say(tool))
+    if s_failed:
+        return "stubs", s_total, s_failed, s_failures
+
+    real = bjoc("--roots", str(roots), "checks", *sources)
+    check_that("checks passes on every module with its imports' assemblies",
+               real.returncode == 0 and real.stdout.count("\nCHECKED\n") == len(sources), say(real))
+
+    dlls = sorted(str(p.relative_to(STUB_DIR)) for p in (STUB_DIR / "src").rglob("*.dll"))
+    meta = bjoc("metadata", *dlls)
+    flags = re.findall(r"^RUNS-CODE (\d)$", meta.stdout, re.M)
+    check_that("each module's interface says whether its code runs in an importer",
+               meta.returncode == 0 and len(flags) == len(dlls), say(meta))
+    plain = [d for d, f in zip(dlls, flags) if f == "0"]
+    stubbed = subprocess.run(["dotnet", str(STUB_DIR / "tool" / "stubdll.exe"), *plain], cwd=STUB_DIR,
+                             capture_output=True, text=True)
+    check_that("the stubs are written", stubbed.returncode == 0 and plain != [], say(stubbed))
+
+    stubs = bjoc("--roots", str(roots), "checks", *sources)
+    check_that("checks gives the same result with stubs for those imports",
+               stubs.returncode == 0 and stubs.stdout == real.stdout,
+               next((f"first difference at line {i + 1}: {a!r} / {b!r}"
+                     for i, (a, b) in enumerate(zip(real.stdout.splitlines(), stubs.stdout.splitlines())) if a != b),
+                    say(stubs)))
+
+    return "stubs", s_total, s_failed, s_failures
+
+
 def run_cutoff_tests():
     """`run_cutoff_rules` som en egen fas. Dess träd är skilt från grafträdet,
     så de två körs samtidigt. Räknas in i grafbyggenas summa."""
@@ -2247,12 +2500,14 @@ if not PROGRAMS_ONLY:
 packages_executor = ThreadPoolExecutor(max_workers=1)
 packages_future = None if PROGRAMS_ONLY else packages_executor.submit(run_package_tests)
 
-# Grafproven och avbrytningsproven likaså: två följder av kompileringar, i var
-# sitt träd under `.test-logs`, som bara läser standardbiblioteket. Startade
-# efter de andra var de sviten sista fas.
-graph_executor = ThreadPoolExecutor(max_workers=2)
+# Grafproven, avbrytningsproven, pipelineproven och stubbproven likaså: fyra
+# följder av kompileringar, i var sitt träd under `.test-logs`, som bara
+# läser standardbiblioteket. Startade efter de andra var de sviten sista fas.
+graph_executor = ThreadPoolExecutor(max_workers=4)
 graph_future = None if PROGRAMS_ONLY else graph_executor.submit(run_graph_tests)
 cutoff_future = None if PROGRAMS_ONLY else graph_executor.submit(run_cutoff_tests)
+pipeline_future = None if PROGRAMS_ONLY else graph_executor.submit(run_pipeline_tests)
+stub_future = None if PROGRAMS_ONLY else graph_executor.submit(run_stub_tests)
 
 print_color(BLUE, f"Running tests in parallel (max {MAX_JOBS} concurrent jobs)...")
 print("-" * 50)
@@ -2322,7 +2577,7 @@ with ThreadPoolExecutor(max_workers=MAX_JOBS) as executor:
 if not PROGRAMS_ONLY:
     print("-" * 50)
     print_color(BLUE, "Checking packages and roots, and graph builds...")
-    phases += [packages_future, graph_future, cutoff_future]
+    phases += [packages_future, graph_future, cutoff_future, pipeline_future, stub_future]
 
 print("-" * 50)
 print_color(BLUE, "Waiting for the other phases...")
@@ -2454,12 +2709,14 @@ for future in as_completed(phases):
         else:
             for f in package_failures:
                 print(f"  [{RED}FAIL{NC}] {f}")
-    elif name in ("graph", "cutoff"):
+    elif name in ("graph", "cutoff", "pipeline", "stubs"):
         graph_total += total
         graph_failed += failed
         graph_failures += failures
         if failed == 0:
-            print(f"  [{GREEN}PASS{NC}] {'graph builds' if name == 'graph' else 'early cutoff'}")
+            label = {"graph": "graph builds", "cutoff": "early cutoff", "pipeline": "pipelined graph builds",
+                     "stubs": "front ends with stubbed imports"}[name]
+            print(f"  [{GREEN}PASS{NC}] {label}")
         else:
             for f in failures:
                 print(f"  [{RED}FAIL{NC}] {f}")
