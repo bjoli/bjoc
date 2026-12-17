@@ -75,7 +75,7 @@ public class SchemeListBuilderTests
     }
 
     [Fact]
-    public void TestIteration_BeforeInvalidation()
+    public void TestIteration()
     {
         var builder = new SchemeListBuilder<int>();
         builder.AddRange([10, 20, 30]);
@@ -106,7 +106,7 @@ public class SchemeListBuilderTests
     }
 
     [Fact]
-    public void TestInvalidation_ThrowsOnAllOperationsAfterToSchemeList()
+    public void TestToSchemeList_EmptiesBuilder()
     {
         var builder = new SchemeListBuilder<int>();
         builder.AddRange([1, 2, 3]);
@@ -114,29 +114,23 @@ public class SchemeListBuilderTests
         var list = builder.ToSchemeList();
         Assert.Equal(SchemeList.Create([1, 2, 3]), list);
 
-        // All subsequent operations must throw InvalidOperationException
-        Assert.Throws<InvalidOperationException>(() => builder.Add(4));
-        Assert.Throws<InvalidOperationException>(() => builder.AddRange([5, 6]));
-        Assert.Throws<InvalidOperationException>(() => builder.ToSchemeList());
-        Assert.Throws<InvalidOperationException>(() => _ = builder.Count);
-        Assert.Throws<InvalidOperationException>(() => _ = builder.IsEmpty);
-        Assert.Throws<InvalidOperationException>(() => builder.Clear());
-        Assert.Throws<InvalidOperationException>(() =>
-        {
-            foreach (var _ in builder) { }
-        });
+        // The builder is empty, and a new list it builds does not touch the first.
+        Assert.Equal(0, builder.Count);
+        Assert.True(builder.IsEmpty);
+        Assert.Empty(builder);
+        builder.AddRange([4, 5]);
+        Assert.Equal(SchemeList.Create([4, 5]), builder.ToSchemeList());
+        Assert.Equal(SchemeList.Create([1, 2, 3]), list);
     }
 
     [Fact]
-    public void TestEmptyBuilder_Invalidation()
+    public void TestToSchemeList_OfEmptyBuilder()
     {
         var builder = new SchemeListBuilder<int>();
-        var list = builder.ToSchemeList();
-        Assert.True(list.IsEmpty);
-
-        Assert.Throws<InvalidOperationException>(() => builder.Add(1));
-        Assert.Throws<InvalidOperationException>(() => builder.ToSchemeList());
-        Assert.Throws<InvalidOperationException>(() => _ = builder.Count);
+        Assert.True(builder.ToSchemeList().IsEmpty);
+        Assert.True(builder.ToSchemeList().IsEmpty);
+        builder.Add(1);
+        Assert.Equal(SchemeList.Create([1]), builder.ToSchemeList());
     }
 
     [Fact]
