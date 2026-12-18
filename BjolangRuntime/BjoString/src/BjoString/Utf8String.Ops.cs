@@ -148,11 +148,28 @@ public readonly partial struct Utf8String
         if (bb is null) return Concat(a, c);
         if (bc is null) return Concat(a, b);
         int la = ba.Length, lb = bb.Length, lc = bc.Length;
-        var r = new byte[checked(la + lb + lc)];
+        var r = Utf8Ops.AllocBytes(checked(la + lb + lc));
         ref byte dst = ref MemoryMarshal.GetArrayDataReference(r);
         Unsafe.CopyBlockUnaligned(ref dst, ref MemoryMarshal.GetArrayDataReference(ba), (uint)la);
         Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref dst, (nint)(uint)la), ref MemoryMarshal.GetArrayDataReference(bb), (uint)lb);
         Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref dst, (nint)(uint)(la + lb)), ref MemoryMarshal.GetArrayDataReference(bc), (uint)lc);
+        return new(r);
+    }
+
+    public static Utf8String Concat(Utf8String a, Utf8String b, Utf8String c, Utf8String d)
+    {
+        byte[]? ba = a._bytes, bb = b._bytes, bc = c._bytes, bd = d._bytes;
+        if (ba is null) return Concat(b, c, d);
+        if (bb is null) return Concat(a, c, d);
+        if (bc is null) return Concat(a, b, d);
+        if (bd is null) return Concat(a, b, c);
+        int la = ba.Length, lb = bb.Length, lc = bc.Length, ld = bd.Length;
+        var r = Utf8Ops.AllocBytes(checked(la + lb + lc + ld));
+        ref byte dst = ref MemoryMarshal.GetArrayDataReference(r);
+        Unsafe.CopyBlockUnaligned(ref dst, ref MemoryMarshal.GetArrayDataReference(ba), (uint)la);
+        Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref dst, (nint)(uint)la), ref MemoryMarshal.GetArrayDataReference(bb), (uint)lb);
+        Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref dst, (nint)(uint)(la + lb)), ref MemoryMarshal.GetArrayDataReference(bc), (uint)lc);
+        Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref dst, (nint)(uint)(la + lb + lc)), ref MemoryMarshal.GetArrayDataReference(bd), (uint)ld);
         return new(r);
     }
 
