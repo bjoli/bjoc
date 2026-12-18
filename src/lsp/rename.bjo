@@ -10,31 +10,36 @@
 ;; in such object code or executable form without complying with the source code
 ;; availability requirements or notice obligations of Section 3 of the MPL 2.0.
 
-;; (bjoc lsp rename) — renaming a local binding, or a top-level `def` or
-;; `defun` the module does not export (`Rename.fs` in BjolangLsp).
+;; (bjoc lsp rename) — renaming a local binding, or a top-level `def`,
+;; `def/mutable`, or `defun` (including exported ones across the workspace).
 ;;
-;; - The places to rename are the name's uses in the module, as
-;;   `(bjoc lsp uses)` finds them.
+;; - Local and unexported top-level renames rewrite uses within the module.
+;; - Exported top-level renames propagate across workspace `.bjo` files that
+;;   import the defining module (directly or via `(re-export ...)`), honoring
+;;   import modifiers (`only`, `except`, `rename`, `prefix`, `postfix`,
+;;   `prefix-defs`, `postfix-defs`, `under`) and shadowing.
 ;; - A rename is rejected where it could change what the program means:
-;;   - the new name would capture a use of another binding;
+;;   - the new name would capture a use of another binding or collide in any
+;;     affected module;
 ;;   - a keyword parameter, whose name its callers write;
-;;   - a name another module may use.
-;; - The server also checks the renamed text before it returns the edit, and
-;;   rejects a rename that gives the program an error it did not have
-;;   (`renamed-texts`, `renamed-message`).
+;;   - a definition living outside the workspace (e.g. stdlib or fetched pkgs).
+;; - The server checks the defining module before and after the rename, and
+;;   rejects a rename that introduces an error (`renamed-texts`, `renamed-message`).
 ;; - `text-of` returns a file's text by full path: the editor's where it has
 ;;   the file open, else what is on disk.
 
-(export Plan plan-old plan-edits rename-plan capture renamed-texts renamed-message
+(export Site Target Plan plan-origin plan-old plan-sites rename-plan capture renamed-texts renamed-message
         prepare-json edits-json)
 
 (import (std prelude))
+(import (std mutable map))
 (import (only (text json) Json))
 (import (only (bjoc lexer) Tok Token tokenize symbol-char-code?))
 (import (only (bjoc name) name-text))
 (import (only (bjoc parse-forms) ident-sym?))
 (import (bjoc lsp rpc))
 (import (bjoc lsp text))
+(import (bjoc lsp project))
 (import (bjoc lsp symbols))
 (import (bjoc lsp scope))
 (import (bjoc lsp uses))
@@ -43,11 +48,40 @@
 (import/extern
   (full-path (: System.IO.Path.GetFullPath (-> string string))))
 
-;; What a rename renames, and every place it is written.
-(type (: Plan (Record (: old string) (: edits (List Rng)))))
+;; One text replacement site for a rename.
+;; - `range`: source span to replace.
+;; - `old`: identifier text currently at `range`.
+;; - `prefix` / `suffix`: affixes preserved around the new base name.
+;; - `in-body?`: `#t` for code uses/definitions subject to local scope;
+;;   `#f` for import/re-export clauses.
+(type (: Site (Record (: range Rng)
+                      (: old string)
+                      (: prefix string)
+                      (: suffix string)
+                      (: in-body? bool))))
 
+;; One module affected by a top-level rename, checked for name collisions.
+(type (: Target (Record (: file string)
+                        (: old string)
+                        (: prefix string)
+                        (: suffix string))))
+
+;; What a rename renames, its defining file, affected modules, and every site.
+(type (: Plan (Record (: origin string)
+                      (: old string)
+                      (: targets (List Target))
+                      (: sites (List Site)))))
+
+(: (-> Plan string)) (defun (plan-origin p) (record-ref p origin))
 (: (-> Plan string)) (defun (plan-old p) (record-ref p old))
-(: (-> Plan (List Rng))) (defun (plan-edits p) (record-ref p edits))
+(: (-> Plan (List Site))) (defun (plan-sites p) (record-ref p sites))
+
+(: (-> Site Rng)) (defun (site-range s) (record-ref s range))
+
+;; Replacement text for `s` when renaming the base symbol to `new`.
+(: (-> Site string string))
+(defun (site-text s new)
+  (str (record-ref s prefix) new (record-ref s suffix)))
 
 (: (-> (-> %a (List %b)) (List %a) (List %b)))
 (defun (collect f xs)
@@ -93,6 +127,313 @@
             (_ None)))
         (collect (fun (f) (match f ((Tuple _ _ fs) fs))) files)))
 
+;; Symbols named `name` in `form` that can be top-level value uses.
+;; Skips `(import ...)`, `(re-export ...)`, `(type ...)`, `(type-rec ...)`,
+;; quoted data, `record-ref` field names, and optionally `(:doc ...)` / `(export ...)`.
+(: (-> string bool bool Syntax (List Rng)))
+(defun (body-symbols-named name skip-docs? skip-exports? form)
+  (: (-> (List Syntax) (List Rng)))
+  (defun (quoted items)
+    (match items
+      ((Cons (SPunct p) (Cons unquoted rest)) #:when (or (= p ",") (= p ",@"))
+       (list-append (body-symbols-named name skip-docs? skip-exports? unquoted) (quoted rest)))
+      ((Cons (SList inner) rest) (list-append (quoted inner) (quoted rest)))
+      ((Cons _ rest) (quoted rest))
+      (Nil '())))
+  (match form
+    ((SSym n) #:when (= (symbol->string n) name) (list (rng-of form)))
+    ((SList (Cons h items)) #:when (or (ident-sym? h 'quoted-list) (ident-sym? h 'syntax-quote)) (quoted items))
+    ((SList (Cons h _))
+     #:when (or (ident-sym? h 'type) (ident-sym? h 'type-rec)
+                (ident-sym? h 'import) (ident-sym? h 're-export)
+                (and skip-exports? (ident-sym? h 'export)))
+     '())
+    ((SList (Cons (SKey #:doc) _)) #:when skip-docs? '())
+    ((SList (List h rec _)) #:when (ident-sym? h 'record-ref)
+     (body-symbols-named name skip-docs? skip-exports? rec))
+    ((SList (Cons h (Cons rec updates))) #:when (or (ident-sym? h 'record-set) (ident-sym? h 'record-set!))
+     (list-append
+      (body-symbols-named name skip-docs? skip-exports? rec)
+      (collect (fun (u)
+                 (match u
+                   ((SList (Cons _ vals)) (collect #(body-symbols-named name skip-docs? skip-exports? &) vals))
+                   (_ (body-symbols-named name skip-docs? skip-exports? u))))
+               updates)))
+    ((SList items) (collect #(body-symbols-named name skip-docs? skip-exports? &) items))
+    (_ '())))
+
+;; Outcome of pushing an imported name through one `ImportEdge`'s modifiers.
+;; - `active?`: `#t` if the name still reaches the importer's scope.
+;; - `aliased?`: `#t` if a `(rename ...)` broke the link to the base name.
+;; - `local-old`: name visible in the importer when `active?`.
+;; - `local-prefix` / `local-suffix`: affixes kept around the new base name.
+;; - `clause-sites`: edits inside `only` / `except` / `rename` clauses.
+(type (: ModResult (Record (: active? bool)
+                           (: aliased? bool)
+                           (: local-old string)
+                           (: local-prefix string)
+                           (: local-suffix string)
+                           (: clause-sites (List Site)))))
+
+;; Applies `mods` (innermost first) to an incoming `(p-old, p-prefix, p-suffix)`.
+(: (-> string string string (List ImportMod) ModResult))
+(defun (eval-import-mods p-old p-prefix p-suffix mods)
+  (let go ((ms mods) (active? #t) (aliased? #f) (cur-old p-old) (cur-pre p-prefix) (cur-suf p-suffix) (sites '()))
+    (match ms
+      (Nil (ModResult (active? active?) (aliased? aliased?) (local-old cur-old)
+                      (local-prefix cur-pre) (local-suffix cur-suf) (clause-sites (list-reverse sites))))
+      ((Cons _ _) #:when (not active?)
+       (ModResult (active? #f) (aliased? aliased?) (local-old cur-old)
+                  (local-prefix cur-pre) (local-suffix cur-suf) (clause-sites (list-reverse sites))))
+      ((Cons m rest)
+       (match m
+         ((ModOnly items)
+          (def hits (loop (:for (Tuple n r) items) (:when (= n cur-old)) (:acc out (listing r)) => out))
+          (if (list-empty? hits)
+              (go rest #f aliased? cur-old cur-pre cur-suf sites)
+              (let ()
+                (def next-sites
+                  (if aliased?
+                      sites
+                      (loop (:for r hits)
+                            (:acc acc (folding sites (Cons (Site (range r) (old cur-old) (prefix cur-pre) (suffix cur-suf) (in-body? #f)) acc))))))
+                (go rest #t aliased? cur-old cur-pre cur-suf next-sites))))
+         ((ModExcept items)
+          (def hits (loop (:for (Tuple n r) items) (:when (= n cur-old)) (:acc out (listing r)) => out))
+          (if (list-empty? hits)
+              (go rest #t aliased? cur-old cur-pre cur-suf sites)
+              (let ()
+                (def next-sites
+                  (if aliased?
+                      sites
+                      (loop (:for r hits)
+                            (:acc acc (folding sites (Cons (Site (range r) (old cur-old) (prefix cur-pre) (suffix cur-suf) (in-body? #f)) acc))))))
+                (go rest #f aliased? cur-old cur-pre cur-suf next-sites))))
+         ((ModRename pairs)
+          (def hits
+            (loop (:for (Tuple lhs rhs) pairs)
+                  (:let (Tuple from fr) lhs)
+                  (:let (Tuple to _) rhs)
+                  (:when (= from cur-old))
+                  (:acc out (listing (Tuple fr to)))
+              => out))
+          (if (list-empty? hits)
+              (go rest #t aliased? cur-old cur-pre cur-suf sites)
+              (let ()
+                (def next-sites
+                  (if aliased?
+                      sites
+                      (loop (:for (Tuple fr _) hits)
+                            (:acc acc (folding sites (Cons (Site (range fr) (old cur-old) (prefix cur-pre) (suffix cur-suf) (in-body? #f)) acc))))))
+                (def new-local (match (list-head hits) ((Tuple _ to) to)))
+                (go rest #t #t new-local "" "" next-sites))))
+         ((ModPrefix a)
+          (go rest #t aliased? (str a cur-old) (if aliased? cur-pre (str a cur-pre)) cur-suf sites))
+         ((ModPrefixDefs a)
+          (go rest #t aliased? (str a cur-old) (if aliased? cur-pre (str a cur-pre)) cur-suf sites))
+         ((ModPostfix a)
+          (go rest #t aliased? (str cur-old a) cur-pre (if aliased? cur-suf (str cur-suf a)) sites))
+         ((ModPostfixDefs a)
+          (go rest #t aliased? (str cur-old a) cur-pre (if aliased? cur-suf (str cur-suf a)) sites))
+         ((ModPrefixTypes _)
+          (go rest #t aliased? cur-old cur-pre cur-suf sites))
+         ((ModPostfixTypes _)
+          (go rest #t aliased? cur-old cur-pre cur-suf sites)))))))
+
+;; Pushes a single name through `mods` (innermost first), returning the name
+;; visible in the importer or `None` if filtered out.
+(: (-> string (List ImportMod) (Option string)))
+(defun (apply-mods-name name mods)
+  (let go ((ms mods) (cur name))
+    (match ms
+      (Nil (Some cur))
+      ((Cons m rest)
+       (match m
+         ((ModOnly items) (if (any? #(match & ((Tuple n _) (= n cur))) items) (go rest cur) None))
+         ((ModExcept items) (if (any? #(match & ((Tuple n _) (= n cur))) items) None (go rest cur)))
+         ((ModRename pairs)
+          (match (pick #(match & ((Tuple (Tuple from _) (Tuple to _)) (if (= from cur) (Some to) None))) pairs)
+            ((Some to) (go rest to))
+            (None (go rest cur))))
+         ((ModPrefix a) (go rest (str a cur)))
+         ((ModPrefixDefs a) (go rest (str a cur)))
+         ((ModPostfix a) (go rest (str cur a)))
+         ((ModPostfixDefs a) (go rest (str cur a)))
+         ((ModPrefixTypes _) (go rest cur))
+         ((ModPostfixTypes _) (go rest cur)))))))
+
+;; All value names exported by `file` (via `(export ...)` and `(re-export ...)`),
+;; memoized in `memo` per rename request.
+(: exported-names (-> (Map string string) (MutableMap string (List string)) (List string) string (List string)) #:sync)
+(defun (exported-names buffers memo visiting file)
+  (def full (full-path file))
+  (match (mutablemap-try-ref memo full)
+    ((Some names) names)
+    (None
+     (if (list-contains? visiting full)
+         '()
+         (let ()
+           (def (Tuple _ fs) (forms-with buffers full))
+           (def direct (loop (:for (Tuple n _) (export-names-of fs)) (:acc out (listing n)) => out))
+           (def edges (import-edges full fs))
+           (def reexp
+             (collect (fun (item)
+                        (match item
+                          ((ReExportName n _) (list n))
+                          ((ReExportAll dep)
+                           (def dep-names (exported-names buffers memo (Cons full visiting) dep))
+                           (collect (fun (e)
+                                      (if (= (record-ref e target) dep)
+                                          (loop (:for dn dep-names)
+                                                (:when-let (Some mapped) (apply-mods-name dn (record-ref e mods)))
+                                                (:acc out (listing mapped))
+                                            => out)
+                                          '()))
+                                    edges))))
+                      (re-export-items full fs)))
+           (def result (list-append direct reexp))
+           (mutablemap-set! memo full result)
+           result)))))
+
+;; Whether `edge` brings `wanted` into scope in the importing module.
+(: edge-provides? (-> (Map string string) (MutableMap string (List string)) ImportEdge string bool) #:sync)
+(defun (edge-provides? buffers memo edge wanted)
+  (def names (exported-names buffers memo '() (record-ref edge target)))
+  (any? (fun (n)
+          (match (apply-mods-name n (record-ref edge mods))
+            ((Some mapped) (= mapped wanted))
+            (None #f)))
+        names))
+
+;; Whether any file in `files` defines a top-level symbol named `name`.
+(: (-> (List (Tuple string string (List Syntax))) string bool))
+(defun (defines-top-level? files name)
+  (any? (fun (f)
+          (match f
+            ((Tuple file t _)
+             (any? #(= (sym-name &) name) (option-ref-or (symbols-of file t) '())))))
+        files))
+
+;; Unshadowed body sites for `name` in `files`.
+(: (-> (List (Tuple string string (List Syntax))) string string string bool bool (List Site)))
+(defun (body-sites-in files name pre suf skip-docs? skip-exports?)
+  (loop (:for (Tuple _ t fs) files)
+        (:subloop)
+        (:for r (collect #(body-symbols-named name skip-docs? skip-exports? &) fs))
+        (:when (and (written? t name r)
+                    (none? (scope-find fs (record-ref r sl) (record-ref r sc) name))))
+        (:acc out (listing (Site (range r) (old name) (prefix pre) (suffix suf) (in-body? #t))))
+    => out))
+
+;; Deduplicates `sites` by range, preserving first occurrence.
+(: (-> (List Site) (List Site)))
+(defun (dedup-sites sites)
+  (loop (:for s sites)
+        (:acc acc (folding '() (if (any? #(rng=? (site-range &) (site-range s)) acc) acc (Cons s acc))))
+    => (list-reverse acc)))
+
+;; Deduplicates `targets` by `(file, old, prefix, suffix)`.
+(: (-> (List Target) (List Target)))
+(defun (dedup-targets targets)
+  (loop (:for t targets)
+        (:acc acc (folding '() (if (any? #(= & t) acc) acc (Cons t acc))))
+    => (list-reverse acc)))
+
+;; Checks whether the top-level symbol `s` named `name` is eligible for rename.
+(: (-> string Sym (Option string)))
+(defun (ineligible-symbol name s)
+  (cond
+    ((not (or (= (sym-kind s) kind-function) (= (sym-kind s) kind-variable)))
+     (Some (str "'" name "' is a " (sym-detail s) ", and only a local binding, a def or a defun can be renamed so far.")))
+    ((and (string-starts-with? (sym-detail s) "def/") (not (= (sym-detail s) "def/mutable")))
+     (Some (str "'" name "' is defined by " (sym-detail s)
+                ", and is published with the module. Renaming one is not supported yet.")))
+    ((= name "main")
+     (Some "'main' is the program's entry point, which is found by its name."))
+    (else None)))
+
+;; Builds a cross-module rename `Plan` for exported symbol `old` defined in `origin`.
+(: exported-plan (-> (-> string string) (Map string string) (Option string) string string Plan) #:sync)
+(defun (exported-plan text-of buffers root origin old)
+  (def origin-full (full-path origin))
+  (def open-paths (loop (:for (Tuple p _) (map->list buffers)) (:acc out (listing p)) => out))
+  (def ws-files (workspace-files root open-paths))
+  (def export-memo (: (mutablemap) (MutableMap string (List string))))
+  (def origin-files (module-files text-of origin-full))
+  (def init-sites (body-sites-in origin-files old "" "" #f #f))
+  (def init-targets (list (Target (file origin-full) (old old) (prefix "") (suffix ""))))
+  ;; Preload `(file, edges, reexports)` for all workspace files once.
+  (def ws-info
+    (loop (:for f ws-files)
+          (:let (Tuple _ fs) (forms-with buffers f))
+          (:let es (import-edges f fs))
+          (:when (not (list-empty? es)))
+          (:acc out (listing (Tuple f es (re-export-items f fs))))
+      => out))
+  (: (-> (List (Tuple string string string string))
+         (List (Tuple string string string string))
+         (List Site)
+         (List Target)
+         Plan))
+  (defun (walk queue visited sites targets)
+    (match queue
+      (Nil (Plan (origin origin-full) (old old) (targets (dedup-targets targets)) (sites (dedup-sites sites))))
+      ((Cons (and item (Tuple provider p-old p-pre p-suf)) rest)
+       (if (list-contains? visited item)
+           (walk rest visited sites targets)
+           (let ()
+             (def next-visited (Cons item visited))
+             (def (Tuple next-q next-sites next-targets)
+               (loop (:for (Tuple file edges reexps) ws-info)
+                     (:when (and (not (= file provider))
+                                 (any? #(= (record-ref & target) provider) edges)))
+                     (:acc st
+                           (folding (Tuple rest sites targets)
+                                    (let ()
+                                      (def (Tuple q0 s0 t0) st)
+                                      (def mod-files (module-files text-of file))
+                                      (let loop-edges ((es edges) (q q0) (ss s0) (ts t0))
+                                        (match es
+                                          (Nil (Tuple q ss ts))
+                                          ((Cons e later)
+                                           (if (= (record-ref e target) provider)
+                                               (let ()
+                                                 (def res (eval-import-mods p-old p-pre p-suf (record-ref e mods)))
+                                                 (def ss1 (list-append ss (record-ref res clause-sites)))
+                                                 (if (and (record-ref res active?) (not (record-ref res aliased?)))
+                                                     (let ()
+                                                       (def l-old (record-ref res local-old))
+                                                       (def l-pre (record-ref res local-prefix))
+                                                       (def l-suf (record-ref res local-suffix))
+                                                       (def shadowed?
+                                                         (or (defines-top-level? mod-files l-old)
+                                                             (any? #(edge-provides? buffers export-memo & l-old) later)))
+                                                       (if shadowed?
+                                                           (loop-edges later q ss1 ts)
+                                                           (let ()
+                                                             (def body-ss (body-sites-in mod-files l-old l-pre l-suf #t #t))
+                                                             (def reexp-ss
+                                                               (loop (:for ri reexps)
+                                                                     (:when-let (ReExportName rn rr) ri)
+                                                                     (:when (= rn l-old))
+                                                                     (:acc out (listing (Site (range rr) (old l-old) (prefix l-pre) (suffix l-suf) (in-body? #f))))
+                                                                 => out))
+                                                             (def re-exported?
+                                                               (or (not (list-empty? reexp-ss))
+                                                                   (any? (fun (ri)
+                                                                           (match ri
+                                                                             ((ReExportAll dep) (= dep provider))
+                                                                             (_ #f)))
+                                                                         reexps)))
+                                                             (def q1 (if re-exported? (Cons (Tuple file l-old l-pre l-suf) q) q))
+                                                             (def ss2 (list-append ss1 (list-append body-ss reexp-ss)))
+                                                             (def ts1 (Cons (Target (file file) (old l-old) (prefix l-pre) (suffix l-suf)) ts))
+                                                             (loop-edges later q1 ss2 ts1))))
+                                                     (loop-edges later q ss1 ts)))
+                                               (loop-edges later q ss ts))))))))))
+             (walk next-q next-visited next-sites next-targets))))))
+  (walk (list (Tuple origin-full old "" "")) '() init-sites init-targets))
+
 ;; The function a parameter belongs to, from its binder's description:
 ;; "a parameter of `f`...".
 (: (-> string (Option string)))
@@ -125,16 +466,23 @@
         (:acc out (listing r))
     => out))
 
+;; Whether `file` is inside the workspace `root`.
+(: (-> (Option string) string bool))
+(defun (in-workspace? root file)
+  (match root
+    ((Some dir) (under-dir? dir file))
+    (None #f)))
+
 ;; The places to rename for the name at `line` (from 1) and `column` of
 ;; `path`, or why it cannot be renamed.
-(: rename-plan (-> (-> string string) string int int (Result string Plan)) #:sync)
-(defun (rename-plan text-of path line column)
+(: rename-plan (-> (-> string string) (Map string string) (Option string) string int int (Result string Plan)) #:sync)
+(defun (rename-plan text-of buffers root path line column)
   (def full (full-path path))
   (def text (text-of full))
   (match (Tuple (name-at full text line column) (forms-of full text))
     ((Tuple None _) (Err "There is no name here to rename."))
     ((Tuple _ None) (Err "This file does not read, so its names cannot be found."))
-    ((Tuple (Some (Tuple name _)) (Some forms))
+    ((Tuple (Some (Tuple name cursor-rng)) (Some forms))
      (match (scope-find forms line column name)
        ((Some binder) #:when (string-contains? (binder-description binder) "by keyword")
         (Err (str "'" name "' is a keyword parameter, and its callers write it as #:" name
@@ -144,16 +492,18 @@
         (def edits
           (loop (:for u (of-local text forms binder))
                 (:when (written? text name (use-range u)))
-                (:acc out (listing (use-range u)))
+                (:acc out (listing (Site (range (use-range u)) (old name) (prefix "") (suffix "") (in-body? #t))))
             => out))
         ;; A parameter of a top-level function is also named by the
         ;; function's doc: `(arg x "...")` and `(rest xs "...")`.
         (def in-doc
           (match (owner-of (binder-description binder))
             ((Some fname) #:when (any? #(= (sym-name &) fname) (option-ref-or (symbols-of full text) '()))
-             (documented (module-files text-of full) fname name))
+             (loop (:for r (documented (module-files text-of full) fname name))
+                   (:acc out (listing (Site (range r) (old name) (prefix "") (suffix "") (in-body? #f))))
+               => out))
             (_ '())))
-        (Ok (Plan (old name) (edits (list-append edits in-doc)))))
+        (Ok (Plan (origin full) (old name) (targets '()) (sites (list-append edits in-doc)))))
        (None
         (def files (module-files text-of full))
         (def own
@@ -166,31 +516,44 @@
           (None
            (match (definition full text name)
              ((Some found)
-              (Err (str "'" name "' is defined in " (file-name (module-file (definition-module found)))
-                        ", not here. Rename it there.")))
+              (def def-sym (definition-sym found))
+              (def def-file (full-path (module-file (definition-module found))))
+              (if (not (in-workspace? root def-file))
+                  (Err (str "'" name "' is defined in " (file-name def-file) ", outside this workspace."))
+                  (match (ineligible-symbol name def-sym)
+                    ((Some why) (Err why))
+                    (None
+                     (def def-files (module-files text-of def-file))
+                     (match (exported-at def-files name)
+                       (None
+                        (Err (str "'" name "' is defined in " (file-name def-file) ", not here. Rename it there.")))
+                       ((Some _)
+                        (def plan (exported-plan text-of buffers root def-file name))
+                        (def cursor-hit?
+                          (any? (fun (s)
+                                  (and (rng=? (site-range s) cursor-rng)
+                                       (= (record-ref s prefix) "")
+                                       (= (record-ref s suffix) "")))
+                                (plan-sites plan)))
+                        (if cursor-hit?
+                            (Ok plan)
+                            (Err (str "'" name "' is defined in " (file-name def-file) ", not here. Rename it there.")))))))))
              (None (Err (str "'" name "' is not defined in this module: it is built into the compiler, or nothing defines it.")))))
-          ((Some s) #:when (not (or (= (sym-kind s) kind-function) (= (sym-kind s) kind-variable)))
-           (Err (str "'" name "' is a " (sym-detail s) ", and only a local binding, a def or a defun can be renamed so far.")))
-          ((Some s) #:when (and (string-starts-with? (sym-detail s) "def/") (not (= (sym-detail s) "def/mutable")))
-           (Err (str "'" name "' is defined by " (sym-detail s)
-                     ", and is published with the module. Renaming one is not supported yet.")))
-          ((Some _) #:when (= name "main")
-           (Err "'main' is the program's entry point, which is found by its name."))
-          ((Some _)
-           (match (exported-at files name)
-             ((Some r)
-              (Err (str "'" name "' is exported at " (at r)
-                        ", so other modules may use it. Renaming an exported name is not supported yet.")))
+          ((Some s)
+           (match (ineligible-symbol name s)
+             ((Some why) (Err why))
              (None
-              ;; Every symbol of that name that no local binding takes.
-              (Ok (Plan (old name)
-                        (edits (loop (:for (Tuple _ t fs) files)
-                                     (:subloop)
-                                     (:for r (collect #(symbols-named name &) fs))
-                                     (:when (and (written? t name r)
-                                                 (none? (scope-find fs (record-ref r sl) (record-ref r sc) name))))
-                                     (:acc out (listing r))
-                                 => out)))))))))))))
+              (match (exported-at files name)
+                ((Some _)
+                 (if (not (in-workspace? root full))
+                     (Err (str "'" name "' is exported from " (file-name full) ", which is outside this workspace."))
+                     (Ok (exported-plan text-of buffers root full name))))
+                (None
+                 ;; Unexported top-level definition: every symbol of that name that no local binding takes.
+                 (Ok (Plan (origin full)
+                           (old name)
+                           (targets (list (Target (file full) (old name) (prefix "") (suffix ""))))
+                           (sites (body-sites-in files name "" "" #f #f)))))))))))))))
 
 ;; The index of the last of `xs` that `ok?` holds for.
 (: (-> (-> %a bool) (List %a) (Option int)))
@@ -199,45 +562,100 @@
         (:acc found (folding None (if (ok? x) (Some i) found)))))
 
 ;; Why renaming by `p` to `new` would change what the program means, if it
-;; would: a use of `new` the renamed binding would take over, or a binding of
-;; `new` that would take over a renamed use.
-(: capture (-> (-> string string) string Plan string (Option string)) #:sync)
-(defun (capture text-of path p new)
+;; would: a use of `new` the renamed binding would take over, a binding of
+;; `new` that would take over a renamed use, or a collision in any target module.
+(: capture (-> (-> string string) (Map string string) string Plan string (Option string)) #:sync)
+(defun (capture text-of buffers path p new)
   (def old (plan-old p))
+  (def origin (plan-origin p))
+  (def export-memo (: (mutablemap) (MutableMap string (List string))))
   (: (-> string (List Syntax)))
-  (defun (forms-in file) (option-ref-or (forms-of file (text-of file)) '()))
+  (defun (forms-in file) (match (forms-with buffers file) ((Tuple _ fs) fs)))
   ;; A renamed use that a binding of the new name inside the renamed one
   ;; would take. One outside it is shadowed, which is a rename's business.
   (: (-> (Option string)))
   (defun (taken)
-    (pick (fun (e)
-            ;; Innermost last.
-            (def scope (scope-at (forms-in (record-ref e file)) (record-ref e sl) (record-ref e sc)))
-            (def ours (last-index #(= (binder-name &) old) scope))
-            (def theirs (last-index #(= (binder-name &) new) scope))
-            (def b
-              (match (Tuple theirs ours)
-                ((Tuple (Some t) (Some o)) #:when (> t o) (Some (list-ref scope t)))
-                ((Tuple (Some t) None) (Some (list-ref scope t)))
-                (_ None)))
-            (match b
-              ((Some b)
-               (Some (str "'" new "' is bound at " (at (binder-range b)) ", so the use of '" old "' at " (at e)
-                          " would mean that instead.")))
-              (None None)))
-          (plan-edits p)))
+    (pick (fun (s)
+            (if (not (record-ref s in-body?))
+                None
+                (let ()
+                  (def e (record-ref s range))
+                  (def s-old (record-ref s old))
+                  (def s-new (site-text s new))
+                  ;; Innermost last.
+                  (def scope (scope-at (forms-in (record-ref e file)) (record-ref e sl) (record-ref e sc)))
+                  (def ours (last-index #(= (binder-name &) s-old) scope))
+                  (def theirs (last-index #(= (binder-name &) s-new) scope))
+                  (def b
+                    (match (Tuple theirs ours)
+                      ((Tuple (Some t) (Some o)) #:when (> t o) (Some (list-ref scope t)))
+                      ((Tuple (Some t) None) (Some (list-ref scope t)))
+                      (_ None)))
+                  (match b
+                    ((Some b)
+                     (Some (str "'" s-new "' is bound at " (at (binder-range b)) ", so the use of '" s-old "' at " (at e)
+                                " would mean that instead.")))
+                    (None None)))))
+          (plan-sites p)))
   ;; The binding renamed, when it is a local one.
   (: (-> (Option (Tuple (List Syntax) string Binder))))
   (defun (local)
-    (pick (fun (e)
-            (def fs (forms-in (record-ref e file)))
-            (match (scope-find fs (record-ref e sl) (record-ref e sc) old)
-              ((Some b) #:when (rng=? (binder-range b) e) (Some (Tuple fs (text-of (record-ref e file)) b)))
-              (_ None)))
-          (plan-edits p)))
-  (: (-> string (List Syntax) (List Rng)))
-  (defun (uses-of-new text fs)
-    (loop (:for r (collect #(symbols-named new &) fs)) (:when (written? text new r)) (:acc out (listing r)) => out))
+    (if (not (list-empty? (record-ref p targets)))
+        None
+        (pick (fun (s)
+                (def e (record-ref s range))
+                (def fs (forms-in (record-ref e file)))
+                (match (scope-find fs (record-ref e sl) (record-ref e sc) old)
+                  ((Some b) #:when (rng=? (binder-range b) e) (Some (Tuple fs (text-of (record-ref e file)) b)))
+                  (_ None)))
+              (plan-sites p))))
+  ;; Checks one affected module `t` for a collision with the renamed symbol.
+  (: (-> Target (Option string)))
+  (defun (check-target t)
+    (def file (record-ref t file))
+    (def t-new (str (record-ref t prefix) new (record-ref t suffix)))
+    (def is-origin? (= file origin))
+    (def mod-files (module-files text-of file))
+    (def defined-conflict
+      (if is-origin?
+          (match (definition file (text-of file) t-new)
+            ((Some found)
+             (Some (str "'" t-new "' is already defined, in " (file-name (module-file (definition-module found))) ".")))
+            (None None))
+          (cond
+            ((defines-top-level? mod-files t-new)
+             (Some (str "'" t-new "' is already defined in " (file-name file) ".")))
+            (else
+             (def edges (import-edges file (forms-in file)))
+             (match (pick (fun (e) (if (edge-provides? buffers export-memo e t-new) (Some (record-ref e target)) None)) edges)
+               ((Some src)
+                (Some (str "'" t-new "' is already imported in " (file-name file) " (from " (file-name src) ").")))
+               (None
+                (match (prelude-file)
+                  ((Some pf)
+                   (if (list-contains? (exported-names buffers export-memo '() pf) t-new)
+                       (Some (str "'" t-new "' is already defined in the prelude, which " (file-name file) " sees."))
+                       None))
+                  (None None))))))))
+    (match defined-conflict
+      ((Some why) (Some why))
+      (None
+       (if (some? (builtin-declaration t-new))
+           (Some (str "'" t-new "' is built into the compiler, and every use of it in "
+                      (if is-origin? "this module" (file-name file)) " would mean this instead."))
+           (pick (fun (f)
+                   (match f
+                     ((Tuple _ text fs)
+                      (def free-uses
+                        (loop (:for r (collect #(body-symbols-named t-new (not is-origin?) (not is-origin?) &) fs))
+                              (:when (and (written? text t-new r)
+                                          (none? (scope-find fs (record-ref r sl) (record-ref r sc) t-new))))
+                              (:acc out (listing r))
+                          => out))
+                      (match free-uses
+                        ((Cons r _) (Some (str "'" t-new "' is used at " (at r) ", and would mean the renamed definition there.")))
+                        (Nil None)))))
+                 mod-files)))))
   (def full (full-path path))
   (cond
     (:def invalid (invalid-name full new))
@@ -248,45 +666,40 @@
     (else
      (match (local)
        ((Some (Tuple fs text binder))
+        (def uses-of-new
+          (loop (:for r (collect #(symbols-named new &) fs)) (:when (written? text new r)) (:acc out (listing r)) => out))
         (pick (fun (r)
                 (if (any? #(rng=? (binder-range &) (binder-range binder)) (scope-at fs (record-ref r sl) (record-ref r sc)))
                     (Some (str "'" new "' is used at " (at r) ", where '" old
                                "' is in scope, and it would mean the renamed binding there."))
                     None))
-              (uses-of-new text fs)))
-       ;; A top-level name: the new one must not be another definition the
-       ;; module sees, and no use of it in the module may become this one.
+              uses-of-new))
        (None
-        (match (definition full (text-of full) new)
-          ((Some found)
-           (Some (str "'" new "' is already defined, in " (file-name (module-file (definition-module found))) ".")))
-          (None
-           (if (some? (builtin-declaration new))
-               (Some (str "'" new "' is built into the compiler, and every use of it in this module would mean this instead."))
-               (pick (fun (f)
-                       (match f
-                         ((Tuple _ text fs)
-                          (match (uses-of-new text fs)
-                            ((Cons r _) (Some (str "'" new "' is used at " (at r) ", and would mean the renamed definition there.")))
-                            (Nil None)))))
-                     (module-files text-of full))))))))))
+        (pick check-target (record-ref p targets)))))))
 
-;; `text` with each of `edits` replaced by `new`.
-(: (-> string (List Rng) string string))
-(defun (apply-edits text edits new)
+;; `text` with each of `sites` replaced by its renamed text.
+(: (-> string (List Site) string string))
+(defun (apply-edits text sites new)
   (def chars (string->vec (string-replace text "\r\n" "\n")))
   (def offsets
-    (list-sort (loop (:for e edits)
-                     (:acc out (listing (Tuple (offset-of chars (record-ref e sl) (record-ref e sc))
-                                               (offset-of chars (record-ref e el) (record-ref e ec)))))
-                 => out)))
+    (vec->list
+     (vec-sort-by (fun (a b)
+                    (match (Tuple a b)
+                      ((Tuple (Tuple sa _ _) (Tuple sb _ _)) (compare sa sb))))
+                  (list->vec
+                   (loop (:for s sites)
+                         (:let e (record-ref s range))
+                         (:acc out (listing (Tuple (offset-of chars (record-ref e sl) (record-ref e sc))
+                                                   (offset-of chars (record-ref e el) (record-ref e ec))
+                                                   (site-text s new))))
+                     => out)))))
   (def sb (stringbuilder-empty))
   (def stop
-    (loop (:for (Tuple start end) offsets)
+    (loop (:for (Tuple start end rep) offsets)
           (:acc at (folding 0
                             (let ()
                               (stringbuilder-add-string! sb (list->string (vec->list (vec-slice chars at (- start at)))))
-                              (stringbuilder-add-string! sb new)
+                              (stringbuilder-add-string! sb rep)
                               end)))))
   (stringbuilder-add-string! sb (list->string (vec->list (vec-slice chars stop (- (vec-length chars) stop)))))
   (stringbuilder->string sb))
@@ -296,14 +709,15 @@
 (: renamed-texts (-> (-> string string) (Map string string) Plan string (Map string string)) #:sync)
 (defun (renamed-texts text-of buffers p new)
   (def files
-    (loop (:for e (plan-edits p))
-          (:acc out (folding '() (if (list-contains? out (record-ref e file)) out (Cons (record-ref e file) out))))))
+    (loop (:for s (plan-sites p))
+          (:let f (record-ref (record-ref s range) file))
+          (:acc out (folding '() (if (list-contains? out f) out (Cons f out))))))
   (loop (:for file files)
         (:acc m (folding buffers
                          (map-set m file (apply-edits (text-of file)
-                                                      (loop (:for e (plan-edits p))
-                                                            (:when (= (record-ref e file) file))
-                                                            (:acc out (listing e))
+                                                      (loop (:for s (plan-sites p))
+                                                            (:when (= (record-ref (record-ref s range) file) file))
+                                                            (:acc out (listing s))
                                                         => out)
                                                       new))))))
 
@@ -334,10 +748,10 @@
 
 ;; The `textDocument/prepareRename` result: the range of the name at the LSP
 ;; position and the name, or why it cannot be renamed.
-(: prepare-json (-> (-> string string) string int int (Result string Json)) #:sync)
-(defun (prepare-json text-of path line character)
+(: prepare-json (-> (-> string string) (Map string string) (Option string) string int int (Result string Json)) #:sync)
+(defun (prepare-json text-of buffers root path line character)
   (def full (full-path path))
-  (match (rename-plan text-of full (+ line 1) character)
+  (match (rename-plan text-of buffers root full (+ line 1) character)
     ((Err why) (Err why))
     ((Ok p)
      (match (name-at full (text-of full) (+ line 1) character)
@@ -345,22 +759,24 @@
         (Ok (jobj (list (Tuple "range" (range->json r)) (Tuple "placeholder" (jstr (plan-old p)))))))
        (None (Ok JsonNull))))))
 
-;; The `textDocument/rename` result: a `WorkspaceEdit` that writes `new` at
-;; each place `p` renames. `uri` is the URI the client gave for `path`.
+;; The `textDocument/rename` result: a `WorkspaceEdit` that writes each site's
+;; renamed text. `uri` is the URI the client gave for `path`.
 (: (-> string string Plan string Json))
 (defun (edits-json uri path p new)
   (def full (full-path path))
   (def files
-    (loop (:for e (plan-edits p))
-          (:acc out (folding '() (if (list-contains? out (record-ref e file)) out (list-append out (list (record-ref e file))))))))
+    (loop (:for s (plan-sites p))
+          (:let f (record-ref (record-ref s range) file))
+          (:acc out (folding '() (if (list-contains? out f) out (list-append out (list f)))))))
   (jobj (list (Tuple "changes"
                      (jobj (loop (:for file files)
                                  (:acc out
                                        (listing
                                         (Tuple (if (= file full) uri (path->uri file))
-                                               (jarr (loop (:for e (plan-edits p))
+                                               (jarr (loop (:for s (plan-sites p))
+                                                           (:let e (record-ref s range))
                                                            (:when (= (record-ref e file) file))
                                                            (:acc out (listing (jobj (list (Tuple "range" (range->json e))
-                                                                                          (Tuple "newText" (jstr new))))))
+                                                                                          (Tuple "newText" (jstr (site-text s new)))))))
                                                        => out)))))
                              => out))))))

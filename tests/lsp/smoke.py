@@ -1312,10 +1312,20 @@ def renaming(server, tmp):
            text is not None and '(arg k "A number.")' in text and "(defun (helper k) (* 2 k))" in text,
            why or text)
 
+    text, why = renamed("(defun (area w", 8, "rect-area")
+    expect(
+        "rename: an exported defun, its export clause and uses too",
+        text is not None
+        and "(export rect-area)" in text
+        and "(: rect-area (-> int int string))" in text
+        and "(defun (rect-area w h)" in text
+        and "(println (rect-area 2 3))" in text,
+        why or text,
+    )
+
     for label, needle, offset, new, wanted in [
         ("a binding the new name would take a use from", "((n (helper", 2, "xs", "'xs' is bound at"),
         ("a use of the new name the renamed binding would take", "((n (helper", 2, "count", "'count' is used at"),
-        ("an exported name", "(defun (area w", 8, "size", "is exported at"),
         ("a name defined elsewhere", "(length xs)", 1, "len", "is defined in core.bjo"),
         ("a keyword parameter", "(str greeting", 5, "hi", "keyword parameter"),
         ("main", "(defun (main)", 8, "start", "entry point"),
@@ -1774,6 +1784,16 @@ def packages():
             request=True,
         )["result"]["items"]
         expect("packages: completion offers the package's names", any(i["label"] == "greet" for i in items))
+        ext_rename = server.send(
+            "textDocument/rename",
+            {"textDocument": {"uri": uri}, "position": at, "newName": "welcome"},
+            request=True,
+        )
+        expect(
+            "packages: rename refused for symbol defined outside workspace",
+            "error" in ext_rename and "outside this workspace" in ext_rename["error"]["message"],
+            ext_rename,
+        )
         stopped(server)
 
         # The same project before `bjo fetch`: the server says what to do.
@@ -1888,7 +1908,341 @@ with tempfile.TemporaryDirectory() as tmp:
     server.send("exit")
     expect("exit ends the process with 0", server.proc.wait(timeout=10) == 0)
 
+def renaming_exported():
+    """Cross-module renaming of exported functions across a workspace."""
+
+    def apply_changes(texts, changes):
+        out = dict(texts)
+        for uri, edits in changes.items():
+            lines = out[uri].split("\n")
+            for e in sorted(edits, key=lambda e: (-e["range"]["start"]["line"], -e["range"]["start"]["character"])):
+                a, b = e["range"]["start"], e["range"]["end"]
+                line = lines[a["line"]]
+                lines[a["line"]] = line[: a["character"]] + e["newText"] + line[b["character"] :]
+            out[uri] = "\n".join(lines)
+        return out
+
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "src")
+        os.makedirs(src)
+        os.makedirs(os.path.join(tmp, ".bjo"))
+        with open(os.path.join(tmp, "manifest.bjodat"), "w") as f:
+            f.write('(package (name (app)) (version "0.1.0"))\n')
+        with open(os.path.join(tmp, ".bjo", "roots"), "w") as f:
+            f.write(f'(roots (root (app) "{src}"))\n')
+
+        files = {
+            "greet.bjo": """(import (std prelude))
+(export greet other)
+
+(:doc greet
+  (summary "Says hello.")
+  (arg name "Who to greet.")
+  (returns "A greeting."))
+(: greet (-> string string))
+(defun (greet name) (string-append "hello, " name))
+
+(: other (-> string string))
+(defun (other name) name)
+""",
+            "other_greet.bjo": """(import (std prelude))
+(export greet)
+
+(: greet (-> string string))
+(defun (greet name) (string-append "hi, " name))
+""",
+            "shadow_import.bjo": """(import (std prelude))
+(import (app greet))
+(import (app other_greet))
+
+(: use-later (-> string string))
+(defun (use-later s) (greet s))
+""",
+            "plain.bjo": """(import (std prelude))
+(import (app greet))
+
+(: taken (-> string string))
+(defun (taken x) x)
+
+(: use-plain (-> string string))
+(defun (use-plain s)
+  (let ((clash "x"))
+    (string-append (greet clash) (taken s))))
+""",
+            "only_hit.bjo": """(import (std prelude))
+(import (only (app greet) greet))
+
+(: use-only (-> string string))
+(defun (use-only s) (greet s))
+""",
+            "only_miss.bjo": """(import (std prelude))
+(import (only (app greet) other))
+
+(: greet (-> string string))
+(defun (greet s) (other s))
+""",
+            "exc.bjo": """(import (std prelude))
+(import (except (app greet) greet))
+
+(: greet (-> string string))
+(defun (greet s) (other s))
+""",
+            "ren.bjo": """(import (std prelude))
+(import (rename (app greet) (greet say-hi)))
+
+(: use-ren (-> string string))
+(defun (use-ren s) (say-hi s))
+""",
+            "pref.bjo": """(import (std prelude))
+(import (prefix (app greet) "g-"))
+
+(: use-pref (-> string string))
+(defun (use-pref s) (g-greet s))
+""",
+            "post.bjo": """(import (std prelude))
+(import (postfix (only (app greet) greet) "-fn"))
+
+(: use-post (-> string string))
+(defun (use-post s) (greet-fn s))
+""",
+            "shadow.bjo": """(import (std prelude))
+(import (app greet))
+
+(: greet (-> string string))
+(defun (greet s) s)
+
+(: use-shadow (-> string string))
+(defun (use-shadow s) (greet s))
+""",
+            "facade.bjo": """(import (std prelude))
+(import (app greet))
+(re-export greet)
+""",
+            "facade_all.bjo": """(import (std prelude))
+(import (app greet))
+(re-export (everything-from (app greet)))
+""",
+            "consumer.bjo": """(import (std prelude))
+(import (app facade))
+
+(: use-consumer (-> string string))
+(defun (use-consumer s) (greet s))
+""",
+            "consumer_all.bjo": """(import (std prelude))
+(import (app facade_all))
+
+(: use-consumer-all (-> string string))
+(defun (use-consumer-all s) (greet s))
+""",
+            "rel.bjo": """(import (std prelude))
+(import "greet.bjo")
+
+(: use-rel (-> string string))
+(defun (use-rel s) (greet s))
+""",
+        }
+
+        uris = {}
+        texts_by_uri = {}
+        for name, content in files.items():
+            p = os.path.join(src, name)
+            with open(p, "w") as f:
+                f.write(content)
+            u = "file://" + p
+            uris[name] = u
+            texts_by_uri[u] = content
+
+        server = Server()
+        server.send(
+            "initialize",
+            {"processId": None, "rootUri": "file://" + tmp, "capabilities": {}},
+            request=True,
+        )
+        server.send("initialized")
+
+        found = server.diagnostics_after("textDocument/didOpen", uris["greet.bjo"], files["greet.bjo"])
+        expect("exported rename: defining file checks", [d for d in found if d["severity"] == 1] == [], found)
+
+        # 1. Rename from defining module across all importers, modifiers, re-exports, and relative imports.
+        ans = server.send(
+            "textDocument/rename",
+            {
+                "textDocument": {"uri": uris["greet.bjo"]},
+                "position": position_of(files["greet.bjo"], "(defun (greet name)", 0, 8),
+                "newName": "welcome",
+            },
+            request=True,
+        )
+        expect("exported rename: succeeds from defining module", "result" in ans, ans)
+        changes = ans["result"]["changes"]
+        after = apply_changes(texts_by_uri, changes)
+
+        expect(
+            "exported rename: updates defining file (export, doc, sig, defun)",
+            "(export welcome other)" in after[uris["greet.bjo"]]
+            and "(:doc welcome" in after[uris["greet.bjo"]]
+            and "(: welcome (-> string string))" in after[uris["greet.bjo"]]
+            and "(defun (welcome name)" in after[uris["greet.bjo"]],
+            after[uris["greet.bjo"]],
+        )
+        expect(
+            "exported rename: updates plain importer without corrupting module path",
+            "(import (app greet))" in after[uris["plain.bjo"]]
+            and "(welcome clash)" in after[uris["plain.bjo"]],
+            after[uris["plain.bjo"]],
+        )
+        expect(
+            "exported rename: updates (only ...) clause and body",
+            "(import (only (app greet) welcome))" in after[uris["only_hit.bjo"]]
+            and "(welcome s)" in after[uris["only_hit.bjo"]],
+            after[uris["only_hit.bjo"]],
+        )
+        expect(
+            "exported rename: skips importer whose (only ...) omits the symbol",
+            uris["only_miss.bjo"] not in changes,
+            changes.get(uris["only_miss.bjo"]),
+        )
+        expect(
+            "exported rename: updates (except ...) clause only, leaves own def untouched",
+            "(import (except (app greet) welcome))" in after[uris["exc.bjo"]]
+            and "(defun (greet s)" in after[uris["exc.bjo"]],
+            after[uris["exc.bjo"]],
+        )
+        expect(
+            "exported rename: updates (rename ...) left side only, leaves alias in body untouched",
+            "(import (rename (app greet) (welcome say-hi)))" in after[uris["ren.bjo"]]
+            and "(say-hi s)" in after[uris["ren.bjo"]],
+            after[uris["ren.bjo"]],
+        )
+        expect(
+            "exported rename: preserves (prefix ...) affix in importer body",
+            '(import (prefix (app greet) "g-"))' in after[uris["pref.bjo"]]
+            and "(g-welcome s)" in after[uris["pref.bjo"]],
+            after[uris["pref.bjo"]],
+        )
+        expect(
+            "exported rename: preserves nested (postfix (only ...)) clause and body",
+            '(import (postfix (only (app greet) welcome) "-fn"))' in after[uris["post.bjo"]]
+            and "(welcome-fn s)" in after[uris["post.bjo"]],
+            after[uris["post.bjo"]],
+        )
+        expect(
+            "exported rename: skips importer that shadows with its own top-level def",
+            uris["shadow.bjo"] not in changes,
+            changes.get(uris["shadow.bjo"]),
+        )
+        expect(
+            "exported rename: skips importer where a later import shadows the name",
+            uris["shadow_import.bjo"] not in changes,
+            changes.get(uris["shadow_import.bjo"]),
+        )
+        expect(
+            "exported rename: updates explicit (re-export ...) and its downstream consumer",
+            "(re-export welcome)" in after[uris["facade.bjo"]]
+            and "(welcome s)" in after[uris["consumer.bjo"]],
+            (after[uris["facade.bjo"]], after[uris["consumer.bjo"]]),
+        )
+        expect(
+            "exported rename: propagates through (re-export (everything-from ...))",
+            "(re-export (everything-from (app greet)))" in after[uris["facade_all.bjo"]]
+            and "(welcome s)" in after[uris["consumer_all.bjo"]],
+            (after[uris["facade_all.bjo"]], after[uris["consumer_all.bjo"]]),
+        )
+        expect(
+            "exported rename: updates relative file importer",
+            '(import "greet.bjo")' in after[uris["rel.bjo"]]
+            and "(welcome s)" in after[uris["rel.bjo"]],
+            after[uris["rel.bjo"]],
+        )
+
+        # 2. Rename initiated from a call site in an importer (including unsaved buffer changes).
+        unsaved_plain = files["plain.bjo"] + '\n(: extra (-> string string))\n(defun (extra s) (greet s))\n'
+        server.send(
+            "textDocument/didOpen",
+            {"textDocument": {"uri": uris["plain.bjo"], "languageId": "bjolang", "version": 1, "text": unsaved_plain}},
+        )
+        prep = server.send(
+            "textDocument/prepareRename",
+            {
+                "textDocument": {"uri": uris["plain.bjo"]},
+                "position": position_of(unsaved_plain, "(greet clash)", 0, 1),
+            },
+            request=True,
+        )
+        expect(
+            "exported rename: prepareRename works from call site in importer",
+            "result" in prep and prep["result"] and prep["result"]["placeholder"] == "greet",
+            prep,
+        )
+        from_call = server.send(
+            "textDocument/rename",
+            {
+                "textDocument": {"uri": uris["plain.bjo"]},
+                "position": position_of(unsaved_plain, "(greet clash)", 0, 1),
+                "newName": "welcome",
+            },
+            request=True,
+        )
+        expect("exported rename: succeeds from call site in importer", "result" in from_call, from_call)
+        call_after = apply_changes(dict(texts_by_uri, **{uris["plain.bjo"]: unsaved_plain}), from_call["result"]["changes"])
+        expect(
+            "exported rename: from call site updates defining file and unsaved importer buffer",
+            "(defun (welcome name)" in call_after[uris["greet.bjo"]]
+            and "(welcome clash)" in call_after[uris["plain.bjo"]]
+            and "(defun (extra s) (welcome s))" in call_after[uris["plain.bjo"]],
+            (call_after[uris["greet.bjo"]], call_after[uris["plain.bjo"]]),
+        )
+
+        # 3. Cursor on module path segment in (import (app greet)) is refused.
+        on_mod = server.send(
+            "textDocument/prepareRename",
+            {
+                "textDocument": {"uri": uris["plain.bjo"]},
+                "position": position_of(unsaved_plain, "(import (app greet))", 0, 13),
+            },
+            request=True,
+        )
+        expect("exported rename: refused on module path segment", "error" in on_mod, on_mod)
+
+        # 4. Cross-module capture / collision checks in importers.
+        local_cap = server.send(
+            "textDocument/rename",
+            {
+                "textDocument": {"uri": uris["greet.bjo"]},
+                "position": position_of(files["greet.bjo"], "(defun (greet name)", 0, 8),
+                "newName": "clash",
+            },
+            request=True,
+        )
+        expect(
+            "exported rename: refused when new name is captured by a local in an importer",
+            "error" in local_cap and "'clash' is bound at" in local_cap["error"]["message"],
+            local_cap,
+        )
+        top_cap = server.send(
+            "textDocument/rename",
+            {
+                "textDocument": {"uri": uris["greet.bjo"]},
+                "position": position_of(files["greet.bjo"], "(defun (greet name)", 0, 8),
+                "newName": "taken",
+            },
+            request=True,
+        )
+        expect(
+            "exported rename: refused when new name collides with a top-level def in an importer",
+            "error" in top_cap and "'taken' is already defined in plain.bjo" in top_cap["error"]["message"],
+            top_cap,
+        )
+
+        server.send("shutdown", request=True)
+        server.send("exit")
+        expect("exported rename: server exits cleanly", server.proc.wait(timeout=10) == 0)
+
+
 if wanted("packages"):
     packages()
+
+if wanted("renaming_exported"):
+    renaming_exported()
 
 sys.exit(1 if failures else 0)
