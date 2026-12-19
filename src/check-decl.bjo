@@ -24,16 +24,20 @@
 (export Signature
         check-imports
         check-own-module
-        check-addendum)
+        check-addendum
+        TypedApplyModule
+        TypedApplyResult
+        apply-typed-imports)
 
 (import (std prelude))
 (import (bjoc names))
 (import (bjoc reroot-table))
 (import (bjoc local-scope))
-(import (only (bjoc per-compilation) deferred-ready))
+(import (only (bjoc per-compilation) deferred-ready deferred))
 (import (only (bjoc repl-entry) compiling-repl-entry?))
 (import (std hashset))
 (import (std mutable map))
+(import (std mutable vec))
 (import (bjoc ast))
 (import (bjoc ast-util))
 (import (bjoc fail))
@@ -62,10 +66,17 @@
 (import (only (bjoc grammar-rules) check-grammar))
 (import (only (bjoc clr-reflect) try-resolve-generic-interface))
 (import (only (bjoc dotnet-interop) interface-member-static? interface-member-names))
-(import (only (bjoc unit-table) declare-dimension declare-unit declare-prefix))
+(import (only (bjoc unit-table) declare-dimension declare-unit declare-prefix add-dimension add-unit-entry add-prefix-entry))
 (import (only (bjoc parser) current-hooks))
 (import (only (bjoc fix-observer) MissingSignature observe-missing-signature!))
-(import (only (bjoc typed-imports) lookup-def lookup-impl lookup-trait lookup-grammar lookup-unit-decl typed-imports-apply? report-typed-difference!))
+(import (only (bjoc import-view) EdgeRecord entries-by-text))
+(import (only (bjoc typed-interface) TypedInterface TypedTypeDef TypeRef ClassAlias TypedTrait TypedImpl TypedDef TypedGrammar))
+(import (only (bjoc typed-kind) TypedKind))
+(import (only (bjoc metadata) Metadata InlineTemplateEntry))
+(import (only (bjoc syntax-reader) metadata-range))
+(import (only (bjoc normalize) normalize-module))
+(import (only (bjoc letrecify) letrecify-module))
+(import (only (bjoc typed-imports) TypedModule get-typed-module lookup-typed-type class-alias-type lookup-def lookup-impl lookup-trait lookup-grammar lookup-unit-decl typed-imports-apply? report-typed-difference!))
 (import (bjoc import-apply))
 
 ;; A declared type: resolved, as written, and its where clause.
@@ -1010,6 +1021,7 @@
           (:acc out (listing k))
       => out))
   (when (and (not (list-empty? undeclared)) (some? sig))
+    (: (-> TraitConstraint string))
     (defun (shown k)
       (def written
         (match (prune ch reg (record-ref k target))
@@ -3837,3 +3849,458 @@
                (def (Tuple env* _ typed) (check-decl-group cx env (map-empty) decls))
                (solve-pending cx env*)
                (Tuple env* {listing (resolve-open-case-names-in-decl cx d) (:for d typed)}))))
+
+;; ---------------------------------------------------------------------------
+;; Direct typed-interface application (typed-bjoi-design.org, step 3)
+;; ---------------------------------------------------------------------------
+
+;; Per-module summary produced by `apply-typed-imports`, for `ImportedModule`
+;; in `call-context-with`.
+(type (: TypedApplyModule (Record (: key string)
+                                  (: definitions (List (Tuple Symbol (Tuple string Symbol))))
+                                  (: aliases (List (Tuple Symbol string Symbol)))
+                                  (: methods (List Symbol))
+                                  (: traits (List (Tuple Symbol TraitInfo)))
+                                  (: range SrcRange))))
+
+;; Result of applying a list of typed modules directly to `Env`.
+(type (: TypedApplyResult (Record (: env Env)
+                                  (: top-names (List Symbol))
+                                  (: name-entries (List (Tuple Symbol (Option (Tuple string Symbol)))))
+                                  (: mutable-candidates (List Symbol))
+                                  (: modules (List TypedApplyModule)))))
+
+;; Whether `k` is already registered in `reg`'s type tables.
+(: (-> Registry Symbol bool))
+(defun (type-in-reg? reg k)
+  (or (table-has-key? (record-ref reg aliases) k)
+      (table-has-key? (record-ref reg newtypes) k)
+      (table-has-key? (record-ref reg records) k)
+      (table-has-key? (record-ref reg unions) k)))
+
+;; Registers a resolved `TypedTypeDef` directly into `env`'s registry and
+;; constructor bindings. When `add-spellings?` is true, adds bare type and
+;; constructor spellings for keys in `kept`.
+(: (-> string TypedTypeDef bool (HashSet Symbol) Env Env))
+(defun (register-typed-type-def module-key td add-spellings? kept env)
+  (def k (record-ref td key))
+  (def bare-name (record-ref td name))
+  (def t-args (record-ref td params))
+  (def parent-type (tcon k {listing (TVar a) (:for a t-args)}))
+  (def/mutable reg (update (reg-of env) .local-types #(table-set & k #t)))
+  (def bindings (listbuilder-empty))
+  (: (-> Symbol AliasKind Symbol void))
+  (defun (maybe-spell! keyed kind spelling)
+    (when (and add-spellings? (hashset-contains? kept keyed) (not (= keyed spelling)))
+      (set! reg (add-spelling spelling (ImportAlias (origin-module module-key) (original-name keyed) (kind kind) (method #f) (mutable #f)) reg))))
+  (maybe-spell! k AliasType bare-name)
+  (match (record-ref td kind)
+    ((TkAlias resolved)
+     (set! reg (update reg .aliases #(table-set & k (Tuple t-args resolved)))))
+    ((TkNewtype underlying)
+     (maybe-spell! k AliasConstructor bare-name)
+     (set! reg (update reg .newtypes #(table-set & k (Tuple t-args underlying))))
+     (listbuilder-add! bindings (Tuple k (Binding (scheme (make-scheme t-args '() (tfun (list underlying) parent-type ESync))) (mutable #f)))))
+    ((TkRecord fields struct? muts)
+     (maybe-spell! k AliasConstructor bare-name)
+     (when struct?
+       (set! reg (update reg .struct-records #(table-set & k #t))))
+     (set! reg (update reg .records #(table-set & k (Tuple t-args fields))))
+     (unless (list-empty? muts)
+       (set! reg (update reg .mutable-record-fields #(table-set & k muts))))
+     (loop (:for (Tuple f-name _) fields)
+           (:do (def owners (match (table-ref (record-ref reg record-fields) f-name) ((Some os) os) (None '())))
+                (unless (list-contains? owners k)
+                  (set! reg (update reg .record-fields #(table-set & f-name (list-append owners (list k)))))))))
+    ((TkUnion cases)
+     (loop (:for (Tuple c-name args) cases)
+           (:do (def c-bare (string->symbol (bare-type-name module-key (text c-name))))
+                (maybe-spell! c-name AliasConstructor c-bare)
+                (def cons-type (if (list-empty? args) parent-type (tfun args parent-type ESync)))
+                (listbuilder-add! bindings (Tuple c-name (Binding (scheme (make-scheme t-args '() cons-type)) (mutable #f))))))
+     (set! reg (update reg .unions #(table-set & k (Tuple t-args cases))))))
+  (match (record-ref td opaque)
+    ((Some scopes)
+     (def case-keys
+       (match (record-ref td kind)
+         ((TkUnion cases) {listing (fst c) (:for c cases)})
+         ((TkNewtype _) (list k))
+         (_ '())))
+     (set! reg (record-set reg
+                           (opaque-types (table-set (record-ref reg opaque-types) k scopes))
+                           (opaque-cases (loop (:for c case-keys)
+                                               (:acc acc (folding (record-ref reg opaque-cases) (table-set acc c k)))
+                                           => acc)))))
+    (None unit))
+  (def carries (record-ref td carries))
+  (unless (list-empty? carries)
+    (set! reg (update reg .carried-exceptions #(table-set & k carries))))
+  (record-set env (registry reg) (bindings (names-set-all (record-ref env bindings) (listbuilder->list bindings)))))
+
+;; Normalizes the default method bodies of a trait, if it has any.
+(: (-> (HashSet Symbol) Registry (List Decl) (Map Symbol Decl)))
+(defun (normalized-trait-defaults builtins reg raw-defaults)
+  (if (list-empty? raw-defaults)
+      (map-empty)
+      (let ()
+        (def records (record-ref reg records))
+        (def norm (letrecify-module (fun (n) (or (table-has-key? records n) (table-has-key? records (original-name reg n))))
+                                    (normalize-module builtins raw-defaults)))
+        (list->map {listing (Tuple n d) (:for d norm) (:when-let (DDefun n _ _ _ _) d)}))))
+
+;; Registers a `TypedTrait` directly into `env`. When `linked?` is true,
+;; leaves bindings/fun-metas/trait-method-names/deprecated-names untouched
+;; and marks the trait as linked.
+(: (-> Ctx (HashSet Symbol) string TypedTrait (Map Symbol (List Decl)) bool (HashSet Symbol) SrcRange Env (Tuple Env TraitInfo)))
+(defun (apply-typed-trait cx builtins module-key tr trait-defaults linked? kept r env)
+  (def tk (record-ref tr key))
+  (def base-info (record-ref tr info))
+  (if (and linked? (map-has-key? (record-ref (reg-of env) traits) tk))
+      (Tuple env base-info)
+      (let ()
+        (def raw-defaults (match (map-try-ref trait-defaults tk) ((Some ds) ds) (None '())))
+        (def info (if (list-empty? raw-defaults)
+                      base-info
+                      (record-set base-info (defaults (normalized-trait-defaults builtins (reg-of env) raw-defaults)))))
+        (def (Tuple registered _ _) (register-trait cx env (map-empty) tk info r))
+        (if linked?
+            (let ((linked (update registered .registry .linked-traits #(set-add & tk))))
+              (Tuple (record-set linked
+                                 (bindings (record-ref env bindings))
+                                 (fun-metas (record-ref env fun-metas))
+                                 (trait-method-names (record-ref env trait-method-names))
+                                 (deprecated-names (record-ref env deprecated-names))
+                                 (escapes (record-ref env escapes)))
+                     info))
+            (let ()
+              ;; Bare trait and method spellings, if kept by an import edge.
+              (def tk-text (text tk))
+              (def bare-tr (bare-trait-name tk-text))
+              (def/mutable env* registered)
+              (when (and (not (= bare-tr tk-text)) (hashset-contains? kept tk))
+                (set! env* (update env* .registry #(add-spelling (string->symbol bare-tr)
+                                                                 (ImportAlias (origin-module module-key) (original-name tk) (kind AliasTrait) (method #f) (mutable #f))
+                                                                 &)))
+                (def bare-methods
+                  (match (record-ref info kind)
+                    (InterfaceTrait (->list (map-keys (record-ref info signatures))))
+                    (InlineTrait (->list (map-keys (record-ref info templates))))))
+                (loop (:for m bare-methods)
+                      (:let mk (string->symbol (trait-method-key tk-text (text m))))
+                      (:when (hashset-contains? kept mk))
+                      (:do (set! env* (update env* .registry #(add-spelling m
+                                                                            (ImportAlias (origin-module module-key) (original-name mk) (kind AliasMethod) (method #f) (mutable #f))
+                                                                            &))))))
+              ;; Deprecated trait methods.
+              (def deps (record-ref tr deprecations))
+              (unless (list-empty? deps)
+                (set! env* (update env* .deprecated-names
+                                   #(loop (:for (Tuple mk instead) deps)
+                                          (:acc acc (folding & (map-set acc mk instead)))
+                                      => acc))))
+              (Tuple env* info))))))
+
+;; Applies one directly imported `TypedModule` under `edges` to `env`.
+;; Appends any impl whose trait is not yet registered to `deferred-impls`.
+(: (-> Ctx (HashSet Symbol) string TypedModule (List EdgeRecord)
+       (MutableVec (Tuple string TypedImpl))
+       (ListBuilder Symbol)
+       (ListBuilder (Tuple Symbol (Option (Tuple string Symbol))))
+       (ListBuilder Symbol)
+       Env
+       (Tuple Env TypedApplyModule)))
+(defun (apply-typed-module cx builtins dll tm edges deferred-impls top-out entries-out mutables-out env0)
+  (def key (record-ref tm key))
+  (def ti (record-ref tm typed))
+  (def meta (record-ref tm meta))
+  (def r (metadata-range dll 0 0 0 0))
+  (def prev-module (record-ref env0 current-module))
+  ;; Edge maps: original -> visible spellings, extra type/trait spellings, kept keys.
+  ;; Fast path for a single import edge (the common case): avoids sorting and
+  ;; rebuilding `by-original` and `kept`.
+  (def single-edge (match edges ((Cons e Nil) (Some e)) (_ None)))
+  (def by-original
+    (match single-edge
+      ((Some _) (map-empty))
+      (None
+       (loop (:for e edges)
+             (:subloop)
+             (:for (Tuple original visible) (entries-by-text (record-ref e renaming)))
+             (:acc m (folding (map-empty)
+                              (let ((now (match (map-try-ref m original) ((Some vs) vs) (None Nil))))
+                                (if (list-contains? now visible) m (map-set m original (list-append now (list visible)))))))
+         => m))))
+  (defun (visible-of n)
+    (match single-edge
+      ((Some e) (match (map-try-ref (record-ref e renaming) n) ((Some v) (list v)) (None Nil)))
+      (None (match (map-try-ref by-original n) ((Some vs) vs) (None Nil)))))
+  (def type-spellings
+    (match single-edge
+      ((Some e)
+       {listing (Tuple original visible kind (record-ref e range))
+                (:for (Tuple original visible kind) (record-ref e types))})
+      (None
+       (loop (:for e edges)
+             (:subloop)
+             (:for (Tuple original visible kind) (record-ref e types))
+             (:acc seen (folding Nil
+                                 (if (loop (:for (Tuple o v k _) seen)
+                                           (:finish (and (= o original) (= v visible) (= k kind)) #t)
+                                       => #f)
+                                     seen
+                                     (Cons (Tuple original visible kind (record-ref e range)) seen))))
+         => (list-reverse seen)))))
+  (def kept
+    (match single-edge
+      ((Some e) (record-ref e kept))
+      (None {hash-setting k (:for e edges) (:subloop) (:for k (hashset->list (record-ref e kept)))})))
+  (def/mutable env (record-set env0 (current-module key) (registry (set (reg-of env0) .unit-table .current key))))
+  ;; 1. Carried and re-exported types (each origin type registered at most once).
+  (loop (:for tr (record-ref ti type-refs))
+        (:let k (record-ref tr key))
+        (:let vis (record-ref tr visible))
+        (:do
+         (unless (type-in-reg? (reg-of env) k)
+           (match (lookup-typed-type k)
+             ((Some (Tuple om ttd))
+              (set! env (register-typed-type-def om ttd #f kept env)))
+             (None unit)))
+         (unless (string-empty? vis)
+           (def vis-sym (string->symbol vis))
+           (when (and (hashset-contains? kept k) (not (= vis-sym k)))
+             (set! env (update env .registry #(add-spelling vis-sym (ImportAlias (origin-module key) (original-name k) (kind AliasType) (method #f) (mutable #f)) &))))
+           (match (lookup-typed-type k)
+             ((Some (Tuple om ttd))
+              (match (record-ref ttd kind)
+                ((TkUnion cases)
+                 (loop (:for (Tuple c-name _) cases)
+                       (:let c-bare (string->symbol (bare-type-name om (text c-name))))
+                       (:when (and (hashset-contains? kept c-name) (not (= c-bare c-name))))
+                       (:do (set! env (update env .registry #(add-spelling c-bare (ImportAlias (origin-module key) (original-name c-name) (kind AliasConstructor) (method #f) (mutable #f)) &))))))
+                ((or (TkRecord _ _ _) (TkNewtype _))
+                 (when (and (hashset-contains? kept k) (not (= vis-sym k)))
+                   (set! env (update env .registry #(add-spelling vis-sym (ImportAlias (origin-module key) (original-name k) (kind AliasConstructor) (method #f) (mutable #f)) &)))))
+                (_ unit)))
+             (None unit)))))
+  ;; 2. Units.
+  (def dims (record-ref ti dimensions))
+  (def units (record-ref ti units))
+  (def prefixes (record-ref ti prefixes))
+  (when (or (not (list-empty? dims)) (not (list-empty? units)) (not (list-empty? prefixes)))
+    (def/mutable ut (record-ref (reg-of env) unit-table))
+    (def dim-bases {hash-setting (record-ref d base) (:for d dims)})
+    (loop (:for d dims) (:do (set! ut (add-dimension ut d key))))
+    (loop (:for u units)
+          (:when (not (hashset-contains? dim-bases (record-ref u name))))
+          (:do (set! ut (add-unit-entry ut u key))))
+    (loop (:for p prefixes) (:do (set! ut (add-prefix-entry ut p key))))
+    (set! env (set env .registry .unit-table ut)))
+  ;; 3. Own types.
+  (loop (:for td (record-ref ti types))
+        (:do (set! env (register-typed-type-def key td #t kept env))))
+  ;; 4. Exported class aliases.
+  (loop (:for ca (record-ref ti class-aliases))
+        (:let a (record-ref ca alias))
+        (:let k (string->symbol (type-key key (text a))))
+        (:let target (class-alias-type ca))
+        (:let t-args {listing (if (string-starts-with? (text p) "'") p (string->symbol (string-append "'" (text p))))
+                              (:for p (record-ref ca type-params))})
+        (:do (def reg0 (reg-of env))
+             (def reg1 (record-set reg0
+                                   (aliases (table-set (record-ref reg0 aliases) k (Tuple t-args target)))
+                                   (local-types (table-set (record-ref reg0 local-types) k #t))))
+             (def reg2 (if (not (= a k))
+                           (add-spelling a (ImportAlias (origin-module key) (original-name k) (kind AliasType) (method #f) (mutable #f)) reg1)
+                           reg1))
+             (set! env (record-set env (registry reg2)))))
+  ;; 5. Foreign classes (`import/class`).
+  (loop (:for info (record-ref ti classes))
+        (:let alias (record-ref info alias))
+        (:do (def reg* (drop-imported-type-spelling key alias (reg-of env)))
+             (set! env (record-set env
+                                   (registry (record-set reg*
+                                                         (clr-classes (map-set (record-ref reg* clr-classes) alias info))
+                                                         (aliases (table-set (record-ref reg* aliases) alias (Tuple (record-ref info type-params) (class-alias-target info))))
+                                                         (local-types (table-set (table-set (record-ref reg* local-types) alias #t)
+                                                                                 (string->symbol (record-ref info clr-name))
+                                                                                 #t))))))))
+  ;; 6. Traits.
+  (def mod-traits (listbuilder-empty))
+  (loop (:for tr (record-ref ti traits))
+        (:do (def (Tuple env* info) (apply-typed-trait cx builtins key tr (record-ref tm trait-defaults) #f kept r env))
+             (set! env env*)
+             (listbuilder-add! mod-traits (Tuple (record-ref tr key) info))))
+  ;; 7. Extra spellings from import modifiers (`edges`).
+  (loop (:for (Tuple original visible kind _) type-spellings)
+        (:do (set! env (update env .registry #(add-spelling visible (import-spelling env original kind) &)))))
+  ;; 8. Foreign externs (`import/extern`).
+  (loop (:for info (record-ref ti externs))
+        (:let orig-alias (record-ref info alias))
+        (:let targets (if (string-starts-with? (text orig-alias) "clr_import__")
+                          (list orig-alias)
+                          (visible-of orig-alias)))
+        (:subloop)
+        (:for v targets)
+        (:do (def info* (if (= v orig-alias) info (record-set info (alias v))))
+             (def reg0 (reg-of env))
+             (def env1 (record-set env
+                                   (registry (record-set reg0
+                                                         (clr-externs (map-set (record-ref reg0 clr-externs) v info*))
+                                                         (extern-origins (map-set (record-ref reg0 extern-origins) v key))))))
+             (set! env (take-over env1 v))
+             (listbuilder-add! entries-out (Tuple v None))))
+  ;; 9. Grammars.
+  (loop (:for g (record-ref ti grammars))
+        (:do (set! env (update env .registry .grammars #(map-set-pairs & (record-ref g productions))))))
+  ;; 10. Inline templates (method templates).
+  (loop (:for entry (record-ref meta inline-templates))
+        (:do (def body
+               (deferred (fun () (fail (str "No body text is published for the inline template '"
+                                            (record-ref entry trait-name) "." (record-ref entry method-name) "'.")))))
+             (def tpl (InlineTemplate (params {listing (string->symbol p) (:for p (record-ref entry params))})
+                                      (keywords '())
+                                      (defaults '())
+                                      (body body)
+                                      (qualification (list->map {listing (Tuple (string->symbol k) (string->symbol v))
+                                                                         (:for (Tuple k v) (record-ref entry qualification))}))
+                                      (origin-module (record-ref entry origin-module))
+                                      (inline #f)
+                                      (imported #t)
+                                      (copy-of None)))
+             (set! env (update env .registry .inline-methods
+                               #(map-set & (Tuple (string->symbol (record-ref entry trait-name))
+                                                  (string->symbol (record-ref entry method-name))
+                                                  (record-ref entry impl-key))
+                                         tpl)))))
+  ;; 11. Exported bindings (`ti.defs`).
+  (def mod-defs (listbuilder-empty))
+  (def mod-methods (listbuilder-empty))
+  (loop (:for d (record-ref ti defs))
+        (:let d-name (record-ref d name))
+        (:let (Tuple origin-mod orig-name)
+              (match (record-ref d origin)
+                ((Some (Tuple om on)) (Tuple om (string->symbol on)))
+                (None (Tuple key d-name))))
+        (:let q-name (string->symbol (qualified-binding origin-mod (text orig-name))))
+        (:let targets
+              (if (record-ref d implicit)
+                  (list q-name)
+                  (let ((vs (visible-of d-name)))
+                    (if (list-contains? vs d-name) vs (list-append vs (list q-name))))))
+        (:when (not (list-empty? targets)))
+        (:do
+         (def resolved
+           (match (kept-extern origin-mod orig-name (record-ref d scheme))
+             ((Some k) k)
+             (None
+              (def made (typed-extern-resolved cx env (Tuple (record-ref d scheme) (record-ref d meta))))
+              (keep-extern! origin-mod orig-name (record-ref d scheme) made)
+              made)))
+         (def scheme (record-ref resolved scheme))
+         (def fmeta (record-ref resolved meta))
+         (def alias-rec (ImportAlias (origin-module origin-mod) (original-name orig-name)
+                                     (kind AliasDef) (method (record-ref d method)) (mutable (record-ref d mutable))))
+         (def binding (Binding (scheme scheme) (mutable (and (record-ref d mutable) (compiling-repl-entry?)))))
+         (loop (:for v targets)
+               (:do
+                (match (map-try-ref (record-ref (reg-of env) trait-methods) v)
+                  ((Some trait)
+                   #:when (in-set? (record-ref env trait-method-names) v)
+                   (warn! (ctx-diags cx)
+                          (str "'" (text v) "' is imported from '" (module-name-of-key origin-mod)
+                               "' and is a method of the trait '" (text trait) "', so the import binds over it. A call to '" (text v)
+                               "' in this module reaches the imported binding rather than dispatching. Import that module with (except ... "
+                               (text v) ") or (rename ... (" (text v) " another-name)) if that is not what you meant.")))
+                  (_ unit))
+                (def bound (add-binding v binding env))
+                (def aliased (update bound .registry .import-aliases #(table-set & v alias-rec)))
+                (def with-meta
+                  (match fmeta
+                    ((Some m) (record-set aliased (fun-metas (names-set (record-ref aliased fun-metas) v m))))
+                    (None aliased)))
+                ;; Qualified `Module_Module::name` binding for macro expansions.
+                (def with-q
+                  (if (= v q-name)
+                      with-meta
+                      (let ((b2 (names-set (record-ref with-meta bindings) q-name binding)))
+                        (match fmeta
+                          ((Some m) (record-set with-meta (bindings b2) (fun-metas (names-set (record-ref with-meta fun-metas) q-name m))))
+                          (None (record-set with-meta (bindings b2)))))))
+                (set! env with-q)
+                (listbuilder-add! top-out v)
+                (listbuilder-add! mod-defs (Tuple v (Tuple origin-mod orig-name)))
+                (listbuilder-add! entries-out (Tuple v (Some (Tuple origin-mod orig-name))))
+                (when (record-ref d method)
+                  (listbuilder-add! mod-methods v))
+                (when (record-ref d mutable)
+                  (listbuilder-add! mutables-out v))))
+         (def dep (record-ref d deprecated))
+         (unless (string-empty? dep)
+           (loop (:for v (visible-of d-name))
+                 (:do (set! env (update env .deprecated-names #(map-set & v dep))))))))
+  ;; 12. Implementations (`ti.impls`).
+  (loop (:for im (record-ref ti impls))
+        (:when-let (Some it) (record-ref im impl-target))
+        (:do (if (map-has-key? (record-ref (reg-of env) traits) (record-ref im trait))
+                 (set! env (add-implementation (record-ref im trait) (record-ref im target) it (record-ref im assocs) env))
+                 (mutablevec-add! deferred-impls (Tuple key im)))))
+  (Tuple (record-set env (current-module prev-module))
+         (TypedApplyModule (key key)
+                           (definitions (listbuilder->list mod-defs))
+                           (aliases '())
+                           (methods (listbuilder->list mod-methods))
+                           (traits (listbuilder->list mod-traits))
+                           (range r))))
+
+;; Applies all imported and linked `TypedModule`s directly to `env`, without
+;; parsing declaration text, normalizing non-default declarations, or running
+;; `check-imports`.
+(: (-> Ctx (HashSet Symbol) Env (List (Tuple string (List EdgeRecord))) (List string) TypedApplyResult))
+(defun (apply-typed-imports cx builtins env0 imported-order linked-order)
+  (set-importing! cx #t)
+  (try
+   (let ()
+     (def deferred-impls (: (mutablevec) (MutableVec (Tuple string TypedImpl))))
+     (def top-out (listbuilder-empty))
+     (def entries-out (listbuilder-empty))
+     (def mutables-out (listbuilder-empty))
+     (def modules-out (listbuilder-empty))
+     (def empty-kept (: (hashset-empty) (HashSet Symbol)))
+     (def/mutable env env0)
+     ;; 1. Directly imported modules in dependency order.
+     (loop (:for (Tuple dll edges) imported-order)
+           (:when-let (Some tm) (get-typed-module dll))
+           (:do (def (Tuple env* mod) (apply-typed-module cx builtins dll tm edges deferred-impls top-out entries-out mutables-out env))
+                (set! env env*)
+                (listbuilder-add! modules-out mod)))
+     ;; 2. Linked modules' traits (not directly imported).
+     (def prev-module (record-ref env current-module))
+     (loop (:for dll linked-order)
+           (:when-let (Some tm) (get-typed-module dll))
+           (:do (def key (record-ref tm key))
+                (def r (metadata-range dll 0 0 0 0))
+                (set! env (record-set env (current-module key)))
+                (loop (:for tr (record-ref (record-ref tm typed) traits))
+                      (:do (def (Tuple env* _) (apply-typed-trait cx builtins key tr (record-ref tm trait-defaults) #t empty-kept r env))
+                           (set! env env*)))))
+     ;; 3. Flush deferred impls from directly imported modules now that linked traits exist.
+     (loop (:for (Tuple mod-key im) (mutablevec->list deferred-impls))
+           (:when-let (Some it) (record-ref im impl-target))
+           (:when (map-has-key? (record-ref (reg-of env) traits) (record-ref im trait)))
+           (:do (set! env (add-implementation (record-ref im trait) (record-ref im target) it (record-ref im assocs)
+                                              (record-set env (current-module mod-key))))))
+     ;; 4. Linked modules' impls.
+     (loop (:for dll linked-order)
+           (:when-let (Some tm) (get-typed-module dll))
+           (:do (def key (record-ref tm key))
+                (set! env (record-set env (current-module key)))
+                (loop (:for im (record-ref (record-ref tm typed) impls))
+                      (:when-let (Some it) (record-ref im impl-target))
+                      (:when (map-has-key? (record-ref (reg-of env) traits) (record-ref im trait)))
+                      (:do (set! env (add-implementation (record-ref im trait) (record-ref im target) it (record-ref im assocs) env))))))
+     (TypedApplyResult (env (record-set env (current-module prev-module)))
+                       (top-names (listbuilder->list top-out))
+                       (name-entries (listbuilder->list entries-out))
+                       (mutable-candidates (listbuilder->list mutables-out))
+                       (modules (listbuilder->list modules-out))))
+   #:finally (set-importing! cx #f)))

@@ -123,7 +123,7 @@
 (import (only (bjoc exports) Declared library-metadata))
 (import (only (bjoc publish-text) hm-type-text))
 (import (only (bjoc repl-entry) compiling-repl-entry? set-compiling-repl-entry!))
-(import (only (bjoc naming) bare-type-name))
+(import (only (bjoc naming) bare-type-name qualified-binding))
 (import (only (bjoc repl) repl-main Visible))
 (import (only (bjoc lsp server) lsp-main))
 (import (only (bjoc typed-observer) observe-typed!))
@@ -172,7 +172,7 @@
 (import (only (bjoc typed-interface) check-body-roundtrip? check-bodies-roundtrip))
 (import (only (bjoc vector-marks) vector-marks-pass))
 (import (only (bjoc spawn-split) spawn-split-pass))
-(import (only (bjoc trait-inline) publish-bodies inline-program ImportedNames imported-names module-names qualify-inline-templates inline-copies-summary))
+(import (only (bjoc trait-inline) publish-bodies inline-program ImportedNames imported-names imported-names-of module-names qualify-inline-templates inline-copies-summary))
 (import (only (bjoc seq-fusion) seq-fusion))
 (import (only (bjoc simplify) simplify-program mark-yield-flags propagate-copies))
 (import (only (bjoc lowering) lower-program evidence-for))
@@ -210,7 +210,9 @@
 (import (only (bjoc read-dump) dump-read))
 (import (only (bjoc build-graph) forget-imports-read!))
 (import (only (bjoc ir) function-text static-text closure-text class-text module-bodies))
-(import (only (bjoc typed-imports) typed-lookup-of with-typed-lookup typed-imports-summary))
+(import (only (bjoc typed-imports) typed-lookup-of with-typed-lookup typed-imports-summary get-typed-module typed-imports-apply? typed-apply-enabled?))
+(import (only (bjoc typed-interface) TypedInterface TypedDef))
+(import (only (bjoc import-view) EdgeRecord entries-by-text))
 
 (import/class
   (SyntaxOrigin (: Bjolang.Runtime.SyntaxOrigin)))
@@ -1407,7 +1409,14 @@
      (gensym-reserve-all! reserved)
      r)
     (_
-     (def (Tuple r reserved) (gensym-recorded #(dll-decls dll key)))
+     (def (Tuple r reserved)
+       (gensym-recorded
+        (fun ()
+          (if (and (typed-apply-enabled?) (not (names-check?)))
+              (match (get-typed-module dll)
+                ((Some tm) (Ok (dll-decls-light dll (record-ref tm key) (record-ref tm meta))))
+                (None (dll-decls dll key)))
+              (dll-decls dll key)))))
      (shared-map-set! kept-decls dll (Tuple written (Tuple r reserved)))
      r)))
 
@@ -1441,6 +1450,166 @@
 (: (-> Symbol bool))
 (defun (no-record? n) #f)
 
+;; Whether `loaded-start-env` applies typed interfaces directly instead of
+;; normalizing and checking imported declaration text.
+(: bool)
+(def typed-apply?
+  (and (typed-imports-apply?)
+       (not (= (get-environment-variable "BJOC_TYPED_APPLY") (Some "0")))))
+
+;; Converts a `TypedApplyResult` to `ImportedTyped` for downstream passes.
+(: (-> TypedApplyResult ImportedTyped))
+(defun (imported-typed-from-apply res)
+  (def entries (record-ref res name-entries))
+  (def mutables (record-ref res mutable-candidates))
+  (ImportedTyped
+   (names (make-lazy (fun () (imported-names-of entries mutables))))
+   (top-names (record-ref res top-names))
+   (summaries {listing (ImportedModule (key (record-ref m key))
+                                       (definitions (record-ref m definitions))
+                                       (aliases (record-ref m aliases))
+                                       (methods (record-ref m methods))
+                                       (traits (record-ref m traits))
+                                       (range (record-ref m range)))
+                       (:for m (record-ref res modules))})))
+
+;; Whether every assembly in `dlls` has a decoded `TypedModule`.
+(: (-> (List string) bool))
+(defun (all-typed? dlls)
+  (loop (:for dll dlls)
+        (:finish (none? (get-typed-module dll)) #f)
+    => #t))
+
+;; Cached prelude-only result for `apply-typed-imports`, keyed by
+;; `prelude-dll@stamp`.
+(: (SharedMap string (Tuple Env TypedApplyResult)))
+(def typed-prelude-snapshots (shared-map))
+
+;; Combines the prelude's `TypedApplyResult` with the remaining imports'.
+(: (-> TypedApplyResult TypedApplyResult TypedApplyResult))
+(defun (merge-typed-apply a b)
+  (TypedApplyResult (env (record-ref b env))
+                    (top-names (list-append (record-ref a top-names) (record-ref b top-names)))
+                    (name-entries (list-append (record-ref a name-entries) (record-ref b name-entries)))
+                    (mutable-candidates (list-append (record-ref a mutable-candidates) (record-ref b mutable-candidates)))
+                    (modules (list-append (record-ref a modules) (record-ref b modules)))))
+
+;; `reg` with `facts` in it, each kept while its name is still bound in
+;; `imported-order` to what the fact is about (without `List Decl`).
+(: (-> Registry ImportedFacts (List (Tuple string (List EdgeRecord))) Registry))
+(defun (facts-registry-typed reg facts imported-order)
+  (def origins (: (mutablemap) (MutableMap Symbol (Tuple string Symbol))))
+  (loop (:for (Tuple dll edges) imported-order)
+        (:when-let (Some tm) (get-typed-module dll))
+        (:let key (record-ref tm key))
+        (:let single-renaming
+              (match edges
+                ((Cons e Nil) (Some (record-ref e renaming)))
+                (_ None)))
+        (:let by-original
+              (match single-renaming
+                ((Some _) (map-empty))
+                (None
+                 (loop (:for e edges)
+                       (:subloop)
+                       (:for (Tuple original visible) (entries-by-text (record-ref e renaming)))
+                       (:acc m (folding (map-empty)
+                                        (let ((now (match (map-try-ref m original) ((Some vs) vs) (None Nil))))
+                                          (if (list-contains? now visible) m (map-set m original (list-append now (list visible)))))))
+                   => m))))
+        (:subloop)
+        (:for d (record-ref (record-ref tm typed) defs))
+        (:let d-name (record-ref d name))
+        (:let (Tuple m orig)
+              (match (record-ref d origin)
+                ((Some (Tuple om on)) (Tuple om (string->symbol on)))
+                (None (Tuple key d-name))))
+        (:do
+         (if (record-ref d implicit)
+             (mutablemap-set! origins (string->symbol (qualified-binding m (symbol->string orig))) (Tuple m orig))
+             (match single-renaming
+               ((Some ren)
+                (match (map-try-ref ren d-name)
+                  ((Some v)
+                   (mutablemap-set! origins v (Tuple m orig))
+                   (unless (= v d-name)
+                     (mutablemap-set! origins (string->symbol (qualified-binding m (symbol->string orig))) (Tuple m orig))))
+                  (None
+                   (mutablemap-set! origins (string->symbol (qualified-binding m (symbol->string orig))) (Tuple m orig)))))
+               (None
+                (def vs (match (map-try-ref by-original d-name) ((Some xs) xs) (None Nil)))
+                (loop (:for v vs) (:do (mutablemap-set! origins v (Tuple m orig))))
+                (unless (list-contains? vs d-name)
+                  (mutablemap-set! origins (string->symbol (qualified-binding m (symbol->string orig))) (Tuple m orig))))))))
+  (defun (still-bound? n m o)
+    (match (mutablemap-try-ref origins n)
+      ((Some bound) (= bound (Tuple m o)))
+      (None #t)))
+  (defun (names-into set entries)
+    (def t (map->transientmap set))
+    (loop (:for (Tuple n m o) entries)
+          (:when (still-bound? n m o))
+          (:do (transientmap-set! t n #t)))
+    (transientmap->map t))
+  (def doubles
+    (let ((t (map->transientmap (record-ref reg double-defs))))
+      (loop (:for (Tuple n m o) (record-ref facts doubles))
+            (:when (still-bound? n m o))
+            (:do (transientmap-set! t n (suspending-copy n))))
+      (transientmap->map t)))
+  (record-set
+   reg
+   (double-defs doubles)
+   (blocking-names (names-into (record-ref reg blocking-names) (record-ref facts blocking)))
+   (waiting-names (names-into (record-ref reg waiting-names) (record-ref facts waiting)))
+   (raising-names (list->map {listing (Tuple n types)
+                                      (:for (Tuple origin types) (record-ref facts raising))
+                                      (:let (Tuple n m o) origin)
+                                      (:when (still-bound? n m o))}))
+   (run-time-type-params (list->map {listing (Tuple (Tuple m n) ps)
+                                             (:for (Tuple m n ps) (record-ref facts run-time))}))
+   (elsewhere-params (list->map {listing (Tuple (Tuple m n) ps)
+                                         (:for (Tuple m n ps) (record-ref facts elsewhere))}))))
+
+;; Applies typed imports with the leading plain prelude module cached across
+;; files in the same process.
+(: (-> Ctx (HashSet Symbol) Env Env ImportGraph TypedApplyResult))
+(defun (apply-typed-split cx builtins prelude start g)
+  (def imported-order (record-ref g imported-order))
+  (def linked-order (record-ref g linked-order))
+  (def edges (record-ref g edges))
+  (match (Tuple imported-order edges)
+    ((Tuple (Cons first rest-imported) (Cons e _))
+     #:when (and (= (list-length (snd first)) 1)
+                 (list-empty? (record-ref e modifiers))
+                 (= (fst first) (record-ref e dll))
+                 (not (list-empty? rest-imported)))
+     (def dll (fst first))
+     (def own-facts (merge-facts no-facts (dll-facts (record-ref e dll-decls))))
+     (def own (facts-registry-typed (record-ref prelude registry) own-facts (list first)))
+     (def full (record-ref start registry))
+     (if (facts-within? own full)
+         (let ()
+           (def snap-key (string-append/3 dll "@" (long->string (module-stamp dll))))
+           (def (Tuple env1 res1)
+             (timed "start-env: prelude part"
+                    #(match (shared-map-try-ref typed-prelude-snapshots snap-key)
+                       ((Some found) (count! prelude-hits) found)
+                       (None
+                        (def r1 (apply-typed-imports cx builtins (set prelude .registry own) (list first) '()))
+                        (def frozen (Tuple (env-frozen (record-ref r1 env)) r1))
+                        (when (keep-snapshot? prelude-part-calls)
+                          (shared-map-set! typed-prelude-snapshots snap-key frozen))
+                        frozen))))
+           (def res2
+             (timed "start-env: other imports"
+                    #(apply-typed-imports cx builtins
+                                          (set env1 .registry (with-facts-of (record-ref env1 registry) full))
+                                          rest-imported linked-order)))
+           (merge-typed-apply res1 res2))
+         (timed "start-env: typed-apply" #(apply-typed-imports cx builtins start imported-order linked-order))))
+    (_ (timed "start-env: typed-apply" #(apply-typed-imports cx builtins start imported-order linked-order)))))
+
 ;; The environment a file's own module is checked in, its imports loaded and
 ;; checked by bjoc (`checkedStartEnvAndModule`): the prelude's, with the
 ;; imports' facts in its registry, after the declarations they carry.
@@ -1450,17 +1619,27 @@
 (defun (loaded-start-env cx builtins prelude g)
   (def decls (record-ref g decls))
   (def facts (record-ref g facts))
-  (def start (timed "start-env: facts" #(set prelude .registry (facts-registry (record-ref prelude registry) facts decls))))
-  (def normalized (timed "start-env: normalize" #(letrecify-module (record-of start) (normalize-module builtins decls))))
   ;; The typed sections of the imports, when a mode of `(bjoc typed-imports)`
   ;; is on.
   (def lookup (typed-lookup-of (record-ref g assemblies)))
-  (when (names-check?) (set-raw-modules! cx decls normalized))
-  (def (Tuple env imported) (with-typed-lookup lookup #(check-split cx prelude start g decls normalized)))
-  (set-imported-typed! (imported-typed-of (record-ref env registry) imported))
-  (set-imported-facts! (Some facts))
-  (timed "start-env: solve" #(solve-pending cx env))
-  env)
+  (if (and typed-apply? (not (names-check?)) (all-typed? (record-ref g assemblies)))
+      (let ()
+        (def start (timed "start-env: facts" #(set prelude .registry (facts-registry-typed (record-ref prelude registry) facts (record-ref g imported-order)))))
+        (def res (with-typed-lookup lookup #(apply-typed-split cx builtins prelude start g)))
+        (def env (record-ref res env))
+        (set-imported-typed! (imported-typed-from-apply res))
+        (set-imported-facts! (Some facts))
+        (timed "start-env: solve" #(solve-pending cx env))
+        env)
+      (let ()
+        (def start (timed "start-env: facts" #(set prelude .registry (facts-registry (record-ref prelude registry) facts decls))))
+        (def normalized (timed "start-env: normalize" #(letrecify-module (record-of start) (normalize-module builtins decls))))
+        (when (names-check?) (set-raw-modules! cx decls normalized))
+        (def (Tuple env imported) (with-typed-lookup lookup #(check-split cx prelude start g decls normalized)))
+        (set-imported-typed! (imported-typed-of (record-ref env registry) imported))
+        (set-imported-facts! (Some facts))
+        (timed "start-env: solve" #(solve-pending cx env))
+        env)))
 
 ;; `reg` with `facts` in it, each kept while its name is still bound, in
 ;; `decls`, to what the fact is about.
