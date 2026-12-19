@@ -2239,10 +2239,199 @@ def renaming_exported():
         expect("exported rename: server exits cleanly", server.proc.wait(timeout=10) == 0)
 
 
+def referencing_exported():
+    """Cross-module textDocument/references across a workspace."""
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "src")
+        os.makedirs(src)
+        os.makedirs(os.path.join(tmp, ".bjo"))
+        with open(os.path.join(tmp, "manifest.bjodat"), "w") as f:
+            f.write('(package (name (app)) (version "0.1.0"))\n')
+        with open(os.path.join(tmp, ".bjo", "roots"), "w") as f:
+            f.write(f'(roots (root (app) "{src}"))\n')
+
+        files = {
+            "greet.bjo": """(import (std prelude))
+(export greet Shape)
+
+(type (: Shape (Union (: Circle int) Empty)))
+
+(: greet (-> string string))
+(defun (greet name) (string-append "hello, " name))
+""",
+            "other_greet.bjo": """(import (std prelude))
+(export greet)
+(: greet (-> string string))
+(defun (greet s) s)
+""",
+            "plain.bjo": """(import (std prelude))
+(import (app greet))
+(type (: Box (Record (: shape Shape))))
+(: use-plain (-> string string))
+(defun (use-plain s) (greet s))
+(: make-shape (-> int Shape))
+(defun (make-shape r) (Circle r))
+""",
+            "only_yes.bjo": """(import (std prelude))
+(import (only (app greet) greet))
+(defun (use-only s) (greet s))
+""",
+            "only_no.bjo": """(import (std prelude))
+(import (only (app greet) Shape))
+(defun (use-other s) s)
+""",
+            "renamed.bjo": """(import (std prelude))
+(import (rename (app greet) (greet hi)))
+(defun (use-hi s) (hi s))
+""",
+            "prefixed.bjo": """(import (std prelude))
+(import (prefix (app greet) "g-"))
+(defun (use-pref s) (g-greet s))
+""",
+            "shadowed_own.bjo": """(import (std prelude))
+(import (app greet))
+(defun (greet s) s)
+(defun (use-own s) (greet s))
+""",
+            "shadowed_later.bjo": """(import (std prelude))
+(import (app greet))
+(import (app other_greet))
+(defun (use-later s) (greet s))
+""",
+            "reexp.bjo": """(import (std prelude))
+(import (app greet))
+(re-export greet)
+""",
+            "via_reexp.bjo": """(import (std prelude))
+(import (app reexp))
+(defun (use-reexp s) (greet s))
+""",
+            "reexp_all.bjo": """(import (std prelude))
+(import (app greet))
+(re-export (everything-from (app greet)))
+""",
+            "via_reexp_all.bjo": """(import (std prelude))
+(import (app reexp_all))
+(defun (use-all s) (greet s))
+""",
+        }
+
+        paths = {}
+        uris = {}
+        for name, content in files.items():
+            p = os.path.join(src, name)
+            paths[name] = p
+            uris[name] = "file://" + p
+            with open(p, "w") as f:
+                f.write(content)
+
+        server = Server()
+        server.send(
+            "initialize",
+            {"processId": None, "rootUri": "file://" + tmp, "capabilities": {}},
+            request=True,
+        )
+        server.send("initialized")
+        server.diagnostics_after("textDocument/didOpen", uris["greet.bjo"], files["greet.bjo"])
+
+        def refs(fname, needle, offset, include_decl=True):
+            res = server.send(
+                "textDocument/references",
+                {
+                    "textDocument": {"uri": uris[fname]},
+                    "position": position_of(files[fname], needle, 0, offset),
+                    "context": {"includeDeclaration": include_decl},
+                },
+                request=True,
+            )["result"]
+            out = {}
+            for loc in res or []:
+                b = os.path.basename(loc["uri"])
+                text = files[b].split("\n")
+                ln = loc["range"]["start"]["line"]
+                tok = text[ln][loc["range"]["start"]["character"] : loc["range"]["end"]["character"]]
+                out.setdefault(b, []).append((ln, tok))
+            return out
+
+        # 1. From defining module: finds all cross-module callers including rename/prefix/re-export,
+        # skips non-matching only and shadowed importers.
+        r = refs("greet.bjo", "(defun (greet name)", 8, include_decl=True)
+        expect(
+            "exported refs: finds defining file, plain, only, rename (both sides + body), prefix, re-exports",
+            set(r.keys())
+            == {
+                "greet.bjo",
+                "plain.bjo",
+                "only_yes.bjo",
+                "renamed.bjo",
+                "prefixed.bjo",
+                "reexp.bjo",
+                "via_reexp.bjo",
+                "via_reexp_all.bjo",
+            },
+            r,
+        )
+        expect(
+            "exported refs: renamed.bjo includes clause (greet and hi) and body call (hi)",
+            sorted(tok for _, tok in r["renamed.bjo"]) == ["greet", "hi", "hi"],
+            r["renamed.bjo"],
+        )
+        expect(
+            "exported refs: prefixed.bjo includes g-greet call",
+            [tok for _, tok in r["prefixed.bjo"]] == ["g-greet"],
+            r["prefixed.bjo"],
+        )
+        expect(
+            "exported refs: omits non-matching only and shadowed importers",
+            "only_no.bjo" not in r and "shadowed_own.bjo" not in r and "shadowed_later.bjo" not in r,
+            r,
+        )
+
+        # 2. includeDeclaration=False drops the definition in greet.bjo but keeps uses.
+        r_no_decl = refs("greet.bjo", "(defun (greet name)", 8, include_decl=False)
+        def_line = line_of(files["greet.bjo"], "(defun (greet name)")
+        expect(
+            "exported refs: includeDeclaration=False excludes definition line in origin",
+            all(ln != def_line for ln, _ in r_no_decl.get("greet.bjo", []))
+            and "plain.bjo" in r_no_decl,
+            r_no_decl,
+        )
+
+        # 3. Invoked from call sites in plain, prefixed, and renamed importers.
+        r_plain = refs("plain.bjo", "(greet s)", 1)
+        r_pref = refs("prefixed.bjo", "(g-greet s)", 1)
+        r_ren = refs("renamed.bjo", "(hi s)", 1)
+        expect("exported refs: from plain importer reaches full set", set(r_plain.keys()) == set(r.keys()), r_plain)
+        expect("exported refs: from prefixed importer reaches full set", set(r_pref.keys()) == set(r.keys()), r_pref)
+        expect("exported refs: from renamed importer reaches full set", set(r_ren.keys()) == set(r.keys()), r_ren)
+
+        # 4. Exported type and its constructor across modules.
+        r_type = refs("greet.bjo", "(: Shape", 3)
+        expect(
+            "exported refs: exported type found in defining file, record field, signature, and only clause",
+            set(r_type.keys()) == {"greet.bjo", "plain.bjo", "only_no.bjo"}
+            and len(r_type["plain.bjo"]) == 2,
+            r_type,
+        )
+        r_ctor = refs("plain.bjo", "(Circle r)", 1)
+        expect(
+            "exported refs: constructor found in defining file and importer",
+            set(r_ctor.keys()) == {"greet.bjo", "plain.bjo"},
+            r_ctor,
+        )
+
+        server.send("shutdown", request=True)
+        server.send("exit")
+        expect("exported refs: server exits cleanly", server.proc.wait(timeout=10) == 0)
+
+
 if wanted("packages"):
     packages()
 
 if wanted("renaming_exported"):
     renaming_exported()
+
+if wanted("referencing_exported"):
+    referencing_exported()
 
 sys.exit(1 if failures else 0)

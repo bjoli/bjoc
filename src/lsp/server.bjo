@@ -10,24 +10,15 @@
 ;; in such object code or executable form without complying with the source code
 ;; availability requirements or notice obligations of Section 3 of the MPL 2.0.
 
-;; (bjoc lsp server) — the language server's loop: `bjoc --lsp`
-;; (`Program.fs` in BjolangLsp).
+;; (bjoc lsp server) — LSP server event loop (`bjoc --lsp`).
 ;;
-;; - Messages are read on a thread of their own and sent on a channel to the
-;;   thread that serves them, which is the only one that writes to the
-;;   client.
-;; - A changed file is checked once typing pauses (`pause-ms`): the loop
-;;   waits for the next message or the first check that falls due, which
-;;   ever comes first. Opening or saving a file checks it at once.
-;; - Checks run one at a time on a thread of their own, so that a request
-;;   that does not need a check is answered while one runs. The checking
-;;   thread posts what it found to the serving thread's inbox, and the
-;;   serving thread tells the client. All that is written to the client, and
-;;   all of the server's tables, stay with the serving thread.
-;; - A request that needs a check's results, a hover, waits for the check of
-;;   the text as it stands (`when-checked!`).
-;; - The name table is shared between the two threads (`share-names!`). The
-;;   serving thread reads files without the rest of the compiler's state.
+;; Threading model:
+;; - Reader thread: reads JSON-RPC messages from stdin and posts them to `inbox`.
+;; - Serving thread (main loop): owns all `Server` state and writes all stdout
+;;   messages. Debounces `didChange` checks (`pause-ms`) and dispatches requests.
+;; - Checking thread: runs one compilation at a time from `jobs` and posts
+;;   `CheckDone` / `Then` callbacks back to `inbox`.
+;; - `(bjoc name)` is shared across threads via `share-names!`.
 
 (export lsp-main)
 
@@ -54,8 +45,8 @@
 (import (only (bjoc lsp inlay) hints-json))
 (import (only (bjoc lsp signature) signature-help-json))
 (import (only (bjoc lsp format) formatting-json))
-(import (only (bjoc lsp uses) references-json highlights-json))
-(import (only (bjoc lsp rename) rename-plan capture renamed-texts renamed-message prepare-json edits-json plan-old plan-origin))
+(import (only (bjoc lsp uses) highlights-json))
+(import (only (bjoc lsp rename) rename-plan capture renamed-texts renamed-message prepare-json edits-json plan-old plan-origin workspace-references-json))
 
 (import/class
   (ThreadStart (: System.Threading.ThreadStart))
@@ -69,45 +60,35 @@
   (console-error (: System.Console.Error (-> TextWriter) #:get))
   (tick-ms (: System.Environment.TickCount64 (-> long) #:get)))
 
-;; How long typing has to pause before a changed file is checked.
+;; Debounce delay before checking a modified buffer.
 (: long)
 (def pause-ms 400L)
 
-;; What the serving thread is given.
-;; - `FromClient`: a message, or None at the end of the input.
-;; - `CheckDone`: the checking thread checked the file at the URI, and what
-;;   it found, or None when a later request took the check's job.
-;; - `Then`: what to run on the serving thread once work on the checking
-;;   thread is done, such as answering a request.
+;; Messages delivered to the serving thread's inbox.
+;; - `FromClient`: JSON-RPC message from stdin, or `None` on EOF.
+;; - `CheckDone`: check result for a URI, or `None` if superseded before running.
+;; - `Then`: continuation queued by the checking thread (e.g. a rename response).
 (type (: Incoming (Union (: FromClient (Option Json))
                          (: CheckDone string (Option Checked))
                          (: Then (-> void)))))
 
-;; A check to run: the file, the text of every open file, by full path, when
-;; the check was asked for, and what there is to say of the file's project.
+;; Snapshot of inputs for a single file check.
 (type (: Job (Record (: uri string)
                      (: buffers (Map string string))
                      (: roots (Option string))
                      (: notes (List Found)))))
 
-;; What the server knows of the client and its files.
-;; - `texts`: the text of each open file, by URI, saved or not.
-;; - `due`: when each changed file is next to be checked, as `tick-ms`.
-;; - `symbols`: the symbols each open file last read to, by URI, kept for
-;;   while it does not read: a half-typed form would otherwise empty the
-;;   outline on every keystroke.
-;; - `build`, `begin`: what a check compiles with (`lsp-main`).
-;; - `jobs`: the work given to the checking thread, in order. Each returns
-;;   what to post to the serving thread.
-;; - `latest`: the newest job of each file that is not started. A file asked
-;;   for again before its check starts is checked once, as the newest text.
-;;   The checking thread takes a job out.
-;; - `in-flight`: for each file, how many jobs were given to the checking
-;;   thread and not yet reported.
-;; - `waiting`: for each file, what to do once it has no check due or in
-;;   flight: the answers to requests that need its check's results.
-;; - `refreshes-hints?`: the client takes `workspace/inlayHint/refresh`.
-;; - `shutdown?`: the client asked for `shutdown`.
+;; Serving-thread state for open documents and pending checks.
+;; - `texts`: open buffer contents by URI (takes precedence over disk).
+;; - `due`: scheduled check timestamps (`tick-ms`) for debounced edits.
+;; - `symbols`: last valid document symbols per URI, preserved across syntax errors.
+;; - `build`, `begin`: compiler callbacks passed from `lsp-main`.
+;; - `jobs`: work queue consumed sequentially by the checking thread.
+;; - `latest`: latest queued `Job` per URI; superseded jobs are dropped before running.
+;; - `in-flight`: count of queued/running checks per URI.
+;; - `waiting`: callbacks waiting until a URI has no due or in-flight check.
+;; - `refreshes-hints?`: whether the client supports `workspace/inlayHint/refresh`.
+;; - `shutdown?`: whether `shutdown` has been received.
 (type (: Server (Record (: build (-> string string (Option string) Plan Built))
                         (: begin (-> void))
                         (: texts (MutableMap string string))
@@ -121,16 +102,15 @@
                         (: refreshes-hints? bool #:mutable)
                         (: shutdown? bool #:mutable))))
 
-;; The text of every open file, by full path.
+;; Returns open buffer contents keyed by absolute file path.
 (: (-> Server (Map string string)))
 (defun (buffers sv)
   (loop (:for (Tuple uri text) (mutablemap->list (record-ref sv texts)))
         (:acc m (folding (map-empty) (map-set m (path-absolute (uri->path uri)) text)))))
 
-;; The check of `uri` as its text stands now.
-;; - Made on the serving thread, before the check: the first file asked
-;;   about decides which project's packages are installed, and they have to
-;;   be before anything resolves (`prepare!`).
+;; Builds a `Job` for `uri` using current open buffers.
+;; Must run on the serving thread before queuing: `prepare!` initializes the
+;; project roots on first use.
 (: job-for (-> Server string Job) #:sync)
 (defun (job-for sv uri)
   (def notes
@@ -139,13 +119,13 @@
       (None '())))
   (Job (uri uri) (buffers (buffers sv)) (roots (served-roots)) (notes notes)))
 
-;; Runs `job` on the checking thread.
+;; Executes `job` inside a fresh `with-scope` on the checking thread.
 (: run-job (-> (-> string string (Option string) Plan Built) (-> void) Job Checked) #:sync)
 (defun (run-job build begin job)
   (def uri (record-ref job uri))
   (def path (uri->path uri))
   (def checked
-    ;; Each check runs in a scope of its own, which releases what it opened.
+      ;; Run each check in its own scope so file handles are released on return.
     (match (try (with-scope (check-file build begin (record-ref job roots) (record-ref job buffers) path)) #:catch (System.Exception))
       ((Ok c) c)
       ((Err e)
@@ -153,7 +133,7 @@
        (Checked (found '()) (types empty-index) (fixes no-facts) (expansions '()) (text (option-ref-or (map-try-ref (record-ref job buffers) (path-absolute path)) ""))))))
   (record-set checked (found (list-append (record-ref job notes) (record-ref checked found)))))
 
-;; Takes the newest job of `uri` out of `latest`, if it has one.
+;; Atomically pops and returns the latest pending `Job` for `uri`, if any.
 (: (-> (Atomic (Map string Job)) string (Option Job)))
 (defun (take-job! latest uri)
   (def before (atomic-ref latest))
@@ -164,7 +144,7 @@
          (take-job! latest uri)))
     (None None)))
 
-;; Gives the check of `uri`, as its text stands, to the checking thread.
+;; Queues a check of `uri` on the checking thread, replacing any unstarted job.
 (: start-check! (-> Server string void) #:sync)
 (defun (start-check! sv uri)
   (def job (job-for sv uri))
@@ -179,14 +159,14 @@
                                           ((Some job) (Some (run-job build begin job)))
                                           (None None)))))))
 
-;; Whether `uri` has a check that is due or not yet reported.
+;; Returns #t if `uri` has a debounced check due or a check in flight.
 (: (-> Server string bool))
 (defun (busy? sv uri)
   (or (mutablemap-contains? (record-ref sv due) uri) (mutablemap-contains? (record-ref sv in-flight) uri)))
 
-;; Runs `answer` once the results of `uri`'s check are of its text as it
-;; stands: now, if no check is due or in flight; else when the last of them
-;; is reported. A check that is due is started at once.
+;; Runs `callback` once `uri`'s current buffer has been checked.
+;; - If no check is due or in flight, runs `callback` immediately.
+;; - Otherwise flushes any debounced check and queues `callback` until done.
 (: when-checked! (-> Server string (-> void) void) #:sync)
 (defun (when-checked! sv uri answer)
   (if (busy? sv uri)
@@ -198,9 +178,10 @@
                          (list-append (option-ref-or (mutablemap-try-ref (record-ref sv waiting) uri) '()) (list answer))))
       (answer)))
 
-;; Takes in a check the checking thread reported: keeps the types it found,
-;; tells the client what it found if the file is still open, and runs the
-;; answers that waited for it.
+;; Applies a completed check result on the serving thread:
+;; - Stores types, fixes, and macro expansions (unless superseded).
+;; - Publishes diagnostics and refreshes inlay hints if `uri` is still open.
+;; - Decrements `in-flight` and flushes `waiting` callbacks once idle.
 (: check-done! (-> Server string (Option Checked) void) #:sync)
 (defun (check-done! sv uri checked)
   (match checked
@@ -208,14 +189,13 @@
      (store-types! (uri->path uri) (record-ref c text) (record-ref c types))
      (store-fixes! (uri->path uri) (record-ref c fixes))
      (store-expansions! (uri->path uri) (record-ref c expansions))
-     ;; A file that was closed meanwhile has no diagnostics to show.
+     ;; Skip publishing diagnostics if the document was closed while checking.
      (when (mutablemap-contains? (record-ref sv texts) uri)
        (notify "textDocument/publishDiagnostics" (publish-params uri (record-ref c found)))
-       ;; The hints are of this check's types. A client asks for them as the
-       ;; text changes, before the check, so it is told to ask again.
+       ;; Ask the client to re-query inlay hints for the updated types.
        (when (record-ref sv refreshes-hints?)
          (request "workspace/inlayHint/refresh" JsonNull))))
-    ;; A later request took this one's job.
+    ;; Superseded by a newer queued check for the same URI.
     (None unit))
   (def in-flight (record-ref sv in-flight))
   (match (mutablemap-try-ref in-flight uri)
@@ -231,7 +211,7 @@
                     ((Err e) (log! (string-append/4 "an answer that waited for the check of " uri " failed: " (.-Message e))))))))
       (None unit))))
 
-;; Starts every check that is due.
+;; Starts all debounced checks whose deadline has passed.
 (: start-due! (-> Server void) #:sync)
 (defun (start-due! sv)
   (def now tick-ms)
@@ -248,25 +228,22 @@
 (defun (uri-of message)
   (jstring-at message '("params" "textDocument" "uri")))
 
-;; The text of the file at `uri`: the client's, if it is open, else the
-;; file's on disk.
+;; Returns the contents of `uri` from open buffers, falling back to disk.
 (: text-of (-> Server string string) #:sync)
 (defun (text-of sv uri)
   (match (mutablemap-try-ref (record-ref sv texts) uri)
     ((Some t) t)
     (None (match (file-read-text (uri->path uri)) ((Ok t) t) ((Err _) "")))))
 
-;; The text of the file at the full path `path`: the client's, if it is
-;; open, else the file's on disk.
+;; Returns the contents of `path` from open buffers, falling back to disk.
 (: text-of-path (-> Server string string) #:sync)
 (defun (text-of-path sv path)
   (match (map-try-ref (buffers sv) (path-absolute path))
     ((Some t) t)
     (None (match (file-read-text path) ((Ok t) t) ((Err _) "")))))
 
-;; The workspace root directory for cross-module searches involving `path`:
-;; served project, nearest enclosing project, client workspace root, or `path`'s
-;; parent directory.
+;; Returns the workspace root for cross-module lookups from `path`
+;; (served project, enclosing project, client root, or parent directory).
 (: (-> Server string (Option string)))
 (defun (effective-root sv path)
   (match (served-project)
@@ -279,8 +256,7 @@
           ((Some dir) (Some dir))
           (None (parent-dir (path-absolute path)))))))))
 
-;; The workspace root path from an `initialize` request's `workspaceFolders` or
-;; `rootUri`.
+;; Extracts the workspace root path from `initialize` (`workspaceFolders` or `rootUri`).
 (: (-> Json (Option string)))
 (defun (initialize-root message)
   (def folder-uri
@@ -294,12 +270,10 @@
       (None (jstring-at message '("params" "rootUri")))))
   (option-map #(path-absolute (uri->path &)) root-uri))
 
-;; Answers the `textDocument/rename` request `id`: the edit that renames the
-;; name at a position of `uri` to `new`, or why it is rejected.
-;; - The defining module's renamed text is checked before the edit is offered,
-;;   against a check of its text as it stands, on the checking thread. An error
-;;   the renamed program has and this one does not is rejected with it.
-;; - Neither check's types are kept, so the file's stay those of its text.
+;; Handles `textDocument/rename` for `id`, returning a `WorkspaceEdit` or error.
+;; - Rejects renames that fail capture checks or introduce new compiler errors
+;;   in the defining module (checked on the checking thread without overwriting
+;;   cached document types).
 (: rename! (-> Server Json string int int string void) #:sync)
 (defun (rename! sv id uri line character new)
   (def path (path-absolute (uri->path uri)))
@@ -339,13 +313,13 @@
                                                                  "' would give the program an error it does not have now: " m)))
                                   (Nil (respond id (edits-json uri path p new))))))))))))))
 
-;; The position a request is about: its line, from 0, and its character.
+;; Extracts the 0-based `(line, character)` position from a request.
 (: (-> Json (Tuple int int)))
 (defun (position-of message)
   (Tuple (option-ref-or (jint-at message '("params" "position" "line")) 0)
          (option-ref-or (jint-at message '("params" "position" "character")) 0)))
 
-;; The outline of the file at `uri`.
+;; Returns the `DocumentSymbol` array for `uri`, reusing cached symbols on parse error.
 (: document-symbols (-> Server string Json) #:sync)
 (defun (document-symbols sv uri)
   (def symbols
@@ -356,7 +330,7 @@
       (None (option-ref-or (mutablemap-try-ref (record-ref sv symbols) uri) '()))))
   (jarr (loop (:for s symbols) (:acc out (listing (document-symbol-json s))) => out)))
 
-;; The capabilities the server answers `initialize` with.
+;; Server capabilities returned in the `initialize` response.
 (: Json)
 (def capabilities
   (jobj (list (Tuple "capabilities"
@@ -381,7 +355,7 @@
                                                     (Tuple "save" (jobj (list (Tuple "includeText" (jbool #f)))))))))))
               (Tuple "serverInfo" (jobj (list (Tuple "name" (jstr "bjolang-lsp")) (Tuple "version" (jstr "0.9.0"))))))))
 
-;; Handles one message. Returns the exit code when the server is to stop.
+;; Dispatches one JSON-RPC message; returns `Some exit-code` on `exit`.
 (: handle! (-> Server Json (Option int)) #:sync)
 (defun (handle! sv message)
   (def id (jref message '("id")))
@@ -414,7 +388,7 @@
         (start-check! sv u))
        (None unit))
      None)
-    ;; Full sync: the last change is the whole text.
+    ;; `textDocumentSync.change = 1`: each notification sends the full document.
     ("textDocument/didChange"
      (match (Tuple (uri-of message) (jref message '("params" "contentChanges")))
        ((Tuple (Some u) (Some (JsonArr changes))) #:when (> (iarray-length changes) 0)
@@ -432,8 +406,7 @@
         (start-check! sv u))
        (None unit))
      None)
-    ;; A closed file's diagnostics are the client's to forget, and an empty
-    ;; list is how it is told to.
+    ;; Clear diagnostics on close by publishing an empty list.
     ("textDocument/didClose"
      (match (uri-of message)
        ((Some u)
@@ -456,10 +429,7 @@
                 (definition-json (uri->path u) (text-of sv u) line character))
                (None JsonNull)))
      None)
-    ;; A hover's types are from the last check, which has to be of the text
-    ;; as it stands for them to be at the right places. So the answer waits
-    ;; for a check that is due or in flight, and other requests are served
-    ;; meanwhile.
+    ;; Wait for any pending check so hover uses types from the current buffer.
     ("textDocument/hover"
      (match (uri-of message)
        ((Some u)
@@ -479,9 +449,7 @@
                ((Some item) (resolve-json #(text-of sv &) item))
                (None JsonNull)))
      None)
-    ;; The hints are of the last check's types, and before a change since
-    ;; then only: a client asks for them as the text changes, before the
-    ;; check, and is told to ask again after it.
+    ;; Return hints from the last check; `check-done!` triggers a refresh when done.
     ("textDocument/inlayHint"
      (answer (match (uri-of message)
                ((Some u)
@@ -497,8 +465,7 @@
                 (signature-help-json (uri->path u) (text-of sv u) line character))
                (None JsonNull)))
      None)
-    ;; A text that cannot be laid out is an error answer, with what `bjo fmt`
-    ;; says of it.
+    ;; Return an error response if formatting fails to parse the buffer.
     ("textDocument/formatting"
      (match (Tuple id (uri-of message))
        ((Tuple (Some i) (Some u))
@@ -510,9 +477,11 @@
     ("textDocument/references"
      (answer (match (uri-of message)
                ((Some u)
+                (def p (path-absolute (uri->path u)))
+                (ignore (prepare! p))
                 (def (Tuple line character) (position-of message))
-                (references-json #(text-of-path sv &) (uri->path u) line character
-                                 (option-ref-or (jbool-at message '("params" "context" "includeDeclaration")) #t)))
+                (workspace-references-json #(text-of-path sv &) (buffers sv) (effective-root sv p) p line character
+                                           (option-ref-or (jbool-at message '("params" "context" "includeDeclaration")) #t)))
                (None JsonNull)))
      None)
     ("textDocument/documentHighlight"
@@ -522,8 +491,7 @@
                 (highlights-json #(text-of-path sv &) (uri->path u) line character))
                (None JsonNull)))
      None)
-    ;; What is offered is from the last check, which has to be of the text
-    ;; as it stands, as for a hover.
+    ;; Wait for any pending check so code actions match the current buffer.
     ("textDocument/codeAction"
      (match (uri-of message)
        ((Some u)
@@ -536,8 +504,7 @@
         (when-checked! sv u (fun () (answer (actions-json u (text-of sv u) first last)))))
        (None (answer (jarr '()))))
      None)
-    ;; Not part of LSP: the expansion of the macro call at a position, from
-    ;; the file's last check, which has to be of the text as it stands.
+    ;; Custom request: expand the macro call at the cursor position.
     ("bjolang/expandMacro"
      (match (uri-of message)
        ((Some u)
@@ -547,8 +514,7 @@
         (when-checked! sv u (fun () (answer (expansion-json (uri->path u) line character full? hygienic?)))))
        (None (answer JsonNull)))
      None)
-    ;; A rejected rename is an error answer: the client shows its message,
-    ;; which says why.
+    ;; Reject invalid renames with an error response so the client displays why.
     ("textDocument/prepareRename"
      (match (Tuple id (uri-of message))
        ((Tuple (Some i) (Some u))
@@ -569,17 +535,17 @@
        ((Tuple (Some i) _ _) (respond-error i -32803 "No document or new name."))
        (_ unit))
      None)
-    ;; The client's answer to a request of the server's.
+    ;; Response to a server-initiated request (e.g. `workspace/inlayHint/refresh`).
     ("" None)
     (else
      (match id
        ((Some i) (respond-error i -32601 (string-append method " is not supported")))
-       ;; Any other notification, `initialized` included, needs no answer.
+       ;; Ignore unsupported notifications (e.g. `initialized`).
        (None unit))
      None)))
 
-;; The next message, or None at the end of the input. Takes in each check
-;; that is reported, and starts each check that falls due, while it waits.
+;; Waits for the next client message, draining `CheckDone`/`Then` events and
+;; starting due checks meanwhile. Returns `None` on EOF.
 (: next-message! (-> Server (Inbox Incoming) (Option Json)) #:sync)
 (defun (next-message! sv inbox)
   (def due (record-ref sv due))
@@ -612,13 +578,10 @@
   (set-background! thread #t)
   (thread-start! thread))
 
-;; Runs the language server on standard input and output; returns the exit
-;; code.
-;; - `build` builds a module (`build-program`), and `begin` starts a compile
-;;   in a process that ran compiles before (`begin-compile!`). Both run on
-;;   the checking thread.
-;; - Standard output is the protocol's. Whatever else writes to the console
-;;   goes to standard error, which is the log.
+;; Starts the LSP server on stdin/stdout and returns the process exit code.
+;; - `build` and `begin` are compiler callbacks invoked on the checking thread.
+;; - Redirects `Console.Out` and `current-output-port` to stderr so only
+;;   JSON-RPC frames are written to stdout.
 (: lsp-main (-> (-> string string (Option string) Plan Built) (-> void) int) #:sync)
 (defun (lsp-main build begin)
   (console-set-out! console-error)
