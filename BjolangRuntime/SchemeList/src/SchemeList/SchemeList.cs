@@ -66,6 +66,29 @@ public abstract class SchemeList<T> : IEnumerable<T>, IEquatable<SchemeList<T>>
         }
     }
 
+    /// <summary>
+    /// The first element, without the empty test. Only for a caller that
+    /// has tested the list already: a loop past its `IsEmpty` test, or a
+    /// match in its `Cons` branch. The JIT does not always merge a second
+    /// test of `_cdr` with the first, and a list loop then tests each cell
+    /// twice. On the empty list this is the element type's default.
+    /// </summary>
+    public T CarUnchecked
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _car;
+    }
+
+    /// <summary>
+    /// The rest of the list, without the empty test, as
+    /// <see cref="CarUnchecked"/>. On the empty list this is null.
+    /// </summary>
+    public SchemeList<T> CdrUnchecked
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _cdr!;
+    }
+
     // Not NoInlining: the JIT then reads the body, sees that the call does not
     // return, and keeps the caller's loop variables in registers across it. It
     // never inlines a method that only throws.

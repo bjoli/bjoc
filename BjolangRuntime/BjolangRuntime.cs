@@ -1501,6 +1501,14 @@ public static partial class BjolangRuntime {
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static SchemeList.SchemeList<T> listsubtail<T>(SchemeList.SchemeList<T> list) => SchemeList.SchemeList.Tail(list);
 
+    // `list-head/unchecked` and `list-tail/unchecked`: for a caller that has
+    // tested the list for emptiness already, such as the list `Iterable`.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static T listsubheaddivunchecked<T>(SchemeList.SchemeList<T> list) => list.CarUnchecked;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static SchemeList.SchemeList<T> listsubtaildivunchecked<T>(SchemeList.SchemeList<T> list) => list.CdrUnchecked;
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool listsubempty_QMARK<T>(SchemeList.SchemeList<T> list) => SchemeList.SchemeList.IsEmpty(list);
 

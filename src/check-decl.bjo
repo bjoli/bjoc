@@ -59,6 +59,7 @@
 (import (only (bjoc type-show) show-type show-type-name show-types-together))
 (import (bjoc trait-decl))
 (import (bjoc naming))
+(import (only (bjoc gensym) gensym))
 (import (bjoc type-decl))
 (import (bjoc extern-decl))
 (import (bjoc colour-twins))
@@ -221,6 +222,191 @@
                        (:when (not (list-contains? vars v)))
                        (:acc out (listing v))
                    => out)))
+
+;; An associated type of an undecided type, such as `(assoc Iterable elem
+;; ?a)`, that constraints over a .NET interface waited on in a function
+;; without a signature (`open-projections`).
+;; - `pin`: the associated type pinned to a new metavariable, as `#:elem %e`
+;;   in a signature pins it to `%e`.
+;; - `obligations`: the constraints that waited on it.
+(type (: Projection (Record (: pin Pin) (: obligations (List Obligation)))))
+
+;; Checks a constraint that waited on an associated type at what that type
+;; is now. One still undecided is rejected there, as it would have been
+;; before it waited.
+(: (-> Ctx Env Obligation void))
+(defun (check-waited cx env o)
+  (check-waited-at cx env o (record-ref o type)))
+
+;; The same at the type `t`, which the associated type is pinned to.
+(: (-> Ctx Env Obligation HMType void))
+(defun (check-waited-at cx env o t)
+  (def reg (reg-of env))
+  (match (map-try-ref (record-ref reg traits) (record-ref o trait))
+    ((Some info)
+     (match (record-ref info clr-constraint)
+       ((Some clr)
+        (check-waited-constraint cx env clr o (prune (ctx-checker cx) reg t)))
+       (None unit)))
+    (None unit)))
+
+;; Groups the constraints that waited by the associated type they wait on,
+;; and pins each such type at an undecided implementor to a new
+;; metavariable, as are the undecided associated types of the projection
+;; equations still deferred. A constraint whose type is decided by now is
+;; checked there.
+(: (-> Ctx Env (List Obligation) (List Projection)))
+(defun (projection-pins cx env waited)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (def found (mutablevec))
+  ;; The index in `found` of the projection `(assoc tr a ?i)`, made when
+  ;; there is none.
+  (: (-> Symbol Symbol int int))
+  (defun (projection-at tr a i)
+    (def at
+      (loop (:for k (up-from 0 #:to (mutablevec-length found)))
+            (:let p (record-ref (mutablevec-ref found k) pin))
+            (:finish (and (= (record-ref p trait) tr)
+                          (= (record-ref p assoc) a)
+                          (match (record-ref p implementor) ((TMeta j) (= i j)) (_ #f)))
+                     (Some k))
+        => None))
+    (match at
+      ((Some k) k)
+      (None
+       (mutablevec-add! found (Projection (pin (Pin (trait tr) (assoc a) (implementor (TMeta i))
+                                                    (rhs (fresh-meta! (ctx-cells cx)))))
+                                          (obligations '())))
+       (- (mutablevec-length found) 1))))
+  (: (-> HMType (Option (Tuple Symbol Symbol int))))
+  (defun (open-projection t)
+    (match (prune ch reg t)
+      ((TAssoc tr a impl _)
+       (match (prune ch reg impl)
+         ((TMeta i) (Some (Tuple tr a i)))
+         (_ None)))
+      (_ None)))
+  (loop (:for o waited)
+        (:do (match (open-projection (record-ref o type))
+               ((Some (Tuple tr a i))
+                (def k (projection-at tr a i))
+                (def p (mutablevec-ref found k))
+                (mutablevec-set! found k (record-set p (obligations (Cons o (record-ref p obligations))))))
+               (None (check-waited cx env o)))))
+  ;; The equations still waiting: deferred projections, and the pins of the
+  ;; where clauses of the functions called, as `#:elem %e` of one whose
+  ;; type was inferred.
+  (def pin-equations (take-pin-equations! cx))
+  (loop (:for eq pin-equations) (:do (queue-pin-equation! cx eq)))
+  (loop (:for side (list-append
+                    (loop (:for (Tuple projection other _) (deferred-projections ch))
+                          (:subloop) (:for side (list projection other)) (:acc out (listing side)) => out)
+                    (loop (:for eq pin-equations)
+                          (:subloop) (:for side (list (record-ref eq lhs) (record-ref eq rhs))) (:acc out (listing side)) => out)))
+        (:do (match (open-projection side)
+               ((Some (Tuple tr a i)) (ignore (projection-at tr a i)))
+               (None unit))))
+  (mutablevec->list found))
+
+;; Unifies the two sides of each deferred projection equation and each
+;; queued pin equation that the pins of `reg` decide, and keeps the rest
+;; waiting.
+(: (-> Ctx Registry void))
+(defun (solve-pinned-projections cx reg)
+  (def ch (ctx-checker cx))
+  (def pending (deferred-projections ch))
+  (set-deferred-projections! ch '())
+  (: (-> HMType bool))
+  (defun (open? t)
+    (match (prune ch reg t)
+      ((TAssoc _ _ impl _) (not (list-empty? (free-vars ch reg impl))))
+      (_ #f)))
+  (loop (:for (Tuple projection other site) pending)
+        (:do (if (or (open? projection) (open? other))
+                 (set-deferred-projections! ch (list-append (deferred-projections ch) (list (Tuple projection other site))))
+                 (match site
+                   ((Some r) (located-at r #(unify ch reg (prune ch reg projection) (prune ch reg other))))
+                   (None (unify ch reg (prune ch reg projection) (prune ch reg other)))))))
+  (loop (:for eq (take-pin-equations! cx))
+        (:let l (record-ref eq lhs))
+        (:let r (record-ref eq rhs))
+        (:do (if (or (open? l) (open? r))
+                 (queue-pin-equation! cx eq)
+                 (match (try (unify ch reg (prune ch reg l) (prune ch reg r)) #:catch (System.Exception))
+                   ((Ok _) unit)
+                   ((Err e)
+                    (fail! (str "Type Error at " (format-pos (record-ref eq range)) ": " (record-ref eq context)
+                                ", does not hold at this call. " (.-Message e)))))))))
+
+;; Quantifies the variable each projection was pinned to, once the
+;; function's type is generalized, and returns their names.
+;; - Raises, at a constraint that waited, when the implementor was not
+;;   generalized to one of `vars`: nothing decides the associated type then.
+(: (-> Ctx Env (List Symbol) (List Projection) (List Symbol)))
+(defun (generalize-projections cx env vars projections)
+  (def ch (ctx-checker cx))
+  (def reg (reg-of env))
+  (loop (:for p projections)
+        (:let pin (record-ref p pin))
+        (:do (match (prune ch reg (record-ref pin implementor))
+               ((TVar v) #:when (list-contains? vars v) unit)
+               (_ (loop (:for o (record-ref p obligations)) (:do (check-waited cx env o))))))
+        (:subloop)
+        (:for name (match (prune ch reg (record-ref pin rhs))
+                     ((TMeta j)
+                      (def name (gensym "'e"))
+                      (bind-meta! (ctx-cells cx) j (TVar name))
+                      (list name))
+                     ((TVar _) '())
+                     ;; Decided, as `int`: what waited is checked there.
+                     (_ (loop (:for o (record-ref p obligations))
+                              (:do (check-waited-at cx env o (record-ref pin rhs))))
+                        '())))
+        (:acc out (listing name))
+    => out))
+
+;; The constraints that waited, each at the variable its associated type is
+;; pinned to.
+(: (-> Checker Registry (List Projection) (List TraitConstraint)))
+(defun (projection-constraints ch reg projections)
+  (loop (:for p projections)
+        (:let target (prune ch reg (record-ref (record-ref p pin) rhs)))
+        (:when (match target ((TVar _) #t) (_ #f)))
+        (:subloop)
+        (:for o (list-reverse (record-ref p obligations)))
+        (:acc out (listing (TraitConstraint (trait (record-ref o trait)) (target target) (pins '()))))
+    => out))
+
+;; `constraints` with the pin `assoc` written in the constraint of `tr` at
+;; `impl`, as `(Iterable %c #:elem %e)`, or in a new one when there is none.
+(: (-> Checker Registry Symbol HMType (Tuple Symbol HMType) (List TraitConstraint) (List TraitConstraint)))
+(defun (add-projection-pin ch reg tr impl assoc constraints)
+  (: (-> TraitConstraint bool))
+  (defun (here? k)
+    (and (= (record-ref k trait) tr)
+         (match (Tuple (prune ch reg (record-ref k target)) impl)
+           ((Tuple (TVar x) (TVar y)) (= x y))
+           (_ #f))))
+  (if (any? here? constraints)
+      (loop (:for k constraints)
+            (:acc out (listing (if (here? k)
+                                   (record-set k (pins (list-append (record-ref k pins) (list assoc))))
+                                   k)))
+        => out)
+      (list-append constraints (list (TraitConstraint (trait tr) (target impl) (pins (list assoc)))))))
+
+;; `constraints` with each projection's pin written in its trait's
+;; constraint (`add-projection-pin`).
+(: (-> Checker Registry (List Projection) (List TraitConstraint) (List TraitConstraint)))
+(defun (with-projection-pins ch reg projections constraints)
+  (loop (:for p projections)
+        (:let pin (record-ref p pin))
+        (:acc out (folding constraints
+                           (add-projection-pin ch reg (record-ref pin trait) (prune ch reg (record-ref pin implementor))
+                                               (Tuple (record-ref pin assoc) (prune ch reg (record-ref pin rhs)))
+                                               out)))
+    => out))
 
 ;; `body` with every type a pin speaks for written as the pinned type
 ;; (`applyPins`).
@@ -979,27 +1165,45 @@
              #:catch (System.Exception))
       ((Ok typed) (set-scoped-type-vars! ch outer-scoped) typed)
       ((Err e) (set-scoped-type-vars! ch outer-scoped) (raise e))))
-  (solve-pending cx env)
+  ;; Without a signature, a constraint at an associated type of a type
+  ;; nothing decides waits for generalization (`open-projections`).
+  (def deferring (set-defer-projections! cx (none? sig)))
+  (match (try (solve-pending cx env) #:catch (System.Exception))
+    ((Ok _) (ignore (set-defer-projections! cx deferring)))
+    ((Err e) (ignore (set-defer-projections! cx deferring)) (raise e)))
+  (def projections (if (none? sig) (projection-pins cx env (take-open-projections! cx)) '()))
+  (def reg+ (if (list-empty? projections)
+                reg
+                (record-set reg (pinned-assocs (list-append (loop (:for p projections) (:acc out (listing (record-ref p pin))) => out)
+                                                            (record-ref reg pinned-assocs))))))
+  (def env+ (if (list-empty? projections) env (record-set env (registry reg+))))
+  (unless (list-empty? projections)
+    (solve-pinned-projections cx reg+))
   ;; Every pin in force, the enclosing implementation's included.
   (def (Tuple typed-body typed-keyword-args)
-    (if (list-empty? (record-ref reg pinned-assocs))
+    (if (list-empty? (record-ref reg+ pinned-assocs))
         (Tuple checked-body checked-keyword-args)
-        (Tuple (apply-pins ch reg checked-body)
-               {listing (Tuple n (prune ch reg t) (apply-pins ch reg e)) (:for (Tuple n t e) checked-keyword-args)})))
+        (Tuple (apply-pins ch reg+ checked-body)
+               {listing (Tuple n (prune ch reg+ t) (apply-pins ch reg+ e)) (:for (Tuple n t e) checked-keyword-args)})))
   (cells-exit-level! c)
   (def scheme (generalize ch reg fun-type))
-  (def vars (list-append (scheme-vars scheme) (pin-only-vars ch reg (scheme-vars scheme) explicit-constraints)))
-  (def scheme-type* (scheme-type scheme))
-  (def inferred-constraints (collect-trait-constraints cx env typed-body))
+  (def projected-vars (generalize-projections cx env (scheme-vars scheme) projections))
+  (def vars (list-append (scheme-vars scheme)
+                         (list-append projected-vars (pin-only-vars ch reg (scheme-vars scheme) explicit-constraints))))
+  (def scheme-type* (if (list-empty? projections) (scheme-type scheme) (prune ch reg+ (scheme-type scheme))))
+  (def inferred-constraints (list-append (projection-constraints ch reg projections)
+                                         (collect-trait-constraints cx env+ typed-body)))
   (def all-constraints
-    (with-superclasses reg (loop (:for k (list-append explicit-constraints inferred-constraints))
-                                 (:acc acc (folding '()
-                                                    (if (loop (:for d acc)
-                                                              (:finish (same-constraint? k d) #t)
-                                                          => #f)
-                                                        acc
-                                                        (list-append acc (list k)))))
-                             => acc)))
+    (with-projection-pins
+     ch reg projections
+     (with-superclasses reg (loop (:for k (list-append explicit-constraints inferred-constraints))
+                                  (:acc acc (folding '()
+                                                     (if (loop (:for d acc)
+                                                               (:finish (same-constraint? k d) #t)
+                                                           => #f)
+                                                         acc
+                                                         (list-append acc (list k)))))
+                              => acc))))
   (loop (:for k all-constraints)
         (:do (match (record-ref k target)
                ((TVar v)
@@ -1103,7 +1307,8 @@
                        (match (Tuple rest-arg-name rest-arg-type)
                          ((Tuple (Some rn) (Some rt)) (Some (Tuple rn rt)))
                          (_ None))
-                       expected-ret effect typed-body r))))
+                       (if (list-empty? projections) expected-ret (prune ch reg+ expected-ret))
+                       effect typed-body r))))
 
 ;; The signature source would write for a function without one, given its
 ;; parameters, constraints and type (`writtenSignature`).
