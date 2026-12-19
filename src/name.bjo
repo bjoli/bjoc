@@ -21,7 +21,10 @@
 
 (import/extern
   (monitor-enter! (: System.Threading.Monitor.Enter (-> ClrObject void)))
-  (monitor-exit! (: System.Threading.Monitor.Exit (-> ClrObject void))))
+  (monitor-exit! (: System.Threading.Monitor.Exit (-> ClrObject void)))
+  (memory-barrier! (: System.Threading.Thread.MemoryBarrier (-> void))))
+
+(import (only (std interop) clr-default))
 
 ;; - `slots`: open addressing, a power of two long. 0 is an empty slot,
 ;;   anything else is a name.
@@ -38,7 +41,7 @@
                        (: texts (Array string) #:mutable)
                        (: fresh (Array bool) #:mutable)
                        (: symbols (Array Symbol) #:mutable)
-                       (: keywords (Array (Option Keyword)) #:mutable)
+                       (: keywords (Array Keyword) #:mutable)
                        (: next int #:mutable))))
 
 (: Table)
@@ -70,6 +73,26 @@
            ((= (array-ref spelling i) (array-ref b j)) (go (+ i 1) (+ j 1)))
            (else #f)))))
 
+;; Lock-free probe of `slots` for the spelling with hash `h` from `from` to
+;; `to` of `b`. Returns the name if found, or 0 on a miss or concurrent resize.
+(: (-> (Array int) (Array int) (Array (Array byte)) int (Array byte) int int int))
+(defun (find-existing slots hashes spellings h b from to)
+  (def mask (- (array-length slots) 1))
+  (def n-hashes (array-length hashes))
+  (def n-spellings (array-length spellings))
+  (let go ((i (bitwise-and h mask)))
+    (def name (array-ref slots i))
+    (cond
+      ((= name 0) 0)
+      ((or (>= name n-hashes) (>= name n-spellings)) 0)
+      ((= (array-ref hashes name) h)
+       (def sp (array-ref spellings name))
+       (if (and (not (eq? (cast ClrObject sp) (clr-default)))
+                (same-bytes? sp b from to))
+           name
+           (go (bitwise-and (+ i 1) mask))))
+      (else (go (bitwise-and (+ i 1) mask))))))
+
 ;; The slot of the spelling with hash `h` from `from` to `to` of `b`: the slot
 ;; that holds its name, or the empty slot where it goes.
 (: (-> (Array int) (Array int) (Array (Array byte)) int (Array byte) int int int))
@@ -81,6 +104,13 @@
       ((= name 0) i)
       ((and (= (array-ref hashes name) h) (same-bytes? (array-ref spellings name) b from to)) i)
       (else (go (bitwise-and (+ i 1) mask))))))
+
+;; Whether more than one thread uses the table (`share-names!`).
+(def/mutable shared? #f)
+
+;; What interning locks once the table is shared.
+(: ClrObject)
+(def table-lock (ClrObject.))
 
 ;; Doubles the slots and places every name again.
 (: (-> void))
@@ -95,6 +125,7 @@
             (array-set! slots i name)
             (probe (bitwise-and (+ i 1) mask))))
       (place (+ name 1))))
+  (when shared? (memory-barrier!))
   (record-set! table (slots slots)))
 
 ;; Makes room in the arrays by name for one more name.
@@ -124,13 +155,6 @@
        (= (cast int (array-ref b (- start 1))) 95)
        (= (cast int (array-ref b (- start 2))) 95)))
 
-;; Whether more than one thread uses the table (`share-names!`).
-(def/mutable shared? #f)
-
-;; What interning locks once the table is shared.
-(: ClrObject)
-(def table-lock (ClrObject.))
-
 ;; Makes the table safe to use from several threads, from now on: interning
 ;; takes a lock. Call it before a second thread uses the table.
 (: (-> void))
@@ -138,22 +162,31 @@
   (set! shared? #t))
 
 ;; The name of the bytes from `from` to `to` of `b`, interning it if it is new.
+;; - When shared, probes lock-free first and takes `table-lock` only on a miss
+;;   or concurrent resize.
 (: (-> (Array byte) int int int))
 (defun (intern-span b from to)
+  (def h (hash-bytes b from to))
   (if shared?
       (let ()
-        (monitor-enter! table-lock)
-        (def result (try (intern-span-unshared b from to) #:catch (System.Exception)))
-        (monitor-exit! table-lock)
-        (match result
-          ((Ok name) name)
-          ((Err e) (raise e))))
-      (intern-span-unshared b from to)))
+        (def slots (record-ref table slots))
+        (def hashes (record-ref table hashes))
+        (def spellings (record-ref table spellings))
+        (def hit (find-existing slots hashes spellings h b from to))
+        (if (> hit 0)
+            hit
+            (let ()
+              (monitor-enter! table-lock)
+              (def result (try (intern-span-unshared h b from to) #:catch (System.Exception)))
+              (monitor-exit! table-lock)
+              (match result
+                ((Ok name) name)
+                ((Err e) (raise e))))))
+      (intern-span-unshared h b from to)))
 
 ;; `intern-span`, with no lock.
-(: (-> (Array byte) int int int))
-(defun (intern-span-unshared b from to)
-  (def h (hash-bytes b from to))
+(: (-> int (Array byte) int int int))
+(defun (intern-span-unshared h b from to)
   (def slots (record-ref table slots))
   (def i (find-slot slots (record-ref table hashes) (record-ref table spellings) h b from to))
   (def found (array-ref slots i))
@@ -173,6 +206,8 @@
   (array-set! (record-ref table texts) name (bytes->string/lossy b #:start from #:end to))
   (array-set! (record-ref table fresh) name (fresh-shaped? b from to))
   (array-set! (record-ref table symbols) name (string->symbol (array-ref (record-ref table texts) name)))
+  ;; Publish entry writes and any array resizes before the slot becomes visible.
+  (when shared? (memory-barrier!))
   (array-set! (record-ref table slots) i name)
   (record-set! table (next (+ name 1)))
   ;; At most half full, so that a probe finds an empty slot soon.
@@ -207,31 +242,35 @@
   (array-ref (record-ref table symbols) name))
 
 ;; The runtime `Keyword` of `name`.
-;; - Takes the lock once the table is shared (`share-names!`): an
-;;   `(Option Keyword)` is a struct of two fields, and a read beside a write
-;;   to the same entry could see `Some` of null.
+;; - Reads the `Keyword` reference lock-free; takes `table-lock` only on first
+;;   creation when the table is shared.
 (: (-> int Keyword))
 (defun (name-keyword name)
-  (if shared?
-      (let ()
-        (monitor-enter! table-lock)
-        (def result (try (name-keyword-unshared name) #:catch (System.Exception)))
-        (monitor-exit! table-lock)
-        (match result
-          ((Ok k) k)
-          ((Err e) (raise e))))
-      (name-keyword-unshared name)))
+  (def keywords (record-ref table keywords))
+  (def existing (array-ref keywords name))
+  (if (not (eq? (cast ClrObject existing) (clr-default)))
+      existing
+      (if shared?
+          (let ()
+            (monitor-enter! table-lock)
+            (def result (try (name-keyword-unshared name) #:catch (System.Exception)))
+            (monitor-exit! table-lock)
+            (match result
+              ((Ok k) k)
+              ((Err e) (raise e))))
+          (name-keyword-unshared name))))
 
 ;; `name-keyword`, with no lock.
 (: (-> int Keyword))
 (defun (name-keyword-unshared name)
   (def keywords (record-ref table keywords))
-  (match (array-ref keywords name)
-    ((Some k) k)
-    (None
-     (def k (string->keyword (name-text name)))
-     (array-set! keywords name (Some k))
-     k)))
+  (def existing (array-ref keywords name))
+  (if (not (eq? (cast ClrObject existing) (clr-default)))
+      existing
+      (let ()
+        (def k (string->keyword (name-text name)))
+        (array-set! keywords name k)
+        k)))
 
 ;; How many names there are.
 (: (-> int))
