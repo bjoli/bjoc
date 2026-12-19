@@ -3,6 +3,8 @@
 ;;
 ;; The rules, at each node, bottom-up:
 ;; - A `match` on a local bound to a case picks its arm at compile time.
+;; - A `match` on a branch whose every tail is a case is moved into each
+;;   tail and decided there. So is the scope of a local bound to one.
 ;; - A local nothing reads, whose value has no effect, is dropped.
 ;; - An `if` on a literal condition is the arm it takes.
 ;; - `(if c #f #t)` is `(bool-not c)`, `(if c #t #f)` is `c`, and a double
@@ -41,7 +43,7 @@
 (import (only (bjoc literals) unit-type bool-type))
 (import (only (bjoc loop-desugar) guard-cell? yield-flag?))
 (import (only (bjoc typed-map) map-children with-node map-decl))
-(import (only (bjoc typed-visit) exists-child exists-expr forall-children typed-fold-decl))
+(import (only (bjoc typed-visit) exists-child exists-expr forall-children typed-fold-decl typed-fold))
 (import (bjoc gensym))
 
 (: underscore Symbol)
@@ -73,13 +75,21 @@
 (: cheap-nodes int)
 (def cheap-nodes 9)
 
-;; - `cases`: every union case of the registry.
+;; - `cases`: every union case of the registry, and the builtin ones.
 ;; - `written`: the names a `set!` assigns or a `let/mutable` binds anywhere
 ;;   in the program. Names are not unique here, so this is by name.
 ;; - `cells`: the checker's, to follow solved metavariables.
 (type (: Ctx (Record (: cases (HashSet Symbol))
                      (: written (HashSet Symbol))
                      (: cells Cells))))
+
+;; The cases of the builtin unions `Option` and `Result`, which the registry
+;; does not list.
+(: builtin-cases (HashSet Symbol))
+(def builtin-cases
+  (loop (:for n (list "Some" "None" "Ok" "Err"))
+        (:acc s (folding (hashset-empty) (hashset-add s (string->symbol n))))
+    => s))
 
 ;; ---------------------------------------------------------------------------
 ;; Names
@@ -667,6 +677,7 @@
        ((and (yield-flag? cell) (not (mentions? cell body))) (record-set body (type t)))
        (else e)))
     ((TIf c yes no) (simplify-if ctx e c yes no))
+    ((TMatch scrutinee clauses) (simplify-match ctx e scrutinee clauses))
     (_ e)))
 
 ;; The rules at an `if`.
@@ -835,7 +846,133 @@
                  (with-type (wrap-in-order ctx {listing p (:for (Tuple fresh _) named) (:when-let (Some p) fresh)} inner)
                             (typed-type e)))))))
     (None
-     (if (and (pure? ctx value) (not (mentions? name body)) (not (rebinds? name body))) body e))))
+     (cond
+       ((and (pure? ctx value) (not (mentions? name body)) (not (rebinds? name body))) body)
+       (else
+        (match (scope-into-tails ctx e name value body)
+          ((Some out) out)
+          (None e)))))))
+
+;; ---------------------------------------------------------------------------
+;; A match on a branch whose every tail is a case
+;; ---------------------------------------------------------------------------
+
+;; The most nodes that moving a match or a scope into a branch's tails may
+;; add. Without join points, a scope is copied into each tail.
+(: tails-slack int)
+(def tails-slack 10)
+
+(: (-> TypedExpr int))
+(defun (tree-size e)
+  (typed-fold (fun (n _) (+ n 1)) 0 e))
+
+;; Whether `p` binds a name that one of `scope` reads.
+(: (-> TypedPattern (List TypedExpr) bool))
+(defun (captures? p scope)
+  (: (-> TypedExpr bool))
+  (defun (bound-read? y)
+    (match (typed-node y)
+      ((TIdent n _) (pattern-binds? n p))
+      (_ #f)))
+  (any? (fun (x) (exists-expr bound-read? x)) scope))
+
+;; Whether `c`'s pattern binds a name that one of `scope` reads.
+(: (-> TMatchClause (List TypedExpr) bool))
+(defun (clause-captures? c scope)
+  (captures? (record-ref c pattern) scope))
+
+;; `s` with `k` applied at each of its tails, at the type `t`, or `None`
+;; when a tail is not a case or `k` decides nothing at one.
+;; - A tail is an arm of an `if` or a `match`, or the body of a binding.
+;;   A `throw` is left as it is.
+;; - `scope` is what `k` puts around a tail. A tail is not moved under a
+;;   binding of a name `scope` reads.
+(: (-> Ctx TypedExpr HMType (List TypedExpr) (-> TypedExpr (Option TypedExpr)) (Option TypedExpr)))
+(defun (into-tails ctx s t scope k)
+  (: (-> Symbol bool))
+  (defun (read? x)
+    (any? #(mentions? x &) scope))
+  (match (typed-node s)
+    ((TIf c a b)
+     (match (into-tails ctx a t scope k)
+       ((Some a*)
+        (match (into-tails ctx b t scope k)
+          ((Some b*) (Some (simplify-if ctx (typed t (typed-range s) (TIf c a* b*)) c a* b*)))
+          (None None)))
+       (None None)))
+    ((TLet x #f fn v rest)
+     #:when (and (no-params? fn) (not (read? x)))
+     (match (into-tails ctx rest t scope k)
+       ((Some r) (Some (typed t (typed-range s) (TLet x #f fn v r))))
+       (None None)))
+    ((TLetTuple names v rest)
+     #:when (not (any? read? names))
+     (match (into-tails ctx rest t scope k)
+       ((Some r) (Some (typed t (typed-range s) (TLetTuple names v r))))
+       (None None)))
+    ((TMatch scrutinee clauses)
+     #:when (not (any? #(clause-captures? & scope) clauses))
+     (def moved {listing (Tuple c (into-tails ctx (record-ref c body) t scope k)) (:for c clauses)})
+     (if (all? #(some? (snd &)) moved)
+         (Some (typed t (typed-range s)
+                      (TMatch scrutinee {listing (record-set c (body b)) (:for (Tuple c moved-body) moved) (:when-let (Some b) moved-body)})))
+         None))
+    ((TThrow _) (Some (record-set s (type t))))
+    (_ (if (some? (case-of ctx s)) (k s) None))))
+
+;; Whether `e` is a branch `into-tails` may move into.
+(: (-> TypedExpr bool))
+(defun (branch? e)
+  (match (typed-node e)
+    ((or (TIf _ _ _) (TMatch _ _) (TLet _ _ _ _ _) (TLetTuple _ _ _)) #t)
+    (_ #f)))
+
+;; `out` when it is at most `tails-slack` nodes larger than `e`.
+(: (-> TypedExpr TypedExpr (Option TypedExpr)))
+(defun (small-enough e out)
+  (if (<= (tree-size out) (+ (tree-size e) tails-slack)) (Some out) None))
+
+;; The rule at `(match s clauses)` when `s` is a branch whose every tail is
+;; a case: `(match (if c (Some x) None) ((Some y) a) (None b))` is
+;; `(if c (let ((y x)) a) b)`.
+(: (-> Ctx TypedExpr TypedExpr (List TMatchClause) TypedExpr))
+(defun (simplify-match ctx e s clauses)
+  (cond
+    ((not (branch? s)) e)
+    (else
+     (def t (typed-type e))
+     (def scope
+       (list-append {listing (record-ref c body) (:for c clauses)}
+                    {listing g (:for c clauses) (:when-let (Some g) (record-ref c guard))}))
+     ;; `(match tail clauses)`, decided.
+     (: (-> TypedExpr (Option TypedExpr)))
+     (defun (decide-at tail)
+       (def known (gensym "known"))
+       (def body (typed t (typed-range e) (TMatch (with-node tail (TIdent known '())) clauses)))
+       (def bound (typed t (typed-range e) (TLet known #f (no-params '()) tail body)))
+       (def out (simplify-case-let ctx bound known tail body))
+       (if (eq? out bound) None (Some out)))
+     (match (into-tails ctx s t scope decide-at)
+       ((Some out) (match (small-enough e out) ((Some o) o) (None e)))
+       (None e)))))
+
+;; The scope of `(let ((name value)) body)` moved into each tail of `value`
+;; when `value` is an `if` or a `match` whose every tail is a case, and
+;; decided there. `None` when it cannot be, or when copying `body` into the
+;; tails makes it too large.
+(: (-> Ctx TypedExpr Symbol TypedExpr TypedExpr (Option TypedExpr)))
+(defun (scope-into-tails ctx e name value body)
+  (match (typed-node value)
+    ((or (TIf _ _ _) (TMatch _ _))
+     (: (-> TypedExpr (Option TypedExpr)))
+     (defun (decide-at tail)
+       (def bound (with-node e (TLet name #f (no-params '()) tail body)))
+       (def out (simplify-case-let ctx bound name tail body))
+       (if (eq? out bound) None (Some out)))
+     (match (into-tails ctx value (typed-type e) (list body) decide-at)
+       ((Some out) (small-enough e out))
+       (None None)))
+    (_ None)))
 
 ;; ---------------------------------------------------------------------------
 ;; Yield flags
@@ -903,7 +1040,7 @@
           (:let union (snd entry))
           (:subloop)
           (:for (Tuple n _) (snd union))
-          (:acc s (folding (hashset-empty) (hashset-add s n)))
+          (:acc s (folding builtin-cases (hashset-add s n)))
       => s))
   (def written
     (loop (:for d decls)
