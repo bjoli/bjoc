@@ -26,7 +26,7 @@
 (import (bjoc types))
 (import (bjoc typed-ast))
 (import (bjoc registry))
-(import (only (bjoc typed-visit) typed-fold-decl))
+(import (only (bjoc typed-visit) typed-fold-decl typed-children))
 (import (only (bjoc unify) Checker prune associated-type-at AssocResolution))
 (import (only (bjoc loop-lowering) flat-loop-entry))
 (import (only (bjoc simplify) strict-and strict-or strict-not))
@@ -166,7 +166,9 @@
                  (: arrays (List (Tuple TypedExpr Symbol)) #:mutable)
                  (: reductions (List (Tuple Symbol VectorReduction VectorMask)) #:mutable)
                  (: sink (Option VectorStore) #:mutable)
-                 (: bound (HashSet Symbol) #:mutable))))
+                 (: bound (HashSet Symbol) #:mutable)
+                 ;; The names bound to a cursor plus 1, each to its cursor.
+                 (: nexts (Map Symbol Symbol) #:mutable))))
 
 ;; ---------------------------------------------------------------------------
 ;; Types of lanes
@@ -523,13 +525,26 @@
 ;; The body
 ;; ---------------------------------------------------------------------------
 
-;; Whether `arg` is `(+ slot 1)`.
+;; Whether `arg` is `(+ slot 1)`, or a name bound to it.
 (: (-> Vx Symbol TypedExpr bool))
 (defun (next? vx slot arg)
   (match (record-ref arg node)
     ((TApply f (Cons c (Cons one Nil)) Nil)
      (and (= (local c) (Some slot)) (int-lit? one "1") (builtin? vx f "+")))
+    ((TIdent a Nil) (= (map-try-ref (record-ref vx nexts) a) (Some slot)))
     (_ #f)))
+
+;; The cursor that `v` is 1 past: `(+ cursor 1)`, or a name bound to it.
+(: (-> Vx TypedExpr (Option Symbol)))
+(defun (next-of vx v)
+  (match (record-ref v node)
+    ((TApply f (Cons c (Cons one Nil)) Nil)
+     #:when (and (int-lit? one "1") (builtin? vx f "+"))
+     (match (local c)
+       ((Some cur) #:when (cursor? vx cur) (Some cur))
+       (_ None)))
+    ((TIdent a Nil) (map-try-ref (record-ref vx nexts) a))
+    (_ None)))
 
 ;; Whether `e` is a jump back that leaves out the element: each cursor plus
 ;; 1, and each other slot as it was.
@@ -571,6 +586,9 @@
     ((TLet n #f _ v rest)
      (record-set! vx (bound (hashset-add (record-ref vx bound) n)))
      (walk-let vx env guard updated n v rest))
+    ;; A driver's end test after the first: the loop's ends hold it.
+    ((TIf test a b) #:when (end-test-if? vx test a b)
+     (walk vx env guard updated b))
     ;; `(:when-let (Some x) x*)`, and the match a `:when` makes of it.
     ((TMatch scrutinee clauses) #:when (map-empty? updated)
      (match (some-arm vx env scrutinee clauses #(skip? vx (record-ref & body)))
@@ -598,10 +616,37 @@
        => #t))
     (_ #f)))
 
+;; Whether `e` reads `n` only as the scalar element of `%vector-element`
+;; marks, and as that of one mark at least.
+(: (-> Symbol TypedExpr bool))
+(defun (marked-element? n e)
+  (: (-> TypedExpr (Tuple bool bool)))
+  (defun (scan e)
+    (match (record-ref e node)
+      ((TIdent m _) (Tuple (not (= m n)) #f))
+      ((TApply f (List sq ce x) Nil) #:when (and (named? f "%vector-element") (= (local x) (Some n)))
+       (def (Tuple ok-s _) (scan sq))
+       (def (Tuple ok-c _) (scan ce))
+       (Tuple (and ok-s ok-c) #t))
+      (_ (loop (:for c (typed-children e))
+               (:let (Tuple ok marked) (scan c))
+               (:acc all-ok (anding ok))
+               (:acc any-marked (oring marked))
+           => (Tuple all-ok any-marked)))))
+  (def (Tuple ok marked) (scan e))
+  (and ok marked))
+
 ;; `walk` of a `let` of `n` to `v`, then `rest`.
 (: (-> Vx (Map Symbol Lane) VectorMask (Map Symbol Symbol) Symbol TypedExpr TypedExpr bool))
 (defun (walk-let vx env guard updated n v rest)
   (match (record-ref v node)
+    ;; A driver's next cursor, which only the jump back reads.
+    (_ #:when (some? (next-of vx v))
+     (record-set! vx (nexts (map-set (record-ref vx nexts) n (option-ref (next-of vx v)))))
+     (walk vx env guard updated rest))
+    ;; The element a driver's step computes, which only the scalar loop
+    ;; reads, through the mark: the vector part loads it from the span.
+    (_ #:when (marked-element? n rest) (walk vx env guard updated rest))
     ;; The element of a `Contiguous` driver: the value, or an Option of it
     ;; whose None elements the valid bitmap says.
     ((TApply f (Cons sq (Cons ce (Cons _ Nil))) Nil)
@@ -695,6 +740,29 @@
 ;; The loop
 ;; ---------------------------------------------------------------------------
 
+;; Whether `(if test a b)` is a test that ends the loop: `test` is one of
+;; `end-tests`, at cursors of the loop, and neither arm jumps back.
+(: (-> Vx TypedExpr TypedExpr TypedExpr bool))
+(defun (end-test-if? vx test a b)
+  (match (end-tests vx test)
+    ((Some ends)
+     (and (loop (:for (Tuple cur _) ends) (:finish (not (cursor? vx cur)) #f) => #t)
+          (not (skip? vx a))
+          (not (skip? vx b))))
+    (None #f)))
+
+;; The tests along the spine of `e`: the `if`s whose other arm goes on, past
+;; the `let`s between them, each a test of `end-tests`.
+(: (-> Vx TypedExpr (List (Tuple Symbol TypedExpr))))
+(defun (spine-ends vx e)
+  (match (record-ref e node)
+    ((TIf test a b)
+     (match (end-tests vx test)
+       ((Some ends) #:when (and (not (skip? vx a)) (not (skip? vx b))) (list-append ends (spine-ends vx b)))
+       (_ '())))
+    ((TLet _ #f _ _ rest) (spine-ends vx rest))
+    (_ '())))
+
 ;; The tests that end the loop: `cursor >= limit`, joined by `or`.
 (: (-> Vx TypedExpr (Option (List (Tuple Symbol TypedExpr)))))
 (defun (end-tests vx e)
@@ -777,7 +845,9 @@
 ;;
 ;; The member must be the lowered form of a loop whose drivers step an int
 ;; cursor by 1: a `range`, an `Array`, or a type implementing `Contiguous`.
-;; Its test is `cursor >= limit` for each cursor, joined by `or`. Its body
+;; Its tests are `cursor >= limit`, joined by `or`, one test for each driver
+;; in clause order, with the bindings of the drivers before it between them.
+;; Its body
 ;; binds names with `let`, and puts the values in one `(array-set! out i
 ;; x)`, with `i` a cursor, or in one step of a `BlockCollector`, or in
 ;; accumulators that count or sum integers. Then it jumps back with each
@@ -803,20 +873,14 @@
   (def slots (record-ref m slots))
   (def slot-names {listing s (:for (Tuple s _) slots)})
   (def vx0 (Vx (cells c) (ch ch) (reg reg) (builtin builtin) (evidence evidence) (slots slots) (cursors '())
-               (drivers '()) (arrays '()) (reductions '()) (sink None) (bound (hashset-empty))))
-  (def (Tuple ends rest)
-    (match (Tuple (= (record-ref m locals) slot-names) (record-ref (record-ref m body) node))
-      ((Tuple #t (TIf condition _ rest))
-       (match (end-tests vx0 condition)
-         ((Some ends) (Tuple ends (Some rest)))
-         (None (Tuple '() None))))
-      (_ (Tuple '() None))))
+               (drivers '()) (arrays '()) (reductions '()) (sink None) (bound (hashset-empty)) (nexts (map-empty))))
+  (def body (record-ref m body))
+  (def ends (if (= (record-ref m locals) slot-names) (spine-ends vx0 body) '()))
   (def cursor-set (list-dedupe {listing cur (:for (Tuple cur _) ends)}))
   (def vx (record-set vx0 (cursors cursor-set)))
-  (match rest
-    ((Some body) #:when (walk vx (map-empty) MAll (map-empty) body)
-     (finish-vector-loop vx ends cursor-set))
-    (_ None)))
+  (if (and (not (list-empty? ends)) (walk vx (map-empty) MAll (map-empty) body))
+      (finish-vector-loop vx ends cursor-set)
+      None))
 
 ;; The checks after the body was walked: each cursor's limit, the type of a
 ;; lane, and the arrays that must not alias the one written.
