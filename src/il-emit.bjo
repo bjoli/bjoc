@@ -252,6 +252,9 @@
                            (: m-name string)
                            (: m-sig Sig)
                            (: m-static bool)
+                           ;; Whether a call may reach an override:
+                           ;; `virtual` and not `final`.
+                           (: m-overridable bool)
                            (: m-params (List IrType))
                            (: m-class-params (List string))
                            (: m-method-params (List string)))))
@@ -349,7 +352,17 @@
                     ;; the PDB says of each body, by row.
                     (: param-names (MutableMap int (List string)))
                     (: param-kinds (MutableMap int (List ParamKind)))
-                    (: debug (MutableMap int MethodDebug)))))
+                    (: debug (MutableMap int MethodDebug))
+                    ;; Each method with a body planned, by row: its ID and
+                    ;; its function as given and as written (`prepared`).
+                    (: planned (MutableMap int (Tuple string IrFunction IrFunction)))
+                    ;; The component of each row in the tail-call graph, with
+                    ;; 0 for any method a call may reach (`plan-tail-calls!`).
+                    (: tail-components (Array int) #:mutable)
+                    ;; The rows of the declared classes' methods by name and
+                    ;; signature (`override-key`), and by the ID of the method
+                    ;; each overrides explicitly.
+                    (: overriders (MutableMap string (List int))))))
 
 ;; A new row of `table`.
 (: (-> Em int int))
@@ -1591,6 +1604,12 @@
                     (: b-scratch (MutableMap string int))
                     (: b-tries int #:mutable)
                     (: b-return (Option (Tuple Lab int)) #:mutable)
+                    ;; The call that `emit-return` writes as a tail call
+                    ;; (`tail-prefix!`), while it writes it.
+                    (: b-tail (Option IrExpr) #:mutable)
+                    ;; The method's component in the tail-call graph, or -1
+                    ;; when it writes no tail calls (`tail-candidate?`).
+                    (: b-component int #:mutable)
                     (: b-arg-offset int)
                     (: b-params (List IrType))
                     (: b-result IrType)
@@ -2362,6 +2381,13 @@
   (def parent (parent-type declaring on))
   (def ps (instantiated-params d parent targs))
   (def t (method-token em d parent targs))
+  ;; Whether nothing follows the call: its result is the value `e` has.
+  (def plain-result?
+    (and (not (returns-by-ref? d))
+         (if (returns-void? d)
+             (void-type? (record-ref e type))
+             (and (not (void-type? (record-ref e type)))
+                  (same-ir-type? (instantiated-return d parent targs) (record-ref e type))))))
   (cond
     ((.-IsStatic d)
      (emit-args em bx xs ps)
@@ -2377,7 +2403,8 @@
        (_
         (match (Tuple (inline-helper d) targs)
           ((Tuple (Some h) (Cons elt Nil)) (emit-inline-helper em bx d h elt))
-          (_ (op-token bx ILOpCode.Call t))))))
+          (_ (tail-prefix! bx e (and plain-result? (not (.-IsInterface declaring))))
+             (op-token bx ILOpCode.Call t))))))
     (else
      (match xs
        ((Cons recv rest)
@@ -2397,7 +2424,9 @@
           (by-address
            (op-token bx ILOpCode.Constrained (type-token em rt))
            (op-token bx ILOpCode.Callvirt t))
-          (else (op-token bx ILOpCode.Callvirt t))))
+          (else
+           (tail-prefix! bx e plain-result?)
+           (op-token bx ILOpCode.Callvirt t))))
        (Nil (fail! (string-append "no receiver for " (.-Name d)))))))
   (when (and (returns-by-ref? d) (not (match (record-ref e type) ((IrByRef _) #t) (_ #f))))
     (op-token bx ILOpCode.Ldobj (type-token em (record-ref e type))))
@@ -2423,14 +2452,17 @@
   (cond
     ((record-ref om m-static)
      (emit-args em bx xs ps)
+     (tail-prefix! bx e #t)
      (op-token bx ILOpCode.Call t))
     (else
      (match xs
        ((Cons recv rest)
         (def by-address (emit-receiver em bx recv))
+        (def ctor? (= (record-ref om m-name) ".ctor"))
         (emit-args em bx rest ps)
+        (tail-prefix! bx e (not (or by-address ctor?)))
         ;; A base constructor's call is never virtual.
-        (op-token bx (if (or by-address (= (record-ref om m-name) ".ctor")) ILOpCode.Call ILOpCode.Callvirt) t))
+        (op-token bx (if (or by-address ctor?) ILOpCode.Call ILOpCode.Callvirt) t))
        (Nil (fail! (string-append "no receiver for " id))))))
   (settle em bx e (not (void-type? (record-ref e type)))))
 
@@ -2774,7 +2806,9 @@
 (defun (emit-return em bx v)
   (def il (record-ref bx b-il))
   (def result (record-ref bx b-result))
+  (when (tail-candidate? em bx v) (record-set! bx (b-tail (Some v))))
   (emit-as em bx v result)
+  (record-set! bx (b-tail None))
   (when (record-ref bx b-live)
     (cond
       ((> (record-ref bx b-tries) 0)
@@ -3136,6 +3170,8 @@
       (b-scratch (mutablemap))
       (b-tries 0)
       (b-return None)
+      (b-tail None)
+      (b-component -1)
       (b-arg-offset arg-offset)
       (b-params ps)
       (b-result result)
@@ -3534,6 +3570,271 @@
     ((Some d) (mutablemap-set! (record-ref em debug) row (record-set d (md-points '()) (md-locals '()))))
     (None (ignore 0))))
 
+;; Whether `v`, a value the method returns, is a call that may be written
+;; as a tail call, which runs in the caller's frame: `tail.`, the call, and
+;; `ret`. Bjolang promises that a call in tail position takes no stack.
+;; - A call within a `try`, `catch` or `finally` is not one: the IL allows
+;;   no tail call out of a protected region.
+;; - Neither is a call whose value is converted to the method's result.
+;; - Only a call of a Bjolang function (`IrOwnMethod`) or of a delegate
+;;   (`IrInvoke`) is one. A .NET method may look at its caller, as
+;;   `Assembly.GetCallingAssembly` does, and a tail call hides the caller.
+;; - Neither is a call that passes an address or a ref struct, which may
+;;   point into the caller's frame.
+;; - Only a call within the method's component of the tail-call graph is
+;;   one (`plan-tail-calls!`): a chain of tail calls through other methods
+;;   ends, so it takes bounded stack. The JIT inlines no call written with
+;;   `tail.`, nor any method that writes one.
+;; - The call itself writes the prefix (`tail-prefix!`), where it knows the
+;;   rest: a value-type receiver is passed by its address, and some calls
+;;   are converted after they return.
+(: (-> Em Bx IrExpr bool))
+(defun (tail-candidate? em bx v)
+  (and (>= (record-ref bx b-component) 0)
+       (= (record-ref bx b-tries) 0)
+       (same-ir-type? (record-ref v type) (record-ref bx b-result))
+       (match (record-ref v node)
+         ((ICall m xs)
+          (and (loop (:for t (tail-targets em m))
+                     (:finish (= (array-ref (record-ref em tail-components) t) (record-ref bx b-component)) #t)
+                 => #f)
+               (loop (:for x xs) (:finish (not (frame-free? x)) #f) => #t)))
+         (_ #f))))
+
+;; The nodes of the tail-call graph that a tail call of `m` may go to
+;; (`plan-tail-calls!`), none when the call needs no `tail.`.
+;; - A method of the module is the node of its row.
+;; - A virtual method of a declared class may be overridden, but only within
+;;   the module: no module derives from another's classes. Its nodes are
+;;   those of the module's methods that may override it (`overrides-of`).
+;; - A delegate's `Invoke` is node 0, which stands for any method.
+;; - A method of another module, whether the call names it by its ID or by
+;;   its .NET method, is node 0 when that module publishes that
+;;   it may reach any method by tail calls (`reaches-any?`). Otherwise the
+;;   call needs no `tail.`: modules import each other in one direction
+;;   only, so a chain of tail calls that leaves the module returns only
+;;   through node 0.
+;; - A .NET method needs none: a .NET method may look at its caller, as
+;;   `Assembly.GetCallingAssembly` does, and a tail call hides the caller.
+(: (-> Em IrMember (List int)))
+(defun (tail-targets em m)
+  (match m
+    ((IrOwnMethod on _ id _)
+     (match (mutablemap-try-ref (record-ref em own-methods) id)
+       ((Some om)
+        (if (record-ref om m-overridable)
+            (overrides-of em id om)
+            (list (token-row (record-ref om m-token)))))
+       (None (if (reaches-any? em (cast MethodBase (foreign-member! on id))) (list 0) '()))))
+    ((IrMethod mb _ _) (if (reaches-any? em mb) (list 0) '()))
+    ((IrInvoke _) (list 0))
+    (_ '())))
+
+;; The key under which `overriders` holds the rows of the methods named
+;; `name` with the signature `s`: an override has the name and the
+;; signature of the method it overrides.
+(: (-> string Sig string))
+(defun (override-key name s)
+  (string-append/3 name "/" (int->string (record-ref s s-key))))
+
+;; The rows of the module's methods that may override the virtual method
+;; `id`, `om`, itself among them: those with its name and signature, and
+;; those that override it explicitly.
+(: (-> Em string OwnMethod (List int)))
+(defun (overrides-of em id om)
+  (def by (record-ref em overriders))
+  (list-append (mutablemap-ref-or by (override-key (record-ref om m-name) (record-ref om m-sig)) '())
+               (mutablemap-ref-or by id '())))
+
+;; The name of the assembly attribute, `AssemblyMetadata`, by which a
+;; module assembly publishes the rows of its methods that may reach any
+;; method by tail calls, written in decimal and separated by spaces.
+(def tail-reach-key "BjolangTailReach")
+
+;; Whether `mb`, a method of another assembly, may reach any method by tail
+;; calls, as its assembly publishes (`tail-reach-key`).
+;; - A method of an assembly that is not a module's never does: C# writes
+;;   no `tail.`.
+;; - One of a module assembly that publishes nothing may.
+(: (-> Em MethodBase bool))
+(defun (reaches-any? em mb)
+  (def asm (.-Assembly (.-Module mb)))
+  (def name (.-FullName asm))
+  (and (string-starts-with? name "BjoMod.")
+       (match (published-tail-reach asm name)
+         ((Some rows) (mutablemap-contains? rows (token-row (.-MetadataToken (method-def mb)))))
+         (None #t))))
+
+;; `published-tail-reach`'s results, by the assembly's full name.
+;; - Each entry holds the assembly itself, compared by reference: a module
+;;   rebuilt and loaded again is another assembly of the same name.
+;; - No map of rows changes once it is here.
+(: (SharedMap string (List (Tuple Assembly (Option (MutableMap int bool))))))
+(def tail-reach-of (shared-map))
+
+;; The rows the module assembly `asm`, whose full name is `name`, publishes
+;; under `tail-reach-key`, or None when it publishes none.
+;; - Reads each assembly's once per process (`tail-reach-of`).
+(: (-> Assembly string (Option (MutableMap int bool))))
+(defun (published-tail-reach asm name)
+  (def entries (match (shared-map-try-ref tail-reach-of name) ((Some es) es) (None '())))
+  (match (loop (:for (Tuple a p) entries) (:finish (eq? a asm) (Some p)) => None)
+    ((Some p) p)
+    (None
+     (def p (loop (:for a (.GetCustomAttributes asm #f))
+                  (:let ty (.GetType a))
+                  (:finish (and (= (.-FullName ty) "System.Reflection.AssemblyMetadataAttribute")
+                                (= (.ToString (.GetValue (.GetProperty ty "Key") a)) tail-reach-key))
+                           (let ((rows (: (mutablemap) (MutableMap int bool))))
+                             (loop (:for x (string-split (.ToString (.GetValue (.GetProperty ty "Value") a)) " "))
+                                   (:when-let (Some r) (string->int x))
+                                   (:do (mutablemap-set! rows r #t)))
+                             (Some rows)))
+              => None))
+     (shared-map-set! tail-reach-of name (Cons (Tuple asm p) entries))
+     p)))
+
+;; `f`, a method's function, as its body is written: tidied, and its
+;; temporaries in shared slots, unless this is a debug build
+;; (`optimizing?`).
+(: (-> IrFunction IrFunction))
+(defun (prepare f)
+  (if (optimizing?) (share-slots (tidy f)) f))
+
+;; Whether the planned method `id`, whose function is `f`, writes tail
+;; calls: neither a static constructor nor a bjoroutine does, since the
+;; runtime makes the `ValueTask` a bjoroutine returns.
+(: (-> string IrFunction bool))
+(defun (tail-writer? id f)
+  (not (or (= id ".cctor") (record-ref f async))))
+
+;; The nodes that the tail calls of `body`, a method's body with its values
+;; returned (`returning`), may go to (`tail-targets`): the calls that
+;; `emit-return` gets, outside any `try`.
+;; - Visits the children of the commonest nodes where they stand, and those
+;;   of any other by `ir-children`, which makes a list.
+(: (-> Em IrExpr (List int)))
+(defun (tail-calls-of em body)
+  (def/mutable out Nil)
+  (: (-> IrExpr Unit))
+  (defun (visit e)
+    (match (record-ref e node)
+      ((ITryFinally _ _) (ignore 0))
+      ((ITryFault _ _) (ignore 0))
+      ((ITryCatch _ _ _ _) (ignore 0))
+      ((IReturn v)
+       (match (record-ref v node)
+         ((ICall m _) (loop (:for t (tail-targets em m)) (:do (set! out (Cons t out)))))
+         (_ (ignore 0)))
+       (visit v))
+      ((ISeq xs) (visit-all xs))
+      ((ICall _ xs) (visit-all xs))
+      ((INew _ xs) (visit-all xs))
+      ((IRead _ xs) (visit-all xs))
+      ((IWrite _ xs) (visit-all xs))
+      ((ISetLocal _ v) (visit v))
+      ((IIf c a b) (visit c) (visit a) (visit b))
+      ((IJoin entry blocks) (visit entry) (loop (:for (Tuple _ b) blocks) (:do (visit b))))
+      ((ILocal _) (ignore 0))
+      ((IArg _) (ignore 0))
+      ((ILit _) (ignore 0))
+      (_ (visit-all (ir-children e)))))
+  (: (-> (List IrExpr) Unit))
+  (defun (visit-all xs) (loop (:for x xs) (:do (visit x))))
+  (visit body)
+  out)
+
+;; Prepares each planned method's function (`prepare`), its values returned
+;; (`returning`), and finds the components of the tail-call graph, in
+;; `tail-components`.
+;; - The graph's nodes are the methods' rows and 0, which stands for any
+;;   method (`tail-targets`).
+;; - Each method has an edge to the node of each tail call it writes. Node 0
+;;   has an edge to each method: a delegate or another module may call it.
+;; - A chain of tail calls that comes back to where it started stays within
+;;   one component, so only a call within one needs `tail.`.
+(: (-> Em Unit))
+(defun (plan-tail-calls! em)
+  (def planned (record-ref em planned))
+  (def/mutable n 1)
+  (loop (:for row (mutablemap-keys planned)) (:do (when (>= row n) (set! n (+ row 1)))))
+  (def edges (: (make-array n #:fill '()) (Array (List int))))
+  (loop (:for (Tuple row entry) (mutablemap->list planned))
+        (:do (match entry
+               ((Tuple id given _)
+                (def p (prepare given))
+                (def f (record-set p (body (returning (record-ref p body)))))
+                (mutablemap-set! planned row (Tuple id given f))
+                (array-set! edges 0 (Cons row (array-ref edges 0)))
+                (when (tail-writer? id f) (array-set! edges row (tail-calls-of em (record-ref f body))))))))
+  (record-set! em (tail-components (components n edges))))
+
+;; The strongly connected component of each node of the graph of `n` nodes
+;; whose edges from node `i` are `(array-ref edges i)`, by Kosaraju's
+;; algorithm. A component is numbered by one of its nodes.
+(: (-> int (Array (List int)) (Array int)))
+(defun (components n edges)
+  (def seen (make-array n #:fill #f))
+  (def/mutable order Nil)
+  (: (-> int Unit))
+  (defun (forward v)
+    (when (not (array-ref seen v))
+      (array-set! seen v #t)
+      (loop (:for w (array-ref edges v)) (:do (forward w)))
+      (set! order (Cons v order))))
+  (loop (:for v (range 0 n)) (:do (forward v)))
+  (def back (: (make-array n #:fill '()) (Array (List int))))
+  (loop (:for v (range 0 n))
+        (:subloop)
+        (:for w (array-ref edges v))
+        (:do (array-set! back w (Cons v (array-ref back w)))))
+  (def component (make-array n #:fill -1))
+  (: (-> int int Unit))
+  (defun (backward v c)
+    (when (< (array-ref component v) 0)
+      (array-set! component v c)
+      (loop (:for w (array-ref back v)) (:do (backward w c)))))
+  (loop (:for v order) (:do (backward v v)))
+  component)
+
+;; The rows of the methods that may reach any method by tail calls, the
+;; value of `tail-reach-key`, in order.
+;; - A method in node 0's component may.
+;; - So may a virtual method when one of its overrides may: another module
+;;   calls it by the method it overrides (`tail-targets`).
+(: (-> Em string))
+(defun (tail-reach-rows em)
+  (def c (record-ref em tail-components))
+  (: (-> int bool))
+  (defun (reaches? r) (= (array-ref c r) (array-ref c 0)))
+  (def rows (: (mutablemap) (MutableMap int bool)))
+  (loop (:for r (range 1 (array-length c))) (:when (reaches? r)) (:do (mutablemap-set! rows r #t)))
+  (loop (:for (Tuple id om) (mutablemap->list (record-ref em own-methods)))
+        (:when (record-ref om m-overridable))
+        (:when (any? reaches? (overrides-of em id om)))
+        (:do (mutablemap-set! rows (token-row (record-ref om m-token)) #t)))
+  (string-join-list {listing (int->string r) (:for r (range 1 (array-length c))) (:when (mutablemap-contains? rows r))} " "))
+
+;; Whether `x`, an argument, holds nothing that may point into the caller's
+;; frame: it is not an address, and its type is neither a reference nor a
+;; ref struct such as `Span<T>`.
+(: (-> IrExpr bool))
+(defun (frame-free? x)
+  (match (record-ref x node)
+    ((IAddrLocal _) #f)
+    (_ (match (resolved (record-ref x type))
+         ((IrByRef _) #f)
+         ((IrClr c _) (not (.-IsByRefLike c)))
+         (_ #t)))))
+
+;; Writes `tail.` before the call `e`, when `emit-return` writes it as a
+;; tail call and the call allows it (`ok`).
+(: (-> Bx IrExpr bool Unit))
+(defun (tail-prefix! bx e ok)
+  (match (record-ref bx b-tail)
+    ((Some t) #:when (and ok (eq? t e)) (op bx ILOpCode.Tail))
+    (_ (ignore 0))))
+
 ;; `e`, a method's body, with each value it ends in returned where it
 ;; stands: through an `if`'s branches, a join's entry and blocks, and a
 ;; sequence's last item. A call then stands before `ret`, where the JIT can
@@ -3561,7 +3862,13 @@
 ;; temporaries in shared slots unless this is a debug build (`optimizing?`).
 (: (-> Em IrFunction int int Unit))
 (defun (emit-function! em given row arg-offset)
-  (def f (if (optimizing?) (share-slots (tidy given)) given))
+  ;; A function other than the one planned, as the entry class's resolver,
+  ;; writes no tail calls. A planned one has its values returned already
+  ;; (`plan-tail-calls!`).
+  (def planned (match (mutablemap-try-ref (record-ref em planned) row)
+                 ((Some (Tuple id g p)) #:when (eq? g given) (Some (Tuple id p)))
+                 (_ None)))
+  (def f (match planned ((Some (Tuple _ p)) p) (None (prepare given))))
   ;; A bjoroutine returns its `ValueTask`'s payload; the runtime makes the
   ;; `ValueTask`.
   (def res (if (record-ref f async)
@@ -3572,9 +3879,13 @@
                     {listing pt (:for (Tuple _ pt) (record-ref f params))}
                     res))
   (def il (record-ref bx b-il))
+  (match planned
+    ((Some (Tuple id _)) #:when (tail-writer? id f)
+     (record-set! bx (b-component (array-ref (record-ref em tail-components) row))))
+    (_ (ignore 0)))
   (record-set! bx (b-named (record-ref f locals)))
   (point! bx (record-ref (record-ref f body) range))
-  (emit-as em bx (returning (record-ref f body)) res)
+  (emit-as em bx (match planned ((Some _) (record-ref f body)) (None (returning (record-ref f body)))) res)
   (when (record-ref bx b-live) (op bx ILOpCode.Ret))
   (match (record-ref bx b-return)
     ((Some (Tuple l slot))
@@ -3664,8 +3975,10 @@
                      (None {listing (match pt ((IrByRef _) OutParam) (_ PlainParam)) (:for pt ps)})))
   (loop (:for p tps) (:with i 0 (+ i 1))
         (:do (record-set! em (generic-params (Cons (Tuple (+ (* row 2) 1) i p) (record-ref em generic-params))))))
+  (mutablemap-set! (record-ref em planned) row (Tuple id f f))
   (mutablemap-set! (record-ref em own-methods) id
                    (OwnMethod (m-token (token-of table-method row)) (m-name (record-ref f name)) (m-sig s) (m-static static)
+                              (m-overridable (= (bitwise-and attributes 96) 64))
                               (m-params ps) (m-class-params cps) (m-method-params tps))))
 
 ;; The kinds of the parameters of the entry `id` of `f`, in order.
@@ -4394,7 +4707,10 @@
               (method-sigs (mutablemap))
               (param-names (mutablemap))
               (param-kinds (mutablemap))
-              (debug (mutablemap))))
+              (debug (mutablemap))
+              (planned (mutablemap))
+              (tail-components (make-array 0 #:fill 0))
+              (overriders (mutablemap))))
   (def mb (record-ref em md))
   (def cs (record-ref m closures))
   ;; The declared classes' rows follow the closures'; they are known before
@@ -4517,7 +4833,12 @@
                     (def id (class-method-id path cps (record-ref d function)))
                     (plan-method! em method-row id (function-key id) (record-ref d function)
                                   (static-attribute? (record-ref d attributes)) cps (record-ref d attributes)
-                                  (list-contains? init-setters (record-ref (record-ref d function) name)))))
+                                  (list-contains? init-setters (record-ref (record-ref d function) name)))
+                    (def om (own-method em id))
+                    (loop (:for key (Cons (override-key (record-ref om m-name) (record-ref om m-sig))
+                                          (match (record-ref d overrides) ((Some (IrOwnMethod _ _ o _)) (list o)) (_ '()))))
+                          (:do (mutablemap-set! (record-ref em overriders) key
+                                                (Cons method-row (mutablemap-ref-or (record-ref em overriders) key '())))))))
          (loop (:for pd (record-ref k properties))
                (:do (set! property-row (+ property-row 1))
                     (mutablemap-set! (record-ref em own-properties) (string-append/4 "P:" path "." (record-ref pd name))
@@ -4527,6 +4848,7 @@
          (loop (:for tp cps) (:with i 0 (+ i 1))
                (:do (record-set! em (generic-params (Cons (Tuple (* row 2) i tp) (record-ref em generic-params))))))))
   (record-set! em (literal-base field-row))
+  (plan-tail-calls! em)
   ;; Bodies.
   (loop (:for f (record-ref m functions)) (:with row 1 (+ row 1))
         (:do (record-set! em (class-params '()) (method-params (record-ref f type-params)))
@@ -4618,6 +4940,13 @@
        (ignore (.AddCustomAttribute mb (entity-handle (token-of table-assembly 1))
                                     (entity-handle (declaration-token em ctor))
                                     (attribute-value em (list (CString "BjolangInterface") (CString "bjoi"))))))
+      ((Err e) (fail e))))
+  (let ((str-type (clr-named "System.String")))
+    (match (resolve-constructor (clr-named "System.Reflection.AssemblyMetadataAttribute") '() (list str-type str-type))
+      ((Ok ctor)
+       (ignore (.AddCustomAttribute mb (entity-handle (token-of table-assembly 1))
+                                    (entity-handle (declaration-token em ctor))
+                                    (attribute-value em (list (CString tail-reach-key) (CString (tail-reach-rows em)))))))
       ((Err e) (fail e))))
   (when debug?
     (match (resolve-constructor (clr-named "System.Diagnostics.DebuggableAttribute") '()
@@ -4741,4 +5070,5 @@
   (shared-map-clear! recorded-by-path)
   (shared-map-clear! names-by-path)
   (shared-map-clear! references-by-path)
-  (shared-map-clear! assembly-kinds))
+  (shared-map-clear! assembly-kinds)
+  (shared-map-clear! tail-reach-of))
