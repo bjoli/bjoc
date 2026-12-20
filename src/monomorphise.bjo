@@ -155,7 +155,7 @@
 ;;   type is discharged once its implementor is concrete.
 (: (-> Checker Registry SrcRange (Map Symbol HMType) FType (Option FType)))
 (defun (specialise-type ch reg r subst ft)
-  (spell-type ch reg #f r (subst-hm subst (resolve-type-annotation reg ft))))
+  (spell-type ch reg #t r (subst-hm subst (resolve-type-annotation reg ft))))
 
 ;; ---------------------------------------------------------------------------
 ;; What may be specialised
@@ -358,13 +358,46 @@
 ;; Demand
 ;; ---------------------------------------------------------------------------
 
-;; One instantiation a call asked for: the callee, the copy's name, the
-;; scheme's variables with what the call gave them, and the qualified name of
-;; an imported pre-specialised copy when one matches.
+;; One instantiation a call asked for:
+;; - `callee`: the generic function being called.
+;; - `copy`: the copy's deterministic name (keyed by constrained type args).
+;; - `bindings`: each scheme variable mapped to its concrete type (if
+;;   constrained) or to itself `(TVar v)` (if unconstrained).
+;; - `copy-vars`: the remaining unconstrained type parameters of `copy`, in
+;;   `generalize` (first-appearance) order.
+;; - `call-targs`: the call site's type arguments for `copy-vars`.
+;; - `pre-specialised`: the qualified name of an imported pre-specialised copy
+;;   when one matches.
 (type (: Demand (Record (: callee Symbol)
                         (: copy Symbol)
                         (: bindings (List (Tuple Symbol HMType)))
+                        (: copy-vars (List Symbol))
+                        (: call-targs (List HMType))
                         (: pre-specialised (Option Symbol)))))
+
+;; The bare names of scheme type variables mentioned in any trait constraint
+;; (its target or any associated-type pin).
+(: (-> Checker Registry (List TraitConstraint) (HashSet Symbol)))
+(defun (constrained-var-set ch reg constraints)
+  (def/mutable out (: (hashset-empty) (HashSet Symbol)))
+  (loop (:for c constraints)
+        (:do (loop (:for v (free-tvars ch reg (record-ref c target)))
+                   (:do (set! out (hashset-add out (bare-var v)))))
+             (loop (:for (Tuple _ pt) (record-ref c pins))
+                   (:subloop)
+                   (:for v (free-tvars ch reg pt))
+                   (:do (set! out (hashset-add out (bare-var v)))))))
+  out)
+
+;; Distinct symbols in order of first appearance (matches `generalize`).
+(: (-> (List Symbol) (List Symbol)))
+(defun (distinct-vars xs)
+  (def/mutable seen (: (hashset-empty) (HashSet Symbol)))
+  (loop (:for x xs)
+        (:when (not (hashset-contains? seen x)))
+        (:do (set! seen (hashset-add seen x)))
+        (:acc out (listing x))
+    => out))
 
 ;; Whether `trait` has an implementation for `t`, recursively checking the
 ;; implementation's own constraints.
@@ -385,8 +418,9 @@
 ;;   so that the two agree.
 ;; - A qualified name is a copy's call of an imported candidate; it is taken
 ;;   only when the qualifier is the candidate's origin.
-;; - Every type argument must be ground, and every constraint must have an
-;;   implementation at them.
+;; - Every constrained type argument must be ground, and every constraint
+;;   must have an implementation at them. Unconstrained type variables stay
+;;   generic parameters of the copy.
 (: (-> Checker Env (Map Symbol Candidate) Symbol (List HMType) (Option Demand)))
 (defun (demand-of ch env cands name targs)
   (def reg (record-ref env registry))
@@ -413,34 +447,60 @@
             (def scheme-vars (scheme-type-vars ch scheme))
             (if (or (list-empty? constraints)
                     (not (= (list-length scheme-vars) (list-length targs)))
-                    (list-empty? targs)
-                    (not (loop (:for t targs) (:finish (not (ground? t)) #f) => #t)))
+                    (list-empty? targs))
                 None
                 (let ()
-                  (def resolved {listing (prune ch reg t) (:for t targs)})
-                  (def at-call
-                    (loop (:for v scheme-vars) (:for t resolved) (:acc out (mapping (Tuple (bare-var v) t))) => out))
-                  (if (not (loop (:for c constraints)
-                                 (:finish (not (satisfiable-constraint? ch reg (record-ref c trait)
-                                                                        (subst-hm at-call (record-ref c target)))) #f)
-                             => #t))
+                  (def cset (constrained-var-set ch reg constraints))
+                  (def constrained-pairs
+                    (loop (:for v scheme-vars)
+                          (:for t targs)
+                          (:when (hashset-contains? cset (bare-var v)))
+                          (:acc out (listing (Tuple v t)))
+                      => out))
+                  (if (or (list-empty? constrained-pairs)
+                          (not (loop (:for (Tuple _ t) constrained-pairs) (:finish (not (ground? t)) #f) => #t)))
                       None
-                      (match (traverse type-key resolved)
-                        ((Some keys)
-                         (def pre-spec
-                           (match (Tuple (record-ref cand origin) (record-ref cand original) (record-ref cand inline))
-                             ((Tuple (Some origin-mod) (Some orig-name) #f)
-                              (match (map-try-ref (record-ref reg imported-specialisations) (Tuple origin-mod orig-name keys))
-                                ((Some q-copy) (if (names-has-key? (record-ref env bindings) q-copy) (Some q-copy) None))
-                                (None None)))
-                             (_ None)))
-                         (Some (Demand (callee key)
-                                       (copy (copy-name bare keys))
-                                       (bindings (loop (:for v scheme-vars) (:for t resolved)
-                                                       (:acc out (listing (Tuple v t)))
-                                                   => out))
-                                       (pre-specialised pre-spec))))
-                        (None None)))))))))))
+                      (let ()
+                        (def constrained-resolved {listing (prune ch reg t) (:for (Tuple _ t) constrained-pairs)})
+                        (def at-call
+                          (loop (:for (Tuple v _) constrained-pairs)
+                                (:for t constrained-resolved)
+                                (:acc out (mapping (Tuple (bare-var v) t)))
+                            => out))
+                        (if (not (loop (:for c constraints)
+                                       (:finish (not (satisfiable-constraint? ch reg (record-ref c trait)
+                                                                              (subst-hm at-call (record-ref c target)))) #f)
+                                   => #t))
+                            None
+                            (match (traverse type-key constrained-resolved)
+                              ((Some keys)
+                               (def copy-hm (prune ch reg (subst-hm at-call (scheme-type scheme))))
+                               (def copy-vars (distinct-vars (free-tvars ch reg copy-hm)))
+                               (def call-arg-map
+                                 (loop (:for v scheme-vars)
+                                       (:for t targs)
+                                       (:acc out (mapping (Tuple (bare-var v) (prune ch reg t))))
+                                   => out))
+                               (def call-targs {listing (map-ref call-arg-map (bare-var v)) (:for v copy-vars)})
+                               (def bindings-list
+                                 {listing (match (map-try-ref at-call (bare-var v))
+                                            ((Some t) (Tuple v t))
+                                            (None (Tuple v (TVar v))))
+                                          (:for v scheme-vars)})
+                               (def pre-spec
+                                 (match (Tuple (record-ref cand origin) (record-ref cand original) (record-ref cand inline))
+                                   ((Tuple (Some origin-mod) (Some orig-name) #f)
+                                    (match (map-try-ref (record-ref reg imported-specialisations) (Tuple origin-mod orig-name keys))
+                                      ((Some q-copy) (if (names-has-key? (record-ref env bindings) q-copy) (Some q-copy) None))
+                                      (None None)))
+                                   (_ None)))
+                               (Some (Demand (callee key)
+                                             (copy (copy-name bare keys))
+                                             (bindings bindings-list)
+                                             (copy-vars copy-vars)
+                                             (call-targs call-targs)
+                                             (pre-specialised pre-spec))))
+                              (None None)))))))))))))
 
 ;; The instantiations the calls in `decls` ask for, by copy name. A name two
 ;; instantiations claim is dropped. Calls covered by an imported
@@ -512,8 +572,8 @@
        (def spec-sig
          (match hm
            ((TFun mandatory ret eff _)
-            (match (Tuple (traverse #(spell-type ch reg #f sig-range (subst-hm subst &)) mandatory)
-                          (spell-type ch reg #f sig-range (subst-hm subst ret)))
+            (match (Tuple (traverse #(spell-type ch reg #t sig-range (subst-hm subst &)) mandatory)
+                          (spell-type ch reg #t sig-range (subst-hm subst ret)))
               ((Tuple (Some m) (Some ret*))
                (def colour (if (= eff EAsync) Suspending Ordinary))
                (Some (TArrow m '() None ret* colour sig-range)))
@@ -522,7 +582,8 @@
        (match (Tuple spec-sig origin (record-ref cand original))
          ((Tuple (Some sig) (Some o) (Some original))
           (def made
-            (match (try (instantiate-defun cx env (function-key o original) copy (resolve-type-annotation reg sig)
+            (match (try (instantiate-defun cx env (function-key o original) copy (record-ref demand copy-vars)
+                                           (resolve-type-annotation reg sig)
                                            (record-ref demand bindings))
                         #:catch (System.Exception))
               ((Ok m) m)
@@ -550,7 +611,7 @@
   ;; fails to check.
   (defun (type-subst)
     (loop (:for (Tuple v t) (map->list subst))
-          (:when-let (Some ft) (spell-type ch reg #f sig-range t))
+          (:when-let (Some ft) (spell-type ch reg #t sig-range t))
           (:acc out (mapping (Tuple v ft)))
       => out))
   ;; `checked` with the copy of a function written `#:inline` filed as a
@@ -560,6 +621,10 @@
   (defun (with-template checked)
     (if (record-ref cand inline)
         (let ()
+          (def concrete-bindings
+            {listing (Tuple v t)
+                     (:for (Tuple v t) (record-ref demand bindings))
+                     (:when (match t ((TVar _) #f) (_ #t)))})
           (def template
             (InlineTemplate (params (mandatory-names (record-ref cand args)))
                             (keywords '())
@@ -570,7 +635,7 @@
                             (inline #t)
                             (imported #f)
                             (copy-of (match (record-ref cand original)
-                                       ((Some o) (Some (Tuple o copy (record-ref demand bindings))))
+                                       ((Some o) (Some (Tuple o copy concrete-bindings)))
                                        (None None)))))
           (def creg (record-ref checked registry))
           (record-set checked
@@ -581,10 +646,12 @@
   (match (Tuple signature typed)
     ((Tuple _ (Some (Tuple params ret effect body)))
      (def fun-type (tfun {listing t (:for (Tuple _ t) params)} ret effect))
-     (def bound (bind-function copy (Binding (scheme (Mono fun-type)) (mutable #f))
+     (def copy-vars (record-ref demand copy-vars))
+     (def copy-scheme (if (list-empty? copy-vars) (Mono fun-type) (Poly copy-vars '() fun-type)))
+     (def bound (bind-function copy (Binding (scheme copy-scheme) (mutable #f))
                                (FunMeta (mandatory-count (list-length params)) (keyword-params '()) (rest-param None))
                                #f env))
-     (def d (TDefun copy '() params '() None ret effect body (record-ref cand def-range)))
+     (def d (TDefun copy copy-vars params '() None ret effect body (record-ref cand def-range)))
      (Some (Tuple (with-template bound) (list (separate (map-decl #(apply-qualification (record-ref cand qualification) &) d))))))
     ((Tuple None _) None)
     ;; An own-module function's copy is checked again from its source.
@@ -614,14 +681,15 @@
        ((TIdent name targs)
         (match (demand-of ch env cands name targs)
           ((Some d)
+           (def targs* (record-ref d call-targs))
            (match (record-ref d pre-specialised)
              ((Some q-copy)
-              (with-node e (TApply (with-node target (TIdent q-copy '())) args kw)))
+              (with-node e (TApply (with-node target (TIdent q-copy targs*)) args kw)))
              (None
               (match (map-try-ref made (record-ref d copy))
                 ((Some kept)
                  (if (= (record-ref kept bindings) (record-ref d bindings))
-                     (with-node e (TApply (with-node target (TIdent (record-ref d copy) '())) args kw))
+                     (with-node e (TApply (with-node target (TIdent (record-ref d copy) targs*)) args kw))
                      e))
                 (None e)))))
           (None e)))
@@ -723,6 +791,9 @@
                 (:let scheme (record-ref binding scheme))
                 (:let constraints (scheme-constraints scheme))
                 (:let scheme-vars (scheme-type-vars ch scheme))
+                (:let cset (constrained-var-set ch (record-ref env0 registry) constraints))
+                (:let constrained-vars {listing v (:for v scheme-vars) (:when (hashset-contains? cset (bare-var v)))})
+                (:let bare-constrained-vars {listing (bare-var v) (:for v constrained-vars)})
                 (:let bare-scheme-vars {listing (bare-var v) (:for v scheme-vars)})
                 (:subloop)
                 (:for inst insts)
@@ -744,7 +815,11 @@
                                                           ((not (list-contains? bare-scheme-vars bv))
                                                            (fail (str "Error in (:specialise " target-str ") at " pos
                                                                       ": unknown type variable '%" (symbol->string bv)
-                                                                      "' (expected " (string-join-list {listing (string-append "%" (symbol->string v)) (:for v bare-scheme-vars)} ", ") ").")))
+                                                                      "' (expected " (string-join-list {listing (string-append "%" (symbol->string v)) (:for v bare-constrained-vars)} ", ") ").")))
+                                                          ((not (list-contains? bare-constrained-vars bv))
+                                                           (fail (str "Error in (:specialise " target-str ") at " pos
+                                                                      ": type variable '%" (symbol->string bv)
+                                                                      "' is unconstrained and stays generic; omit it from (:specialise ...).")))
                                                           (else
                                                            (def hm (prune ch reg (resolve-type-annotation reg ftype)))
                                                            (when (or (not (list-empty? (free-vars ch reg hm)))
@@ -753,11 +828,11 @@
                                                                         ": type for '%" (symbol->string bv) "' must be concrete (no free type variables).")))
                                                            (map-set m bv hm)))))
                                      => m))
-                                 (loop (:for bv bare-scheme-vars)
+                                 (loop (:for bv bare-constrained-vars)
                                        (:do (unless (map-has-key? provided bv)
                                               (fail (str "Error in (:specialise " target-str ") at " pos
                                                          ": missing type binding for '%" (symbol->string bv) "'.")))))
-                                 (def resolved {listing (map-ref provided (bare-var v)) (:for v scheme-vars)})
+                                 (def resolved {listing (map-ref provided (bare-var v)) (:for v constrained-vars)})
                                  (loop (:for c constraints)
                                        (:let tr (record-ref c trait))
                                        (:let t (subst-hm provided (record-ref c target)))
@@ -772,10 +847,19 @@
                                      (None (fail (str "Error in (:specialise " target-str ") at " pos
                                                       ": cannot form a specialisation key for the given types.")))))
                                  (def copy (copy-name target keys))
-                                 (def bindings-list (loop (:for v scheme-vars) (:for t resolved)
-                                                          (:acc out (listing (Tuple v t)))
-                                                      => out))
-                                 (def demand (Demand (callee target) (copy copy) (bindings bindings-list) (pre-specialised None)))
+                                 (def copy-hm (prune ch reg (subst-hm provided (scheme-type scheme))))
+                                 (def copy-vars (distinct-vars (free-tvars ch reg copy-hm)))
+                                 (def bindings-list
+                                   {listing (match (map-try-ref provided (bare-var v))
+                                              ((Some t) (Tuple v t))
+                                              (None (Tuple v (TVar v))))
+                                            (:for v scheme-vars)})
+                                 (def demand (Demand (callee target)
+                                                     (copy copy)
+                                                     (bindings bindings-list)
+                                                     (copy-vars copy-vars)
+                                                     (call-targs {listing (TVar v) (:for v copy-vars)})
+                                                     (pre-specialised None)))
                                  (match (map-try-ref made copy)
                                    ((Some existing)
                                     (if (= (record-ref existing bindings) bindings-list)
