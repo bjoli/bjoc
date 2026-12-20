@@ -332,7 +332,7 @@ def test_no_dependencies(work, c):
     # program and a project names no file.
     write(app / "src" / "main.bjo",
           '(import (std prelude))\n'
-          '(defun (main args) (println (string-join args ",")) 0)\n')
+          '(defun (main args) (println (string-join {vecing a (:for a args)} ",")) 0)\n')
     with_args = run_bjo(app, "run", ".", "a", "b")
     c.says("bjo run . passes arguments to the program", with_args, "a,b")
 

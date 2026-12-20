@@ -121,14 +121,14 @@ def expect(name, ok, detail=""):
 
 BROKEN = """(import (std prelude))
 
-(: main (-> (Vec string) int))
+(: main (-> (IArray string) int))
 (defun (main args)
   (+ 1 "two"))
 """
 
 FIXED = """(import (std prelude))
 
-(: main (-> (Vec string) int))
+(: main (-> (IArray string) int))
 (defun (main args)
   (+ 1 2))
 """
@@ -159,7 +159,7 @@ SYMBOLS = """(import (std prelude))
 (: double (-> int int))
 (defun (double n) (* 2 n))
 
-(: main (-> (Vec string) int))
+(: main (-> (IArray string) int))
 (defun (main args)
   (double (area (Circle unit-size)))
   (list-map double (list 1 2 3))
@@ -330,7 +330,7 @@ DOCUMENTED = """(import (std prelude))
 (: squeeze (-> int int int int))
 (defun (squeeze lo hi x) (max lo (min hi x)))
 
-(: main (-> (Vec string) int))
+(: main (-> (IArray string) int))
 (defun (main args) (squeeze 0 10 12))
 """
 
@@ -386,7 +386,7 @@ CONSTRAINED = """(import (std prelude)
 (: (-> %a int) (where (Sized %a)))
 (defun (twice x) (* 2 (size x)))
 
-(: main (-> (Vec string) int))
+(: main (-> (IArray string) int))
 (defun (main args)
   (ignore (+milliseconds (now) 5L))
   (twice "ab"))
@@ -428,7 +428,7 @@ COMPLETING = """(import (std prelude))
 
 (defun (list-unwind xs) xs)
 
-(: main (-> (Vec string) int))
+(: main (-> (IArray string) int))
 (defun (main args)
   ;; list-u
   (list-u
@@ -1663,7 +1663,7 @@ CHAIN_MACROS = """;; Two macros, one expanding to the other.
 
 CHAIN = """(import "chain-macros.bjo")
 
-(: main (-> (Vec string) int))
+(: main (-> (IArray string) int))
 (defun (main args)
   (twice 21))
 """
@@ -1725,7 +1725,7 @@ GREET = """(import (std prelude))
 USES_GREET = """(import (std prelude))
 (import (mylib greet))
 
-(: main (-> (Vec string) int))
+(: main (-> (IArray string) int))
 (defun (main args)
   (println (greet "you"))
   0)
