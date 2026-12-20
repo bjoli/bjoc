@@ -126,6 +126,12 @@ internal static class MainExit
         System.Threading.Volatile.Write(ref s_phase, Draining);
         var main = s_main;
         if (main is null || main.Token.IsCompleted) return;
+        // The count holds the body and the fibers. With the body alone, no
+        // fiber is left that could start another or fail, so the close does
+        // not wait and the grace period cannot start. Starting a thread costs
+        // about 0.1 ms, which a program that runs main again and again, such
+        // as a benchmark, would pay on each call.
+        if (main.RunningChildren <= 1) return;
         // Polls, because a wait on the token would be a fiber's business.
         var watcher = new System.Threading.Thread([NonUserCode] () => {
             while (System.Threading.Volatile.Read(ref s_phase) == Draining) {
