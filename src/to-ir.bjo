@@ -34,7 +34,7 @@
               access-key literal-key decision-number))
 (import (only (bjoc ast) SrcRange TypeDef TypeDefKind SpawnKind))
 (import (only (bjoc fail) fail format-pos))
-(import (only (bjoc literals) unit-type bool-type int-type uint-type obj-type long-type double-type literal-digits real-literal?))
+(import (only (bjoc literals) unit-type bool-type int-type uint-type obj-type long-type ulong-type double-type literal-digits real-literal?))
 (import (only (bjoc vector-loop) VectorExpr VectorMask VectorReduction VectorLimit VectorDriver VectorSink VectorStore VectorLoop
               all-mask? vector-lane-type))
 (import (only (bjoc loop-lowering) flat-loop-entry))
@@ -3952,10 +3952,13 @@
      (match (occ-value mx o known)
        ((Tuple stores v k2)
         (after stores
-               (loop (:for (Tuple l x) (list-reverse cases))
-                     (:acc rest (folding (decide mx other k2)
-                                         (mk t r (IIf (equal mx o v (literal-value mx o l)) (decide mx x k2) rest))))
-                 => rest)))))
+               (match (try-literal-switch mx o v cases other k2)
+                 ((Some switched) switched)
+                 (None
+                  (loop (:for (Tuple l x) (list-reverse cases))
+                        (:acc rest (folding (decide mx other k2)
+                                            (mk t r (IIf (equal mx o v (literal-value mx o l)) (decide mx x k2) rest))))
+                    => rest)))))))
     ((DTest _ o test yes no)
      (match (occ-value mx o known)
        ((Tuple stores v k2) (after stores (test-branch mx o v test yes no k2)))))
@@ -4087,6 +4090,304 @@
                  (list-append {listing (Tuple l (enter k x)) (:for (Tuple l k x) labelled)}
                               (match rest ((Some (Tuple l x)) (list (Tuple l (decide mx x known)))) (None '()))))))
 
+;; Thresholds for `DLiteral` dispatch (strings and integer/char/long keys).
+(def dispatch-min-cases 4)
+(def dispatch-max-span 64)
+(def string-split-max-depth 4)
+(def dispatch-node-budget 128)
+
+;; Shared integer/64-bit dispatcher for `DLiteral`:
+;; - Sorts `arms` deterministically by key (`bigint`).
+;; - Uses a linear `if` chain for <= 3 arms or when `budget` is exhausted.
+;; - Uses an IL `switch` jump table when `(max - min) <= dispatch-max-span`
+;;   (with an explicit range check + `conv.i4` for `long`).
+;; - Uses binary search at the median when `(max - min) > dispatch-max-span`,
+;;   so dense sub-ranges still lower to `switch`.
+;; - All misses jump to `fallback` in the enclosing `IJoin`.
+(: (-> Mx HMType IrType IrExpr (List (Tuple bigint IrExpr)) int int bool (Option IrExpr)))
+(defun (dispatch-int mx key-ht key-ir-t key-expr arms fallback budget use-switch?)
+  (def fx (record-ref mx fx))
+  (def r (record-ref mx range))
+  (def t (record-ref mx result))
+  (def int-t (irt fx int-type))
+  (def bool-t (irt fx bool-type))
+  (def is-long (= key-ht long-type))
+  (: (-> IrExpr))
+  (defun (fail-goto) (mk t r (IGoto fallback)))
+  (: (-> bigint IrExpr))
+  (defun (num-lit v)
+    (mk key-ir-t r (ILit (CNumber (bigint->string v) key-ir-t))))
+  (match (Tuple (resolve-operator (record-ref fx cells) (record-ref fx reg) "op_Equality" (list key-ht key-ht) bool-type)
+                (resolve-operator (record-ref fx cells) (record-ref fx reg) "op_LessThan" (list key-ht key-ht) bool-type)
+                (resolve-operator (record-ref fx cells) (record-ref fx reg) "op_Subtraction" (list key-ht key-ht) key-ht)
+                (resolve-operator (record-ref fx cells) (record-ref fx reg) "op_GreaterThanOrEqual" (list key-ht key-ht) bool-type)
+                (resolve-operator (record-ref fx cells) (record-ref fx reg) "op_LessThanOrEqual" (list key-ht key-ht) bool-type))
+    ((Tuple (Ok eq-m) (Ok lt-m) (Ok sub-m) (Ok ge-m) (Ok le-m))
+     ;; Deduplicate (first arm wins) and sort deterministically by key.
+     (def arm-map (mutablemap))
+     (def uniq-keys
+       (loop (:for (Tuple k arm) arms)
+             (:let seen (mutablemap-contains? arm-map k))
+             (:do (when (not seen) (mutablemap-set! arm-map k arm)))
+             (:acc ks (folding '() (if seen ks (Cons k ks))))
+         => ks))
+     (def sorted-keys (list-sort uniq-keys))
+     (def sorted-arr
+       (let ((a (make-array (list-length sorted-keys))))
+         (loop (:for k sorted-keys)
+               (:with i 0 (+ i 1))
+               (:do (array-set! a i (Tuple k (mutablemap-ref-or arm-map k (fail-goto))))))
+         a))
+     (: (-> int int int IrExpr))
+     (defun (emit-range lo hi rem)
+       (def count (- hi lo))
+       (cond
+         ((<= count 0) (fail-goto))
+         ((or (<= count 3) (<= rem 0))
+          (loop (:for i (range lo hi))
+                (:acc idxs (folding '() (Cons i idxs)))
+            => (loop (:for i idxs)
+                     (:let (Tuple k arm) (array-ref sorted-arr i))
+                     (:acc rest (folding (fail-goto)
+                                         (mk t r (IIf (mk bool-t r (ICall eq-m (list key-expr (num-lit k))))
+                                                      arm
+                                                      rest))))
+                 => rest)))
+         (else
+          (def min-k (match (array-ref sorted-arr lo) ((Tuple k _) k)))
+          (def max-k (match (array-ref sorted-arr (- hi 1)) ((Tuple k _) k)))
+          (def span (- max-k min-k))
+          (if (and use-switch? (<= span (cast bigint dispatch-max-span)))
+              (let ((span-i (cast int span))
+                    (slot-map (mutablemap)))
+                (def labelled
+                  {listing (match (array-ref sorted-arr i)
+                             ((Tuple k arm)
+                              (def l (new-label fx))
+                              (mutablemap-set! slot-map (cast int (- k min-k)) l)
+                              (Tuple l arm)))
+                           (:for i (range lo hi))})
+                (def targets
+                  {listing (mutablemap-ref-or slot-map i fallback)
+                           (:for i (range 0 (+ span-i 1)))})
+                (def diff
+                  (if (= min-k (cast bigint 0))
+                      key-expr
+                      (mk key-ir-t r (ICall sub-m (list key-expr (num-lit min-k))))))
+                (def sw
+                  (if is-long
+                      (let ((idx32 (mk int-t r (ICast int-t diff))))
+                        (def jump (in-order r (list (mk void-type r (ISwitch idx32 targets)) (fail-goto))))
+                        (mk t r (IIf (mk bool-t r (ICall ge-m (list key-expr (num-lit min-k))))
+                                     (mk t r (IIf (mk bool-t r (ICall le-m (list key-expr (num-lit max-k))))
+                                                  jump
+                                                  (fail-goto)))
+                                     (fail-goto))))
+                      (in-order r (list (mk void-type r (ISwitch diff targets)) (fail-goto)))))
+                (mk t r (IJoin sw labelled)))
+              (let ((mid (+ lo (quotient count 2)))
+                    (mid-k (match (array-ref sorted-arr (+ lo (quotient count 2))) ((Tuple k _) k)))
+                    (half (quotient (- rem 1) 2)))
+                (mk t r (IIf (mk bool-t r (ICall lt-m (list key-expr (num-lit mid-k))))
+                             (emit-range lo mid half)
+                             (emit-range mid hi half))))))))
+     (Some (emit-range 0 (array-length sorted-arr) budget)))
+    (_ None)))
+
+;; Dispatches a `DLiteral` via `try-string-switch` or `try-int-switch`.
+(: (-> Mx Occ IrExpr (List (Tuple Literal Decision)) Decision (List string) (Option IrExpr)))
+(defun (try-literal-switch mx o v cases other known)
+  (if (< (list-length cases) dispatch-min-cases)
+      None
+      (match (try-string-switch mx o v cases other known)
+        ((Some e) (Some e))
+        (None (try-int-switch mx o v cases other known)))))
+
+;; Dispatches a string-literal `DLiteral` by UTF-8 byte length (via
+;; `dispatch-int`) and, inside each length bucket, by distinguishing byte
+;; indices (recursing up to `string-split-max-depth` within the node budget).
+;; - Length-0 and length-1 buckets skip `Utf8String::op_Equality` completely.
+;; - Emits `other` once in a shared fallback block targeted by all misses.
+(: (-> Mx Occ IrExpr (List (Tuple Literal Decision)) Decision (List string) (Option IrExpr)))
+(defun (try-string-switch mx o v cases other known)
+  (def fx (record-ref mx fx))
+  (def r (record-ref mx range))
+  (def t (record-ref mx result))
+  (def on (irt fx (runtime fx (record-ref o type))))
+  (def int-t (irt fx int-type))
+  (def byte-t (clr-named "System.Byte"))
+  (: (-> (List (Tuple Literal Decision)) (Option (List (Tuple string Decision)))))
+  (defun (extract-strings cs)
+    (loop (:for (Tuple l x) cs)
+          (:acc out (folding (Some '())
+                             (match (Tuple out l)
+                               ((Tuple (Some acc) (LString s)) (Some (Cons (Tuple s x) acc)))
+                               (_ None))))
+      => (match out ((Some acc) (Some (list-reverse acc))) (None None))))
+  (if (not (= on (clr-named "BjoString.Utf8String")))
+      None
+      (match (extract-strings cases)
+        (None None)
+        ((Some entries)
+         (match (Tuple (resolve-data-member #f "ByteLength" on)
+                       (resolve-instance-method on "ByteAt" (list int-t)))
+           ((Tuple (Ok len-m) (Ok byte-at-m))
+            (def buckets (mutablemap))
+            (def lens-rev
+              (loop (:for (Tuple s x) entries)
+                    (:let n (string-length s))
+                    (:let prev (mutablemap-try-ref buckets n))
+                    (:do (mutablemap-set! buckets n
+                                          (Cons (Tuple s x) (match prev ((Some ps) ps) (None '())))))
+                    (:acc ls (folding '() (match prev ((Some _) ls) (None (Cons n ls)))))
+                => ls))
+            (def lens (list-reverse lens-rev))
+            (def fallback (new-label fx))
+            (: (-> IrExpr))
+            (defun (fail-goto) (mk t r (IGoto fallback)))
+            (: (-> (List (Tuple string Decision)) IrExpr))
+            (defun (eq-chain es)
+              (loop (:for (Tuple s x) (list-reverse es))
+                    (:acc rest (folding (fail-goto)
+                                        (mk t r (IIf (equal mx o v (literal-value mx o (LString s)))
+                                                     (decide mx x known)
+                                                     rest))))
+                => rest))
+            (: (-> int (List int) bool))
+            (defun (in-list? x xs)
+              (loop (:for y xs) (:finish (= x y) #t) => #f))
+            ;; Returns `(Tuple best-idx distinct-count)` over `[0, len) \ used`.
+            (: (-> int (List (Tuple string Decision)) (List int) (Tuple int int)))
+            (defun (best-byte-index len es used)
+              (loop (:for i (range 0 len))
+                    (:when (not (in-list? i used)))
+                    (:let seen (mutablemap))
+                    (:do (loop (:for (Tuple s _) es)
+                               (:do (mutablemap-set! seen (cast int (.ByteAt s i)) #t))))
+                    (:let cnt (mutablemap-length seen))
+                    (:acc best (folding (Tuple 0 0)
+                                        (match best
+                                          ((Tuple _ best-cnt)
+                                           (if (> cnt best-cnt) (Tuple i cnt) best)))))
+                => best))
+            (: (-> int (List (Tuple string Decision)) int (List int) int IrExpr))
+            (defun (bucket-code len es depth used rem)
+              (cond
+                ((= len 0)
+                 (match es ((Cons (Tuple _ x) _) (decide mx x known)) (Nil (fail-goto))))
+                ((= len 1)
+                 ;; For 1-byte strings, ByteLength == 1 && ByteAt(0) == b proves equality.
+                 (def bn (new-local fx "__b" byte-t #t))
+                 (def read-b (mk byte-t r (ICall byte-at-m (list v (int-const r 0)))))
+                 (def b-arms {listing (Tuple (cast bigint (cast int (.ByteAt s 0))) (decide mx x known))
+                                      (:for (Tuple s x) es)})
+                 (match (dispatch-int mx int-type int-t (mk byte-t r (ILocal bn)) b-arms fallback rem #t)
+                   ((Some d) (in-order r (list (mk void-type r (ISetLocal bn read-b)) d)))
+                   (None (eq-chain es))))
+                ((or (<= (list-length es) 1) (>= depth string-split-max-depth) (<= rem 0))
+                 (eq-chain es))
+                (else
+                 (match (best-byte-index len es used)
+                   ((Tuple idx distinct)
+                    (if (< distinct 2)
+                        (eq-chain es)
+                        (let ((sub-map (mutablemap)))
+                          (def b-order-rev
+                            (loop (:for (Tuple s x) es)
+                                  (:let bv (cast int (.ByteAt s idx)))
+                                  (:let prev (mutablemap-try-ref sub-map bv))
+                                  (:do (mutablemap-set! sub-map bv
+                                                        (Cons (Tuple s x) (match prev ((Some ps) ps) (None '())))))
+                                  (:acc bs (folding '() (match prev ((Some _) bs) (None (Cons bv bs)))))
+                              => bs))
+                          (def bn (new-local fx "__b" byte-t #t))
+                          (def read-b (mk byte-t r (ICall byte-at-m (list v (int-const r idx)))))
+                          (def child-rem (quotient (- rem 1) (max 1 distinct)))
+                          (def b-arms
+                            {listing (Tuple (cast bigint bv)
+                                            (bucket-code len (list-reverse (mutablemap-ref-or sub-map bv '()))
+                                                         (+ depth 1) (Cons idx used) child-rem))
+                                     (:for bv (list-reverse b-order-rev))})
+                          (match (dispatch-int mx int-type int-t (mk byte-t r (ILocal bn)) b-arms fallback rem #t)
+                            ((Some d) (in-order r (list (mk void-type r (ISetLocal bn read-b)) d)))
+                            (None (eq-chain es))))))))))
+            (def len-n (new-local fx "__len" int-t #t))
+            (def read-len (mk int-t r (IRead len-m (list v))))
+            (def bucket-rem (quotient dispatch-node-budget (max 1 (list-length lens))))
+            (def len-arms
+              {listing (Tuple (cast bigint n)
+                              (bucket-code n (list-reverse (mutablemap-ref-or buckets n '())) 0 '() bucket-rem))
+                       (:for n lens)})
+            (match (dispatch-int mx int-type int-t (mk int-t r (ILocal len-n)) len-arms fallback dispatch-node-budget #t)
+              ((Some dispatched)
+               (def entry (in-order r (list (mk void-type r (ISetLocal len-n read-len)) dispatched)))
+               (Some (mk t r (IJoin entry (list (Tuple fallback (decide mx other known)))))))
+              (None None)))
+           (_ None))))))
+
+;; Dispatches an integer, `BjoChar`, or `long` `DLiteral` through `dispatch-int`.
+(: (-> Mx Occ IrExpr (List (Tuple Literal Decision)) Decision (List string) (Option IrExpr)))
+(defun (try-int-switch mx o v cases other known)
+  (def fx (record-ref mx fx))
+  (def r (record-ref mx range))
+  (def t (record-ref mx result))
+  (def on (irt fx (runtime fx (record-ref o type))))
+  (def key-info
+    (cond
+      ((or (= on (clr-named "System.Int32"))
+           (= on (clr-named "System.Byte"))
+           (= on (clr-named "System.SByte"))
+           (= on (clr-named "System.Int16"))
+           (= on (clr-named "System.UInt16")))
+       (Some (Tuple int-type (irt fx int-type) v None)))
+      ((= on (clr-named "System.UInt32"))
+       (Some (Tuple uint-type (irt fx uint-type) v None)))
+      ((= on (clr-named "System.Int64"))
+       (Some (Tuple long-type (irt fx long-type) v None)))
+      ((= on (clr-named "Bjolang.Runtime.BjoChar"))
+       (match (resolve-data-member #f "Value" on)
+         ((Ok val-m)
+          (def ut (irt fx uint-type))
+          (def cn (new-local fx "__ch" ut #t))
+          (Some (Tuple uint-type ut (mk ut r (ILocal cn))
+                       (Some (mk void-type r (ISetLocal cn (mk ut r (IRead val-m (list v)))))))))
+         ((Err _) None)))
+      (else None)))
+  (: (-> (List (Tuple Literal Decision)) (Option (List (Tuple bigint Decision)))))
+  (defun (extract-ints cs)
+    (loop (:for (Tuple l x) cs)
+          (:acc out (folding (Some '())
+                             (match (Tuple out l)
+                               ((Tuple (Some acc) (LInt n)) (Some (Cons (Tuple n x) acc)))
+                               (_ None))))
+      => (match out ((Some acc) (Some (list-reverse acc))) (None None))))
+  (match key-info
+    (None None)
+    ((Some (Tuple key-ht key-ir-t key-expr prelude-store))
+     (match (extract-ints cases)
+       (None None)
+       ((Some entries)
+        ;; Dense 32-bit int/char chains are already lowered to branchless
+        ;; tables by RyuJIT (faster than an explicit IL `switch`). Dispatch
+        ;; when sparse (`span > dispatch-max-span`) via binary search, or for
+        ;; `long` (where 64-bit binary search avoids O(N) compares).
+        (def first-n (match entries ((Cons (Tuple n _) _) n) (Nil (cast bigint 0))))
+        (def min-n (loop (:for (Tuple n _) entries) (:acc m (folding first-n (if (< n m) n m))) => m))
+        (def max-n (loop (:for (Tuple n _) entries) (:acc m (folding first-n (if (> n m) n m))) => m))
+        (def sparse? (> (- max-n min-n) (cast bigint dispatch-max-span)))
+        (if (and (not sparse?) (not (= key-ht long-type)))
+            None
+            (let ((fallback (new-label fx))
+                  (arms {listing (Tuple n (decide mx x known)) (:for (Tuple n x) entries)}))
+              (match (dispatch-int mx key-ht key-ir-t key-expr arms fallback dispatch-node-budget #f)
+                ((Some dispatched)
+                 (def entry
+                   (match prelude-store
+                     ((Some st) (in-order r (list st dispatched)))
+                     (None dispatched)))
+                 (Some (mk t r (IJoin entry (list (Tuple fallback (decide mx other known)))))))
+                (None None)))))))))
+
 ;; The branches of `cases` as a chain of tests made by `test`, ending in
 ;; `other`, or with no test for the last case where `other` is none.
 (: (-> Mx (List (Tuple Symbol Decision)) (Option Decision) (List string) bool
@@ -4099,6 +4400,67 @@
     ((Tuple None (Cons (Tuple _ last) earlier))
      (loop (:for (Tuple k d) earlier) (:acc rest (folding (decide mx last known) (test k d rest))) => rest))
     ((Tuple None Nil) (mk t r (INotLowered "a switch with no cases")))))
+
+;; Lowers a two-sided integer or `BjoChar` `TRange` to one unsigned comparison:
+;; `(uint)(v - lo) <= (uint)(hi - lo)` (or `ulong` for `long`), omitting the
+;; subtraction when `lo == 0`. Returns `None` for other types or open ranges.
+(: (-> Fx SrcRange HMType IrExpr (List (Tuple string Literal)) (Option IrExpr)))
+(defun (try-unsigned-range fx r ht v bounds)
+  (def on (irt fx ht))
+  (def bt (irt fx bool-type))
+  (: (-> string bigint (Option (Tuple bool bigint))))
+  (defun (parse-bound op n)
+    (cond
+      ((= op ">=") (Some (Tuple #t n)))
+      ((= op ">")  (Some (Tuple #t (+ n (cast bigint 1)))))
+      ((= op "<=") (Some (Tuple #f n)))
+      ((= op "<")  (Some (Tuple #f (- n (cast bigint 1)))))
+      (else None)))
+  (def normalized
+    (match bounds
+      ((Cons (Tuple op1 (LInt n1)) (Cons (Tuple op2 (LInt n2)) Nil))
+       (match (Tuple (parse-bound op1 n1) (parse-bound op2 n2))
+         ((Tuple (Some (Tuple #t lo)) (Some (Tuple #f hi))) (if (<= lo hi) (Some (Tuple lo hi)) None))
+         ((Tuple (Some (Tuple #f hi)) (Some (Tuple #t lo))) (if (<= lo hi) (Some (Tuple lo hi)) None))
+         (_ None)))
+      (_ None)))
+  (match normalized
+    (None None)
+    ((Some (Tuple lo hi))
+     (def span (- hi lo))
+     (def zero (cast bigint 0))
+     (: (-> HMType HMType IrExpr (Option IrExpr)))
+     (defun (emit-u sub-ht u-ht val-expr)
+       (def sub-t (irt fx sub-ht))
+       (def u-t (irt fx u-ht))
+       (match (Tuple (resolve-operator (record-ref fx cells) (record-ref fx reg) "op_Subtraction" (list sub-ht sub-ht) sub-ht)
+                     (resolve-operator (record-ref fx cells) (record-ref fx reg) "op_LessThanOrEqual" (list u-ht u-ht) bool-type))
+         ((Tuple (Ok sub-m) (Ok le-m))
+          (def diff
+            (if (= lo zero)
+                val-expr
+                (mk sub-t r (ICall sub-m (list val-expr (mk sub-t r (ILit (CNumber (bigint->string lo) sub-t))))))))
+          (def udiff (if (= sub-ht u-ht) diff (mk u-t r (ICast u-t diff))))
+          (def span-lit (mk u-t r (ILit (CNumber (bigint->string span) u-t))))
+          (Some (mk bt r (ICall le-m (list udiff span-lit)))))
+         (_ None)))
+     (cond
+       ((or (= on (clr-named "System.Int32"))
+            (= on (clr-named "System.Byte"))
+            (= on (clr-named "System.SByte"))
+            (= on (clr-named "System.Int16"))
+            (= on (clr-named "System.UInt16")))
+        (emit-u int-type uint-type v))
+       ((= on (clr-named "System.UInt32"))
+        (emit-u uint-type uint-type v))
+       ((= on (clr-named "System.Int64"))
+        (emit-u long-type ulong-type v))
+       ((= on (clr-named "Bjolang.Runtime.BjoChar"))
+        (match (resolve-data-member #f "Value" on)
+          ((Ok val-m)
+           (emit-u uint-type uint-type (mk (irt fx uint-type) r (IRead val-m (list v)))))
+          ((Err _) None)))
+       (else None)))))
 
 ;; The branches of the two-way `test` of `o`.
 (: (-> Mx Occ IrExpr Test Decision Decision (List string) IrExpr))
@@ -4115,15 +4477,32 @@
       ((Err why) (mk bt r (INotLowered why)))))
   (match test
     ((TRange bounds)
-     (def tests {listing (compare op ht v (literal-value mx o l)) (:for (Tuple op l) bounds)})
-     (def all
-       (match tests
-         ((Cons first more)
-          (match (resolve-operator (record-ref fx cells) (record-ref fx reg) "op_BitwiseAnd" (list bool-type bool-type) bool-type)
-            ((Ok m) (loop (:for x more) (:acc acc (folding first (mk bt r (ICall m (list acc x))))) => acc))
-            ((Err why) (mk bt r (INotLowered why)))))
-         (Nil (mk bt r (ILit (CBool #t))))))
-     (mk t r (IIf all (decide mx yes known) (decide mx no known))))
+     ;; Also recognize a pair of nested single-bound `TRange` tests on the same
+     ;; occurrence with the same `no` branch (the shape `match-tree` emits for
+     ;; `(and (:at-least lo) (:at-most hi))`).
+     (match (Tuple bounds yes)
+       ((Tuple (Cons b1 Nil) (DTest _ o2 (TRange (Cons b2 Nil)) yes2 no2))
+        #:when (and (= (record-ref o id) (record-ref o2 id))
+                    (= (decision-number no) (decision-number no2)))
+        (match (try-unsigned-range fx r ht v (list b1 b2))
+          ((Some ucond) (mk t r (IIf ucond (decide mx yes2 known) (decide mx no known))))
+          (None
+           (mk t r (IIf (compare (match b1 ((Tuple op _) op)) ht v (literal-value mx o (match b1 ((Tuple _ l) l))))
+                        (decide mx yes known)
+                        (decide mx no known))))))
+       (_
+        (def cond-expr
+          (match (try-unsigned-range fx r ht v bounds)
+            ((Some ucond) ucond)
+            (None
+             (def tests {listing (compare op ht v (literal-value mx o l)) (:for (Tuple op l) bounds)})
+             (match tests
+               ((Cons first more)
+                (match (resolve-operator (record-ref fx cells) (record-ref fx reg) "op_BitwiseAnd" (list bool-type bool-type) bool-type)
+                  ((Ok m) (loop (:for x more) (:acc acc (folding first (mk bt r (ICall m (list acc x))))) => acc))
+                  ((Err why) (mk bt r (INotLowered why)))))
+               (Nil (mk bt r (ILit (CBool #t))))))))
+        (mk t r (IIf cond-expr (decide mx yes known) (decide mx no known))))))
     ((TLength exact? n)
      (match (Tuple (union-key fx ht) (resolve-data-member #f "Count" (irt fx ht)))
        ((Tuple (Some "Array") _)
