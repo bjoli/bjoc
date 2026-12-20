@@ -41,7 +41,7 @@
 (import (only (bjoc annotations) resolve-type-annotation))
 (import (only (bjoc diagnostics) warn! humanize))
 (import (only (bjoc fail) format-pos fail))
-(import (only (bjoc naming) qualified-binding))
+(import (only (bjoc naming) qualified-binding bare-type-name))
 (import (only (bjoc effect-graph) written-name-of))
 (import (only (bjoc alpha-rename) bare-var reach-hidden subst-body-types subst-args qualification-of
               apply-qualification rename-local-binders))
@@ -368,12 +368,40 @@
 ;; - `call-targs`: the call site's type arguments for `copy-vars`.
 ;; - `pre-specialised`: the qualified name of an imported pre-specialised copy
 ;;   when one matches.
+;; - `pit-demand`: the package pit demand when this call should be routed to
+;;   `<pkg>.__mono.dll`.
 (type (: Demand (Record (: callee Symbol)
                         (: copy Symbol)
                         (: bindings (List (Tuple Symbol HMType)))
                         (: copy-vars (List Symbol))
                         (: call-targs (List HMType))
-                        (: pre-specialised (Option Symbol)))))
+                        (: pre-specialised (Option Symbol))
+                        (: pit-demand (Option PitDemand)))))
+
+;; The synthetic symbol bound in `env` for a call routed to the package pit.
+(: (-> Symbol Symbol))
+(defun (pit-sym-of copy)
+  (string->symbol (string-append "__pit_" (symbol->string copy))))
+
+;; Whether every type named in `t` is accessible from the package pit assembly
+;; (no unexported local type of the current module).
+(: (-> Checker Registry string (HashSet Symbol) HMType bool))
+(defun (public-type? ch reg own-module-name exported-set t)
+  (def own-prefix (string-append own-module-name "__"))
+  (defun (go t0)
+    (match (prune ch reg t0)
+      ((TCon name args _)
+       (def s (symbol->string name))
+       (and (or (not (string-starts-with? s own-prefix))
+                (hashset-contains? exported-set (string->symbol (bare-type-name own-module-name s))))
+            (loop (:for a args) (:finish (not (go a)) #f) => #t)))
+      ((TTuple args _) (loop (:for a args) (:finish (not (go a)) #f) => #t))
+      ((TFun args ret _ _) (and (go ret) (loop (:for a args) (:finish (not (go a)) #f) => #t)))
+      ((TAssoc _ _ impl _) (go impl))
+      ((TNum carrier _ _) (go carrier))
+      ((TVar _) #t)
+      ((TMeta _) #f)))
+  (go t))
 
 ;; The bare names of scheme type variables mentioned in any trait constraint
 ;; (its target or any associated-type pin).
@@ -421,8 +449,8 @@
 ;; - Every constrained type argument must be ground, and every constraint
 ;;   must have an implementation at them. Unconstrained type variables stay
 ;;   generic parameters of the copy.
-(: (-> Checker Env (Map Symbol Candidate) Symbol (List HMType) (Option Demand)))
-(defun (demand-of ch env cands name targs)
+(: (-> Checker Env (Map Symbol Candidate) (Option string) string (HashSet Symbol) (Map Symbol Demand) Symbol (List HMType) (Option Demand)))
+(defun (demand-of ch env cands pit-key own-module-name exported-set seeded-made name targs)
   (def reg (record-ref env registry))
   (defun (ground? t)
     (def pruned (prune ch reg t))
@@ -487,6 +515,7 @@
                                             ((Some t) (Tuple v t))
                                             (None (Tuple v (TVar v))))
                                           (:for v scheme-vars)})
+                               (def copy (copy-name bare keys))
                                (def pre-spec
                                  (match (Tuple (record-ref cand origin) (record-ref cand original) (record-ref cand inline))
                                    ((Tuple (Some origin-mod) (Some orig-name) #f)
@@ -494,27 +523,61 @@
                                       ((Some q-copy) (if (names-has-key? (record-ref env bindings) q-copy) (Some q-copy) None))
                                       (None None)))
                                    (_ None)))
+                               (def pit-dem
+                                 (match (Tuple pit-key pre-spec (record-ref cand inline))
+                                   ((Tuple (Some pk) None #f)
+                                    #:when (not (map-has-key? seeded-made copy))
+                                    (def orig-pair
+                                      (match (Tuple (record-ref cand origin) (record-ref cand original))
+                                        ((Tuple (Some om) (Some on)) (Some (Tuple om on)))
+                                        ((Tuple None _)
+                                         (if (hashset-contains? exported-set (record-ref cand name))
+                                             (Some (Tuple own-module-name (record-ref cand name)))
+                                             None))
+                                        (_ None)))
+                                    (match orig-pair
+                                      ((Some (Tuple om on))
+                                       #:when (and (public-type? ch reg own-module-name exported-set copy-hm)
+                                                   (loop (:for t constrained-resolved)
+                                                         (:finish (not (public-type? ch reg own-module-name exported-set t)) #f)
+                                                     => #t))
+                                       (def constrained-bound
+                                         (loop (:for (Tuple v _) constrained-pairs)
+                                               (:for t constrained-resolved)
+                                               (:acc out (listing (Tuple v t)))
+                                           => out))
+                                       (Some (PitDemand (pit-key pk)
+                                                        (copy copy)
+                                                        (origin-module om)
+                                                        (original-name on)
+                                                        (constrained-bindings constrained-bound)
+                                                        (copy-vars copy-vars)
+                                                        (copy-hm copy-hm)
+                                                        (type-keys keys))))
+                                      (_ None)))
+                                   (_ None)))
                                (Some (Demand (callee key)
-                                             (copy (copy-name bare keys))
+                                             (copy copy)
                                              (bindings bindings-list)
                                              (copy-vars copy-vars)
                                              (call-targs call-targs)
-                                             (pre-specialised pre-spec))))
+                                             (pre-specialised pre-spec)
+                                             (pit-demand pit-dem))))
                               (None None)))))))))))))
 
 ;; The instantiations the calls in `decls` ask for, by copy name. A name two
 ;; instantiations claim is dropped. Calls covered by an imported
-;; pre-specialised copy are skipped.
-(: (-> Checker Env (Map Symbol Candidate) (List TDecl) (Map Symbol Demand)))
-(defun (collect ch env cands decls)
+;; pre-specialised copy or routed to the package pit are skipped.
+(: (-> Checker Env (Map Symbol Candidate) (Option string) string (HashSet Symbol) (Map Symbol Demand) (List TDecl) (Map Symbol Demand)))
+(defun (collect ch env cands pit-key own-module-name exported-set seeded-made decls)
   (: (-> (Map Symbol (List Demand)) TypedExpr (Map Symbol (List Demand))))
   (defun (step acc e)
     (match (typed-node e)
       ((TApply target _ _)
        (match (typed-node target)
          ((TIdent name targs)
-          (match (demand-of ch env cands name targs)
-            ((Some d) #:when (none? (record-ref d pre-specialised))
+          (match (demand-of ch env cands pit-key own-module-name exported-set seeded-made name targs)
+            ((Some d) #:when (and (none? (record-ref d pre-specialised)) (none? (record-ref d pit-demand)))
              (def seen (map-ref-or acc (record-ref d copy) '()))
              (if (loop (:for other seen) (:finish (= (record-ref other bindings) (record-ref d bindings)) #t) => #f)
                  acc
@@ -527,6 +590,28 @@
         (:when-let (Cons single Nil) ds)
         (:acc out (mapping (Tuple name single)))
     => out))
+
+;; Collects all pit-routed demands in `decls`, keyed by their synthetic pit symbol.
+(: (-> Checker Env (Map Symbol Candidate) (Option string) string (HashSet Symbol) (Map Symbol Demand) (List TDecl) (Map Symbol PitDemand)))
+(defun (collect-pit ch env cands pit-key own-module-name exported-set seeded-made decls)
+  (match pit-key
+    (None (map-empty))
+    ((Some _)
+     (: (-> (Map Symbol PitDemand) TypedExpr (Map Symbol PitDemand)))
+     (defun (step acc e)
+       (match (typed-node e)
+         ((TApply target _ _)
+          (match (typed-node target)
+            ((TIdent name targs)
+             (match (demand-of ch env cands pit-key own-module-name exported-set seeded-made name targs)
+               ((Some d)
+                (match (record-ref d pit-demand)
+                  ((Some pd) (map-set acc (pit-sym-of (record-ref pd copy)) pd))
+                  (None acc)))
+               (None acc)))
+            (_ acc)))
+         (_ acc)))
+     (loop (:for d decls) (:acc acc (folding (map-empty) (typed-fold-decl step acc d))) => acc))))
 
 ;; ---------------------------------------------------------------------------
 ;; Generation
@@ -671,27 +756,30 @@
 ;; ---------------------------------------------------------------------------
 
 ;; `e`, a call that asked for a copy that was made (or an imported
-;; pre-specialised copy), pointed at the copy. The callee keeps its type,
-;; which is the copy's, and drops its type arguments.
-(: (-> Checker Env (Map Symbol Candidate) (Map Symbol Demand) TypedExpr TypedExpr))
-(defun (redirect ch env cands made e)
+;; pre-specialised copy, or a package-pit copy), pointed at the copy.
+(: (-> Checker Env (Map Symbol Candidate) (Option string) string (HashSet Symbol) (Map Symbol Demand) (Map Symbol Demand) TypedExpr TypedExpr))
+(defun (redirect ch env cands pit-key own-module-name exported-set seeded-made made e)
   (match (typed-node e)
     ((TApply target args kw)
      (match (typed-node target)
        ((TIdent name targs)
-        (match (demand-of ch env cands name targs)
+        (match (demand-of ch env cands pit-key own-module-name exported-set seeded-made name targs)
           ((Some d)
            (def targs* (record-ref d call-targs))
            (match (record-ref d pre-specialised)
              ((Some q-copy)
               (with-node e (TApply (with-node target (TIdent q-copy targs*)) args kw)))
              (None
-              (match (map-try-ref made (record-ref d copy))
-                ((Some kept)
-                 (if (= (record-ref kept bindings) (record-ref d bindings))
-                     (with-node e (TApply (with-node target (TIdent (record-ref d copy) targs*)) args kw))
-                     e))
-                (None e)))))
+              (match (record-ref d pit-demand)
+                ((Some pd)
+                 (with-node e (TApply (with-node target (TIdent (pit-sym-of (record-ref pd copy)) targs*)) args kw)))
+                (None
+                 (match (map-try-ref made (record-ref d copy))
+                   ((Some kept)
+                    (if (= (record-ref kept bindings) (record-ref d bindings))
+                        (with-node e (TApply (with-node target (TIdent (record-ref d copy) targs*)) args kw))
+                        e))
+                   (None e)))))))
           (None e)))
        (_ e)))
     (_ e)))
@@ -757,9 +845,35 @@
 ;;   constraints, or copies that fail to check.
 ;; - Copies are generated outside the module's node budget and recorded in
 ;;   `reg.own-specialisations`.
-(: (-> Ctx (-> TDecl TDecl) Env (Map Symbol Candidate) (Map Symbol Candidate) (List Decl)
+;; Emits a forwarding stub `copy` calling the generic `target` with its
+;; dictionary resolved by lowering. Used in `--is-mono-pit` if instantiating
+;; a specialised body fails, so callers' `MemberRef` is always satisfied.
+(: (-> Env Candidate Demand HMType SrcRange (Tuple Env (List TDecl))))
+(defun (make-forwarding-stub env cand demand copy-hm r)
+  (def copy (record-ref demand copy))
+  (def copy-vars (record-ref demand copy-vars))
+  (def all-targs {listing t (:for (Tuple _ t) (record-ref demand bindings))})
+  (match copy-hm
+    ((TFun p-hms ret-hm eff _)
+     (def params
+       (loop (:for p p-hms)
+             (:for i (range 0 (list-length p-hms)))
+             (:acc out (listing (Tuple (string->symbol (string-append "__arg" (int->string i))) p)))
+         => out))
+     (def arg-exprs
+       {listing (TypedExpr (node (TIdent n '())) (type pt) (range r)) (:for (Tuple n pt) params)})
+     (def callee-expr (TypedExpr (node (TIdent (record-ref cand name) all-targs)) (type copy-hm) (range r)))
+     (def body (TypedExpr (node (TApply callee-expr arg-exprs '())) (type ret-hm) (range r)))
+     (def copy-scheme (if (list-empty? copy-vars) (Mono copy-hm) (Poly copy-vars '() copy-hm)))
+     (def bound (bind-function copy (Binding (scheme copy-scheme) (mutable #f))
+                               (FunMeta (mandatory-count (list-length params)) (keyword-params '()) (rest-param None))
+                               #f env))
+     (Tuple bound (list (TDefun copy copy-vars params '() None ret-hm eff body r))))
+    (_ (fail (str "Cannot create forwarding stub for '" (symbol->string copy) "': non-function type.")))))
+
+(: (-> Ctx (-> TDecl TDecl) Env (Map Symbol Candidate) (Map Symbol Candidate) (List Decl) bool
        (Tuple Env (Map Symbol Demand) (List TDecl))))
-(defun (seed-specialisations cx separate env0 local-cands cands own-decls)
+(defun (seed-specialisations cx separate env0 local-cands cands own-decls is-pit?)
   (def ch (ctx-checker cx))
   (def specs {listing d (:for d own-decls) (:when (match d ((DSpecialise _ _ _) #t) (_ #f)))})
   (if (list-empty? specs)
@@ -771,7 +885,7 @@
                 (:let target-str (symbol->string target))
                 (:let pos (format-pos r))
                 (:let cand
-                      (match (map-try-ref local-cands target)
+                      (match (map-try-ref (if is-pit? cands local-cands) target)
                         ((Some c)
                          (when (record-ref c inline)
                            (fail (str "Error in (:specialise " target-str ") at " pos ": '" target-str
@@ -781,7 +895,8 @@
                          (cond
                            ((not (names-has-key? (record-ref env0 bindings) target))
                             (fail (str "Error in (:specialise " target-str ") at " pos ": unknown function '" target-str "'.")))
-                           ((or (map-has-key? cands target) (some? (table-ref (record-ref (record-ref env0 registry) import-aliases) target)))
+                           ((and (not is-pit?)
+                                 (or (map-has-key? cands target) (some? (table-ref (record-ref (record-ref env0 registry) import-aliases) target))))
                             (fail (str "Error in (:specialise " target-str ") at " pos ": '" target-str
                                        "' is imported; :specialise can only be used in the module that defines '" target-str "'.")))
                            (else
@@ -846,7 +961,13 @@
                                      ((Some ks) ks)
                                      (None (fail (str "Error in (:specialise " target-str ") at " pos
                                                       ": cannot form a specialisation key for the given types.")))))
-                                 (def copy (copy-name target keys))
+                                 (def copy-base
+                                   (if is-pit?
+                                       (match (record-ref cand original)
+                                         ((Some orig) orig)
+                                         (None (written-name-of target)))
+                                       (written-name-of target)))
+                                 (def copy (copy-name copy-base keys))
                                  (def copy-hm (prune ch reg (subst-hm provided (scheme-type scheme))))
                                  (def copy-vars (distinct-vars (free-tvars ch reg copy-hm)))
                                  (def bindings-list
@@ -859,7 +980,8 @@
                                                      (bindings bindings-list)
                                                      (copy-vars copy-vars)
                                                      (call-targs {listing (TVar v) (:for v copy-vars)})
-                                                     (pre-specialised None)))
+                                                     (pre-specialised None)
+                                                     (pit-demand None)))
                                  (match (map-try-ref made copy)
                                    ((Some existing)
                                     (if (= (record-ref existing bindings) bindings-list)
@@ -874,28 +996,43 @@
                                               (list-append generated ds)
                                               (Cons (Tuple target keys copy) own-specs)))
                                       ((Ok None)
-                                       (fail (str "Error in (:specialise " target-str ") at " pos
-                                                  ": could not specialise '" target-str "' at (" (string-join-list keys ", ") ").")))
+                                       (if is-pit?
+                                           (let ()
+                                             (def (Tuple env** ds) (make-forwarding-stub env cand demand copy-hm r))
+                                             (Tuple env** (map-set made copy demand) (list-append generated ds) own-specs))
+                                           (fail (str "Error in (:specialise " target-str ") at " pos
+                                                      ": could not specialise '" target-str "' at (" (string-join-list keys ", ") ")."))))
                                       ((Err ex)
-                                       (fail (str "Error in (:specialise " target-str ") at " pos
-                                                  ": could not specialise '" target-str "': " (.-Message ex))))))))))
+                                       (if is-pit?
+                                           (let ()
+                                             (def (Tuple env** ds) (make-forwarding-stub env cand demand copy-hm r))
+                                             (Tuple env** (map-set made copy demand) (list-append generated ds) own-specs))
+                                           (fail (str "Error in (:specialise " target-str ") at " pos
+                                                      ": could not specialise '" target-str "': " (.-Message ex)))))))))))
             => state))
         (def reg* (record-ref env* registry))
         (def env-recorded
           (record-set env* (registry (record-set reg* (own-specialisations (list-reverse own-specs))))))
         (Tuple env-recorded made generated))))
 
-(: (-> Ctx bool Env (Map Symbol (Tuple string Symbol)) (List Decl) (List TDecl) (Tuple Env (List TDecl))))
-(defun (monomorphise cx optimize env0 module-of decls typed0)
+(: (-> Ctx bool Env (Map Symbol (Tuple string Symbol)) (List Decl) (List TDecl) (Option string) bool (Tuple Env (List TDecl))))
+(defun (monomorphise cx optimize env0 module-of decls typed0 pit-key is-pit?)
   (def ch (ctx-checker cx))
   (def (Tuple own-module-name own-decls) (own-module decls))
+  (def exported-set
+    (list->hashset
+     {listing n
+              (:for d own-decls)
+              (:when-let (DExport ns _) d)
+              (:subloop)
+              (:for n ns)}))
   (def local-cands (local-candidates env0 decls))
   (def cands (all-candidates env0 own-module-name module-of local-cands decls))
   (def env (publish module-of own-module-name cands env0))
   (def separate (separate-shadowing env))
   (def typed {listing (separate d) (:for d typed0)})
   (def (Tuple seeded-env seeded-made seeded-generated)
-    (seed-specialisations cx separate env local-cands cands own-decls))
+    (seed-specialisations cx separate env local-cands cands own-decls is-pit?))
   (if (or (map-empty? cands) (not optimize))
       (Tuple seeded-env typed)
       (let ()
@@ -903,7 +1040,7 @@
         ;; One round: the copies `source` asks for that are not made yet.
         (defun (expand env made generated spent source)
           (def wanted
-            (loop (:for (Tuple k d) (map->list (collect ch env cands source)))
+            (loop (:for (Tuple k d) (map->list (collect ch env cands pit-key own-module-name exported-set seeded-made source)))
                   (:when (not (map-has-key? made k)))
                   (:acc out (listing (Tuple k d)))
               => out))
@@ -939,11 +1076,30 @@
                     (expand env* made* (list-append generated fresh) spent* fresh)))))
         (def initial-source (if (list-empty? seeded-generated) typed (list-append typed seeded-generated)))
         (def (Tuple env* made generated) (expand seeded-env seeded-made seeded-generated 0 initial-source))
-        (def has-imported-specs? (not (map-empty? (record-ref (record-ref env* registry) imported-specialisations))))
-        (if (and (map-empty? made) (not has-imported-specs?))
-            (Tuple env* typed)
+        (def pit-demands (collect-pit ch env* cands pit-key own-module-name exported-set seeded-made (list-append typed generated)))
+        (def env**
+          (if (map-empty? pit-demands)
+              env*
+              (let ()
+                (def bound-env
+                  (loop (:for (Tuple pit-sym pd) (map->list pit-demands))
+                        (:let copy-hm (record-ref pd copy-hm))
+                        (:let copy-vars (record-ref pd copy-vars))
+                        (:let copy-scheme (if (list-empty? copy-vars) (Mono copy-hm) (Poly copy-vars '() copy-hm)))
+                        (:let arity (match copy-hm ((TFun ps _ _ _) (list-length ps)) (_ 0)))
+                        (:acc e (folding env*
+                                         (bind-function pit-sym
+                                                        (Binding (scheme copy-scheme) (mutable #f))
+                                                        (FunMeta (mandatory-count arity) (keyword-params '()) (rest-param None))
+                                                        #f e)))
+                    => e))
+                (def reg** (record-ref bound-env registry))
+                (record-set bound-env (registry (record-set reg** (pit-calls pit-demands)))))))
+        (def has-imported-specs? (not (map-empty? (record-ref (record-ref env** registry) imported-specialisations))))
+        (if (and (map-empty? made) (not has-imported-specs?) (map-empty? pit-demands))
+            (Tuple env** typed)
             (let ()
-              (defun (rewrite d) (map-decl #(map-expr #(redirect ch env* cands made &) &) d))
-              (Tuple env*
+              (defun (rewrite d) (map-decl #(map-expr #(redirect ch env** cands pit-key own-module-name exported-set seeded-made made &) &) d))
+              (Tuple env**
                      (append-to-last-module {listing (rewrite d) (:for d generated)}
                                             {listing (rewrite d) (:for d typed)})))))))

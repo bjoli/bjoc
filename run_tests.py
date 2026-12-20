@@ -2173,6 +2173,65 @@ def run_staleness():
     stale_check("removing :specialise rebuilds caller cleanly", (0, "6\n"),
                 (r2.returncode if r2 else -1, r2.stdout if r2 else b2.stdout + b2.stderr))
 
+    # Monomorphization pit (`--mono-pit`): two modules sharing a package-local
+    # type route their instantiations of `list-sort` and `list-contains?` into
+    # one shared `__mono.dll`, and editing a module body without changing its
+    # demands leaves `__mono.dll` untouched.
+    pit_dir = STALE_DIR / "mono_pit"
+    pit_dir.mkdir(parents=True, exist_ok=True)
+    pit_dll = pit_dir / ".bjo" / "__mono.dll"
+    (pit_dir / "types.bjo").write_text(
+        "(export Item)\n(import (std prelude))\n"
+        "(type (: Item (Record (: id int) (: label string))))\n"
+        "(impl (Ord Item) (defun (compare a b) (compare (record-ref a id) (record-ref b id))))\n"
+    )
+    (pit_dir / "mod_a.bjo").write_text(
+        "(export sort-a has-a?)\n(import (std prelude))\n(import \"types.bjo\")\n"
+        "(: (-> (List Item) (List Item)))\n(defun (sort-a xs) (list-sort xs))\n"
+        "(: (-> (List Item) Item bool))\n(defun (has-a? xs x) (list-contains? xs x))\n"
+    )
+    (pit_dir / "mod_b.bjo").write_text(
+        "(export sort-b has-b?)\n(import (std prelude))\n(import \"types.bjo\")\n"
+        "(: (-> (List Item) (List Item)))\n(defun (sort-b xs) (list-sort xs))\n"
+        "(: (-> (List Item) Item bool))\n(defun (has-b? xs x) (list-contains? xs x))\n"
+    )
+    (pit_dir / "main.bjo").write_text(
+        "(import (std prelude))\n(import \"types.bjo\")\n(import \"mod_a.bjo\")\n(import \"mod_b.bjo\")\n"
+        "(defun (main)\n"
+        "  (def a (Item (id 2) (label \"b\")))\n"
+        "  (def b (Item (id 1) (label \"a\")))\n"
+        "  (def xs (list a b))\n"
+        "  (println (str (int->string (record-ref (list-head (sort-a xs)) id)) \",\"\n"
+        "                (int->string (record-ref (list-head (sort-b xs)) id)) \",\"\n"
+        "                (displayed (has-a? xs b)) \",\" (displayed (has-b? xs a)))))\n"
+    )
+    pit_g = subprocess.run(
+        ["dotnet", COMPILER_DLL, "--build-graph", "--deps-only", "--mono-pit", str(pit_dll), str(pit_dir / "main.bjo")],
+        capture_output=True, text=True,
+    )
+    pit_m = subprocess.run(
+        ["dotnet", COMPILER_DLL, "--mono-pit", str(pit_dll), str(pit_dir / "main.bjo")],
+        capture_output=True, text=True,
+    ) if pit_g.returncode == 0 else None
+    pit_r = subprocess.run(["dotnet", str(pit_dir / "main.exe")], capture_output=True, text=True) if (pit_m and pit_m.returncode == 0) else None
+    stale_check("mono pit builds shared __mono.dll and runs", (True, 0, "1,1,#t,#t\n"),
+                (pit_dll.exists(), pit_r.returncode if pit_r else -1,
+                 pit_r.stdout if pit_r else (pit_g.stdout + pit_g.stderr + (pit_m.stdout + pit_m.stderr if pit_m else ""))))
+    if pit_dll.exists():
+        pit_mtime_before = pit_dll.stat().st_mtime_ns
+        # Body-only edit in mod_a with identical demands must not rebuild __mono.dll.
+        (pit_dir / "mod_a.bjo").write_text(
+            "(export sort-a has-a?)\n(import (std prelude))\n(import \"types.bjo\")\n"
+            "(: (-> (List Item) (List Item)))\n(defun (sort-a xs) (def ys xs) (list-sort ys))\n"
+            "(: (-> (List Item) Item bool))\n(defun (has-a? xs x) (list-contains? xs x))\n"
+        )
+        pit_g2 = subprocess.run(
+            ["dotnet", COMPILER_DLL, "--build-graph", "--deps-only", "--mono-pit", str(pit_dll), str(pit_dir / "main.bjo")],
+            capture_output=True, text=True,
+        )
+        stale_check("mono pit skips rebuild when demands are unchanged", (0, pit_mtime_before),
+                    (pit_g2.returncode, pit_dll.stat().st_mtime_ns))
+
     return "staleness", s_total, s_failed, s_failures
 
 def run_check_tests():
