@@ -23,6 +23,7 @@
 
 (import (std prelude))
 (import (bjoc names))
+(import (bjoc reroot-table))
 (import (bjoc local-scope))
 (import (only (bjoc per-compilation) Deferred deferred force-deferred deferred-ready))
 (import (std hashset))
@@ -346,9 +347,8 @@
                                                            (original (Some orig))))))
           => out))))
 
-(: (-> Env string (Map Symbol (Tuple string Symbol)) (List Decl) (Map Symbol Candidate)))
-(defun (candidates env own-module-name module-of decls)
-  (def local (local-candidates env decls))
+(: (-> Env string (Map Symbol (Tuple string Symbol)) (Map Symbol Candidate) (List Decl) (Map Symbol Candidate)))
+(defun (all-candidates env own-module-name module-of local decls)
   (def fallback-range (decl-range (list-head decls)))
   (loop (:for (Tuple name c) (map->list (imported-candidates env own-module-name module-of local fallback-range)))
         (:acc acc (mapping (Tuple name c) #:into local))
@@ -358,11 +358,27 @@
 ;; Demand
 ;; ---------------------------------------------------------------------------
 
-;; One instantiation a call asked for: the callee, the copy's name, and the
-;; scheme's variables with what the call gave them.
+;; One instantiation a call asked for: the callee, the copy's name, the
+;; scheme's variables with what the call gave them, and the qualified name of
+;; an imported pre-specialised copy when one matches.
 (type (: Demand (Record (: callee Symbol)
                         (: copy Symbol)
-                        (: bindings (List (Tuple Symbol HMType))))))
+                        (: bindings (List (Tuple Symbol HMType)))
+                        (: pre-specialised (Option Symbol)))))
+
+;; Whether `trait` has an implementation for `t`, recursively checking the
+;; implementation's own constraints.
+(: (-> Checker Registry Symbol HMType bool))
+(defun (satisfiable-constraint? ch reg trait t)
+  (or (clr-constraint? reg trait)
+      (match (impl-for ch reg trait t)
+        ((Some (Tuple target subst))
+         (loop (:for c (record-ref target constraints))
+               (:finish (not (satisfiable-constraint? ch reg (record-ref c trait)
+                                                      (subst-type-vars subst (record-ref c target))))
+                        #f)
+           => #t))
+        (None #f))))
 
 ;; The copy a call of `name` at `targs` asks for, if any (`demandOf`).
 ;; - Asked when copies are collected and again when calls are redirected,
@@ -404,31 +420,31 @@
                   (def resolved {listing (prune ch reg t) (:for t targs)})
                   (def at-call
                     (loop (:for v scheme-vars) (:for t resolved) (:acc out (mapping (Tuple (bare-var v) t))) => out))
-                  (defun (satisfiable? trait t)
-                    (or (clr-constraint? reg trait)
-                        (match (impl-for ch reg trait t)
-                          ((Some (Tuple target subst))
-                           (loop (:for c (record-ref target constraints))
-                                 (:finish (not (satisfiable? (record-ref c trait)
-                                                             (subst-type-vars subst (record-ref c target))))
-                                          #f)
-                             => #t))
-                          (None #f))))
                   (if (not (loop (:for c constraints)
-                                 (:finish (not (satisfiable? (record-ref c trait) (subst-hm at-call (record-ref c target)))) #f)
+                                 (:finish (not (satisfiable-constraint? ch reg (record-ref c trait)
+                                                                        (subst-hm at-call (record-ref c target)))) #f)
                              => #t))
                       None
                       (match (traverse type-key resolved)
                         ((Some keys)
+                         (def pre-spec
+                           (match (Tuple (record-ref cand origin) (record-ref cand original) (record-ref cand inline))
+                             ((Tuple (Some origin-mod) (Some orig-name) #f)
+                              (match (map-try-ref (record-ref reg imported-specialisations) (Tuple origin-mod orig-name keys))
+                                ((Some q-copy) (if (names-has-key? (record-ref env bindings) q-copy) (Some q-copy) None))
+                                (None None)))
+                             (_ None)))
                          (Some (Demand (callee key)
                                        (copy (copy-name bare keys))
                                        (bindings (loop (:for v scheme-vars) (:for t resolved)
                                                        (:acc out (listing (Tuple v t)))
-                                                   => out)))))
+                                                   => out))
+                                       (pre-specialised pre-spec))))
                         (None None)))))))))))
 
 ;; The instantiations the calls in `decls` ask for, by copy name. A name two
-;; instantiations claim is dropped.
+;; instantiations claim is dropped. Calls covered by an imported
+;; pre-specialised copy are skipped.
 (: (-> Checker Env (Map Symbol Candidate) (List TDecl) (Map Symbol Demand)))
 (defun (collect ch env cands decls)
   (: (-> (Map Symbol (List Demand)) TypedExpr (Map Symbol (List Demand))))
@@ -438,12 +454,12 @@
        (match (typed-node target)
          ((TIdent name targs)
           (match (demand-of ch env cands name targs)
-            ((Some d)
+            ((Some d) #:when (none? (record-ref d pre-specialised))
              (def seen (map-ref-or acc (record-ref d copy) '()))
              (if (loop (:for other seen) (:finish (= (record-ref other bindings) (record-ref d bindings)) #t) => #f)
                  acc
                  (map-set acc (record-ref d copy) (Cons d seen))))
-            (None acc)))
+            (_ acc)))
          (_ acc)))
       (_ acc)))
   (def all (loop (:for d decls) (:acc acc (folding (map-empty) (typed-fold-decl step acc d))) => acc))
@@ -587,8 +603,9 @@
 ;; Redirection
 ;; ---------------------------------------------------------------------------
 
-;; `e`, a call that asked for a copy that was made, pointed at the copy. The
-;; callee keeps its type, which is the copy's, and drops its type arguments.
+;; `e`, a call that asked for a copy that was made (or an imported
+;; pre-specialised copy), pointed at the copy. The callee keeps its type,
+;; which is the copy's, and drops its type arguments.
 (: (-> Checker Env (Map Symbol Candidate) (Map Symbol Demand) TypedExpr TypedExpr))
 (defun (redirect ch env cands made e)
   (match (typed-node e)
@@ -597,12 +614,16 @@
        ((TIdent name targs)
         (match (demand-of ch env cands name targs)
           ((Some d)
-           (match (map-try-ref made (record-ref d copy))
-             ((Some kept)
-              (if (= (record-ref kept bindings) (record-ref d bindings))
-                  (with-node e (TApply (with-node target (TIdent (record-ref d copy) '())) args kw))
-                  e))
-             (None e)))
+           (match (record-ref d pre-specialised)
+             ((Some q-copy)
+              (with-node e (TApply (with-node target (TIdent q-copy '())) args kw)))
+             (None
+              (match (map-try-ref made (record-ref d copy))
+                ((Some kept)
+                 (if (= (record-ref kept bindings) (record-ref d bindings))
+                     (with-node e (TApply (with-node target (TIdent (record-ref d copy) '())) args kw))
+                     e))
+                (None e)))))
           (None e)))
        (_ e)))
     (_ e)))
@@ -662,16 +683,137 @@
 ;;   and renames shadowing locals apart, which dictionary lowering needs.
 ;; - Returns the environment with the copies checked in it, and the program
 ;;   with the copies at the end of its last module and the calls redirected.
+;; Validates and generates every copy requested by `(:specialise ...)` in
+;; `own-decls`.
+;; - Always fails on invalid targets, bad type variable bindings, unsatisfied
+;;   constraints, or copies that fail to check.
+;; - Copies are generated outside the module's node budget and recorded in
+;;   `reg.own-specialisations`.
+(: (-> Ctx (-> TDecl TDecl) Env (Map Symbol Candidate) (Map Symbol Candidate) (List Decl)
+       (Tuple Env (Map Symbol Demand) (List TDecl))))
+(defun (seed-specialisations cx separate env0 local-cands cands own-decls)
+  (def ch (ctx-checker cx))
+  (def specs {listing d (:for d own-decls) (:when (match d ((DSpecialise _ _ _) #t) (_ #f)))})
+  (if (list-empty? specs)
+      (Tuple env0 (map-empty) '())
+      (let ()
+        (def (Tuple env* made generated own-specs)
+          (loop (:for d specs)
+                (:when-let (DSpecialise target insts r) d)
+                (:let target-str (symbol->string target))
+                (:let pos (format-pos r))
+                (:let cand
+                      (match (map-try-ref local-cands target)
+                        ((Some c)
+                         (when (record-ref c inline)
+                           (fail (str "Error in (:specialise " target-str ") at " pos ": '" target-str
+                                      "' is marked #:inline; inline functions are spliced into their callers and cannot be pre-specialised.")))
+                         c)
+                        (None
+                         (cond
+                           ((not (names-has-key? (record-ref env0 bindings) target))
+                            (fail (str "Error in (:specialise " target-str ") at " pos ": unknown function '" target-str "'.")))
+                           ((or (map-has-key? cands target) (some? (table-ref (record-ref (record-ref env0 registry) import-aliases) target)))
+                            (fail (str "Error in (:specialise " target-str ") at " pos ": '" target-str
+                                       "' is imported; :specialise can only be used in the module that defines '" target-str "'.")))
+                           (else
+                            (fail (str "Error in (:specialise " target-str ") at " pos ": '" target-str
+                                       "' is not a constrained generic function that can be specialised.")))))))
+                (:when-let (Some binding) (names-ref (record-ref env0 bindings) target))
+                (:let scheme (record-ref binding scheme))
+                (:let constraints (scheme-constraints scheme))
+                (:let scheme-vars (scheme-type-vars ch scheme))
+                (:let bare-scheme-vars {listing (bare-var v) (:for v scheme-vars)})
+                (:subloop)
+                (:for inst insts)
+                (:acc state
+                      (folding (: (Tuple env0 (map-empty) '() '())
+                                  (Tuple Env (Map Symbol Demand) (List TDecl) (List (Tuple Symbol (List string) Symbol))))
+                               (let ()
+                                 (def (Tuple env made generated own-specs) state)
+                                 (def reg (record-ref env registry))
+                                 (def provided
+                                   (loop (:for (Tuple raw-var ftype) inst)
+                                         (:let bv (bare-var raw-var))
+                                         (:acc m
+                                               (folding (map-empty)
+                                                        (cond
+                                                          ((map-has-key? m bv)
+                                                           (fail (str "Error in (:specialise " target-str ") at " pos
+                                                                      ": duplicate type variable '%" (symbol->string bv) "'.")))
+                                                          ((not (list-contains? bare-scheme-vars bv))
+                                                           (fail (str "Error in (:specialise " target-str ") at " pos
+                                                                      ": unknown type variable '%" (symbol->string bv)
+                                                                      "' (expected " (string-join-list {listing (string-append "%" (symbol->string v)) (:for v bare-scheme-vars)} ", ") ").")))
+                                                          (else
+                                                           (def hm (prune ch reg (resolve-type-annotation reg ftype)))
+                                                           (when (or (not (list-empty? (free-vars ch reg hm)))
+                                                                     (not (list-empty? (free-tvars ch reg hm))))
+                                                             (fail (str "Error in (:specialise " target-str ") at " pos
+                                                                        ": type for '%" (symbol->string bv) "' must be concrete (no free type variables).")))
+                                                           (map-set m bv hm)))))
+                                     => m))
+                                 (loop (:for bv bare-scheme-vars)
+                                       (:do (unless (map-has-key? provided bv)
+                                              (fail (str "Error in (:specialise " target-str ") at " pos
+                                                         ": missing type binding for '%" (symbol->string bv) "'.")))))
+                                 (def resolved {listing (map-ref provided (bare-var v)) (:for v scheme-vars)})
+                                 (loop (:for c constraints)
+                                       (:let tr (record-ref c trait))
+                                       (:let t (subst-hm provided (record-ref c target)))
+                                       (:do (unless (satisfiable-constraint? ch reg tr t)
+                                              (fail (str "Error in (:specialise " target-str ") at " pos
+                                                         ": constraint (" (symbol->string tr) " "
+                                                         (match (type-key t) ((Some k) k) (None "?"))
+                                                         ") is not satisfied.")))))
+                                 (def keys
+                                   (match (traverse type-key resolved)
+                                     ((Some ks) ks)
+                                     (None (fail (str "Error in (:specialise " target-str ") at " pos
+                                                      ": cannot form a specialisation key for the given types.")))))
+                                 (def copy (copy-name target keys))
+                                 (def bindings-list (loop (:for v scheme-vars) (:for t resolved)
+                                                          (:acc out (listing (Tuple v t)))
+                                                      => out))
+                                 (def demand (Demand (callee target) (copy copy) (bindings bindings-list) (pre-specialised None)))
+                                 (match (map-try-ref made copy)
+                                   ((Some existing)
+                                    (if (= (record-ref existing bindings) bindings-list)
+                                        state
+                                        (fail (str "Error in (:specialise " target-str ") at " pos
+                                                   ": specialisation name collision for '" (symbol->string copy) "'."))))
+                                   (None
+                                    (match (try (generate* cx ch reg separate env cand demand) #:catch (System.Exception))
+                                      ((Ok (Some (Tuple env** ds)))
+                                       (Tuple env**
+                                              (map-set made copy demand)
+                                              (list-append generated ds)
+                                              (Cons (Tuple target keys copy) own-specs)))
+                                      ((Ok None)
+                                       (fail (str "Error in (:specialise " target-str ") at " pos
+                                                  ": could not specialise '" target-str "' at (" (string-join-list keys ", ") ").")))
+                                      ((Err ex)
+                                       (fail (str "Error in (:specialise " target-str ") at " pos
+                                                  ": could not specialise '" target-str "': " (.-Message ex))))))))))
+            => state))
+        (def reg* (record-ref env* registry))
+        (def env-recorded
+          (record-set env* (registry (record-set reg* (own-specialisations (list-reverse own-specs))))))
+        (Tuple env-recorded made generated))))
+
 (: (-> Ctx bool Env (Map Symbol (Tuple string Symbol)) (List Decl) (List TDecl) (Tuple Env (List TDecl))))
 (defun (monomorphise cx optimize env0 module-of decls typed0)
   (def ch (ctx-checker cx))
-  (def (Tuple own-module-name _) (own-module decls))
-  (def cands (candidates env0 own-module-name module-of decls))
+  (def (Tuple own-module-name own-decls) (own-module decls))
+  (def local-cands (local-candidates env0 decls))
+  (def cands (all-candidates env0 own-module-name module-of local-cands decls))
   (def env (publish module-of own-module-name cands env0))
   (def separate (separate-shadowing env))
   (def typed {listing (separate d) (:for d typed0)})
+  (def (Tuple seeded-env seeded-made seeded-generated)
+    (seed-specialisations cx separate env local-cands cands own-decls))
   (if (or (map-empty? cands) (not optimize))
-      (Tuple env typed)
+      (Tuple seeded-env typed)
       (let ()
         (def budget (max budget-floor (node-count typed)))
         ;; One round: the copies `source` asks for that are not made yet.
@@ -711,8 +853,10 @@
                 (if (or exhausted (list-empty? fresh))
                     (Tuple env* made* (list-append generated fresh))
                     (expand env* made* (list-append generated fresh) spent* fresh)))))
-        (def (Tuple env* made generated) (expand env (map-empty) '() 0 typed))
-        (if (map-empty? made)
+        (def initial-source (if (list-empty? seeded-generated) typed (list-append typed seeded-generated)))
+        (def (Tuple env* made generated) (expand seeded-env seeded-made seeded-generated 0 initial-source))
+        (def has-imported-specs? (not (map-empty? (record-ref (record-ref env* registry) imported-specialisations))))
+        (if (and (map-empty? made) (not has-imported-specs?))
             (Tuple env* typed)
             (let ()
               (defun (rewrite d) (map-decl #(map-expr #(redirect ch env* cands made &) &) d))

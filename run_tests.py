@@ -2137,6 +2137,42 @@ def run_staleness():
     stale_check("an error in one of several stale imports names its file", (True, True),
                 (built.returncode != 0, "pc.bjo:" in built.stdout or built.stdout))
 
+    # Removing a `:specialise` entry changes the library's `.bjoi`, so an
+    # intermediate caller library must be rebuilt rather than left calling a
+    # deleted pre-specialised method.
+    spec_lib = STALE_DIR / "spec_lib.bjo"
+    spec_caller = STALE_DIR / "spec_caller.bjo"
+    spec_app = STALE_DIR / "spec_app.bjo"
+    spec_lib_with = (
+        "(export sum-up)\n(import (std prelude))\n"
+        "(: (-> %c int) (where (Iterable %c #:elem int)))\n"
+        "(defun (sum-up xs) (loop (:for x xs) (:acc n (summing x)) => n))\n"
+        "(:specialise sum-up ((%c (Vec int))))\n"
+    )
+    spec_lib_without = (
+        "(export sum-up)\n(import (std prelude))\n"
+        "(: (-> %c int) (where (Iterable %c #:elem int)))\n"
+        "(defun (sum-up xs) (loop (:for x xs) (:acc n (summing x)) => n))\n"
+    )
+    spec_lib.write_text(spec_lib_with)
+    spec_caller.write_text(
+        "(export run-sum)\n(import (std prelude))\n(import \"spec_lib.bjo\")\n"
+        "(: (-> int))\n(defun (run-sum) (sum-up (list->vec (list 1 2 3))))\n"
+    )
+    spec_app.write_text(
+        "(import (std prelude))\n(import \"spec_caller.bjo\")\n"
+        "(defun (main) (println (int->string (run-sum))))\n"
+    )
+    b1 = subprocess.run(["dotnet", COMPILER_DLL, str(spec_app)], capture_output=True, text=True)
+    r1 = subprocess.run(["dotnet", str(STALE_DIR / "spec_app.exe")], capture_output=True, text=True) if b1.returncode == 0 else None
+    stale_check("caller using :specialise builds and runs", "6\n", r1.stdout if r1 else b1.stdout)
+
+    spec_lib.write_text(spec_lib_without)
+    b2 = subprocess.run(["dotnet", COMPILER_DLL, str(spec_app)], capture_output=True, text=True)
+    r2 = subprocess.run(["dotnet", str(STALE_DIR / "spec_app.exe")], capture_output=True, text=True) if b2.returncode == 0 else None
+    stale_check("removing :specialise rebuilds caller cleanly", (0, "6\n"),
+                (r2.returncode if r2 else -1, r2.stdout if r2 else b2.stdout + b2.stderr))
+
     return "staleness", s_total, s_failed, s_failures
 
 def run_check_tests():
