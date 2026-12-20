@@ -150,6 +150,7 @@ public static class MutableMapModule {
         return map.TryGetValue(key, out value);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static V GetOr<K, V>(Dictionary<K, V> map, K key, V fallback) where K : notnull =>
         TryGet(map, key, out var value) ? value : fallback;
 
@@ -231,6 +232,9 @@ public static class MutableMapModule {
 
     // --- Walking -----------------------------------------------------------
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static MutableMapCursor<K, V> Cursor<K, V>(Dictionary<K, V> map) where K : notnull => new(map);
+
     public static MutableMapEnumerator<K, V> Enumerator<K, V>(Dictionary<K, V> map) where K : notnull => new(map);
 
     /// .NET's `MoveNext`: steps to the next entry, and answers whether there is
@@ -253,6 +257,50 @@ public static class MutableMapModule {
             return (default!, e.NullValue);
         var entry = e.Enumerator.Current;
         return (entry.Key, entry.Value);
+    }
+}
+
+/// Value-type cursor for `Iterable` over a `Dictionary<K,V>`.
+/// Lives on the stack and advances in place via `MoveNext()` with no heap
+/// allocation, no struct copies per step, and no GC write barriers.
+[NonUserCode]
+public struct MutableMapCursor<K, V> where K : notnull {
+    public Dictionary<K, V>.Enumerator Enumerator;
+    public byte NullState;
+    public V NullValue;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public MutableMapCursor(Dictionary<K, V> map) {
+        Enumerator = map.GetEnumerator();
+        if (!typeof(K).IsValueType && map is NullKeyDictionary<K, V> { HasNull: true } slot) {
+            NullState = MutableMapEnumerator<K, V>.BeforeNull;
+            NullValue = slot.NullValue;
+        } else {
+            NullState = MutableMapEnumerator<K, V>.InTable;
+            NullValue = default!;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool MoveNext() {
+        if (!typeof(K).IsValueType && NullState != MutableMapEnumerator<K, V>.InTable) {
+            if (NullState == MutableMapEnumerator<K, V>.BeforeNull) {
+                NullState = MutableMapEnumerator<K, V>.OnNull;
+                return true;
+            }
+            NullState = MutableMapEnumerator<K, V>.InTable;
+        }
+        return Enumerator.MoveNext();
+    }
+
+    public readonly (K, V) Current {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get {
+            if (!typeof(K).IsValueType && NullState == MutableMapEnumerator<K, V>.OnNull)
+                return (default!, NullValue);
+            var entry = Enumerator.Current;
+            return (entry.Key, entry.Value);
+        }
     }
 }
 
@@ -311,6 +359,9 @@ public static class MutableVecModule {
 public static class MutableSetModule {
     // --- Walking -----------------------------------------------------------
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static MutableSetCursor<T> Cursor<T>(HashSet<T> set) => new(set);
+
     public static MutableSetEnumerator<T> Enumerator<T>(HashSet<T> set) => new(set);
 
     /// .NET's `MoveNext`: steps to the next element, and answers whether there
@@ -320,6 +371,27 @@ public static class MutableSetModule {
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static T Current<T>(MutableSetEnumerator<T> e) => e.Enumerator.Current;
+}
+
+/// Value-type cursor for `Iterable` over a `HashSet<T>`.
+/// Lives on the stack and advances in place via `MoveNext()` with no heap
+/// allocation, no struct copies per step, and no GC write barriers.
+[NonUserCode]
+public struct MutableSetCursor<T> {
+    public HashSet<T>.Enumerator Enumerator;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public MutableSetCursor(HashSet<T> set) {
+        Enumerator = set.GetEnumerator();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool MoveNext() => Enumerator.MoveNext();
+
+    public readonly T Current {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => Enumerator.Current;
+    }
 }
 
 /// One walk of a `HashSet<T>`. A struct enumerator in a heap cell, for the
