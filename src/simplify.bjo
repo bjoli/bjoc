@@ -43,7 +43,7 @@
 (import (only (bjoc literals) unit-type bool-type))
 (import (only (bjoc loop-desugar) guard-cell? yield-flag?))
 (import (only (bjoc typed-map) map-children with-node map-decl))
-(import (only (bjoc typed-visit) exists-child exists-expr forall-children typed-fold-decl typed-fold))
+(import (only (bjoc typed-visit) exists-child exists-expr forall-children iter-children typed-fold-decl typed-fold))
 (import (bjoc gensym))
 
 (: underscore Symbol)
@@ -535,10 +535,71 @@
 ;; Each `(fresh, arg)` bound around `inner`, the first outermost, so that
 ;; the arguments are evaluated in the order they were written. One nothing
 ;; reads is dropped when it has no effect.
+;; Whether every identifier read by `value` stays unchanged and unshadowed across
+;; `body`.
+(: (-> Ctx TypedExpr TypedExpr bool))
+(defun (value-steady? ctx body value)
+  (def written (record-ref ctx written))
+  (not (exists-expr (fun (x)
+                      (match (typed-node x)
+                        ((TIdent n _)
+                         (or (hashset-contains? written n)
+                             (rebinds? n body)))
+                        (_ #f)))
+                    value)))
+
+;; Whether `name` is read once in `body`, outside closures, local loops, and
+;; async/seq forms (so sinking a pure value into that use never duplicates work
+;; or delays evaluation into a closure).
+(: (-> Symbol TypedExpr bool))
+(defun (single-inline-use? name body)
+  (def count (make-box 0))
+  (def safe (make-box #t))
+  (: (-> TypedExpr void))
+  (defun (visit x)
+    (when (and (box-ref safe) (<= (box-ref count) 1))
+      (match (typed-node x)
+        ((TIdent n Nil)
+         (when (= n name)
+           (box-set! count (+ (box-ref count) 1))))
+        ((or (TLambda _ _) (TLetRec _ _) (TLoop _ _) (TSeq _) (TBjo _ _) (TTaskEvent _ _ _ _ _ _))
+         (when (mentions? name x)
+           (box-set! safe #f)))
+        (_
+         (unless (binds-here? name x)
+           (iter-children visit x))))))
+  (visit body)
+  (and (box-ref safe) (= (box-ref count) 1)))
+
+;; Replaces plain reads of `name` in `body` with `replacement`.
+(: (-> Symbol TypedExpr TypedExpr TypedExpr))
+(defun (subst-expr name replacement body)
+  (: (-> TypedExpr TypedExpr))
+  (defun (go x)
+    (match (typed-node x)
+      ((TIdent n Nil) (if (= n name) replacement x))
+      (_ (if (binds-here? name x) x (map-children go x)))))
+  (go body))
+
+;; Whether a compiler-generated `case__` temporary holding `value` can be sunk
+;; into its single use in `body`.
+(: (-> Ctx Symbol TypedExpr TypedExpr bool))
+(defun (sink-case-temp? ctx name value body)
+  (and (string-starts-with? (symbol->string name) "case__")
+       (cheap-and-pure? ctx value)
+       (not (hashset-contains? (record-ref ctx written) name))
+       (not (rebinds? name body))
+       (value-steady? ctx body value)
+       (single-inline-use? name body)))
+
 (: (-> Ctx (List (Tuple Symbol TypedExpr)) TypedExpr TypedExpr))
 (defun (wrap-in-order ctx named inner)
   (loop (:for (Tuple fresh arg) (list-reverse named))
-        (:acc acc (folding inner (if (and (not (mentions? fresh acc)) (pure? ctx arg)) acc (let-in fresh arg acc))))
+        (:acc acc (folding inner
+                           (cond
+                             ((and (not (mentions? fresh acc)) (pure? ctx arg)) acc)
+                             ((sink-case-temp? ctx fresh arg acc) (subst-expr fresh arg acc))
+                             (else (let-in fresh arg acc)))))
     => acc))
 
 ;; ---------------------------------------------------------------------------
@@ -619,15 +680,18 @@
     ((TGetField target _) (or (ident? name target) (forall-children #(only-field-reads? name &) e)))
     (_ (and (not (refers? name e)) (forall-children #(only-field-reads? name &) e)))))
 
-;; `e` with each read of a field of `name` replaced by that field's local.
-(: (-> Symbol (Map Symbol TExprNode) TypedExpr TypedExpr))
-(defun (read-locals name locals e)
+;; `e` with each read of a field of `name` replaced by that field's local,
+;; re-simplifying any node whose child changed.
+(: (-> Ctx Symbol (Map Symbol TExprNode) TypedExpr TypedExpr))
+(defun (read-locals ctx name locals e)
   (match (typed-node e)
     ((TGetField target field)
      (match (if (ident? name target) (map-try-ref locals field) None)
        ((Some local) (with-node e local))
-       (None (map-children #(read-locals name locals &) e))))
-    (_ (map-children #(read-locals name locals &) e))))
+       (None (map-children #(read-locals ctx name locals &) e))))
+    (_
+     (def e* (map-children #(read-locals ctx name locals &) e))
+     (if (eq? e* e) e (simplify-node ctx e*)))))
 
 ;; A binding's value as the locals inlining put around it, and what is
 ;; left. Only locals that `scope` does not mention.
@@ -836,7 +900,7 @@
                                                  ((Some f) (TIdent f '()))
                                                  (None (typed-node v))))))
          => m))
-     (def inner (read-locals name locals body))
+     (def inner (read-locals ctx name locals body))
      (def bound (wrap-in-order ctx {listing (Tuple f v) (:for (Tuple _ fresh v) named) (:when-let (Some f) fresh)} inner))
      (def wrapped (loop (:for (Tuple n v) (list-reverse outer)) (:acc acc (folding bound (let-in n v acc))) => acc))
      (record-set wrapped (type (typed-type e))))
@@ -890,6 +954,12 @@
     (None
      (cond
        ((and (pure? ctx value) (not (mentions? name body)) (not (rebinds? name body))) body)
+       ;; A compiler-generated `case__` temporary holding a cheap pure
+       ;; expression (such as `(+ c 1)` from `iterable-step`) that is read
+       ;; once: sink it into that use so loop counters advance at the back
+       ;; edge and RyuJIT can hoist bounds checks.
+       ((sink-case-temp? ctx name value body)
+        (with-type (subst-expr name value body) (typed-type e)))
        (else
         (match (scope-into-tails ctx e name value body)
           ((Some out) out)
