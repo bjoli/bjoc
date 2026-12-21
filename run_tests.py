@@ -1168,6 +1168,67 @@ def run_graph_tests():
                "import each other" in cyclic.stdout and all(f"{n}.bjo" in cyclic.stdout for n in "abc"),
                say(cyclic))
 
+    # --out-dir: all artifacts land under the output directory, leaving src/ clean (even read-only).
+    out_proj = GRAPH_DIR / "outdir_proj"
+    if out_proj.exists():
+        for root_d, dirs_d, files_d in os.walk(out_proj):
+            os.chmod(root_d, 0o755)
+            for fn in files_d:
+                os.chmod(Path(root_d) / fn, 0o644)
+        shutil.rmtree(out_proj)
+    (out_proj / "src" / "sub").mkdir(parents=True)
+    (out_proj / "src" / "sub" / "helper.bjo").write_text(
+        "(export double-it)\n(import (std prelude))\n(: (-> int int))\n(defun (double-it x) (* x 2))\n"
+    )
+    (out_proj / "src" / "lib.bjo").write_text(
+        '(export greet)\n(import (std prelude))\n(import "sub/helper.bjo")\n'
+        '(: (-> int string))\n(defun (greet n) (str "hi " (int->string (double-it n))))\n'
+    )
+    (out_proj / "src" / "main.bjo").write_text(
+        '(import (std prelude))\n(import "lib.bjo")\n(defun (main) (println (greet 21)))\n'
+    )
+    out_dir = out_proj / ".bjo" / "build"
+    out_env = dict(os.environ, BJOLANG_SERVE="0")
+    out_compile = subprocess.run(
+        ["dotnet", str(COMPILER_DLL), "--out-dir", str(out_dir), str(out_proj / "src" / "main.bjo")],
+        capture_output=True, text=True, env=out_env,
+    )
+    src_files = sorted(str(p.relative_to(out_proj / "src")) for p in (out_proj / "src").rglob("*") if p.is_file())
+    out_exe = out_dir / "src" / "main.exe"
+    check_that("--out-dir builds multi-module program into out-dir",
+               out_compile.returncode == 0 and out_exe.exists(), say(out_compile))
+    check_that("--out-dir writes no artifacts beside sources",
+               src_files == ["lib.bjo", "main.bjo", "sub/helper.bjo"], str(src_files))
+    out_run = subprocess.run(["dotnet", str(out_exe)], capture_output=True, text=True) if out_exe.exists() else None
+    check_that("--out-dir executable runs and resolves its libraries",
+               out_run is not None and out_run.returncode == 0 and out_run.stdout == "hi 42\n",
+               out_run.stdout + out_run.stderr if out_run else "no exe")
+    out_recheck = subprocess.run(
+        ["dotnet", str(COMPILER_DLL), "--build-graph", "--deps-only", "--out-dir", str(out_dir), str(out_proj / "src" / "main.bjo")],
+        capture_output=True, text=True, env=out_env,
+    )
+    check_that("--out-dir staleness recognizes built imports as up to date",
+               out_recheck.returncode == 0 and "0 built" in (out_recheck.stdout + out_recheck.stderr), say(out_recheck))
+    # Read-only source directory compiles cleanly into --out-dir.
+    shutil.rmtree(out_dir)
+    for root_d, dirs_d, files_d in os.walk(out_proj / "src"):
+        for fn in files_d:
+            os.chmod(Path(root_d) / fn, 0o444)
+        os.chmod(root_d, 0o555)
+    try:
+        ro_compile = subprocess.run(
+            ["dotnet", str(COMPILER_DLL), "--out-dir", str(out_dir), str(out_proj / "src" / "main.bjo")],
+            capture_output=True, text=True, env=out_env,
+        )
+        check_that("--out-dir builds from a read-only source directory",
+                   ro_compile.returncode == 0 and out_exe.exists(), say(ro_compile))
+    finally:
+        for root_d, dirs_d, files_d in os.walk(out_proj / "src"):
+            os.chmod(root_d, 0o755)
+            for fn in files_d:
+                os.chmod(Path(root_d) / fn, 0o644)
+        shutil.rmtree(out_proj)
+
     return "graph", g_total, g_failed, g_failures
 
 
