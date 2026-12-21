@@ -1,24 +1,30 @@
 # Bjolang
 
-Bjolang is a Scheme-inspired, eager language for .NET with Hindley–Milner type inference, traits and ConcurrentML. What it is, the manual and the documentation of the standard library are on its homepage: [bjolang.koketteriet.se](https://bjolang.koketteriet.se).
+Bjolang is a Scheme and ocaml-inspired, eager language for .NET with Hindley–Milner type inference, traits and ConcurrentML. This page contains only information about the compiler and how to hack on it. For more info about bjolang the language, look at:  [bjolang.koketteriet.se](https://bjolang.koketteriet.se).
 
-This repository is all of it: the compiler (bjoc, written in Bjolang), the runtime, the standard library, the project tool `bjo`, and the tests.
+This repository contains the compiler (bjoc, written in Bjolang), the runtime, the standard library, the `bjo` CLI tool, and the tests.
 
 ## Installing
 
-Bjolang needs .NET 11. Running programs needs the runtime. Building from source, publishing programs (`bjo publish`) and Native AOT need the SDK.
+Bjolang needs .NET 11. Running programs only needs the runtime, while building from source, `bjo publish`, and Native AOT need the SDK. Earlier versions of .NET will not work, since CML relies on runtime async.
 
 ### From a release
 
-A release is built for linux-x64. Download `bjolang-VERSION-linux-x64.tar.gz` and `SHA256SUMS` from [the releases](https://github.com/bjoli/bjoc/releases), then check and unpack the tarball:
+Prebuilt `linux-x64` tarballs are available on [the releases page](https://github.com/bjoli/bjoc/releases) (latest: [v0.1.0](https://github.com/bjoli/bjoc/releases/tag/v0.1.0)). Download and unpack one:
 
 ```sh
+VERSION=v0.1.0
+curl -fLO https://github.com/bjoli/bjoc/releases/download/$VERSION/bjolang-$VERSION-linux-x64.tar.gz
+curl -fLO https://github.com/bjoli/bjoc/releases/download/$VERSION/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS
-tar -xzf bjolang-VERSION-linux-x64.tar.gz -C ~/.local
-export PATH="$HOME/.local/bjolang-VERSION-linux-x64/bjo:$PATH"
+mkdir -p ~/.local
+tar -xzf bjolang-$VERSION-linux-x64.tar.gz -C ~/.local
+export PATH="$HOME/.local/bjolang-$VERSION-linux-x64/bjo:$PATH"
 ```
 
-The first run of `bjo` builds `bjo` itself, which takes about 10 seconds, so the directory must be writable. After that:
+Add the `export` line (with the version expanded) to your shell profile if you want `bjo` on your `PATH` permanently.
+
+Note that `bjo` compiles itself on its first run (which takes around 10 seconds), so the unpacked directory needs to be writable. Once that’s done, you can create and run a project:
 
 ```sh
 mkdir hello && cd hello
@@ -28,7 +34,7 @@ bjo run
 
 ### From source
 
-The compiler is written in Bjolang, so a checkout starts from a release. `bootstrap.sh` downloads the release that `bootstrap-version` names and checks its sha256. The release then builds, tests and installs the checkout. This takes a few minutes.
+Since the compiler is written in Bjolang, bootstrapping from source requires a release binary. `./bootstrap.sh` downloads the release listed in `bootstrap-version`, verifies its checksum, and uses it to build, test, and install the checkout (this takes a few minutes).
 
 ```sh
 git clone https://github.com/bjoli/bjoc.git
@@ -37,12 +43,22 @@ cd bjoc
 bjo/bjo version
 ```
 
-The repository uses SHA-256 object names, which needs a recent git to clone.
+The repository uses SHA-256 object names, so you will need a recent version of git to clone it.
 
-- `bin` is a link to the installed compiler, in `installs/`. The tree compiles with it.
-- `./install.sh` builds the committed `HEAD` with the installed compiler, builds it again with itself, runs the tests, and installs it. `./install.sh --rollback` goes back to the install it replaced.
-- `bjo/bjo task test` builds the compiler in `src/` and runs all the tests with it.
-- `BJOLANG_COMPILER` names another compiler for `bjo` and the scripts, such as `src/main.exe`.
+- `bin` symlinks to the active compiler under `installs/`, which is used to build the tree.
+- `./install.sh` builds `HEAD` with the installed compiler, rebuilds it with itself, runs the tests, and installs the result (`./install.sh --rollback` reverts to the previous install).
+- `bjo/bjo task test` builds the compiler in `src/` and runs the full test suite.
+- `BJOLANG_COMPILER` overrides which compiler `bjo` and the helper scripts use (e.g. `src/main.exe`).
+
+## What’s new compared to old Bjolang?
+
+Nothing, really. Things have gotten faster. The compiler is faster. The repl is faster.
+
+Instead of compiling about 1500loc/s, it does about 4kloc/s, and multithreaded compiles go above 11k. Bjoc itself (100k lines) compiles in about 7s on a ryzen9 5900x. This work is ongoing. The hope is to reach 10kloc/s single threaded and about 25kloc/s on multiple threads. Some of the design decisions of bjolang has made this harder than it had to be. The inlining of templates, and division between always-inlined traits and not-necessarily-but-most-often-inlined traits.
+
+The only thing people might notice is that anything using fibers is slower. Previously we used a custom AsyncMethodBuilder to build the state machines used by the concurrentML in bjolang. The new compiler did not want to have anything to do with that, so we moved to dotnet11 and the new runtime async. The result is a much simpler compiler, but quite a bit slower cml for things that actually suspend. Operations that do not suspend (such as 2 fibers rendezvousing directly or doing a http request that finishes directly) will usually be faster.
+
+The repl is also worse, since the old dependency on the pretty terminal library was dropped.
 
 ## The repository
 
@@ -56,9 +72,9 @@ The repository uses SHA-256 object names, which needs a recent git to clone.
 | `bjo/`             | `bjo`: projects, packages, builds, tests, formatting, publishing, tasks              |
 | `BjolangRuntime/`  | the runtime, in C#. `build_runtime.sh` publishes it to `runtime/`                    |
 | `TestFiles/`       | the tests that `run_tests.py` runs                                                   |
-| `tests/`           | slow tests, which `run_tests.py` does not run                                        |
-| `run_tests.py`     | the compiler’s tests                                                                 |
-| `run_bjo_tests.py` | the tests of `bjo`                                                                   |
+| `tests/`           | slow tests (not run by `run_tests.py`)                                               |
+| `run_tests.py`     | compiler test runner                                                                 |
+| `run_bjo_tests.py` | `bjo` test runner                                                                    |
 | `Docs/`            | design notes and documentation                                                       |
 | `Examples/`        | example programs                                                                     |
 | `bench/`           | benchmarks                                                                           |
@@ -67,8 +83,8 @@ The repository uses SHA-256 object names, which needs a recent git to clone.
 | `install.sh`       | builds, tests and installs a commit                                                  |
 | `bootstrap.sh`     | installs the release that `bootstrap-version` names, and builds the checkout with it |
 | `release.sh`       | packs the installed compiler as a release                                            |
-| `bjomode.el`       | an Emacs mode for Bjolang; `samizdat-mode.el` is one for samizdat                    |
+| `bjomode.el`       | Emacs mode for Bjolang (`samizdat-mode.el` is for samizdat)                          |
 
 ## License
 
-Mozilla Public License 2.0, with an exception for what the compiler puts into the programs it builds. See `LICENSE`.
+Mozilla Public License 2.0, with an exception for compiled output. See `LICENSE`.
