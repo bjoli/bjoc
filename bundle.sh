@@ -43,8 +43,13 @@ if [ -e "$out" ]; then
     exit 1
 fi
 if [ ! -f "$src/main.bjobuild" ] || [ ! -f "$src/main.exe" ]; then
-    echo "bundle.sh: $src has no built main.exe (run bjo build)" >&2
-    exit 1
+    alt="$(dirname "$src")/.bjo/build/src"
+    if [ -f "$alt/main.bjobuild" ] && [ -f "$alt/main.exe" ]; then
+        src="$alt"
+    else
+        echo "bundle.sh: $src has no built main.exe (run bjo build)" >&2
+        exit 1
+    fi
 fi
 
 parent=$(cd "$(dirname "$out")" && pwd)

@@ -302,8 +302,10 @@ def test_no_dependencies(work, c):
     c.worked("bjo run builds and runs", first)
     c.says("and the program printed its greeting", first, "hello from solo")
 
-    artefact = app / "src" / "main.exe"
-    c.that("the artefact is beside the source", artefact.exists())
+    artefact = app / ".bjo" / "build" / "src" / "main.exe"
+    c.that("the artefact is in .bjo/build", artefact.exists())
+    c.that("and src/ has no compiled artefacts",
+           sorted(p.name for p in (app / "src").iterdir()) == ["main.bjo"])
     built_at = artefact.stat().st_mtime
 
     roots = app / ".bjo" / "roots"
@@ -346,11 +348,11 @@ def test_no_dependencies(work, c):
     write(duo / "src" / "main.bjo",
           '(import (std prelude))\n(import (duo util))\n(defun (main) (println (word)) 0)\n')
     c.says("a program with an import runs", run_bjo(duo, "run"), "kept")
-    (duo / "src" / "util.dll").unlink()
-    (duo / "src" / "util.bjobuild").unlink()
+    (duo / ".bjo" / "build" / "src" / "util.dll").unlink()
+    (duo / ".bjo" / "build" / "src" / "util.bjobuild").unlink()
     gone = run_bjo(duo, "run")
     c.says("a deleted import .dll is built again", gone, "kept")
-    c.that("and is there afterwards", (duo / "src" / "util.dll").exists(), said(gone))
+    c.that("and is there afterwards", (duo / ".bjo" / "build" / "src" / "util.dll").exists(), said(gone))
 
     # An import the edited entry adds, which its record does not name, is
     # built before the entry.
@@ -381,9 +383,9 @@ def test_library_project(work, c):
     built = run_bjo(lib, "build")
     c.worked("a library project builds", built)
     for module in ("core", "extra"):
-        c.that(f"{module}.dll was built", (lib / "src" / f"{module}.dll").exists(), said(built))
+        c.that(f"{module}.dll was built", (lib / ".bjo" / "build" / "src" / f"{module}.dll").exists(), said(built))
     c.that("a module in a subdirectory was built too",
-           (lib / "src" / "deep" / "inner.dll").exists(), said(built))
+           (lib / ".bjo" / "build" / "src" / "deep" / "inner.dll").exists(), said(built))
 
     ran = run_bjo(lib, "run")
     c.failed("bjo run on a library is refused", ran)
@@ -417,7 +419,7 @@ def test_path_dependency(work, c):
 
     # The dependency is built under its own roots, so its own build and the
     # app's agree that it is current.
-    dll = lib / "src" / "core.dll"
+    dll = lib / ".bjo" / "build" / "src" / "core.dll"
     built_at = dll.stat().st_mtime_ns
     own = run_bjo(lib, "build")
     c.worked("the dependency builds on its own", own)
@@ -452,7 +454,7 @@ def test_path_dependency(work, c):
           '(import (std prelude))\n(export hello)\n'
           '(: hello (-> (#:n int) string))\n(defun (hello #:n 1) (->str n))\n')
     run_bjo(app, "run")
-    entry = app / "src" / "main.exe"
+    entry = app / ".bjo" / "build" / "src" / "main.exe"
     entry_at = entry.stat().st_mtime_ns
     write(lib / "src" / "core.bjo",
           '(import (std prelude))\n(export hello)\n'
@@ -721,7 +723,7 @@ def test_moved_tag(work, c):
     app = app_with(work / "app",
                    git_depends(("lib", origin, '(version-at-least "0.1")')))
     c.worked("the first build", run_bjo(app, "build"))
-    artefact = app / "src" / "main.exe"
+    artefact = app / ".bjo" / "build" / "src" / "main.exe"
     artefact.unlink()
 
     # The same version, different code. This is what the lock exists for.
@@ -863,7 +865,7 @@ def aspnet_installed():
 
 
 def runtimeconfig_of(app):
-    path = app / "src" / "main.runtimeconfig.json"
+    path = app / ".bjo" / "build" / "src" / "main.runtimeconfig.json"
     return path.read_text() if path.exists() else ""
 
 
@@ -946,7 +948,7 @@ def test_frameworks(work, c):
            '"frameworks"' in runtimeconfig_of(own) and ASPNET in runtimeconfig_of(own),
            runtimeconfig_of(own))
     c.that("the build record says what the package declared",
-           f"framework {ASPNET}" in (own / "src" / "main.bjobuild").read_text())
+           f"framework {ASPNET}" in (own / ".bjo" / "build" / "src" / "main.bjobuild").read_text())
 
     # 16 and 19. A package that declares nothing, depending on one that does:
     # it holds a framework value and passes it back without naming its type.
@@ -1084,8 +1086,8 @@ def test_frameworks(work, c):
            not (quiet / ".bjo" / "frameworks").exists())
     c.that("its build record names no framework",
            not any(line.startswith("framework")
-                   for line in (quiet / "src" / "main.bjobuild").read_text().splitlines()),
-           (quiet / "src" / "main.bjobuild").read_text())
+                   for line in (quiet / ".bjo" / "build" / "src" / "main.bjobuild").read_text().splitlines()),
+           (quiet / ".bjo" / "build" / "src" / "main.bjobuild").read_text())
     c.that("and its runtimeconfig is the single-framework one it always was",
            '"framework": {' in runtimeconfig_of(quiet), runtimeconfig_of(quiet))
 
@@ -1270,7 +1272,7 @@ def test_nuget(work, c):
     app = nuget_app(work / "app", feed, [(GREETER, "1.0.0")])
     built = run_bjo(app, "build", env=env)
     c.worked("a project with a package builds", built)
-    exe = app / "src" / "main.exe"
+    exe = app / ".bjo" / "build" / "src" / "main.exe"
     if exe.exists():
         ran = subprocess.run(["dotnet", str(exe)], cwd=str(work), capture_output=True,
                              text=True, timeout=600)
@@ -1297,7 +1299,7 @@ def test_nuget(work, c):
            len(greeter) == 1 and greeter[0].startswith(str(work / "cache")))
     source = Path(greeter[0] + ".source") if greeter else work / "missing"
     c.that("and the copy is precompiled", source.exists() and source.read_text().startswith("r2r "))
-    record = app / "src" / "main.bjobuild"
+    record = app / ".bjo" / "build" / "src" / "main.bjobuild"
     linked = [os.path.normpath(os.path.join(record.parent, line.split(" ", 2)[2]))
               for line in (record.read_text().splitlines() if record.exists() else [])
               if line.startswith("link ") and line.count(" ") >= 2]
@@ -1361,7 +1363,7 @@ def test_nuget(work, c):
     listed = native / ".bjo" / "nuget" / "root" / "native.txt"
     c.that("native.txt lists every RID's asset",
            listed.exists() and native_rid() in listed.read_text() and "linux-arm" in listed.read_text())
-    native_exe = native / "src" / "main.exe"
+    native_exe = native / ".bjo" / "build" / "src" / "main.exe"
     if real_native and native_exe.exists():
         ran = subprocess.run(["dotnet", str(native_exe)], cwd=str(work), capture_output=True,
                              text=True, timeout=600)
@@ -1603,7 +1605,7 @@ def test_csharp_glue(work, c):
 
     # The dependency's modules are built under its own packages, not the
     # user's, so neither project's build makes the other's stale.
-    lib_dll = lib / "src" / "core.dll"
+    lib_dll = lib / ".bjo" / "build" / "src" / "core.dll"
     lib_at = lib_dll.stat().st_mtime_ns if lib_dll.exists() else 0
     own = run_bjo(lib, "build", env=env)
     c.that("the dependency's own build compiles nothing the user's build built",
@@ -1709,7 +1711,7 @@ def test_publish(work, c):
     # The builds are IL, so that a rebuild runs no crossgen2. The published
     # copies are precompiled.
     c.that("the build of a dependency's module is IL",
-           not has_native_code(greeter / "src" / "core.dll"))
+           not has_native_code(greeter / ".bjo" / "build" / "src" / "core.dll"))
     for made in ("main.exe", "packages/greeter/src/core.dll"):
         c.that(f"the published {made} is precompiled",
                (out / made).exists() and has_native_code(out / made))
@@ -1917,12 +1919,12 @@ def aot_manifest(app, aot, runtime="", cpu="", trim=True):
 def test_native_aot(work, c):
     app = work / "app"
     write(app / "src" / "main.bjo", AOT_MAIN)
-    native = app / "src" / ("main.native.exe" if os.name == "nt" else "main")
+    native = app / ".bjo" / "build" / "src" / ("main.native.exe" if os.name == "nt" else "main")
 
     aot_manifest(app, True, "(gc-server #t)")
     ran = run_bjo(app, "run")
     c.worked("(aot #t) builds and runs the program", ran)
-    c.that("the native executable is beside the source", native.exists())
+    c.that("the native executable is in .bjo/build", native.exists())
     c.says("bjo run starts the native executable", ran, str(native))
     c.says("which has the manifest's runtime settings", ran, "server")
     c.says("and needs no reflection the native executable lacks", ran, AOT_CHECKS)
@@ -1935,7 +1937,7 @@ def test_native_aot(work, c):
     # The CPU is not in any file the build reads, so the record says it.
     aot_manifest(app, True, "(gc-server #t)", "native")
     c.says("(aot-cpu ...) rebuilds the program", run_bjo(app, "build"), "Built")
-    record = app / "src" / "main.bjobuild"
+    record = app / ".bjo" / "build" / "src" / "main.bjobuild"
     c.that("whose record names the CPU",
            record.exists() and "aot-cpu native" in record.read_text(errors="replace").splitlines())
     c.says("and a build after that has nothing to do", run_bjo(app, "build"), "Up to date")

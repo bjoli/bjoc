@@ -183,7 +183,9 @@ build() {
     if ! (cd "$dir" && env "$@" BJOLANG_COMPILER="$compiler" BJOLANG_HOME="$staged" "$bjo" build > "$logs/$name.log" 2>&1); then
         die "$name failed to build; see $logs/$name.log"
     fi
-    [ -f "$dir/src/main.exe" ] || die "$name built no src/main.exe; see $logs/$name.log"
+    if [ ! -f "$dir/.bjo/build/src/main.exe" ] && [ ! -f "$dir/src/main.exe" ]; then
+        die "$name built no main.exe; see $logs/$name.log"
+    fi
     say "$name built in $((SECONDS - start)) s"
 }
 
@@ -244,7 +246,9 @@ say "copied the library and runtime of $tree"
 
 # Stage 1 and stage 2.
 build stage1 "$seed" "${seed_env[@]}"
-build stage2 "$work/stage1/src/main.exe"
+stage1_exe="$work/stage1/.bjo/build/src/main.exe"
+[ -f "$stage1_exe" ] || stage1_exe="$work/stage1/src/main.exe"
+build stage2 "$stage1_exe"
 
 # 4. The copy.
 candidate="$work/candidate"
