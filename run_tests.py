@@ -945,6 +945,63 @@ def run_package_tests():
                ran is not None and ran.stdout == "item 7\n",
                (res.stdout + res.stderr)[-300:] if ran is None else ran.stdout + ran.stderr)
 
+    # 14. Ett paket, en katalog eller en fil får heta som ett reserverat ord i
+    # C#. Modulens klass slås upp på tre sätt, och vart och ett provas:
+    # - `tail-of` anropar sig själv, och når importören under modulens namn;
+    # - makrot `quadruple` körs ur modulens assembly;
+    # - prövningen `port` körs på en literal hos importören.
+    reserved = PKG_DIR / "reserved"
+    named = """(import (std prelude))
+(import (std syntax-match))
+(export count-from twice quadruple Port PortNumber port-number port->int)
+(: tail-of (-> (-> %a bool) (List %a) (List %a)))
+(defun (tail-of drop? xs)
+  (match xs
+    ((Cons x rest) #:when (drop? x) (tail-of drop? rest))
+    (_ xs)))
+(: big? (-> int bool))
+(defun (big? n) (> n 3))
+(: count-from (-> (List int) int))
+(defun (count-from xs) (list-length (tail-of big? xs)))
+(: twice (-> int int))
+(defun (twice n) (* 2 n))
+(def/macro (quadruple form inject compare)
+  (syntax-match form
+    ((_ e) #'(twice (twice ,e)))
+    (bad (syntax-error bad "(quadruple e)"))))
+(type (: PortNumber #:opaque (Record (: number int))))
+(: port-number (-> int (Result string PortNumber)))
+(defun (port-number n) (if (> n 0) (Ok (PortNumber (number n))) (Err "not a port")))
+(def/grammar Port
+  (Port (port (: number PortNumber)))
+  (PortNumber (int #:check port-number)))
+(: port->int (-> Port int))
+(defun (port->int p) (record-ref (record-ref p number) number))
+"""
+    for label, where, spec, roots_text in [
+        ("a package named after a reserved word", "src/lib.bjo", "(event lib)", '(roots (root (event) "src"))\n'),
+        ("a directory of a package", "src/class/lib.bjo", "(res class lib)", '(roots (root (res) "src"))\n'),
+        ("a file of a package", "src/base.bjo", "(res base)", '(roots (root (res) "src"))\n'),
+        ("a directory in no package", "event/lib.bjo", '"event/lib.bjo"', None),
+    ]:
+        base = reserved / label.replace(" ", "_")
+        write(base / where, named)
+        write(base / "app.bjo", f"""(import (std prelude))
+(import {spec})
+(defun (main)
+  (def (: p Port) '(port 80))
+  (println (str (int->string (count-from (list 5 1 9))) " " (int->string (quadruple 5)) " "
+                (int->string (port->int p))))
+  0)
+""")
+        roots = write(base / "roots.bjo", roots_text) if roots_text else None
+        res = compile_with(roots, base / "app.bjo")
+        ran = subprocess.run(["dotnet", str(base / "app.exe")], capture_output=True, text=True) \
+            if res.returncode == 0 else None
+        check_that(f"{label} builds, and its macros and checks run",
+                   ran is not None and ran.stdout == "2 20 80\n",
+                   (res.stdout + res.stderr)[-300:] if ran is None else ran.stdout + ran.stderr)
+
     return "packages", p_total, p_failed, p_failures
 
 
