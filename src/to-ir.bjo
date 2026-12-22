@@ -95,6 +95,11 @@
   (FieldInfo (: System.Reflection.FieldInfo))
   (PropertyInfo (: System.Reflection.PropertyInfo)))
 
+;; The most tests of a case tag that a `match` makes one by one. Above it, a
+;; switch: a jump table is mispredicted about once per jump on Zen 3, where a
+;; chain costs a predicted branch per test.
+(def tag-chain-max 16)
+
 ;; The last item of `xs`, which must not be empty.
 (: (-> (List %a) %a))
 (defun (last-of xs)
@@ -2043,15 +2048,8 @@
 ;; Loops
 ;; ---------------------------------------------------------------------------
 
-;; Whether `e` names one of `names`.
-;; Whether `e` mentions any of `names` (`tail-calls-only?` passes a single
-;; `checker` closure built once per `letrec` group).
-(: (-> (List Symbol) TypedExpr bool))
-(defun (mentions? names e)
-  (if (list-empty? names)
-      #f
-      ((make-mentions? names) e)))
-
+;; A function that tells whether an expression mentions any of `names`.
+;; `tail-calls-only?` makes one per call.
 (: (-> (List Symbol) (-> TypedExpr bool)))
 (defun (make-mentions? names)
   (def/mutable walk (: (fun (_) #f) (-> TypedExpr bool)))
@@ -5566,54 +5564,64 @@
        (match (resolve-data-member #t "Tag" on)
          ((Ok m) (mk (clr-named "System.Byte") r (IRead m (iarray-1 v))))
          ((Err why) (mk (clr-named "System.Byte") r (INotLowered why)))))
-     (: (-> Symbol IrExpr))
-     (defun (is? k)
-       (match (resolve-operator (record-ref fx cells)
-                                (record-ref fx reg)
-                                "op_Equality"
-                                (list int-type int-type)
-                                bool-type)
-         ((Ok m) (mk (irt fx bool-type) r (ICall m [tag (int-const r (case-index fx k ht))])))
-         ((Err why) (mk (irt fx bool-type) r (INotLowered why)))))
-     (case-chain mx cases other known #f (fun (k x rest)
-                                           (mk t r (IIf (is? k) (decide mx x known) rest)))))
+     (case-chain mx
+                 cases
+                 other
+                 known
+                 (fun (_ x) (decide mx x known))
+                 (fun (k x rest)
+                   (mk t r (IIf (tag-is mx tag (case-index fx k ht)) (decide mx x known) rest)))))
     (else
-     ;; A class union: a switch on the case's tag where `tag-of` gives one;
-     ;; else a type test per case, its value stored as the case's part, and
-     ;; the case that is `null` tested by the reference.
+     ;; A class union:
+     ;; - by the case's tag where `tag-of` gives one: a comparison per case for
+     ;;   at most `tag-chain-max` of them, else a switch;
+     ;; - else a type test per case, its value stored as the case's part, and
+     ;;   the case that is `null` tested by the reference.
      (match (tag-of fx ht on v cases other)
-       ((Some tag) (tag-switch mx o v tag cases other known))
+       ((Some tag)
+        (if (<= (test-count cases other) tag-chain-max)
+            (tag-chain mx o v tag cases other known)
+            (tag-switch mx o v tag cases other known)))
        (None
         (def null-case
           (match ht
             ((TCon k _ _) (null-case-of (record-ref fx reg) k))
             (_ None)))
-        (case-chain mx cases other known #t (fun (k x rest)
-                                              (if (= null-case (Some k))
-                                                  (mk t r (IIf v rest (decide mx x known)))
-                                                  (let ((part-key (string-append/3
-                                                                   (int->string (record-ref o id))
-                                                                   "/"
-                                                                   (access-key (ACase k))))
-                                                        (ct (case-type on k)))
-                                                    (let ((n (occ-local mx part-key ct)))
-                                                      (in-order
-                                                       r
-                                                       [(mk void-type
-                                                            r
-                                                            (ISetLocal n (mk ct r (IIsInst ct v))))
-                                                        (mk t
-                                                            r
-                                                            (IIf (mk ct r (ILocal n))
-                                                                 (decide mx x (Cons part-key known))
-                                                                 rest))])))))))))))
+        (case-chain mx
+                    cases
+                    other
+                    known
+                    (fun (_ x) (decide mx x known))
+                    (fun (k x rest)
+                      (if (= null-case (Some k))
+                          (mk t r (IIf v rest (decide mx x known)))
+                          (let ((part-key (string-append/3 (int->string (record-ref o id))
+                                                           "/"
+                                                           (access-key (ACase k))))
+                                (ct (case-type on k)))
+                            (let ((n (occ-local mx part-key ct)))
+                              (in-order r
+                                        [(mk void-type r (ISetLocal n (mk ct r (IIsInst ct v))))
+                                         (mk t
+                                             r
+                                             (IIf (mk ct r (ILocal n))
+                                                  (decide mx x (Cons part-key known))
+                                                  rest))])))))))))))
 
-;; The fewest cases a union has for a `match` over it to switch on the case
-;; tag (`Codegen.taggedMatchMinCases`).
+;; The fewest cases a union has for a `match` over it to read the case tag
+;; (`Codegen.taggedMatchMinCases`).
 (def tagged-min-cases 4)
 
+;; How many tests a chain over the branches `cases` and `other` makes: none
+;; for the last case where `other` is none.
+(: (-> (List (Tuple Symbol Decision)) (Option Decision) int))
+(defun (test-count cases other)
+  (match other
+    ((Some _) (list-length cases))
+    (None (- (list-length cases) 1))))
+
 ;; `v.__Tag`, the case tag of `v`, a value of the class union `ht` (`on` at
-;; run time), when a switch on it replaces the chain of type tests for the
+;; run time), when tests of it replace the chain of type tests for the
 ;; branches `cases` and `other`:
 ;; - the union carries the tag (`tagged-union?`) and has `tagged-min-cases`
 ;;   cases or more;
@@ -5623,26 +5631,72 @@
 ;;   property, which a read of the field finds (`foreign-member!`).
 (: (-> Fx HMType IrType IrExpr (List (Tuple Symbol Decision)) (Option Decision) (Option IrExpr)))
 (defun (tag-of fx ht on v cases other)
-  (def tests
-    (match other
-      ((Some _) (list-length cases))
-      (None (- (list-length cases) 1))))
   (def size
     (match (union-of fx ht)
       ((Some (Tuple _ cs)) (list-length cs))
       (None 0)))
   (match ht
-    ((TCon key _ _)
-     #:when (and (>= tests 2) (>= size tagged-min-cases) (tagged-union? (record-ref fx reg) key))
+    ((TCon key _ _) #:when (and (>= (test-count cases other) 2)
+                                (>= size tagged-min-cases)
+                                (tagged-union? (record-ref fx reg) key))
      (match (resolve-data-member #t "__Tag" on)
        ((Ok m) (Some (mk (irt fx int-type) (record-ref v range) (IRead m (iarray-1 v)))))
        ((Err _) None)))
     (_ None)))
 
+;; Whether the case tag `tag` is `n`.
+(: (-> Mx IrExpr int IrExpr))
+(defun (tag-is mx tag n)
+  (def fx (record-ref mx fx))
+  (def r (record-ref mx range))
+  (def bool-t (irt fx bool-type))
+  (match (resolve-operator (record-ref fx cells)
+                           (record-ref fx reg)
+                           "op_Equality"
+                           (list int-type int-type)
+                           bool-type)
+    ((Ok m) (mk bool-t r (ICall m [tag (int-const r n)])))
+    ((Err why) (mk bool-t r (INotLowered why)))))
+
+;; The branch `x` of a value `v` of `o`'s class union that is known to be the
+;; case `k`: stores the value as the case's part, read as the case's class
+;; with no type test (`Unsafe.As`), and decides the rest.
+(: (-> Mx Occ IrExpr Symbol Decision (List string) IrExpr))
+(defun (enter-case mx o v k x known)
+  (def fx (record-ref mx fx))
+  (def r (record-ref mx range))
+  (def part-key (string-append/3 (int->string (record-ref o id)) "/" (access-key (ACase k))))
+  (def ct (case-type (irt fx (runtime fx (record-ref o type))) k))
+  (def n (occ-local mx part-key ct))
+  (def viewed
+    (match (resolve-static-method "System.Runtime.CompilerServices.Unsafe"
+                                  "As"
+                                  (list "Object")
+                                  (list ct))
+      ((Ok m) (mk ct r (ICall m (iarray-1 v))))
+      ((Err _) (mk ct r (ICast ct v)))))
+  (in-order r [(mk void-type r (ISetLocal n viewed)) (decide mx x (Cons part-key known))]))
+
+;; A branch per case of `o`'s union by a comparison of its case tag `tag` per
+;; case, in the order of `cases`. Without `other` the last case has none.
+(: (-> Mx Occ IrExpr IrExpr (List (Tuple Symbol Decision)) (Option Decision) (List string) IrExpr))
+(defun (tag-chain mx o v tag cases other known)
+  (def fx (record-ref mx fx))
+  (def r (record-ref mx range))
+  (def t (record-ref mx result))
+  (def ht (runtime fx (record-ref o type)))
+  (case-chain
+   mx
+   cases
+   other
+   known
+   (fun (k x) (enter-case mx o v k x known))
+   (fun (k x rest)
+     (mk t r (IIf (tag-is mx tag (case-index fx k ht)) (enter-case mx o v k x known) rest)))))
+
 ;; A branch per case of `o`'s union by a switch on its case tag `tag`, the
 ;; `ISwitch` of a join:
-;; - a block per case that `cases` names, where the value is the case's
-;;   part, read as the case's class with no type test (`Unsafe.As`);
+;; - a block per case that `cases` names (`enter-case`);
 ;; - a block for `other`, where the cases `cases` does not name go. Without
 ;;   `other` the cases cover the union, and a tag no case has goes to the
 ;;   last case's block.
@@ -5652,7 +5706,6 @@
   (def r (record-ref mx range))
   (def t (record-ref mx result))
   (def ht (runtime fx (record-ref o type)))
-  (def on (irt fx ht))
   (def names
     (match (union-of fx ht)
       ((Some (Tuple _ cs)) {listing k (:for (Tuple k _) cs)})
@@ -5672,19 +5725,6 @@
     (loop (:for (Tuple l c _) labelled)
           (:finish (= c k) l)
       => fallback))
-  (: (-> Symbol Decision IrExpr))
-  (defun (enter k x)
-    (def part-key (string-append/3 (int->string (record-ref o id)) "/" (access-key (ACase k))))
-    (def ct (case-type on k))
-    (def n (occ-local mx part-key ct))
-    (def viewed
-      (match (resolve-static-method "System.Runtime.CompilerServices.Unsafe"
-                                    "As"
-                                    (list "Object")
-                                    (list ct))
-        ((Ok m) (mk ct r (ICall m (iarray-1 v))))
-        ((Err _) (mk ct r (ICast ct v)))))
-    (in-order r [(mk void-type r (ISetLocal n viewed)) (decide mx x (Cons part-key known))]))
   (def entry
     (in-order r
               [(mk void-type r (ISwitch tag {listing (target k) (:for k names)}))
@@ -5692,7 +5732,8 @@
   (mk t
       r
       (IJoin entry
-             (list-append {listing (Tuple l (enter k x)) (:for (Tuple l k x) labelled)}
+             (list-append {listing (Tuple l (enter-case mx o v k x known))
+                                   (:for (Tuple l k x) labelled)}
                           (match rest
                             ((Some (Tuple l x)) (list (Tuple l (decide mx x known))))
                             (None '()))))))
@@ -6054,9 +6095,9 @@
      (match (extract-ints cases)
        (None None)
        ((Some entries)
-        ;; Dense 32-bit int/char chains are already lowered to branchless
-        ;; tables by RyuJIT (faster than an explicit IL `switch`). Dispatch
-        ;; when sparse (`span > dispatch-max-span`) via binary search, or for
+        ;; Dense 32-bit int/char keys keep their chain of comparisons: at 16
+        ;; keys it beats an IL `switch` (`tag-chain-max`). Dispatch when
+        ;; sparse (`span > dispatch-max-span`) via binary search, or for
         ;; `long` (where 64-bit binary search avoids O(N) compares).
         (def first-n
           (match entries
@@ -6085,11 +6126,11 @@
                 (None None)))))))))
 
 ;; The branches of `cases` as a chain of tests made by `test`, ending in
-;; `other`, or with no test for the last case where `other` is none.
-(: (-> Mx (List (Tuple Symbol Decision)) (Option Decision) (List string) bool
+;; `other`, or in `last` of the last case where `other` is none.
+(: (-> Mx (List (Tuple Symbol Decision)) (Option Decision) (List string) (-> Symbol Decision IrExpr)
        (-> Symbol Decision IrExpr IrExpr)
        IrExpr))
-(defun (case-chain mx cases other known _ test)
+(defun (case-chain mx cases other known last test)
   (def r (record-ref mx range))
   (def t (record-ref mx result))
   (match (Tuple other (list-reverse cases))
@@ -6097,9 +6138,9 @@
      (loop (:for (Tuple k d) all)
            (:acc rest (folding (decide mx x known) (test k d rest)))
        => rest))
-    ((Tuple None (Cons (Tuple _ last) earlier))
+    ((Tuple None (Cons (Tuple final x) earlier))
      (loop (:for (Tuple k d) earlier)
-           (:acc rest (folding (decide mx last known) (test k d rest)))
+           (:acc rest (folding (last final x) (test k d rest)))
        => rest))
     ((Tuple None Nil) (mk t r (INotLowered "a switch with no cases")))))
 
