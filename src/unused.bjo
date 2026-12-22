@@ -18,6 +18,7 @@
 (import (bjoc ast-util))
 (import (bjoc fail))
 (import (bjoc gensym))
+(import (only (std interop) clr-default))
 (import (only (bjoc macro-env) expanded-at?))
 
 (import/class
@@ -194,77 +195,181 @@
 ;; Unused definitions
 ;; ---------------------------------------------------------------------------
 
-;; A local binding: its name, the binding form's range, the value's, and a
-;; function that returns whether its scope reads it, which traverses the scope.
+;; A local binding.
+;; - `value`: the range of the value it is bound to.
+;; - `read?`: whether a reference to it has been found.
 (type (: Local (Record (: name Symbol)
-                       (: form SrcRange)
                        (: value SrcRange)
-                       (: read? (-> bool)))))
+                       (: read? bool #:mutable))))
 
-;; Adds every local binding in `e` to `out`, outermost first.
-(: (-> (ListBuilder Local) Expr void))
-(defun (add-locals! out e)
-  (defun (local! name form value read?)
-    (listbuilder-add! out (Local (name name) (form form) (value (expr-range value)) (read? read?))))
-  ;; One walking function per call; it returns #f, so every child is visited.
+;; What binds a name that gets no warning, such as a parameter.
+(: Local)
+(def other-binder (Local (name '_) (value (: (clr-default) SrcRange)) (read? #t)))
+
+;; The binders of each name in scope, innermost first.
+(type (: Scope (MutableMap Symbol (List Local))))
+
+(: (-> Scope Symbol Local void))
+(defun (enter! scope name l)
+  (mutablemap-set! scope name (Cons l (mutablemap-ref-or scope name '()))))
+
+(: (-> Scope Symbol void))
+(defun (leave! scope name)
+  (match (mutablemap-ref scope name)
+    ((Cons _ rest) (mutablemap-set! scope name rest))
+    (Nil unit)))
+
+;; Traverses `e` once, and resolves each name it reads to its binder.
+;; - Adds the local bindings of `e` that can get a warning to `out`,
+;;   outermost first, and sets `read?` of those `e` reads.
+;; - Calls `(free name)` for each reference to a name `e` does not bind.
+;; - A reference to a local function in its own body does not count as a read.
+(: (-> (ListBuilder Local) (-> Symbol void) Expr void))
+(defun (resolve-locals! out free e)
+  (def scope (: (mutablemap) Scope))
+  (: (-> Symbol void))
+  (defun (refer n)
+    (match (mutablemap-ref-or scope n '())
+      ((Cons l _)
+       (when (not (record-ref l read?))
+         (record-set! l (read? #t))))
+      (Nil (free n))))
+  (: (-> Symbol SrcRange Expr Local))
+  (defun (local! name form value)
+    (if (and (not (exempt? name)) (written? form))
+        (let ((l (Local (name name) (value (expr-range value)) (read? #f))))
+          (listbuilder-add! out l)
+          l)
+        other-binder))
+  ;; `walk` returns #f, so that `expr-child-returns?` visits every child.
+  (: (-> (List Symbol) Expr bool))
+  (defun (walk-under names x)
+    (loop (:for n names)
+          (:do (enter! scope n other-binder)))
+    (ignore (walk x))
+    (loop (:for n names)
+          (:do (leave! scope n)))
+    #f)
+  (: (-> Symbol Local Expr bool))
+  (defun (walk-body name l body)
+    (enter! scope name l)
+    (ignore (walk body))
+    (leave! scope name)
+    #f)
+  (: (-> (List Expr) void))
+  (defun (walk-all xs)
+    (loop (:for x xs)
+          (:do (ignore (walk x)))))
   (: (-> Expr bool))
   (defun (walk x)
     (match x
-      ((ELet name _ _ _ value body r) (local! name r value #(reads-name? name body)))
-      ((ELetMono name value body r) (local! name r value #(reads-name? name body)))
-      ((ELetMutable name _ value body r) (local! name r value #(reads-name? name body)))
+      ((EIdent n _)
+       (refer n)
+       #f)
+      ((ELet name fun? args _ value body r)
+       (def l (local! name r value))
+       (ignore (if fun? (walk-under (all-arg-names args) value) (walk value)))
+       (walk-body name l body))
+      ((ELetMono name value body r)
+       (def l (local! name r value))
+       (ignore (walk value))
+       (walk-body name l body))
+      ((ELetMutable name _ value body r)
+       (def l (local! name r value))
+       (ignore (walk value))
+       (walk-body name l body))
       ((ELetTuple names value body r)
+       (def locals {listing (Tuple name (local! name r value)) (:for name names)})
+       (ignore (walk value))
+       (loop (:for (Tuple name l) locals)
+             (:do (enter! scope name l)))
+       (ignore (walk body))
        (loop (:for name names)
-             (:do (local! name r value #(hashset-contains? (free-names (hashset-empty) body) name)))))
+             (:do (leave! scope name)))
+       #f)
       ((ELetRec bindings body r)
        (loop (:for (Tuple name _ _ _ value) bindings)
-             (:do (local! name r value (fun ()
-                                         (or (reads-name? name body)
-                                             (loop (:for (Tuple other _ _ _ v) bindings)
-                                                   (:acc hit (oring (and (not (= other name))
-                                                                         (reads-name? name v))))
-                                               => hit)))))))
-      (_ unit))
-    (ignore (expr-child-returns? walk #t x))
-    #f)
+             (:do (enter! scope name (local! name r value))))
+       (defun (sibling? own n)
+         (and (not (= n own))
+              (loop (:for (Tuple name _ _ _ _) bindings)
+                    (:finish (= name n) #t)
+                => #f)))
+       (loop (:for (Tuple name fun? args _ value) bindings)
+             ;; A parameter named as another of the bindings leaves that one
+             ;; in scope, so a read of the parameter counts as a read of it.
+             (:let parameters
+                   (if fun?
+                       {listing n (:for n (all-arg-names args)) (:when (not (sibling? name n)))}
+                       '()))
+             (:do (ignore (walk-under (Cons name parameters) value))))
+       (ignore (walk body))
+       (loop (:for (Tuple name _ _ _ _) bindings)
+             (:do (leave! scope name)))
+       #f)
+      ((ESet n value _)
+       (refer n)
+       (walk value))
+      ((ERecordUpdate n _ _)
+       (refer n)
+       (expr-child-returns? walk #t x))
+      ((ERecordSet n _ _)
+       (refer n)
+       (expr-child-returns? walk #t x))
+      ((EFun names body _ _) (walk-under names body))
+      ((EWithReturn name body _) (walk-body name other-binder body))
+      ((EMatch target clauses _)
+       (ignore (walk target))
+       (loop (:for (Tuple pattern guard body) clauses)
+             (:do (walk-all (pattern-steps pattern))
+                  (def binders (pattern-binders pattern))
+                  (when-let (g guard)
+                    (ignore (walk-under binders g)))
+                  (ignore (walk-under binders body))))
+       #f)
+      ((EDefMatch pattern scrutinee failure sequel _)
+       (walk-all (pattern-steps pattern))
+       (ignore (walk scrutinee))
+       (ignore (walk-under (pattern-binders pattern) sequel))
+       (match failure
+         ((FailLeaveWith value) (walk value))
+         ((FailDefault value) (walk value))
+         ((FailLeave arms)
+          (loop (:for (Tuple arm-pattern arm-body) arms)
+                (:do (walk-all (pattern-steps arm-pattern))
+                     (ignore (walk-under (pattern-binders arm-pattern) arm-body))))
+          #f)
+         (_ #f)))
+      (_ (expr-child-returns? walk #t x))))
   (ignore (walk e)))
 
-;; A warning for each local binding in `exprs`, one declaration's, that
-;; nothing reads, as `Unused.warnLocals`.
+;; A warning for each of `locals`, one declaration's, that nothing reads, as
+;; `Unused.warnLocals`.
 ;; - A loop clause's variable is bound once for each place the loop reads it,
-;;   each time to the clause's value. A name is reported only when no binding
-;;   of it to that value is read.
-;; - The form's range says whether a macro wrote the binding. The warning
-;;   names the value's.
-(: (-> (ListBuilder string) (List Expr) void))
-(defun (warn-locals! out exprs)
-  (def all (listbuilder-empty))
-  (loop (:for e exprs)
-        (:do (add-locals! all e)))
-  ;; The groups by name and value, in the order each first occurs.
-  (def groups (: (mutablemap) (MutableMap string (List Local))))
-  (def order (listbuilder-empty))
-  (loop (:for l (listbuilder->list all))
-        (:when (and (not (exempt? (record-ref l name))) (written? (record-ref l form))))
-        (:let key (string-append/3 (symbol->string (record-ref l name))
-                                   " "
-                                   (site-key (record-ref l value))))
-        (:do (match (mutablemap-try-ref groups key)
-               ((Some ls) (mutablemap-set! groups key (Cons l ls)))
-               (None
-                (listbuilder-add! order key)
-                (mutablemap-set! groups key (list l))))))
-  (loop (:for key (listbuilder->list order))
-        (:let ls (list-reverse (mutablemap-ref groups key)))
-        (:when (loop (:for l ls)
-                     (:acc none (anding (not ((record-ref l read?)))))
-                 => none))
-        (:let first (list-head ls))
-        (:do (listbuilder-add!
-              out
-              (str "'" (symbol->string (record-ref first name)) "' is bound to the value at "
-                   (format-pos (record-ref first value))
-                   " and nothing reads it. Remove it, or write _ in place of the name.")))))
+;;   each time to the clause's value. A name is reported once, and only when
+;;   no binding of it to that value is read.
+;; - The warning names the value's range.
+(: (-> (ListBuilder string) (List Local) void))
+(defun (warn-locals! out locals)
+  (def unread (list-filter (fun (l) (not (record-ref l read?))) locals))
+  (when (not (list-empty? unread))
+    (: (-> Local string))
+    (defun (key-of l)
+      (string-append/3 (symbol->string (record-ref l name)) " " (site-key (record-ref l value))))
+    ;; The keys of the bindings that are read, and of those reported.
+    (def done (transienthashset-empty))
+    (loop (:for l locals)
+          (:when (record-ref l read?))
+          (:do (transienthashset-add! done (key-of l))))
+    (loop (:for l unread)
+          (:let key (key-of l))
+          (:when (not (transienthashset-contains? done key)))
+          (:do (transienthashset-add! done key)
+               (listbuilder-add!
+                out
+                (str "'" (symbol->string (record-ref l name)) "' is bound to the value at "
+                     (format-pos (record-ref l value))
+                     " and nothing reads it. Remove it, or write _ in place of the name."))))))
 
 ;; A warning for each top-level definition of `decls`, one module's, that it
 ;; does not export and nothing in it uses, and for each local binding in it
@@ -296,19 +401,20 @@
   ;; Every name a declaration reads, other than the ones it defines: a
   ;; recursive call does not keep a definition.
   (def read-elsewhere (transienthashset-empty))
-  (loop (:for d decls)
-        (:let own (loop (:for (Tuple n _) (defines d))
-                        (:acc out (listing n))
-                    => out))
-        (:subloop)
-        (:for e (exprs-of d))
-        (:do (free-names-with (fun (n _ _)
-                                (when (not (list-contains? own n))
-                                  (transienthashset-add! read-elsewhere n)))
-                              #f
-                              (hashset-empty)
-                              e)))
-  (loop (:for d decls)
+  ;; Each declaration with its local bindings.
+  (def with-locals
+    (loop (:for d decls)
+          (:let own {listing n (:for (Tuple n _) (defines d))})
+          (:let locals (listbuilder-empty))
+          (:do (loop (:for e (exprs-of d))
+                     (:do (resolve-locals! locals
+                                           (fun (n)
+                                             (when (not (list-contains? own n))
+                                               (transienthashset-add! read-elsewhere n)))
+                                           e))))
+          (:acc out (listing (Tuple d (listbuilder->list locals))))
+      => out))
+  (loop (:for (Tuple d locals) with-locals)
         (:do (loop (:for (Tuple name r) (defines d))
                    (:when (and (not (= (symbol->string name) "main"))
                                (not (exempt? name))
@@ -323,4 +429,4 @@
              (match d
                ((DModule _ inner _) (warn-module! out inner))
                ((or (DDerived _) (DLinked _) (DInlineImpl _ _ _ _ _ _ _ _)) unit)
-               (_ (warn-locals! out (exprs-of d)))))))
+               (_ (warn-locals! out locals))))))
