@@ -62,6 +62,7 @@
               ir-subst
               clr-named
               resolve-constructor
+              resolve-static-method
               OwnFunction
               CallParam
               own-function-by-id))
@@ -211,6 +212,8 @@
   (hasher-add (: System.Security.Cryptography.IncrementalHash.AppendData (-> Hasher (Array byte) int int void)))
   (hasher-finish (: System.Security.Cryptography.IncrementalHash.GetHashAndReset (-> Hasher (Array byte))))
   (content-id-of-hash (: System.Reflection.Metadata.BlobContentId.FromHash (-> (Array byte) BlobContentId)))
+  (to-base64 (: System.Convert.ToBase64String (-> (Array byte) string)))
+  (from-base64 (: System.Convert.FromBase64String (-> string (Array byte))))
   (immutable-bytes (: System.Collections.Immutable.ImmutableArray.Create (-> (Array byte) (ImmutableArray byte)))))
 
 ;; ---------------------------------------------------------------------------
@@ -293,7 +296,8 @@
 ;; same at every evaluation (`IShared`), which its static constructor
 ;; computes.
 (type (: LiteralValue (Union (: LConst IrConst)
-                             (: LShared IrExpr))))
+                             (: LShared IrExpr)
+                             (: LData (Array byte)))))
 
 ;; A closure's class: its TypeDef row, its constructor's row and signature,
 ;; and the closure.
@@ -405,6 +409,11 @@
                     (: literal-fields (MutableMap string int))
                     (: literal-order (List (Tuple int LiteralValue IrType)) #:mutable)
                     (: literal-base int #:mutable)
+                    ;; The TypeDef row of the literals' class, and the types
+                    ;; of its data fields: each size and alignment in bytes,
+                    ;; in the order of their rows, which follow that class's.
+                    (: literal-type-row int)
+                    (: data-types (MutableVec (Tuple int int)))
                     ;; The field and method rows, in row order.
                     (: field-defs (MutableVec Definition))
                     (: method-defs (MutableVec Definition))
@@ -2310,6 +2319,23 @@
 (defun (wrap64 v)
   (if (>= v 9223372036854775808I) (- v 18446744073709551616I) v))
 
+;; The value of the integer literal `text`, `digits` with no suffix.
+(: (-> string string bigint))
+(defun (literal-integer text digits)
+  (match (number-value digits)
+    ((Some v) v)
+    (None (fail (string-append "the number " text)))))
+
+;; The value of the number literal `text`, `digits` with no suffix, as a
+;; `double`.
+(: (-> string string double))
+(defun (literal-double text digits)
+  (match (string->double (if (real-literal? digits)
+                             digits
+                             (bigint->string (literal-integer text digits))))
+    ((Some d) d)
+    (None (fail (string-append "the number " text)))))
+
 ;; Pushes the number literal `text` at the primitive type `t`.
 (: (-> Em Bx string IrType Unit))
 (defun (emit-number em bx text t)
@@ -2317,16 +2343,10 @@
   (def pn (primitive-name t))
   (def digits (literal-digits text))
   (: (-> bigint))
-  (defun (integer)
-    (match (number-value digits)
-      ((Some v) v)
-      (None (fail (string-append "the number " text)))))
+  (defun (integer) (literal-integer text digits))
   (cond
     ((or (= pn "System.Double") (= pn "System.Single"))
-     (def d
-       (match (string->double (if (real-literal? digits) digits (bigint->string (integer))))
-         ((Some d) d)
-         (None (fail (string-append "the number " text)))))
+     (def d (literal-double text digits))
      (if (= pn "System.Single") (.LoadConstantR4 il (cast float d)) (.LoadConstantR8 il d)))
     ((list-contains? (list "System.Int64" "System.UInt64") pn)
      (load-wide! bx (wrap64 (integer)) ILOpCode.Conv_i8))
@@ -2397,23 +2417,148 @@
   (match (mutablemap-try-ref (record-ref em literal-fields) key)
     ((Some f) f)
     (None
-     (def row (+ (record-ref em literal-base) 1 (list-length (record-ref em literal-order))))
-     (def f (token-of table-field row))
      (def saved (Tuple (record-ref em class-params) (record-ref em method-params)))
      (record-set! em (class-params '()) (method-params '()))
      (def b (rent-blob em))
      (wb b 6)
      (encode-ir em b t)
      (match saved ((Tuple cps mps) (record-set! em (class-params cps) (method-params mps))))
-     (mutablevec-add! (record-ref em field-defs)
-                      (Definition (d-row row)
-                                  (d-attributes 51)
-                                  (d-name (string-append "L" (int->string row)))
-                                  (d-sig (sig-and-return! em b))))
-     (record-set! em (literal-order (Cons (Tuple f c t) (record-ref em literal-order))))
-     (mutablemap-set! (record-ref em literal-fields) key f)
-     f)))
+     (add-literal-field! em key c t 51 (sig-and-return! em b)))))
 
+;; Adds a field of signature `s` to `__Literals` for `c`, of type `t`, and
+;; remembers it under `key`.
+(: (-> Em string LiteralValue IrType int Sig int))
+(defun (add-literal-field! em key c t attributes s)
+  (def row (+ (record-ref em literal-base) 1 (list-length (record-ref em literal-order))))
+  (def f (token-of table-field row))
+  (mutablevec-add! (record-ref em field-defs)
+                   (Definition (d-row row)
+                               (d-attributes attributes)
+                               (d-name (string-append "L" (int->string row)))
+                               (d-sig s)))
+  (record-set! em (literal-order (Cons (Tuple f c t) (record-ref em literal-order))))
+  (mutablemap-set! (record-ref em literal-fields) key f)
+  f)
+
+;; ---------------------------------------------------------------------------
+;; Data stored in the assembly
+;; ---------------------------------------------------------------------------
+
+;; The size in bytes of the primitive type `t` in stored data, 0 for a type
+;; that is not stored as data.
+(: (-> IrType int))
+(defun (data-size t)
+  (case (primitive-name t)
+    (("System.Boolean" "System.SByte" "System.Byte") 1)
+    (("System.Int16" "System.UInt16" "System.Char") 2)
+    (("System.Int32" "System.UInt32" "System.Single") 4)
+    (("System.Int64" "System.UInt64" "System.Double") 8)
+    (else 0)))
+
+;; The fewest items of an array that is copied from stored data. The field
+;; and its type take more space than the stores of a shorter array.
+(def min-data-items 8)
+
+;; The items `xs` of an array of `t`, little-endian, when `t` is a primitive
+;; type and each item is a constant of that type.
+(: (-> IrType (IArray IrExpr) (Option (Array byte))))
+(defun (constant-items t xs)
+  (def n (iarray-length xs))
+  (def size (data-size t))
+  (def pn (primitive-name t))
+  (: (-> BlobBuilder IrExpr bool))
+  (defun (write! b x)
+    (match (record-ref x node)
+      ((ILit (CNumber text nt)) #:when (= (primitive-name nt) pn)
+       (def digits (literal-digits text))
+       (cond
+         ((= pn "System.Single") (.WriteSingle b (cast float (literal-double text digits))))
+         ((= pn "System.Double") (.WriteDouble b (literal-double text digits)))
+         ((= size 8) (.WriteInt64 b (cast long (wrap64 (literal-integer text digits)))))
+         (else
+          (def v (cast int (wrap32 (literal-integer text digits))))
+          (case size
+            (1 (wb b (bitwise-and v 255)))
+            (2 (.WriteUInt16 b (cast ushort (bitwise-and v 65535))))
+            (else (.WriteInt32 b v)))))
+       #t)
+      ((ILit (CBool v)) #:when (= pn "System.Boolean")
+       (wb b (if v 1 0))
+       #t)
+      (_ #f)))
+  (if (or (< n min-data-items) (= size 0))
+      None
+      (let ((b (BlobBuilder. (* n size))))
+        (loop (:for x xs)
+              (:finish (not (write! b x)) None)
+          => (Some (.ToArray b))))))
+
+;; The field of `__Literals` that is mapped to the data `b64`, base64, at an
+;; address that is a multiple of `align`.
+;; - Its type is a struct of the size of the data.
+;; - Fields with the same data and alignment are one.
+(: (-> Em string int int))
+(defun (data-field em b64 align)
+  (def key (str "d" (int->string align) ":" b64))
+  (match (mutablemap-try-ref (record-ref em literal-fields) key)
+    ((Some f) f)
+    (None
+     (def data (from-base64 b64))
+     (def types (record-ref em data-types))
+     (def shape (Tuple (array-length data) align))
+     (def n
+       (loop (:for s types)
+             (:with i 0 (+ i 1))
+             (:finish (= s shape) i)
+         => (let ((end (mutablevec-length types)))
+              (mutablevec-add! types shape)
+              end)))
+     (def b (rent-blob em))
+     (wb b 6)
+     (wb b 17)
+     (wc b (coded (token-of table-type-def (+ (record-ref em literal-type-row) 1 n))))
+     ;; `HasFieldRVA`, and the flags of the other literals.
+     (add-literal-field! em
+                         key
+                         (LData data)
+                         (clr-named-type "System.Byte")
+                         307
+                         (sig-and-return! em b)))))
+
+;; Calls the static method `name` of `RuntimeHelpers`.
+(: (-> Em Bx string (List string) (List IrType) Unit))
+(defun (call-runtime-helper em bx name params targs)
+  (match (resolve-static-method "System.Runtime.CompilerServices.RuntimeHelpers" name params targs)
+    ((Ok (IrMethod m on ts)) (op-token bx ILOpCode.Call (method-token em m on ts)))
+    ((Ok _) (fail! (string-append "RuntimeHelpers." name)))
+    ((Err e) (fail! e))))
+
+;; Pushes a `ReadOnlySpan` of type `t` over the data `b64`.
+;; - `CreateSpan` allocates nothing, and does not run the static constructor
+;;   of `__Literals`.
+(: (-> Em Bx string IrType Unit))
+(defun (emit-data-span em bx b64 t)
+  (match (resolved t)
+    ((IrClr _ (Cons elem Nil)) #:when (> (data-size elem) 0)
+     (cond
+       ((= b64 "") (emit-default em bx t))
+       (else
+        (op-token bx ILOpCode.Ldtoken (data-field em b64 (data-size elem)))
+        (push! bx 1)
+        (call-runtime-helper em bx "CreateSpan" (list "RuntimeFieldHandle") (list elem)))))
+    (_ (fail! (string-append "included bytes as " (canonical-type t))))))
+
+;; Copies the data `items` into the array of `t` on the stack.
+(: (-> Em Bx (Array byte) IrType Unit))
+(defun (fill-array em bx items t)
+  (op bx ILOpCode.Dup)
+  (op-token bx ILOpCode.Ldtoken (data-field em (to-base64 items) (data-size t)))
+  (push! bx 2)
+  (call-runtime-helper em bx "InitializeArray" (list "Array" "RuntimeFieldHandle") '())
+  (push! bx -2))
+
+;; Pushes the constant `c`, of type `t`, other than stored data
+;; (`emit-data-span`).
 (: (-> Em Bx IrConst IrType Unit))
 (defun (emit-const em bx c t)
   (def il (record-ref bx b-il))
@@ -2425,6 +2570,7 @@
     ((CSymbol y) (op-token bx ILOpCode.Ldsfld (literal-field em (string-append "y" y) (LConst c) t)))
     ((CText s) (load-text em bx s))
     ((CTypeHandle ht) (op-token bx ILOpCode.Ldtoken (type-token em ht)))
+    ((CBytes _) (fail! "stored data at `emit-const`"))
     (CNull (if (reference-type? t) (op bx ILOpCode.Ldnull) (emit-default em bx t))))
   (push! bx 1))
 
@@ -3627,6 +3773,7 @@
   (def il (record-ref bx b-il))
   (def t (record-ref e type))
   (match (record-ref e node)
+    ((ILit (CBytes b64)) (emit-data-span em bx b64 t))
     ((ILit c) (emit-const em bx c t))
     ((IDefault d) (emit-default em bx d))
     ((ILocal n)
@@ -3659,13 +3806,16 @@
      (.LoadConstantI4 il n)
      (op-token bx ILOpCode.Newarr tok)
      (push! bx 1)
-     (loop (:for i (range 0 n))
-           (:do (op bx ILOpCode.Dup)
-                (.LoadConstantI4 il i)
-                (push! bx 2)
-                (emit-as em bx (iarray-ref xs i) et)
-                (store-element em bx et tok)
-                (push! bx -3))))
+     (match (constant-items et xs)
+       ((Some items) (fill-array em bx items et))
+       (None
+        (loop (:for i (range 0 n))
+              (:do (op bx ILOpCode.Dup)
+                   (.LoadConstantI4 il i)
+                   (push! bx 2)
+                   (emit-as em bx (iarray-ref xs i) et)
+                   (store-element em bx et tok)
+                   (push! bx -3))))))
     ((IRead m xs) (emit-read em bx e m xs))
     ((IWrite m xs) (emit-write em bx e m xs))
     ((IIf c a b) #:when (some? (cached-value em c a b))
@@ -5656,6 +5806,9 @@
         (literal-fields (mutablemap))
         (literal-order '())
         (literal-base 0)
+        (literal-type-row
+         (+ 3 (list-length (record-ref m closures)) (list-length (record-ref m classes))))
+        (data-types (mutablevec))
         (field-defs (mutablevec))
         (method-defs (mutablevec))
         (offsets (mutablemap))
@@ -5951,8 +6104,16 @@
                           (emit-function! em f row (if (static-attribute? a) 0 1))
                           (when (= (class-path k) entry-class-name)
                             (hide-debug! em row)))))))
-  ;; The literals' class and its static constructor.
-  (def literals (list-reverse (record-ref em literal-order)))
+  ;; The literals' class and its static constructor, which sets every field
+  ;; but those mapped to data.
+  (: (-> (List (Tuple int LiteralValue IrType))))
+  (defun (computed-literals)
+    {listing l
+             (:for l (record-ref em literal-order))
+             (:when (match l
+                      ((Tuple _ (LData _) _) #f)
+                      (_ #t)))})
+  (def literals (list-reverse (computed-literals)))
   (def literal-row (+ method-row 1))
   (when (not (list-empty? literals))
     (record-set! em (class-params '()) (method-params '()))
@@ -5993,7 +6154,7 @@
                  (_ (fail! "a literal of another kind")))
                (op-token bx ILOpCode.Stsfld f)
                (set-depth! bx 0)))
-    (when (not (= (list-length (record-ref em literal-order)) (list-length literals)))
+    (when (not (= (list-length (computed-literals)) (list-length literals)))
       (fail! "a literal first needed by the literals' static constructor"))
     (op bx ILOpCode.Ret)
     (set-depth! bx 1)
@@ -6045,7 +6206,7 @@
                                            (None (entity-handle 0)))
                                          (field-handle (record-ref p k-first-field))
                                          (method-handle (record-ref p k-first-method))))))
-  (when (not (list-empty? literals))
+  (when (not (list-empty? (record-ref em literal-order)))
     (ignore (.AddTypeDefinition mb
                                 (cast TypeAttributes 1048960)
                                 (name-handle em ns)
@@ -6053,6 +6214,21 @@
                                 (entity-handle object-ref)
                                 (field-handle (+ (record-ref em literal-base) 1))
                                 (method-handle literal-row))))
+  (def value-type-ref (type-ref em (clr-type "System.ValueType")))
+  (loop (:for (Tuple size align) (record-ref em data-types))
+        (:do (def h
+               (.AddTypeDefinition mb
+                                   ;; Nested, sealed, with an explicit layout.
+                                   (cast TypeAttributes 277)
+                                   (: (clr-default) StringHandle)
+                                   (name-handle em
+                                                (str "Data" (int->string size) "Align"
+                                                     (int->string align)))
+                                   (entity-handle value-type-ref)
+                                   (field-handle (+ (mutablevec-length (record-ref em field-defs)) 1))
+                                   (method-handle (+ (mutablevec-length (record-ref em method-defs))
+                                                     1))))
+             (.AddTypeLayout mb h (cast ushort align) (cast uint size))))
   (loop (:for (Tuple p _) plans)
         (:do (.AddNestedType mb (type-def-handle (record-ref p cp-row)) (type-def-handle 2))))
   (loop (:for p declared-plans)
@@ -6063,6 +6239,9 @@
                                 (type-def-handle
                                  (if (= o class-name) 2 (record-ref (class-plan-at em o) k-row)))))
                (None (ignore 0)))))
+  (loop (:for i (range 0 (mutablevec-length (record-ref em data-types))))
+        (:let row (record-ref em literal-type-row))
+        (:do (.AddNestedType mb (type-def-handle (+ row 1 i)) (type-def-handle row))))
   (emit-class-members! em m declared-plans)
   (when interface?
     (def str-type (clr-named "System.String"))
@@ -6211,6 +6390,14 @@
     (match entry
       ((Some p) (record-ref p k-first-method))
       (None 0)))
+  ;; The stored data, each field's at a multiple of 8, the alignment
+  ;; `ManagedPEBuilder` gives the whole.
+  (def data (BlobBuilder. 256))
+  (loop (:for (Tuple f v _) (list-reverse (record-ref em literal-order)))
+        (:when-let (LData bytes) v)
+        (:do (.Align data 8)
+             (.AddFieldRelativeVirtualAddress mb (field-handle (token-row f)) (.-Count data))
+             (.WriteBytes data bytes)))
   (def debug-directory (write-pdb! em path entry-row))
   (def root (MetadataRootBuilder. mb "v4.0.30319" #f))
   (def pe
@@ -6219,7 +6406,7 @@
                          (None (library-header)))
                        root
                        (.-Builder (record-ref em bodies))
-                       (: (clr-default) BlobBuilder)
+                       data
                        (: (clr-default) BlobBuilder)
                        (: (clr-default) ResourceSectionBuilder)
                        debug-directory
