@@ -970,6 +970,8 @@ def run_cutoff_rules(check_that, say):
                '(def/macro (answer form inject compare)\n'
                '  (syntax-match form ((_) (SInt (int->string (base-answer))))))\n',
         "user": '(import "mac.bjo")\n(export val)\n(: val (-> int))\n(defun (val) (answer))\n',
+        "inlined": '(export add-one)\n(: add-one (-> int int) #:inline)\n(defun (add-one x)\n  (+ x 1))\n',
+        "caller": '(import "inlined.bjo")\n(export eight)\n(: eight (-> int))\n(defun (eight) (add-one 7))\n',
     }
     for name, text in sources.items():
         (CUT_DIR / f"{name}.bjo").write_text(text)
@@ -1023,6 +1025,18 @@ def run_cutoff_rules(check_that, say):
     check_that("cutoff: a body a macro runs rebuilds what uses the macro",
                built_here(macro) == ["helper", "user"], say(macro))
     check_that("cutoff: and the program sees the new expansion", runs() == "10\n43\n")
+
+    # caller har en kopia av add-ones kropp. Raderna i kroppen når bara
+    # felsökningsinformationen, så flyttade rader bygger inte om caller, men
+    # en ändrad kropp gör det.
+    edit("inlined", "(defun (add-one x)\n", ";; A comment.\n(defun (add-one x)\n  ;; Another.\n")
+    moved = graph()
+    check_that("cutoff: moved lines in an inlined body rebuild nothing above it",
+               built_here(moved) == ["inlined"], say(moved))
+    edit("inlined", "(+ x 1)", "(+ x 2)")
+    changed = graph()
+    check_that("cutoff: a changed inlined body rebuilds what calls it",
+               built_here(changed) == ["caller", "inlined"], say(changed))
 
     # Utan sin byggpost bedöms mid efter tidsstämplar, som förr.
     (CUT_DIR / "mid.bjobuild").unlink()
