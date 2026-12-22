@@ -45,6 +45,11 @@
 (import (std prelude) (std mutable map))
 (import (only (std read) fold-tokens read-error-message TokenKind SourceToken))
 
+(import/extern
+  ;; Copies the bytes [start, start + length), which lie on character
+  ;; boundaries, into a new string.
+  (slice-bytes (: BjoString.Utf8String.SubstringBytes (-> string int int string) #:no-raise)))
+
 ;; ---------------------------------------------------------------------------
 ;; Tokens
 
@@ -193,17 +198,18 @@
     (TokNewline TNewline)
     (TokAtom (TAtom text))))
 
-;; `f` of each token of `source`, in order, and `init`. The tokens are the
-;; compiler's lexer's (see `fold-tokens` in (std read)), read as from `file`:
+;; `f` of each token of `source`, the byte offset where it ends, and `init`, in
+;; order. The tokens are the compiler's lexer's (see `fold-tokens` in
+;; (std read)), read as from `file`:
 ;; - A run of atoms with nothing between them is one atom: a prefix and what
 ;;   follows it, as in `,x` and `#'x`, are one word to the layout.
 ;; - A string is read without the indentation its continuations drop.
 ;; - A text that the compiler cannot lex is an error, with its message.
-(: fold-toks (-> string string (-> Tok %a %a) %a (Result string %a)))
+(: fold-toks (-> string string (-> Tok int %a %a) %a (Result string %a)))
 (defun (fold-toks source file f init)
-  (defun (flush pending acc)
+  (defun (flush pending end acc)
     (match pending
-      ((Some s) (f (TAtom s) acc))
+      ((Some s) (f (TAtom s) end acc))
       (None acc)))
   (defun (step (: t SourceToken) state)
     (def (Tuple pending acc) state)
@@ -214,31 +220,98 @@
                       ((Some before) (str before text))
                       (None text)))
               acc))
-      (k (Tuple None (f (tok-of k t) (flush pending acc))))))
+      (k
+       (def at (record-ref t range))
+       (Tuple None
+              (f (tok-of k t)
+                 (record-ref at end-offset)
+                 (flush pending (record-ref at start-offset) acc))))))
   (match (fold-tokens source step (Tuple None init) #:file file)
     ((Err e) (Err (read-error-message e)))
-    ((Ok (Tuple pending acc)) (Ok (flush pending acc)))))
+    ((Ok (Tuple pending acc)) (Ok (flush pending (string-length source) acc)))))
 
-;; The tokens of `source`, read as from `file` (see `fold-toks`).
-(: tokenize (-> string string (Result string (List Tok))))
+;; The head of the lists that stay as they are written (see "Tables as written").
+(: kept-head string)
+(def kept-head "import/extern")
+
+;; What `tokenize` has read:
+;; - `toks`: the tokens, the last first.
+;; - `depth`: how many lists are open.
+;; - `start`: the byte offset of the top-level list being read.
+;; - `table?`: that list is a table.
+;; - `tables`: the text of each table read, the last first.
+(type (: Reading (Struct (: toks (List Tok))
+                         (: depth int)
+                         (: start int)
+                         (: table? bool)
+                         (: tables (List string)))))
+
+;; The tokens of `source`, read as from `file` (see `fold-toks`), and the text
+;; of each of its tables (see "Tables as written").
+(: tokenize (-> string string (Result string (Tuple (List Tok) (List string)))))
 (defun (tokenize source file)
-  (def (Ok toks) (fold-toks source file Cons Nil) :propagate)
-  (Ok (list-reverse toks)))
+  (defun (step t end (: before Reading))
+    (def r (record-set before (toks (Cons t (record-ref before toks)))))
+    (match t
+      ((TOpen _)
+       (def depth (record-ref r depth))
+       (if (= depth 0)
+           (record-set r (depth 1) (start (- end 1)) (table? #f))
+           (record-set r (depth (+ depth 1)))))
+      ((TClose _)
+       (def depth (record-ref r depth))
+       (def start (record-ref r start))
+       (if (and (= depth 1) (record-ref r table?))
+           (record-set r (depth 0)
+                         (tables (Cons (slice-bytes source start (- end start))
+                                       (record-ref r tables))))
+           (record-set r (depth (- depth 1)))))
+      ((TAtom s)
+       #:when (and (= (record-ref r depth) 1) (= s kept-head) (after-open? (record-ref before toks)))
+       (record-set r (table? #t)))
+      (_ r)))
+  (def (Ok r)
+    (fold-toks source file step (Reading (toks Nil) (depth 0) (start 0) (table? #f) (tables Nil)))
+    :propagate)
+  (Ok (Tuple (list-reverse (record-ref r toks)) (list-reverse (record-ref r tables)))))
 
-;; Whether the tokens of `source` are `wanted`, as `significant` writes them.
-;; It compares them as it reads them, and makes no list of them.
-(: tokens-are? (-> string string (List string) (Result string bool)))
+;; Whether the last token of `toks`, which are the last first, that is not
+;; spacing or a comment opens a list.
+(: after-open? (-> (List Tok) bool))
+(defun (after-open? toks)
+  (match toks
+    ((Cons (TOpen _) _) #t)
+    ((Cons (TSpace _) rest) (after-open? rest))
+    ((Cons (TComment _) rest) (after-open? rest))
+    ((Cons TNewline rest) (after-open? rest))
+    (_ #f)))
+
+;; Whether `source` has the tokens `wanted`, apart from spacing and with each
+;; token as `significant` writes it. It compares them as it reads them, and
+;; makes no list of them.
+(: tokens-are? (-> string string (List Tok) (Result string bool)))
 (defun (tokens-are? source file wanted)
-  (defun (step t left)
+  (defun (step t _ left)
     (if (meaningful? t)
-        (match left
-          ((Some (Cons w rest)) #:when (= w (significant-text t)) (Some rest))
+        (match (option-map #(list-drop-while spacing? &) left)
+          ((Some (Cons w rest)) #:when (same-tok? w t) (Some rest))
           (_ None))
         left))
   (match (fold-toks source file step (Some wanted))
     ((Err why) (Err why))
-    ((Ok (Some Nil)) (Ok #t))
-    ((Ok _) (Ok #f))))
+    ((Ok (Some left)) (Ok (not (any? meaningful? left))))
+    ((Ok None) (Ok #f))))
+
+;; Whether the token is not part of the program.
+(: spacing? (-> Tok bool))
+(defun (spacing? t)
+  (not (meaningful? t)))
+
+;; Whether `significant` writes the same for two tokens. The kind of a token
+;; follows from its text, so tokens with the same text are the same.
+(: same-tok? (-> Tok Tok bool))
+(defun (same-tok? a b)
+  (or (= (tok-text a) (tok-text b)) (= (significant-text a) (significant-text b))))
 
 ;; The tokens that make the program: everything but the spacing, and a string
 ;; with its tabs written `\t`, as the layout writes them, and its continued
@@ -373,7 +446,8 @@
 (defun (rewrite-continuations s keep? after)
   (cond
     ((string-starts-with? s "\"\"\"") s)
-    ((not (string-contains? s "\\")) s)
+    ;; A continuation is a backslash and a line break.
+    ((not (and (string-contains? s "\n") (string-contains? s "\\"))) s)
     (else
      (def cs (string->vec s))
      (def n (vec-length cs))
@@ -449,58 +523,44 @@
 (type (: Line (Record (: toks (List Tok))
                       (: indent string))))
 
+;; The lines of the tokens `toks`, which are the last first. A line is without
+;; the spaces at its ends and just inside its brackets.
 (: lines-of (-> (List Tok) (List Line)))
 (defun (lines-of toks)
+  ;; `here` holds the tokens of the line being read, in order.
   (let go ((toks toks)
            (here Nil)
+           (indent "")
            (out Nil))
     (match toks
-      (Nil (list-reverse (Cons (tidy (list-reverse here)) out)))
-      ((Cons TNewline rest) (go rest Nil (Cons (tidy (list-reverse here)) out)))
-      ((Cons t rest) (go rest (Cons t here) out)))))
+      (Nil (Cons (Line (toks here) (indent indent)) out))
+      ((Cons TNewline rest) (go rest Nil "" (Cons (Line (toks here) (indent indent)) out)))
+      ((Cons (TSpace s) rest) #:when (starts-line-with? rest) (go rest here s out))
+      ((Cons (TSpace _) rest) #:when (dropped-space? rest here) (go rest here indent out))
+      ((Cons t rest) (go rest (Cons t here) indent out)))))
 
-(: space? (-> Tok bool))
-(defun (space? t)
-  (match t
-    ((TSpace _) #t)
+;; Whether a space is the first token of its line, with `before` before it, the
+;; last first.
+(: starts-line-with? (-> (List Tok) bool))
+(defun (starts-line-with? before)
+  (match before
+    (Nil #t)
+    ((Cons TNewline _) #t)
     (_ #f)))
 
-(: comment? (-> Tok bool))
-(defun (comment? t)
-  (match t
-    ((TComment _) #t)
-    (_ #f)))
-
-;; A line without the spaces at its ends and just inside its brackets.
-(: tidy (-> (List Tok) Line))
-(defun (tidy toks)
-  (def indent
-    (match toks
-      ((Cons (TSpace s) _) s)
-      (_ "")))
-  (def trimmed (list-reverse (drop-spaces (list-reverse (drop-spaces toks)))))
-  (Line (toks (inside-brackets trimmed)) (indent indent)))
-
-(: drop-spaces (-> (List Tok) (List Tok)))
-(defun (drop-spaces toks)
-  (match toks
-    ((Cons t rest) #:when (space? t) (drop-spaces rest))
-    (_ toks)))
-
-(: inside-brackets (-> (List Tok) (List Tok)))
-(defun (inside-brackets toks)
-  (match toks
-    ((Cons (TOpen o) (Cons s rest)) #:when (and (space? s) (not (starts-comment? rest)))
-     (inside-brackets (Cons (TOpen o) rest)))
-    ((Cons s (Cons (TClose c) rest)) #:when (space? s) (inside-brackets (Cons (TClose c) rest)))
-    ((Cons t rest) (Cons t (inside-brackets rest)))
-    (Nil Nil)))
-
-(: starts-comment? (-> (List Tok) bool))
-(defun (starts-comment? toks)
-  (match toks
-    ((Cons t _) (comment? t))
-    (Nil #f)))
+;; Whether a space inside a line is left out: one at the end of the line or
+;; just inside a bracket, but not between a bracket and a comment. `before`
+;; holds the tokens before it, the last first, and `after` those after it.
+(: dropped-space? (-> (List Tok) (List Tok) bool))
+(defun (dropped-space? before after)
+  (match after
+    (Nil #t)
+    ((Cons (TClose _) _) #t)
+    ((Cons (TComment _) _) #f)
+    (_
+     (match before
+       ((Cons (TOpen _) _) #t)
+       (_ #f)))))
 
 (: blank? (-> Line bool))
 (defun (blank? l)
@@ -544,6 +604,8 @@
 ;; An open list: its bracket, the bracket's column and line, the forms in it so
 ;; far, the last first, and the first two of them.
 (type (: Frame (Record (: bracket string)
+                       ;; The byte offset of the bracket in the result.
+                       (: start int)
                        (: col int)
                        (: line int)
                        (: elems (List Elem))
@@ -565,6 +627,7 @@
 (defun (with-elem f e)
   (def n (record-ref f count))
   (Frame (bracket (record-ref f bracket))
+         (start (record-ref f start))
          (col (record-ref f col))
          (line (record-ref f line))
          (elems (Cons e (record-ref f elems)))
@@ -623,9 +686,19 @@
     ((Cons x rest) #:when (drop? x) (list-drop-while drop? rest))
     (_ xs)))
 
+;; Where the prefix of `s` ends, or `None` if `s` is only a prefix.
+(: past-prefix (-> string (Option StringCursor)))
+(defun (past-prefix s)
+  (string-find #(not (prefix-char? &)) s))
+
 (: without-prefix (-> string string))
 (defun (without-prefix s)
-  (list->string (list-drop-while prefix-char? (string->list s))))
+  (match (past-prefix s)
+    ((Some c)
+     (if (= c (string-cursor-start s))
+         s
+         (substring s c (string-cursor-end s))))
+    (None "")))
 
 (: prefix-length (-> string int))
 (defun (prefix-length s)
@@ -633,16 +706,18 @@
 
 (: prefix-only? (-> string bool))
 (defun (prefix-only? s)
-  (and (not (string-empty? s)) (string-empty? (without-prefix s))))
+  (and (not (string-empty? s)) (none? (past-prefix s))))
 
 ;; Whether a form written `raw` begins with a word or a symbol character once
 ;; its prefix is past: a symbol or a number, not a list, a string or a
 ;; character literal.
 (: symbolic? (-> string bool))
 (defun (symbolic? raw)
-  (match (string->list (without-prefix raw))
-    ((Cons c _) (not (or (opening? c) (= c #\") (= c #\\) (= c #\;))))
-    (Nil #f)))
+  (match (past-prefix raw)
+    ((Some at)
+     (def c (string-cursor-ref raw at))
+     (not (or (opening? c) (= c #\") (= c #\\) (= c #\;))))
+    (None #f)))
 
 ;; Returns the default indentation column for the next line inside list `f`,
 ;; before any head-specific rule is applied. This is Emacs's
@@ -887,12 +962,18 @@
 ;; ---------------------------------------------------------------------------
 ;; Writing it out
 
+;; The bytes [start, end) of the result.
+(type (: Span (Record (: start int)
+                      (: end int))))
+
 ;; What is known while the lines are written: the lists open, the innermost
 ;; first; the column kept at each depth, the innermost first, one more than
 ;; there are lists open, and how many lists were open when they were kept;
 ;; the physical line being written; and what is to be said about the lines so
 ;; far, each with its line, the last first.
 (type (: State (Record (: frames (List Frame))
+                       ;; Where each table written is, the last first.
+                       (: tables (List Span))
                        (: kept (List (Option int)))
                        (: kept-depth int)
                        (: line int)
@@ -1034,15 +1115,26 @@
 (: spaces (-> int string))
 (defun (spaces n)
   (def sb (stringbuilder-empty))
-  (let go ((i 0))
-    (when (< i n)
-      (stringbuilder-add! sb #\space)
-      (go (+ i 1))))
+  (add-spaces! sb n)
   (stringbuilder->string sb))
+
+;; Writes `n` spaces to `sb`.
+(: add-spaces! (-> StringBuilder int void))
+(defun (add-spaces! sb n)
+  (when (> n 0)
+    (stringbuilder-add! sb #\space)
+    (add-spaces! sb (- n 1))))
 
 ;; The column after `s` written at `col`, and how many line breaks it has.
 (: advance (-> string int (Tuple int int)))
 (defun (advance s col)
+  (if (string-contains? s "\n")
+      (advance-lines s col)
+      (Tuple (+ col (string-count s)) 0)))
+
+;; `advance` for a text with line breaks.
+(: advance-lines (-> string int (Tuple int int)))
+(defun (advance-lines s col)
   (string-fold (fun (c at)
                  (match at
                    ((Tuple column breaks)
@@ -1054,6 +1146,13 @@
 
 (: expand-tabs (-> string int string))
 (defun (expand-tabs s col)
+  (if (string-contains? s "\t")
+      (with-tabs-expanded s col)
+      s))
+
+;; `expand-tabs` for a text with tabs.
+(: with-tabs-expanded (-> string int string))
+(defun (with-tabs-expanded s col)
   (def sb (stringbuilder-empty))
   (ignore (string-fold (fun (c at)
                          (cond
@@ -1120,18 +1219,20 @@
       ((Cons None rest) #:when keep (Cons (Some col) rest))
       (_ kept)))
   ;; A `;;;` comment stays where it was, as `lisp-indent-line` leaves it.
-  (def lead
-    (if (string-starts-with? here ";;;")
-        (record-ref l indent)
-        (spaces col)))
-  (def buffer (stringbuilder-empty))
-  (unless (empty? toks)
-    (stringbuilder-add-string! buffer lead))
-  (def (Tuple frames-after line-after)
-    (write-toks buffer toks frames (string-length lead) (record-ref st line)))
-  (stringbuilder-add-string! out (stringbuilder->string buffer))
+  (def start
+    (cond
+      ((string-starts-with? here ";;;")
+       (stringbuilder-add-string! out (record-ref l indent))
+       (string-length (record-ref l indent)))
+      ((empty? toks) col)
+      (else
+       (add-spaces! out col)
+       col)))
+  (def (Tuple frames-after line-after tables)
+    (write-toks out toks frames start (record-ref st line) (record-ref st tables)))
   (stringbuilder-add! out #\newline)
   (State (frames frames-after)
+         (tables tables)
          (kept kept-now)
          (kept-depth depth)
          (line (+ line-after 1))
@@ -1160,52 +1261,37 @@
     ((TStr _) #t)
     (_ #f)))
 
-;; The forms the token adds to the lists open, and the list it opens or closes.
-(: after-tok (-> Tok (List Frame) Elem (List Frame)))
-(defun (after-tok t frames e)
-  (def added
-    (match frames
-      ((Cons f outer)
-       (if (starts-form? t)
-           (Cons (with-elem f e) outer)
-           frames))
-      (Nil Nil)))
-  (match t
-    ((TOpen s)
-     (Cons (Frame (bracket s)
-                  (col (record-ref e bracket))
-                  (line (record-ref e line))
-                  (elems Nil)
-                  (count 0)
-                  (first None)
-                  (second None))
-           added))
-    ((TClose _)
-     (match frames
-       ((Cons _ outer) outer)
-       (Nil Nil)))
-    (_ added)))
+;; `frames` with `e` in the innermost list.
+(: add-form (-> (List Frame) Elem (List Frame)))
+(defun (add-form frames e)
+  (match frames
+    ((Cons f outer) (Cons (with-elem f e) outer))
+    (Nil Nil)))
 
-;; The tokens of one line, written from `col` on physical line `line`, and the
-;; lists open after them and the physical line they end on.
-(: write-toks (-> StringBuilder (List Tok) (List Frame) int int (Tuple (List Frame) int)))
-(defun (write-toks out toks frames col line)
+;; The tokens of one line, written from `col` on physical line `line`. The
+;; result is the lists open after them, the physical line they end on, and
+;; `tables` with the tables that end on the line.
+(: write-toks (-> StringBuilder (List Tok) (List Frame) int int (List Span)
+                  (Tuple (List Frame) int (List Span))))
+(defun (write-toks out toks frames col line tables)
   ;; `first` is the column of the first form on the physical line, once there
   ;; is one; `prefix` that of a prefix waiting for the form it belongs to.
   (let go ((toks toks)
            (frames frames)
            (col col)
            (line line)
+           (tables tables)
            (first None)
            (prefix None))
     (match toks
-      (Nil (Tuple frames line))
+      (Nil (Tuple frames line tables))
       ((Cons t rest)
        (def written
          (match t
            ((TSpace s) (expand-tabs s col))
            ((TComment s) (expand-tabs s col))
            (_ (tok-written t col))))
+       (def start (stringbuilder-length out))
        (stringbuilder-add-string! out written)
        (def (Tuple next-col breaks) (advance written col))
        (def waits? (prefix-of-next? t rest))
@@ -1217,21 +1303,34 @@
          (match first
            ((Some c) c)
            (None form-col)))
-       (def e
+       (: elem (-> string bool Elem))
+       (defun (elem raw list?)
          (Elem (col form-col)
                (line line)
                (line-first line-first)
-               (raw (match t
-                      ((TStr _) "\"")
-                      (_ (tok-text t))))
-               (is-list (match t
-                          ((TOpen _) #t)
-                          (_ #f)))
+               (raw raw)
+               (is-list list?)
                (bracket col)))
        (def frames-after
-         (if waits?
-             frames
-             (after-tok t frames e)))
+         (match t
+           (_ #:when waits? frames)
+           ((TOpen s)
+            (Cons (Frame (bracket s)
+                         (start start)
+                         (col col)
+                         (line line)
+                         (elems Nil)
+                         (count 0)
+                         (first None)
+                         (second None))
+                  (add-form frames (elem s #t))))
+           ((TAtom s) (add-form frames (elem s #f)))
+           ((TStr _) (add-form frames (elem "\"" #f)))
+           ((TClose _)
+            (match frames
+              ((Cons _ outer) outer)
+              (Nil Nil)))
+           (_ frames)))
        (def first-after
          (cond
            ((> breaks 0) None)
@@ -1241,7 +1340,12 @@
          (cond
            (waits? (Some form-col))
            (else None)))
-       (go rest frames-after next-col (+ line breaks) first-after prefix-after)))))
+       (def tables-after
+         (match (Tuple t frames)
+           ((Tuple (TClose _) (Cons f Nil)) #:when (table? f)
+            (Cons (Span (start (record-ref f start)) (end (stringbuilder-length out))) tables))
+           (_ tables)))
+       (go rest frames-after next-col (+ line breaks) tables-after first-after prefix-after)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Brackets
@@ -1301,7 +1405,7 @@
   (: Group (Record (: id int)
                    (: prefix (List Tok))
                    (: open string)
-                   (: items (Vec Item))
+                   (: items (Array Item))
                    (: tail (List Note))
                    (: width int)
                    (: plain bool)
@@ -1364,20 +1468,20 @@
 
 ;; Whether item `k` is the value of a keyword argument, which is always on the
 ;; keyword's line.
-(: keyword-value? (-> (Vec Item) int bool))
+(: keyword-value? (-> (Array Item) int bool))
 (defun (keyword-value? items k)
   (defun (keyword? k)
-    (keyword-arg? (node-atom (record-ref (vec-ref items k) node))))
+    (keyword-arg? (node-atom (record-ref (array-ref items k) node))))
   (and (> k 1) (keyword? (- k 1)) (not (keyword? k))))
 
 ;; Whether item `k` starts a line in the source, and may start one in a layout.
-(: starts-line? (-> (Vec Item) int bool))
+(: starts-line? (-> (Array Item) int bool))
 (defun (starts-line? items k)
-  (and (> k 0) (record-ref (vec-ref items k) broke) (not (keyword-value? items k))))
+  (and (> k 0) (record-ref (array-ref items k) broke) (not (keyword-value? items k))))
 
-(: make-group (-> int (List Tok) string (Vec Item) (List Note) Group))
+(: make-group (-> int (List Tok) string (Array Item) (List Note) Group))
 (defun (make-group id prefix open items tail)
-  (def n (vec-length items))
+  (def n (array-length items))
   (def (Tuple width plain spans)
     (let go ((k 0)
              (width 0)
@@ -1385,7 +1489,7 @@
              (spans (not (empty? tail))))
       (if (= k n)
           (Tuple width plain spans)
-          (let ((it (vec-ref items k)))
+          (let ((it (array-ref items k)))
             (go (+ k 1)
                 (+ width (node-width (record-ref it node)))
                 (and plain
@@ -1409,9 +1513,34 @@
 
 ;; What has been parsed: the items, the comments after them, and the tokens
 ;; left, starting with the closing bracket.
-(type (: Parsed (Record (: items (Vec Item))
+(type (: Parsed (Record (: items (Array Item))
                         (: tail (List Note))
                         (: rest (List Tok)))))
+
+;; `items` in an array.
+(: items-of (-> (List Item) (Array Item)))
+(defun (items-of items)
+  (items-of-last-first (list-reverse items)))
+
+;; `items`, which are the last first, in an array, in order.
+(: items-of-last-first (-> (List Item) (Array Item)))
+(defun (items-of-last-first items)
+  (def n (list-length items))
+  (def out (make-array n))
+  (let go ((k (- n 1))
+           (items items))
+    (match items
+      ((Cons it rest)
+       (array-set! out k it)
+       (go (- k 1) rest))
+      (Nil out))))
+
+;; `items` with `f` of the node of each.
+(: with-nodes (-> (-> Node Node) (Array Item) (Array Item)))
+(defun (with-nodes f items)
+  (loop (:for it items)
+        (:acc out (arraying (record-set it (node (f (record-ref it node))))))
+    => out))
 
 ;; Parses items up to a closing bracket or the end. `next-id` numbers the lists.
 (: parse (-> (List Tok) (-> int) Parsed))
@@ -1442,7 +1571,7 @@
                       (trail None))
                 out)))
     (defun (done rest)
-      (Parsed (items (list->vec (list-reverse out))) (tail (list-reverse notes)) (rest rest)))
+      (Parsed (items (items-of-last-first out)) (tail (list-reverse notes)) (rest rest)))
     (match toks
       (Nil (done Nil))
       ((Cons (TClose _) _) (done toks))
@@ -1512,6 +1641,16 @@
                          (: style int)
                          (: rope Rope))))
 
+;; `a` and then `b`, without a node for an empty one.
+(: joined (-> Rope Rope Rope))
+(defun (joined a b)
+  (match a
+    (Empty b)
+    (_
+     (match b
+       (Empty a)
+       (_ (Join a b))))))
+
 ;; What `width` columns of text at `col` add to `over`. The parts of one line
 ;; add up to what the line costs as a whole.
 (: overflow (-> int int int))
@@ -1552,7 +1691,7 @@
            (over (+ (record-ref a over) (record-ref b over)))
            (lines (+ (record-ref a lines) (record-ref b lines)))
            (style (+ (record-ref a style) (record-ref b style)))
-           (rope (Join (record-ref a rope) (record-ref b rope)))))
+           (rope (joined (record-ref a rope) (record-ref b rope)))))
 
 (: dominates? (-> Measure Measure bool))
 (defun (dominates? a b)
@@ -1561,6 +1700,18 @@
 ;; The set `ms` with `m` in it. The earlier of two equal layouts is kept.
 (: with-measure (-> Measure (List Measure) (List Measure)))
 (defun (with-measure m ms)
+  (match ms
+    (Nil (list m))
+    ((Cons x Nil)
+     (cond
+       ((dominates? x m) ms)
+       ((dominates? m x) (list m))
+       (else (list x m))))
+    (_ (with-measure-of-many m ms))))
+
+;; `with-measure` for a set of any size.
+(: with-measure-of-many (-> Measure (List Measure) (List Measure)))
+(defun (with-measure-of-many m ms)
   (if (any? #(dominates? & m) ms)
       ms
       (list-append (list-filter #(not (dominates? m &)) ms) (list m))))
@@ -1581,6 +1732,13 @@
                  rest))
     (Nil (text-measure 0 0 Empty))))
 
+;; The sets `f` returns for each layout in the set `ms`, merged.
+(: merged-map (-> (-> Measure (List Measure)) (List Measure) (List Measure)))
+(defun (merged-map f ms)
+  (match ms
+    ((Cons m Nil) (f m))
+    (_ (list-foldl (fun (m found) (merged found (f m))) Nil ms))))
+
 ;; `m`, then a line break and possibly a blank line, then column `col`.
 (: newline-to (-> Measure int bool Measure))
 (defun (newline-to m col blank?)
@@ -1588,15 +1746,15 @@
            (over (record-ref m over))
            (lines (+ (record-ref m lines) 1))
            (style (record-ref m style))
-           (rope (Join (record-ref m rope)
-                       (if blank?
-                           (Join Break Break)
-                           Break)))))
+           (rope (joined (record-ref m rope)
+                         (if blank?
+                             (Join Break Break)
+                             Break)))))
 
 ;; `m` with `rope` after it, which takes no columns.
 (: with-rope (-> Measure Rope Measure))
 (defun (with-rope m rope)
-  (record-set m (rope (Join (record-ref m rope) rope))))
+  (record-set m (rope (joined (record-ref m rope) rope))))
 
 ;; ---------------------------------------------------------------------------
 ;; Forms
@@ -1657,8 +1815,8 @@
 
 (: item-at (-> Group int Node))
 (defun (item-at g k)
-  (if (and (>= k 0) (< k (vec-length (record-ref g items))))
-      (record-ref (vec-ref (record-ref g items) k) node)
+  (if (and (>= k 0) (< k (array-length (record-ref g items))))
+      (record-ref (array-ref (record-ref g items) k) node)
       (Leaf Nil)))
 
 (: head-of (-> Group string))
@@ -1684,10 +1842,10 @@
   (def items (record-ref g items))
   (let go ((k 0)
            (n 0))
-    (if (= k (vec-length items))
+    (if (= k (array-length items))
         n
         (go (+ k 1)
-            (if (p (record-ref (vec-ref items k) node))
+            (if (p (record-ref (array-ref items k) node))
                 (+ n 1)
                 n)))))
 
@@ -1705,9 +1863,9 @@
 
 (: let-name? (-> string bool))
 (defun (let-name? raw)
-  (match (list-drop-while #(= & #\,) (string->list raw))
-    ((Cons c _) (char-alphabetic? c))
-    (Nil #f)))
+  (match (string-find #(not (= & #\,)) raw)
+    ((Some at) (char-alphabetic? (string-cursor-ref raw at)))
+    (None #f)))
 
 (: keyword-arg? (-> string bool))
 (defun (keyword-arg? raw)
@@ -1886,8 +2044,8 @@
   (def items (record-ref g items))
   (let go ((k 0))
     (cond
-      ((= k (vec-length items)) k)
-      ((= (node-atom (record-ref (vec-ref items k) node)) ":leave") k)
+      ((= k (array-length items)) k)
+      ((= (node-atom (record-ref (array-ref items k) node)) ":leave") k)
       (else (go (+ k 1))))))
 
 ;; Whether the form itself, whatever is in it, may be on one line. Some forms
@@ -1896,7 +2054,7 @@
 (: one-line? (-> Group Kind bool bool))
 (defun (one-line? g kind written?)
   (def spans? (and written? (record-ref g spans)))
-  (def n (vec-length (record-ref g items)))
+  (def n (array-length (record-ref g items)))
   (match kind
     (KTable (= n 0))
     (KBindings (<= n 1))
@@ -1971,7 +2129,7 @@
     ((Leaf _) #t)
     ((Branch g)
      (and (not (control-kind? (code-kind g (head-of g))))
-          (= (count-items g straight-line?) (vec-length (record-ref g items)))))))
+          (= (count-items g straight-line?) (array-length (record-ref g items)))))))
 
 ;; Of the failure parts, only `:propagate` may share the line.
 (: def-one-line? (-> Group bool))
@@ -2054,16 +2212,16 @@
 
 ;; Every token of `items` and the comments after them, without the spacing and
 ;; before `out`, the last first.
-(: all-toks (-> (Vec Item) (List Note) (List Tok) (List Tok)))
+(: all-toks (-> (Array Item) (List Note) (List Tok) (List Tok)))
 (defun (all-toks items tail out)
   (defun (notes ns (: out (List Tok)))
     (list-foldl (fun (c out) (Cons (note-comment c) out)) out ns))
   (let go ((k 0)
            (out out))
     (cond
-      ((= k (vec-length items)) (notes tail out))
+      ((= k (array-length items)) (notes tail out))
       (else
-       (def it (vec-ref items k))
+       (def it (array-ref items k))
        (def led (notes (record-ref it lead) out))
        (def done
          (match (record-ref it node)
@@ -2088,7 +2246,7 @@
 
 (: new-list (-> (-> int) (List Item) (List Note) Node))
 (defun (new-list next-id items tail)
-  (Branch (make-group (next-id) Nil "(" (list->vec items) tail)))
+  (Branch (make-group (next-id) Nil "(" (items-of items) tail)))
 
 ;; `items` with the comments of `it` before the first.
 (: led-by (-> Item (List Item) (List Item)))
@@ -2103,12 +2261,12 @@
 (: items-between (-> Group int int (List Item)))
 (defun (items-between g from to)
   (loop (:for i (range from to))
-        (:acc out (listing (vec-ref (record-ref g items) i)))
+        (:acc out (listing (array-ref (record-ref g items) i)))
     => out))
 
 (: items-from (-> Group int (List Item)))
 (defun (items-from g k)
-  (items-between g k (vec-length (record-ref g items))))
+  (items-between g k (array-length (record-ref g items))))
 
 (: uncommented? (-> Item bool))
 (defun (uncommented? it)
@@ -2126,8 +2284,8 @@
 (defun (bare-group? g)
   (and (empty? (record-ref g prefix))
        (= (record-ref g open) "(")
-       (> (vec-length (record-ref g items)) 0)
-       (uncommented? (vec-ref (record-ref g items) 0))))
+       (> (array-length (record-ref g items)) 0)
+       (uncommented? (array-ref (record-ref g items) 0))))
 
 ;; Whether the atom or string `s` has the name `name` in it. Parts of a name
 ;; such as `x.y`, and what is in the holes of a string, count.
@@ -2241,7 +2399,7 @@
              (def (Some new) (bound-names target)
                :leave-with None)
              (cond
-               ((not (= (vec-length (record-ref pair items)) 2)) None)
+               ((not (= (array-length (record-ref pair items)) 2)) None)
                ((not (empty? (record-ref pair tail))) None)
                ((function? value) None)
                ((any? #(mentions? value &) new) None)
@@ -2266,7 +2424,7 @@
 (: body-of (-> (-> int) bool Item (Tuple (List Item) (List Note))))
 (defun (body-of next-id lets? it)
   (match (bare-list it)
-    ((Some g) #:when (and (= (head-of g) "begin") (> (vec-length (record-ref g items)) 1))
+    ((Some g) #:when (and (= (head-of g) "begin") (> (array-length (record-ref g items)) 1))
      (Tuple (led-by it (items-from g 1)) (record-ref g tail)))
     (_
      (match (defs-of it)
@@ -2297,7 +2455,7 @@
     :leave-with None)
   (if (and (= (head-of g) "cond")
            (empty? (record-ref g tail))
-           (> (vec-length (record-ref g items)) 1))
+           (> (array-length (record-ref g items)) 1))
       (Some (items-from g 1))
       None))
 
@@ -2410,11 +2568,11 @@
 (defun (with-last-let next-id g place kind)
   (def (Some start) (body-start g place kind)
     :leave-with None)
-  (def last (- (vec-length (record-ref g items)) 1))
+  (def last (- (array-length (record-ref g items)) 1))
   (cond
     ((< last start) None)
     (else
-     (def it (vec-ref (record-ref g items) last))
+     (def it (array-ref (record-ref g items) last))
      (def (Some ds) (defs-of it)
        :leave-with None)
      (def before (items-between g start last))
@@ -2426,7 +2584,7 @@
            (Some (make-group (next-id)
                              (record-ref g prefix)
                              (record-ref g open)
-                             (list->vec (list-append (items-between g 0 last) forms))
+                             (items-of (list-append (items-between g 0 last) forms))
                              (list-append (record-ref ds tail) (record-ref g tail)))))))))
 
 ;; ---------------------------------------------------------------------------
@@ -2502,7 +2660,7 @@
 ;; it, which a rewrite that drops it would lose.
 (: dropped-toks (-> Item (Option (List string))))
 (defun (dropped-toks it)
-  (def toks (all-toks (list->vec (list it)) Nil Nil))
+  (def toks (all-toks (items-of (list it)) Nil Nil))
   (if (and (uncommented? it)
            (not (any? (fun (t)
                         (match t
@@ -2515,7 +2673,7 @@
 ;; The text of a node, without the spacing.
 (: node-text (-> Item (List string)))
 (defun (node-text it)
-  (significant (all-toks (list->vec (list (record-set it (lead Nil) (trail None)))) Nil Nil)))
+  (significant (all-toks (items-of (list (record-set it (lead Nil) (trail None)))) Nil Nil)))
 
 ;; A two-arm match's arm: its pattern and its body.
 (type (: MatchArm (Record (: whole Item)
@@ -2608,7 +2766,7 @@
 ;; `tail?`, is in return position too.
 (: tail-at? (-> Group Place Kind bool int bool))
 (defun (tail-at? g place kind tail? k)
-  (def last? (= k (- (vec-length (record-ref g items)) 1)))
+  (def last? (= k (- (array-length (record-ref g items)) 1)))
   (cond
     ((return-body? g place kind tail?)
      (match (body-start g place kind)
@@ -2630,8 +2788,8 @@
                         (body-start g place kind)
                         None)
     :leave-with None)
-  (def last (- (vec-length (record-ref g items)) 1))
-  (def it (vec-ref (record-ref g items) last))
+  (def last (- (array-length (record-ref g items)) 1))
+  (def it (array-ref (record-ref g items) last))
   (def (Some m) (if (>= last start)
                     (bare-list it)
                     None)
@@ -2676,7 +2834,7 @@
      (Some (make-group (next-id)
                        (record-ref g prefix)
                        (record-ref g open)
-                       (list->vec (list-append (items-between g 0 last) (led-by it (Cons made body))))
+                       (items-of (list-append (items-between g 0 last) (led-by it (Cons made body))))
                        (record-ref g tail))))))
 
 ;; Whether `n` is a literal that may be a datum of a `case`.
@@ -2701,7 +2859,7 @@
      (match (items-from g 0)
        ((Cons data body)
         (match (bare-list data)
-          ((Some d) #:when (and (= (vec-length (record-ref d items)) 1)
+          ((Some d) #:when (and (= (array-length (record-ref d items)) 1)
                                 (empty? (record-ref d tail))
                                 (literal? (item-at d 0)))
            (def datum (record-set data (node (item-at d 0))))
@@ -2735,8 +2893,8 @@
             (make-group (next-id)
                         (record-ref g prefix)
                         (record-ref g open)
-                        (list->vec (list-append (items-between g 0 2)
-                                                (list-map #(bare-datum next-id &) (items-from g 2))))
+                        (items-of (list-append (items-between g 0 2)
+                                               (list-map #(bare-datum next-id &) (items-from g 2))))
                         (record-ref g tail)))
     (_ g)))
 
@@ -2770,8 +2928,8 @@
            g))
      (def kind (kind-of made place))
      (def items
-       (loop (:for k (range 0 (vec-length (record-ref made items))))
-             (:acc out (listing (let ((it (vec-ref (record-ref made items) k)))
+       (loop (:for k (range 0 (array-length (record-ref made items))))
+             (:acc out (listing (let ((it (array-ref (record-ref made items) k)))
                                   (record-set it (node (rewritten
                                                         next-id
                                                         drop!
@@ -2782,7 +2940,7 @@
      (Branch (make-group (next-id)
                          (record-ref made prefix)
                          (record-ref made open)
-                         (list->vec items)
+                         (items-of items)
                          (record-ref made tail))))
     (_ n)))
 
@@ -2800,23 +2958,29 @@
 
 ;; One way to lay out a list: the gap before each item but the first, and what
 ;; it adds to the style cost.
-(type (: Plan (Record (: gaps (Vec Gap))
+(type (: Plan (Record (: gaps (Array Gap))
                       (: style int))))
 
 ;; The plan for `g` with the gap `gap` returns for each index. A keyword
 ;; argument's value stays with its keyword.
 (: plan (-> Group int (-> int Gap) Plan))
 (defun (plan g style gap)
-  (def n (vec-length (record-ref g items)))
-  (def out (vecbuilder-empty))
+  (Plan (gaps (gaps-of g (fun (k)
+                           (if (keyword-value? (record-ref g items) k)
+                               Same
+                               (gap k)))))
+        (style style)))
+
+;; `gap` of the index of each item of `g`.
+(: gaps-of (-> Group (-> int Gap) (Array Gap)))
+(defun (gaps-of g gap)
+  (def n (array-length (record-ref g items)))
+  (def out (make-array n))
   (let go ((k 0))
     (when (< k n)
-      (vecbuilder-add! out
-                       (if (keyword-value? (record-ref g items) k)
-                           Same
-                           (gap k)))
+      (array-set! out k (gap k))
       (go (+ k 1))))
-  (Plan (gaps (vecbuilder->vec out)) (style style)))
+  out)
 
 ;; The first argument on the head's line and the others under it, or every
 ;; argument below the head, `n` columns in.
@@ -2835,7 +2999,7 @@
 ;; is a function over several lines.
 (: hugging-plans (-> Group (List Plan)))
 (defun (hugging-plans g)
-  (def n (vec-length (record-ref g items)))
+  (def n (array-length (record-ref g items)))
   (match (head-atom (item-at g (- n 1)))
     ((or "fun" "bjoroutine") #:when (> n 2)
      (if (all-plain? g (- n 1))
@@ -2884,7 +3048,7 @@
     (list (plan g 0 (fun (k) (def-gap g first below #f k)))
           (plan g 0 (fun (k) (def-gap g first below #t k)))))
   (def def*-clause? (= first 0))
-  (if (or def*-clause? string-value? (> (vec-length (record-ref g items)) (+ first 2)))
+  (if (or def*-clause? string-value? (> (array-length (record-ref g items)) (+ first 2)))
       (Cons (plan g 0 (fun (k) (def-gap g first Same #f k))) parts)
       parts))
 
@@ -2911,7 +3075,7 @@
 ;; has no name.
 (: type-index (-> Group int))
 (defun (type-index g)
-  (def n (vec-length (record-ref g items)))
+  (def n (array-length (record-ref g items)))
   (if (string-ends-with? (head-atom (item-at g 1)) "->")
       1
       (let go ((k 2))
@@ -2924,34 +3088,30 @@
 (: signature-plan (-> Group int Gap Plan))
 (defun (signature-plan g style type-gap)
   (def at (type-index g))
-  (def n (vec-length (record-ref g items)))
+  (def n (array-length (record-ref g items)))
   (def first-marker
     (let go ((k (+ at 1)))
       (if (or (>= k n) (keyword-arg? (node-atom (item-at g k))))
           k
           (go (+ k 1)))))
-  (def out (vecbuilder-empty))
-  (let go ((k 0))
-    (when (< k n)
-      (vecbuilder-add! out
-                       (cond
-                         ((= k 1) Mark)
-                         ((= k at) type-gap)
-                         ((= k first-marker) Under)
-                         ((and (> k at) (< k first-marker)) Under)
-                         ((keyword-arg? (node-atom (item-at g k))) Fill)
-                         (else Same)))
-      (go (+ k 1))))
-  (Plan (gaps (vecbuilder->vec out)) (style style)))
+  (Plan (gaps (gaps-of g (fun (k)
+                           (cond
+                             ((= k 1) Mark)
+                             ((= k at) type-gap)
+                             ((= k first-marker) Under)
+                             ((and (> k at) (< k first-marker)) Under)
+                             ((keyword-arg? (node-atom (item-at g k))) Fill)
+                             (else Same)))))
+        (style style)))
 
 ;; The plans for `g`, the preferred ones first. `flat?` is whether it may be on
 ;; one line.
 (: plans (-> Group Kind bool (List Plan)))
 (defun (plans g kind flat?)
   (def items (record-ref g items))
-  (def n (vec-length items))
+  (def n (array-length items))
   (defun (broke? k)
-    (record-ref (vec-ref items k) broke))
+    (record-ref (array-ref items k) broke))
   (match kind
     (KCall (list-append (hugging-plans g) (call-plans g 1)))
     (KData (data-plans g))
@@ -3046,7 +3206,7 @@
 ;; first starts on the arrow's line. `#:rest` and its type are positional.
 (: arrow-plan (-> Group Plan))
 (defun (arrow-plan g)
-  (def n (vec-length (record-ref g items)))
+  (def n (array-length (record-ref g items)))
   (defun (keyword? k)
     (and (< k (- n 1)) (string-starts-with? (head-atom (item-at g k)) "#:")))
   (plan g 0 (fun (k)
@@ -3060,16 +3220,12 @@
 (: table-plan (-> Group Plan))
 (defun (table-plan g)
   (def items (record-ref g items))
-  (def out (vecbuilder-empty))
-  (let go ((k 0))
-    (when (< k (vec-length items))
-      (vecbuilder-add! out
-                       (cond
-                         ((record-ref (vec-ref items k) broke) Under)
-                         ((= k 1) Mark)
-                         (else Same)))
-      (go (+ k 1))))
-  (Plan (gaps (vecbuilder->vec out)) (style 0)))
+  (Plan (gaps (gaps-of g (fun (k)
+                           (cond
+                             ((record-ref (array-ref items k) broke) Under)
+                             ((= k 1) Mark)
+                             (else Same)))))
+        (style 0)))
 
 ;; The arguments after the first, as many on a line as fit, under the first.
 (: fill-plan (-> Group Plan))
@@ -3161,7 +3317,7 @@
        ((Some ok) ok)
        (None
         (def kind (kind-of g place))
-        (def n (vec-length (record-ref g items)))
+        (def n (array-length (record-ref g items)))
         (def ok
           (and (one-line? g kind written?)
                (let go ((k 0))
@@ -3174,16 +3330,19 @@
 ;; The layouts of an atom or a string at `col`.
 (: leaf-measure (-> (List Tok) int Measure))
 (defun (leaf-measure toks col)
-  (list-foldl (fun (t m)
-                (def at (record-ref m last))
-                (def written (tok-written t at))
-                (def part
-                  (if (breaks? t)
-                      (string-measure written t at)
-                      (text-measure at (columns written) (Text t))))
-                (then m part))
-              (text-measure col 0 Empty)
-              toks))
+  (match toks
+    (Nil (text-measure col 0 Empty))
+    ((Cons t Nil) (tok-measure t col))
+    ((Cons t rest)
+     (list-foldl (fun (t m) (then m (tok-measure t (record-ref m last)))) (tok-measure t col) rest))))
+
+;; The layout of one token at `col`.
+(: tok-measure (-> Tok int Measure))
+(defun (tok-measure t col)
+  (def written (tok-written t col))
+  (if (breaks? t)
+      (string-measure written t col)
+      (text-measure col (columns written) (Text t))))
 
 ;; A string over several lines, whose widths are its own.
 (: string-measure (-> string Tok int Measure))
@@ -3236,13 +3395,13 @@
         (def width (record-ref g width))
         (def flat? (flat-ok? memo node place))
         ;; A line this wide is never chosen when there is anything to break.
-        (def possible? (and flat? (or (< width 1000) (= (vec-length (record-ref g items)) 0))))
+        (def possible? (and flat? (or (< width 1000) (= (array-length (record-ref g items)) 0))))
         (def flat
           (if possible?
               (list (text-measure col width (Flat node)))
               Nil))
         (def found
-          (if (or (= (vec-length (record-ref g items)) 0) (and flat? (<= (+ col width tail) wide)))
+          (if (or (= (array-length (record-ref g items)) 0) (and flat? (<= (+ col width tail) wide)))
               (if flat?
                   flat
                   (lay-group memo g place col tail frozen?))
@@ -3286,7 +3445,7 @@
           (text-measure (+ col (prefix-width (record-ref g prefix)))
                         1
                         (Text (TOpen (record-ref g open))))))
-  (def n (vec-length (record-ref g items)))
+  (def n (array-length (record-ref g items)))
   (: laid (-> bool (List Plan) (List Measure)))
   (defun (laid strict? ps)
     (list-foldl (fun (p found)
@@ -3314,14 +3473,14 @@
 ;; before the bracket puts it on a line of its own.
 (: closed (-> Group Measure Measure))
 (defun (closed g m)
-  (def n (vec-length (record-ref g items)))
+  (def n (array-length (record-ref g items)))
   (def noted
     (list-foldl (fun (c m) (with-note (newline-to m 0 (record-ref c blank)) c))
                 m
                 (record-ref g tail)))
   (def after-comment?
     (or (not (empty? (record-ref g tail)))
-        (and (> n 0) (some? (record-ref (vec-ref (record-ref g items) (- n 1)) trail)))))
+        (and (> n 0) (some? (record-ref (array-ref (record-ref g items) (- n 1)) trail)))))
   (def at
     (if after-comment?
         (newline-to noted 0 #f)
@@ -3347,7 +3506,7 @@
 (defun (lay-plan memo g place kind p opening tail frozen? strict?)
   (def items (record-ref g items))
   (def inner-frozen? (or frozen? (frozen-list? g kind)))
-  (def n (vec-length items))
+  (def n (array-length items))
   (def bracket (- (record-ref opening last) 1))
   (def gaps (record-ref p gaps))
   ;; `ms` are the layouts up to item `k`, and `align` is the column that items
@@ -3358,7 +3517,7 @@
     (cond
       ((or (= k n) (empty? ms)) ms)
       (else
-       (def it (vec-ref items k))
+       (def it (array-ref items k))
        (def its-place (place-of g place kind k))
        (def its-tail
          (if (= k (- n 1))
@@ -3367,21 +3526,21 @@
        (def node (record-ref it node))
        (def forced?
          (or (not (empty? (record-ref it lead)))
-             (and (> k 0) (some? (record-ref (vec-ref items (- k 1)) trail)))))
+             (and (> k 0) (some? (record-ref (array-ref items (- k 1)) trail)))))
        ;; Whether the next item stays on this one's line.
        (def followed?
          (and (< (+ k 1) n)
               (none? (record-ref it trail))
-              (empty? (record-ref (vec-ref items (+ k 1)) lead))
-              (match (vec-ref gaps (+ k 1))
+              (empty? (record-ref (array-ref items (+ k 1)) lead))
+              (match (array-ref gaps (+ k 1))
                 (Same #t)
                 (Mark #t)
                 (_ #f))))
        ;; An item that starts a line of a `str` may be over several lines, since
        ;; filling the `str` puts one that does not fit there.
-       (def starts-str-line? (and (= kind KStr) (or (= k 1) (= (vec-ref gaps k) Under))))
+       (def starts-str-line? (and (= kind KStr) (or (= k 1) (= (array-ref gaps k) Under))))
        ;; An item inside a written line of a `str` does not break the line.
-       (def inside-str-line? (and (= kind KStr) (> k 1) (= (vec-ref gaps k) Same)))
+       (def inside-str-line? (and (= kind KStr) (> k 1) (= (array-ref gaps k) Same)))
        ;; The layouts of the item after `m`.
        (: placed (-> Measure (List Measure)))
        (defun (placed m)
@@ -3396,35 +3555,35 @@
              ((and strict? (flat-possible? memo node its-place)) Nil)
              (else (lay memo node its-place at its-tail inner-frozen?))))
          (list-map (fun (x) (trailed it (then m x))) whole))
-       (def space
-         (match kind
-           (KTable (record-ref it space))
-           (_ " ")))
        (: spaced (-> Measure Measure))
        (defun (spaced m)
-         (then m (text-measure (record-ref m last) (columns space) (Text (TSpace space)))))
+         (def space
+           (match kind
+             (KTable (Text (TSpace (record-ref it space))))
+             (_ Blank)))
+         (def width
+           (match kind
+             (KTable (columns (record-ref it space)))
+             (_ 1)))
+         (then m (text-measure (record-ref m last) width space)))
        (: on-new-line (-> int (List Measure)))
        (defun (on-new-line at)
          (go (+ k 1) at (placed (led it (best ms) at (> k 0)))))
        (: each-placed (-> (List Measure)))
        (defun (each-placed)
-         (list-foldl (fun (m found) (merged found (placed (spaced m)))) Nil ms))
+         (merged-map #(placed (spaced &)) ms))
        (cond
-         ((= k 0)
-          (go 1
-              align
-              (list-foldl (fun (m found) (merged found (placed (led it m align #f)))) Nil ms)))
+         ((= k 0) (go 1 align (merged-map #(placed (led it & align #f)) ms)))
          (else
-          (match (vec-ref gaps k)
+          (match (array-ref gaps k)
             (Under (on-new-line align))
             ((In d) (on-new-line (+ bracket d)))
             (_ #:when forced? (on-new-line align))
             (Same (go (+ k 1) align (each-placed)))
             (Mark
-             (list-foldl (fun (m found)
+             (merged-map (fun (m)
                            (def s (spaced m))
-                           (merged found (go (+ k 1) (record-ref s last) (placed s))))
-                         Nil
+                           (go (+ k 1) (record-ref s last) (placed s)))
                          ms))
             (Fill
              (def m (best ms))
@@ -3486,29 +3645,31 @@
   (match n
     ((Leaf (Cons (TStr s) Nil)) #:when (not frozen?) (Leaf (list (TStr (reflowed-string s)))))
     ((Leaf _) n)
+    ;; Only a string over several lines changes.
+    ((Branch g) #:when (record-ref g plain) n)
     ((Branch g)
      (def kind (kind-of g place))
      (def inner? (or frozen? (frozen-list? g kind)))
      (def items
-       (loop (:for k (range 0 (vec-length (record-ref g items))))
-             (:acc out (vecing (let ((it (vec-ref (record-ref g items) k)))
-                                 (record-set it (node (reflowed next-id
-                                                                (record-ref it node)
-                                                                (place-of g place kind k)
-                                                                inner?))))))
+       (loop (:for k (range 0 (array-length (record-ref g items))))
+             (:acc out (arraying (let ((it (array-ref (record-ref g items) k)))
+                                   (record-set it (node (reflowed next-id
+                                                                  (record-ref it node)
+                                                                  (place-of g place kind k)
+                                                                  inner?))))))
          => out))
      (Branch
       (make-group (next-id) (record-ref g prefix) (record-ref g open) items (record-ref g tail))))))
 
-;; The tokens of `items`, a file's top-level forms, each laid out.
-(: printed (-> (Vec Item) (List Note) (List Tok)))
+;; The tokens of `items`, a file's top-level forms, each laid out, the last
+;; first.
+(: printed (-> (Array Item) (List Note) (List Tok)))
 (defun (printed items tail)
-  ;; The tokens, the last first.
   (def rope
     (let go ((k 0)
              (out Empty))
       (cond
-        ((= k (vec-length items))
+        ((= k (array-length items))
          (list-foldl
           (fun (c out)
             (Join out
@@ -3518,12 +3679,12 @@
           out
           tail))
         (else
-         (def it (vec-ref items k))
+         (def it (array-ref items k))
          (def memo (Memo (flat (mutablemap)) (could (mutablemap)) (laid (mutablemap))))
          (def start (led it (text-measure 0 0 Empty) 0 #t))
          (def form (then start (best (lay memo (record-ref it node) Code 0 0 #f))))
          (go (+ k 1) (Join out (record-ref (trailed it form) rope)))))))
-  (list-reverse (rope-toks rope Nil)))
+  (rope-toks rope Nil))
 
 ;; The tokens of `rope` before `out`, the last first.
 (: rope-toks (-> Rope (List Tok) (List Tok)))
@@ -3547,18 +3708,25 @@
      (def filled
        (let go ((k 0)
                 (out opened))
-         (if (= k (vec-length items))
+         (if (= k (array-length items))
              out
              (go (+ k 1)
-                 (node-toks (record-ref (vec-ref items k) node)
+                 (node-toks (record-ref (array-ref items k) node)
                             (if (= k 0)
                                 out
                                 (Cons (TSpace " ") out)))))))
      (Cons (TClose (partner (record-ref g open))) filled))))
 
-;; The tokens with their line breaks chosen again, after the tokens the result
-;; must have, and what the rewrites dropped. The tokens are `toks`, or with
-;; `rewrite?` those of the rewritten tree.
+;; Whether the token is a string with a tab in it.
+(: tab-in-string? (-> Tok bool))
+(defun (tab-in-string? t)
+  (match t
+    ((TStr s) (string-contains? s "\t"))
+    (_ #f)))
+
+;; The tokens with their line breaks chosen again, the last first, after the
+;; tokens the result must have, and what the rewrites dropped. The tokens are
+;; `toks`, or with `rewrite?` those of the rewritten tree.
 (: rebroken (-> bool (List Tok) (Tuple (List Tok) (List Tok) (List string))))
 (defun (rebroken rewrite? toks)
   (def gone (mutablemap))
@@ -3571,20 +3739,19 @@
     (mutablemap-set! ids 0 id)
     id)
   (def written
-    (list-map (fun (t)
-                (match t
-                  ((TStr s) (TStr (escape-tabs s)))
-                  (_ t)))
-              toks))
+    (if (any? tab-in-string? toks)
+        (list-map (fun (t)
+                    (match t
+                      ((TStr s) (TStr (escape-tabs s)))
+                      (_ t)))
+                  toks)
+        toks))
   (def p (parse written next-id))
   (def tail (record-ref p tail))
   (defun (flowed items)
-    (vec-map (fun (it) (record-set it (node (reflowed next-id (record-ref it node) Code #f)))) items))
+    (with-nodes (fun (n) (reflowed next-id n Code #f)) items))
   (if rewrite?
-      (let ((items (vec-map
-                    (fun (it)
-                      (record-set it (node (rewritten next-id drop! (record-ref it node) Code #f))))
-                    (record-ref p items))))
+      (let ((items (with-nodes (fun (n) (rewritten next-id drop! n Code #f)) (record-ref p items))))
         (Tuple (list-reverse (all-toks items tail Nil))
                (printed (flowed items) tail)
                (mutablemap-ref-or gone 0 Nil)))
@@ -3596,69 +3763,37 @@
 ;; A top-level `import/extern` is a table that a person lays out. The result
 ;; has its text as the source has it, if it has as many lines there.
 
-;; A part of a text: the text between top-level lists, or a top-level list with
-;; its head. The head is the first atom or string in the list, "(" for a list,
-;; or "" for none.
-(type (: Piece (Union (: Outside string)
-                      (: Listed string string))))
-
-(: joined (-> (List string) string))
-(defun (joined parts)
-  (string-join (list->vec (list-reverse parts)) ""))
-
-;; The parts of `text`, in order, or `None` if it does not lex. The texts of
-;; the parts make `text`.
-(: pieces (-> string (Option (List Piece))))
-(defun (pieces text)
-  (defun (step (: t SourceToken) state)
-    (def (Tuple depth head parts out) state)
-    (def s (record-ref t text))
-    (def first? (and (= depth 1) (= head "")))
-    (match (record-ref t kind)
-      (TokOpen
-       (if (= depth 0)
-           (Tuple 1 "" (list s) (Cons (Outside (joined parts)) out))
-           (Tuple (+ depth 1) (if first? "(" head) (Cons s parts) out)))
-      (TokClose
-       (cond
-         ((= depth 1) (Tuple 0 "" Nil (Cons (Listed head (joined (Cons s parts))) out)))
-         ((= depth 0) (Tuple 0 head (Cons s parts) out))
-         (else (Tuple (- depth 1) head (Cons s parts) out))))
-      (TokAtom (Tuple depth (if first? s head) (Cons s parts) out))
-      (TokString (Tuple depth (if first? s head) (Cons s parts) out))
-      (_ (Tuple depth head (Cons s parts) out))))
-  (match (fold-tokens text step (Tuple 0 "" Nil Nil))
-    ((Ok (Tuple 0 _ parts out)) (Some (list-reverse (Cons (Outside (joined parts)) out))))
-    (_ None)))
+;; Whether a top-level list is a table.
+(: table? (-> Frame bool))
+(defun (table? f)
+  (match (record-ref f first)
+    ((Some e) (= (record-ref e raw) kept-head))
+    (None #f)))
 
 (: line-count (-> string int))
 (defun (line-count s)
-  (iarray-length (string-split s "\n")))
+  (string-fold (fun (c n) (if (= c #\newline) (+ n 1) n)) 1 s))
 
-;; `result`, the layout of `source`, with each top-level `import/extern` as
-;; `source` has it. A table whose lines the layout changed in number keeps its
-;; layout, so that the notes on lines stay right.
-(: with-tables-kept (-> string string string))
-(defun (with-tables-kept source result)
-  (defun (table? p)
-    (match p
-      ((Listed "import/extern" _) #t)
-      (_ #f)))
-  (match (Tuple (pieces source) (pieces result))
-    ((Tuple (Some from) (Some laid))
-     (let go ((laid laid)
-              (kept (list-filter table? from))
-              (out Nil))
-       (match laid
-         (Nil (joined out))
-         ((Cons (Listed "import/extern" text) rest)
-          (match kept
-            ((Cons (Listed _ written) more)
-             (go rest more (Cons (if (= (line-count written) (line-count text)) written text) out)))
-            (_ (go rest Nil (Cons text out)))))
-         ((Cons (Listed _ text) rest) (go rest kept (Cons text out)))
-         ((Cons (Outside text) rest) (go rest kept (Cons text out))))))
-    (_ result)))
+;; `laid`, whose tables are at `spans`, with each as `written` has it: the text
+;; of each table in the source, in order. A table whose lines the layout
+;; changed in number keeps its layout, so that the notes on lines stay right.
+(: with-tables-kept (-> (List string) (List Span) string string))
+(defun (with-tables-kept written spans laid)
+  (def out (stringbuilder-empty))
+  (let go ((written written)
+           (spans spans)
+           (done 0))
+    (match (Tuple written spans)
+      ((Tuple (Cons text more) (Cons at rest))
+       (def start (record-ref at start))
+       (def end (record-ref at end))
+       (def now (slice-bytes laid start (- end start)))
+       (stringbuilder-add-string! out (slice-bytes laid done (- start done)))
+       (stringbuilder-add-string! out (if (= (line-count text) (line-count now)) text now))
+       (go more rest end))
+      (_
+       (stringbuilder-add-string! out (slice-bytes laid done (- (string-length laid) done)))
+       (stringbuilder->string out)))))
 
 ;; ---------------------------------------------------------------------------
 ;; The whole of it
@@ -3671,31 +3806,36 @@
 (: format-source
    (-> bool string (#:file string) (Result string (Tuple string (List (Tuple int string))))))
 (defun (format-source rewrite? source #:file "")
-  (def (Ok toks) (tokenize source file)
+  (def (Ok (Tuple toks tables)) (tokenize source file)
     :leave ((Err why) (Err why)))
   (def (Ok _) (balanced toks)
     :leave ((Err why) (Err why)))
-  (def (Tuple wanted broken dropped) (rebroken (and rewrite? (rewritable-module? toks)) toks))
-  (def (Tuple laid notes) (layout broken))
+  (def rewriting? (and rewrite? (rewritable-module? toks)))
+  (def (Tuple wanted broken dropped) (rebroken rewriting? toks))
+  (def (Tuple laid notes spans) (layout broken))
   (def result
-    (if (string-contains? source "import/extern")
-        (with-tables-kept source laid)
-        laid))
-  (def (Ok same?) (tokens-are? result file (significant wanted))
+    (if (empty? tables)
+        laid
+        (with-tables-kept tables spans laid)))
+  (def (Ok same?) (tokens-are? result file wanted)
     :leave ((Err why) (Err #"formatting made it unreadable: ${why}")))
   (cond
-    ((not (rewrite-kept? wanted dropped toks))
+    ((and rewriting? (not (rewrite-kept? wanted dropped toks)))
      (Err "rewriting would change more than it may, which is a bug in bjo fmt"))
     (same? (Ok (Tuple result (list-sort (list-append notes (width-notes source result))))))
     (else (Err "formatting would change its tokens, which is a bug in bjo fmt"))))
 
-;; The tokens laid out, and what is to be said about their lines.
-(: layout (-> (List Tok) (Tuple string (List (Tuple int string)))))
+;; The tokens `toks`, the last first, laid out, what is to be said about their
+;; lines, and where the tables are.
+(: layout (-> (List Tok) (Tuple string (List (Tuple int string)) (List Span))))
 (defun (layout toks)
   (def lines (squeeze-blank-lines (lines-of toks)))
   (def out (stringbuilder-empty))
   (def done
-    (list-foldl (fun (l st) (write-line out st l))
-                (State (frames Nil) (kept (list None)) (kept-depth 0) (line 1) (notes Nil))
-                lines))
-  (Tuple (stringbuilder->string out) (list-reverse (record-ref done notes))))
+    (list-foldl
+     (fun (l st) (write-line out st l))
+     (State (frames Nil) (tables Nil) (kept (list None)) (kept-depth 0) (line 1) (notes Nil))
+     lines))
+  (Tuple (stringbuilder->string out)
+         (list-reverse (record-ref done notes))
+         (list-reverse (record-ref done tables))))
