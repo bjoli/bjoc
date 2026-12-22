@@ -13,9 +13,13 @@
 ;; (bjoc lsp completion) — what can be written at a position
 ;; (`Completion.fs` in BjolangLsp).
 ;;
-;; - The candidates: the locals in scope, the top-level names of every module
-;;   the file sees, nearest first, the compiler's builtins, and the special
-;;   forms. Each name once, the nearest winning.
+;; - The candidates: the locals in scope, the file's own top-level names, the
+;;   names its imports bring as the file writes them, the compiler's builtins,
+;;   and the special forms. Each name once, the first of these winning.
+;; - A name the file could import comes after all of those, once per module
+;;   that exports it. Its item imports it too (`additionalTextEdits`).
+;; - In an `(import ...)` form, the candidates are the names its modules
+;;   export.
 ;; - The client filters them as the word is typed. Only names that start
 ;;   with the word's first letter are sent: every name at once is two
 ;;   thousand of them.
@@ -33,7 +37,9 @@
 (import (bjoc lsp rpc))
 (import (bjoc lsp text))
 (import (bjoc lsp symbols))
+(import (bjoc lsp visible))
 (import (bjoc lsp scope))
+(import (bjoc lsp imports))
 (import (only (bjoc lsp types) bound-at))
 (import (only (bjoc lsp hover) describe local-text))
 
@@ -73,10 +79,13 @@
 (def item-struct 22)
 
 ;; A candidate. `from`: where it comes from, a module's file name, `local`,
-;; `builtin` or `special form`.
+;; `builtin` or `special form`, or the module to import it from.
+;; - `unimported`: for a name to import, the file of that module and the edit
+;;   that imports it.
 (type (: Item (Record (: label string)
                       (: kind int)
-                      (: from string))))
+                      (: from string)
+                      (: unimported (Option (Tuple string ImportEdit))))))
 
 ;; The item kind of a symbol kind.
 (: (-> int int))
@@ -129,22 +138,22 @@
         (mutablemap-set! seen key #t)
         #t)))
 
+;; Each of `offers` that `seen` does not have, once, from its module's file.
+(: (-> (List Offer) (MutableMap string bool) (List Item)))
+(defun (offered-items offers seen)
+  (loop (:for o offers)
+        (:when (add-new! seen (offer-name o)))
+        (:acc out (listing (Item (label (offer-name o))
+                                 (kind (item-kind (sym-kind (offer-sym o))))
+                                 (from (file-name (module-file (offer-module o))))
+                                 (unimported None))))
+    => out))
+
 ;; Everything that can be written in the file of `text` but its locals, each
-;; name once, the nearest definition of it winning.
+;; name once: the name the file sees, where a builtin has the same.
 (: (-> string string (MutableMap string bool) (List Item)))
 (defun (items path text seen)
-  (def from-modules
-    (loop (:for m (all-visible path text))
-          (:let from (file-name (module-file m)))
-          (:subloop)
-          (:for s (module-symbols m))
-          ;; An `impl` is not a name, and a field is read with `record-ref`
-          ;; rather than written on its own.
-          (:when (and (not (= (sym-kind s) kind-module))
-                      (not (= (sym-kind s) kind-field))
-                      (add-new! seen (sym-name s))))
-          (:acc out (listing (Item (label (sym-name s)) (kind (item-kind (sym-kind s))) (from from))))
-      => out))
+  (def from-modules (offered-items (visible-names path text) seen))
   (def builtins
     (loop (:for name (list-sort (loop (:for n (hashset->list builtin-names))
                                       (:acc out (listing (symbol->string n)))
@@ -155,14 +164,35 @@
                                    (kind (if (char-upper-case? (list-head (string->list name)))
                                              item-enum-member
                                              item-function))
-                                   (from "builtin"))))
+                                   (from "builtin")
+                                   (unimported None))))
       => out))
   (def special
     (loop (:for name special-forms)
           (:when (add-new! seen name))
-          (:acc out (listing (Item (label name) (kind item-keyword) (from "special form"))))
+          (:acc out (listing
+                     (Item (label name) (kind item-keyword) (from "special form") (unimported None))))
       => out))
   (list-append from-modules (list-append builtins special)))
+
+;; The names that start with `first`, in lower case, which the file could
+;; import and `seen` does not have.
+(: (-> string string (List Syntax) string (MutableMap string bool) (List Item)))
+(defun (importable-items path text forms first seen)
+  (loop (:for u (unimported path
+                            #(and (starts-with-letter? & first) (not (mutablemap-contains? seen &)))))
+        (:let o (unimported-offer u))
+        (:acc out (listing (Item (label (offer-name o))
+                                 (kind (item-kind (sym-kind (offer-sym o))))
+                                 (from (unimported-module u))
+                                 (unimported (Some (Tuple (unimported-file u)
+                                                          (snd (import-edit path text forms u))))))))
+    => out))
+
+;; Whether `name` starts with `first`, one letter in lower case.
+(: (-> string string bool))
+(defun (starts-with-letter? name first)
+  (= (string-downcase (string-take name 1)) first))
 
 ;; The `textDocument/completion` result at the LSP position in the file at
 ;; `uri`, whose text is `text`.
@@ -174,11 +204,13 @@
   (def column (min character (vec-length chars)))
   (def start (word-start chars column))
   (def word (list->string (vec->list (vec-slice chars start (- column start)))))
+  (def first (string-downcase (string-take word 1)))
   (def own (file-name path))
   (: (-> Item int))
   (defun (rank item)
     (def from (record-ref item from))
     (cond
+      ((some? (record-ref item unimported)) 5)
       ((= from "local") 0)
       ((= from own) 1)
       ((= from "builtin") 3)
@@ -190,8 +222,9 @@
   ;; being typed is not yet a name in scope, unless it is the binder itself,
   ;; which is not worth offering either.
   (def seen (: (mutablemap) (MutableMap string bool)))
+  (def forms (forms-of path text))
   (def locals
-    (match (forms-of path text)
+    (match forms
       ((Some forms)
        (loop (:for b (list-reverse (scope-at forms (+ line 1) column)))
              (:when (add-new! seen (binder-name b)))
@@ -205,9 +238,19 @@
         '()
         (list-append
          (loop (:for b locals)
-               (:acc out (listing (Item (label (binder-name b)) (kind item-variable) (from "local"))))
+               (:acc out (listing (Item (label (binder-name b))
+                                        (kind item-variable)
+                                        (from "local")
+                                        (unimported None))))
            => out)
-         (items path text seen))))
+         (match (option-ref-or (option-map #(import-names-at path & (+ line 1) column) forms) None)
+           ((Some offers) (offered-items offers seen))
+           (None
+            (def known (items path text seen))
+            (match forms
+              ((Some forms) #:when (not (= word ""))
+               (list-append known (importable-items path text forms first seen)))
+              (_ known)))))))
   (def local-docs
     (loop (:for b locals)
           (:acc m (folding (map-empty)
@@ -216,10 +259,9 @@
                                     (local-text b
                                                 (bound-at path (binder-name b) (binder-range b))
                                                 (slice-of text (binder-shown b))))))))
-  (def first (string-downcase (string-take word 1)))
   (def sent
     (loop (:for item candidates)
-          (:when (or (= word "") (= (string-downcase (string-take (record-ref item label) 1)) first)))
+          (:when (or (= word "") (starts-with-letter? (record-ref item label) first)))
           (:acc out
                 (listing
                  (jobj
@@ -234,12 +276,22 @@
                          (Tuple "textEdit"
                                 (jobj (list (Tuple "range" replace)
                                             (Tuple "newText" (jstr (record-ref item label)))))))
+                   (match (record-ref item unimported)
+                     ((Some (Tuple _ e))
+                      (list (Tuple
+                             "additionalTextEdits"
+                             (jarr (list (jobj (list (Tuple "range" (range->json (edit-range e)))
+                                                     (Tuple "newText" (jstr (edit-text e))))))))))
+                     (None '()))
                    (match (Tuple (record-ref item from)
                                  (map-try-ref local-docs (record-ref item label)))
                      ((Tuple "local" (Some doc)) (list (Tuple "documentation" (markdown-json doc))))
                      (_
                       (list (Tuple "data"
-                                   (jobj (list (Tuple "uri" (jstr uri))
+                                   (jobj (list (Tuple "uri"
+                                                      (jstr (match (record-ref item unimported)
+                                                              ((Some (Tuple file _)) (path->uri file))
+                                                              (None uri))))
                                                (Tuple "name" (jstr (record-ref item label)))))))))))))
       => out))
   (jobj (list (Tuple "isIncomplete" (jbool #f)) (Tuple "items" (jarr sent)))))
@@ -255,7 +307,7 @@
 (defun (resolve-json text-of item)
   (match (Tuple item (jstring-at item '("data" "uri")) (jstring-at item '("data" "name")))
     ((Tuple (JsonObj fields) (Some uri) (Some name))
-     (match (describe (uri->path uri) (text-of uri) name)
+     (match (describe (uri->path uri) (text-of uri) name None)
        ((Some text) (JsonObj (map-set fields "documentation" (markdown-json text))))
        (None item)))
     (_ item)))

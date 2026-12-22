@@ -500,6 +500,150 @@ def completing(server, tmp):
     server.diagnostics_after("textDocument/didClose", uri)
 
 
+BASE_MODULE = """(export deep-base)
+
+(: (-> int int))
+(defun (deep-base n) n)
+"""
+
+OFFERING_MODULE = """(import "base.bjo")
+
+(export alpha beta Shape area Box get-size)
+(re-export deep-base)
+
+(type (: Shape (Union (Circle int) Empty)))
+(type (: Box (Record (: size int) (: alpha int))))
+
+(def/trait (Area %a)
+  (: area (-> %a int))
+  (: border (-> %a int)))
+
+(impl (Area Shape)
+  (defun (area s) 1)
+  (defun (border s) 2))
+
+(: (-> int int))
+(defun (alpha n) n)
+
+(: (-> int int))
+(defun (beta n) (hidden n))
+
+(: (-> Box int))
+(defun (get-size b) (record-ref b size))
+
+(: (-> int int))
+(defun (hidden n) n)
+"""
+
+THROUGH_MODULE = """(import "offering.bjo")
+
+(export through)
+
+(: (-> int int))
+(defun (through n) (alpha n))
+"""
+
+
+def importing(server, tmp):
+    """Names are found as the compiler applies the imports: export lists,
+    modifiers and re-exports."""
+    for name, text in [("base.bjo", BASE_MODULE), ("offering.bjo", OFFERING_MODULE), ("through.bjo", THROUGH_MODULE)]:
+        with open(os.path.join(tmp, name), "w") as f:
+            f.write(text)
+    path = os.path.join(tmp, "importing.bjo")
+    uri = "file://" + path
+    version = 1
+
+    def opened(text):
+        """The file with `text`, as an edit of the buffer."""
+        nonlocal version
+        version += 1
+        server.change(uri, text, version)
+        return text
+
+    def definition(text, needle, offset=1, nth=0):
+        """The file and line `needle` goes to, or None."""
+        d = server.send(
+            "textDocument/definition",
+            {"textDocument": {"uri": uri}, "position": position_of(text, needle, nth, offset)},
+            request=True,
+        )["result"]
+        return d and (os.path.basename(d["uri"]), d["range"]["start"]["line"])
+
+    def labels(text, needle, offset=None):
+        at = position_of(text, needle, 0, len(needle) if offset is None else offset)
+        items = server.send(
+            "textDocument/completion", {"textDocument": {"uri": uri}, "position": at}, request=True
+        )["result"]["items"]
+        return {i["label"] for i in items}
+
+    def at(needle):
+        return ("offering.bjo", line_of(OFFERING_MODULE, needle))
+
+    start = "(import (std prelude))\n"
+    server.diagnostics_after("textDocument/didOpen", uri, start)
+
+    t = opened('(import "offering.bjo")\n(def a (alpha 1))\n(def h (hidden 1))\n(def b (deep-base 1))\n(def s (Circle 1))\n(def w (border s))\n')
+    expect("imports: an exported name", definition(t, "(alpha 1") == at("(defun (alpha"), definition(t, "(alpha 1"))
+    expect("imports: a name its module does not export is not found", definition(t, "(hidden 1") is None,
+           definition(t, "(hidden 1"))
+    expect("imports: a re-exported name goes to its definition",
+           definition(t, "(deep-base 1") == ("base.bjo", line_of(BASE_MODULE, "(defun (deep-base")),
+           definition(t, "(deep-base 1"))
+    expect("imports: a type brings its constructors", definition(t, "(Circle 1") == at("(type (: Shape"),
+           definition(t, "(Circle 1"))
+    expect("imports: an exported method brings its trait's others", definition(t, "(border s") == at("  (: border"),
+           definition(t, "(border s"))
+    found = labels(t, "(hidden")
+    expect("imports: completion leaves out what is not exported", "hidden" not in found, sorted(found))
+
+    t = opened('(import (only "offering.bjo" alpha))\n(def a (alpha 1))\n(def b (beta 1))\n(def s (Circle 1))\n')
+    expect("imports: only lets a listed name through", definition(t, "(alpha 1") == at("(defun (alpha"))
+    expect("imports: only withholds a type's constructors", "Circle" not in labels(t, "(Ci"), sorted(labels(t, "(Ci")))
+    expect("imports: completion follows only",
+           "alpha" in labels(t, "(alpha") and "beta" not in labels(t, "(beta"), sorted(labels(t, "(beta")))
+
+    t = opened('(import (except "offering.bjo" beta))\n(def a (alpha 1))\n(def b (beta 1))\n')
+    expect("imports: completion follows except",
+           "alpha" in labels(t, "(alpha") and "beta" not in labels(t, "(beta"), sorted(labels(t, "(beta")))
+
+    t = opened('(import (rename "offering.bjo" (alpha first-one)))\n(def a (first-one 1))\n(def b (alpha 1))\n')
+    expect("imports: a renamed name goes to its definition", definition(t, "(first-one 1") == at("(defun (alpha"),
+           definition(t, "(first-one 1"))
+    expect("imports: completion offers the new name",
+           "first-one" in labels(t, "(def a (first") and "alpha" not in labels(t, "(def b (al"))
+
+    t = opened('(import (prefix "offering.bjo" "o-"))\n(def a (o-alpha 1))\n(def s (o-Circle 1))\n')
+    expect("imports: a prefixed name", definition(t, "(o-alpha 1") == at("(defun (alpha"), definition(t, "(o-alpha 1"))
+    expect("imports: a prefixed constructor", definition(t, "(o-Circle 1") == at("(type (: Shape"),
+           definition(t, "(o-Circle 1"))
+    expect("imports: completion offers prefixed names", "o-alpha" in labels(t, "(def a (o-al"))
+
+    # Imports of an import are not in scope.
+    t = opened('(import "through.bjo")\n(def a (through 1))\n(def b (alpha 1))\n')
+    expect("imports: completion offers nothing an import only uses",
+           "through" in labels(t, "(def a (th") and "alpha" not in labels(t, "(def b (al"))
+
+    # In the import form, what its module exports.
+    t = opened('(import (only "offering.bjo" alpha get))\n(def a 1)\n')
+    found = labels(t, " get")
+    expect("imports: in an import form, the module's exports", found == {"get-size"}, sorted(found))
+    expect("imports: a name in an import form goes to its definition",
+           definition(t, " alpha get", 2) == at("(defun (alpha"), definition(t, " alpha get", 2))
+
+    # `alpha` is both a function and a field of `Box`.
+    t = opened('(import "offering.bjo")\n(def b (Box (size 1) (alpha 2)))\n(def f (record-ref b alpha))\n(def c (alpha 3))\n')
+    field = at("(type (: Box")
+    expect("imports: a name in a construction goes to the field", definition(t, "(alpha 2") == field,
+           definition(t, "(alpha 2"))
+    expect("imports: a name in record-ref goes to the field", definition(t, "record-ref b alpha", 14) == field,
+           definition(t, "record-ref b alpha", 14))
+    expect("imports: elsewhere it is the function", definition(t, "(alpha 3") == at("(defun (alpha"),
+           definition(t, "(alpha 3"))
+
+    server.diagnostics_after("textDocument/didClose", uri)
+
+
 LOCALS = """(import (std prelude))
 
 (: total (-> (List int) int int))
@@ -523,6 +667,90 @@ LOCALS = """(import (std prelude))
   (let ((amplified (* amount 2)))
     (+ am
 """
+
+
+def adding_imports(server, tmp):
+    """Names nothing imports: the actions and completions that import them."""
+
+    def errors(diagnostics):
+        return [d["message"].splitlines()[0] for d in diagnostics if d["severity"] == 1]
+
+    count = 0
+
+    def case(text, needle, offset=1):
+        """`text` opened in a file of its own, with its actions at `needle`,
+        as titles and edits, and its errors."""
+        nonlocal count
+        count += 1
+        path = os.path.join(tmp, f"adding{count}.bjo")
+        uri = "file://" + path
+        # The build of the imports reads the file from disk.
+        with open(path, "w") as f:
+            f.write(text)
+        found = server.diagnostics_after("textDocument/didOpen", uri, text)
+        at = position_of(text, needle, 0, offset)
+        params = {"textDocument": {"uri": uri}, "range": {"start": at, "end": at}, "context": {"diagnostics": []}}
+        actions = server.send("textDocument/codeAction", params, request=True)["result"] or []
+        return uri, [(a["title"], a["edit"]["changes"][uri]) for a in actions], errors(found)
+
+    def leads_to(name, text, needle, title, part):
+        """The action `title` at `needle` gives a text that holds `part` and
+        checks without errors."""
+        uri, found, _ = case(text, needle)
+        titles = [t for t, _ in found]
+        expect(f"adding imports: {name}: offered once", titles.count(title) == 1, titles)
+        edited = applied(text, dict(found).get(title, []))
+        expect(f"adding imports: {name}: the edit", part in edited, edited)
+        server.change(uri, edited, 2)
+        left = errors(server.next_diagnostics(uri))
+        expect(f"adding imports: {name}: the result checks", left == [], left)
+        server.diagnostics_after("textDocument/didClose", uri)
+
+    body = "\n(def numbers (vec->hashset [1 2]))\n"
+    plain = "(import (std prelude))\n" + body
+    leads_to("a module", plain, "(vec->hashset", "Import (std hashset)",
+             "(import (std prelude))\n(import (std hashset))\n")
+    leads_to("one name", plain, "(vec->hashset", "Import vec->hashset from (std hashset)",
+             "(import (std prelude))\n(import (only (std hashset) vec->hashset))\n")
+    leads_to("a file with no import", ";; Numbers.\n(export numbers)\n(: (HashSet int))" + body,
+             "(vec->hashset", "Import (std hashset)", "(export numbers)\n\n(import (std hashset))\n")
+    leads_to("an import with only", "(import (only (std hashset) hashset-empty?))\n" + body,
+             "(vec->hashset", "Add vec->hashset to the import of (std hashset)",
+             "(only (std hashset) hashset-empty? vec->hashset)")
+    leads_to("an import with except", "(import (except (std hashset) vec->hashset))\n" + body,
+             "(vec->hashset", "Import vec->hashset from (std hashset)", "(only (std hashset) vec->hashset)")
+    leads_to("a constructor", '(import (std prelude))\n\n(def j (JsonStr "a"))\n', "(JsonStr",
+             "Import Json from (text json)", "(import (only (text json) Json))")
+    leads_to("a type", "(import (std prelude))\n\n(: size (-> (HashSet int) int))\n(defun (size s) 1)\n",
+             "(HashSet", "Import HashSet from (std hashset)", "(only (std hashset) HashSet)")
+
+    uri, found, _ = case("(import (std prelude))\n\n(defun (f vec->hashset)\n  (vec->hashset 1))\n", "  (vec->hashset", 4)
+    expect("adding imports: nothing is offered for a parameter",
+           not any("mport" in t for t, _ in found), found)
+    uri, found, _ = case("(import (std prelude))\n\n(def names '(vec->hashset))\n(def n (+ 1 #t))\n", "(vec->hashset", 2)
+    expect("adding imports: nothing is offered for quoted data", not any("mport" in t for t, _ in found), found)
+    uri, found, _ = case("(import (std prelude))\n\n(def n (no-such-name-anywhere 1))\n", "(no-such", 2)
+    expect("adding imports: nothing is offered for a name no module has", found == [], found)
+
+    # Completion offers the name with the edit that imports it.
+    text = "(import (std prelude))\n\n(def numbers (vec->hashs))\n"
+    uri, _, _ = case(text, "(vec->hashs")
+    items = server.send(
+        "textDocument/completion",
+        {"textDocument": {"uri": uri}, "position": position_of(text, "(vec->hashs", 0, 11)},
+        request=True,
+    )["result"]["items"]
+    chosen = [i for i in items if i["label"] == "vec->hashset"]
+    expect("adding imports: completion offers an unimported name once", len(chosen) == 1, chosen)
+    if chosen:
+        edited = applied(text, chosen[0].get("additionalTextEdits", []))
+        expect("adding imports: and imports it", "(import (std hashset))\n" in edited or
+               "(import (only (std hashset) vec->hashset))\n" in edited, chosen[0])
+        resolved = server.send("completionItem/resolve", chosen[0], request=True)["result"]
+        expect("adding imports: and shows its documentation", bool(resolved.get("documentation")), resolved)
+    in_scope = [i for i in items if i["label"] == "vec-map"]
+    expect("adding imports: a name in scope gets no import",
+           all("additionalTextEdits" not in i for i in in_scope), in_scope)
 
 
 def locals_(server, tmp):
@@ -1876,6 +2104,10 @@ with tempfile.TemporaryDirectory() as tmp:
         constrained(server, tmp)
     if wanted("completing"):
         completing(server, tmp)
+    if wanted("importing"):
+        importing(server, tmp)
+    if wanted("adding_imports"):
+        adding_imports(server, tmp)
     if wanted("locals_"):
         locals_(server, tmp)
     if wanted("binders_"):
@@ -2425,8 +2657,120 @@ def referencing_exported():
         expect("exported refs: server exits cleanly", server.proc.wait(timeout=10) == 0)
 
 
+def rechecking():
+    """A project whose files import one another: what saving one checks, and
+    which of them an import can be added from."""
+    lower = """(import (std prelude))
+(export measure)
+
+(: measure (-> string int))
+(defun (measure s) (string-length s))
+"""
+    middle = """(import (std prelude))
+(import (app lower))
+(export twice)
+
+(: twice (-> string int))
+(defun (twice s) (* 2 (measure s)))
+"""
+    upper = """(import (std prelude))
+(import (app middle))
+(export thrice)
+
+(: thrice (-> string int))
+(defun (thrice s) (+ (string-length s) (twice s)))
+"""
+    apart = """(import (std prelude))
+(export alone)
+
+(: alone (-> int int))
+(defun (alone n) (+ n 1))
+"""
+    files = {"lower": lower, "middle": middle, "upper": upper, "apart": apart}
+
+    def errors(diagnostics):
+        return [d["message"].splitlines()[0] for d in diagnostics if d["severity"] == 1]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        project = os.path.join(tmp, "app")
+        os.makedirs(os.path.join(project, "src"))
+        os.makedirs(os.path.join(project, ".bjo"))
+        with open(os.path.join(project, "manifest.bjodat"), "w") as f:
+            f.write('(package (name (app)) (version "0.1.0"))\n')
+        with open(os.path.join(project, ".bjo", "roots"), "w") as f:
+            f.write(f'(roots (root (app) "{os.path.join(project, "src")}"))\n')
+
+        def path(name):
+            return os.path.join(project, "src", name + ".bjo")
+
+        def uri(name):
+            return "file://" + path(name)
+
+        def write(name, text):
+            with open(path(name), "w") as f:
+                f.write(text)
+
+        for name, text in files.items():
+            write(name, text)
+        server = Server()
+        server.send("initialize", {"processId": None, "rootUri": None, "capabilities": {}}, request=True)
+        server.send("initialized")
+        for name, text in files.items():
+            found = errors(server.diagnostics_after("textDocument/didOpen", uri(name), text))
+            expect(f"rechecking: {name} checks", found == [], found)
+
+        version = 1
+
+        def saved(name, text):
+            """The errors of `name` and of what imports it, after a save."""
+            nonlocal version
+            version += 1
+            server.change(uri(name), text, version)
+            write(name, text)
+            for other in files:
+                server.published(uri(other))
+            found = {name: errors(server.diagnostics_after("textDocument/didSave", uri(name)))}
+            for other in ["middle", "upper"]:
+                found[other] = errors(server.next_diagnostics(uri(other)))
+            return found
+
+        broken = lower.replace("(-> string int)", "(-> int int)").replace("(string-length s)", "(+ s 1)")
+        found = saved("lower", broken)
+        expect("rechecking: the saved file checks", found["lower"] == [], found)
+        expect("rechecking: a file that imports it gets its new error",
+               any("'measure'" in m for m in found["middle"]), found)
+        expect("rechecking: so does one that imports it through another", found["upper"] != [], found)
+        server.send("textDocument/documentSymbol", {"textDocument": {"uri": uri("apart")}}, request=True)
+        expect("rechecking: a file that does not import it is not checked", server.published(uri("apart")) == [])
+
+        found = saved("lower", lower)
+        expect("rechecking: undoing the change clears the errors", all(m == [] for m in found.values()), found)
+
+        def titles(name, text, needle):
+            nonlocal version
+            version += 1
+            server.change(uri(name), text, version)
+            server.next_diagnostics(uri(name))
+            at = position_of(text, needle, 0, 2)
+            params = {"textDocument": {"uri": uri(name)}, "range": {"start": at, "end": at},
+                      "context": {"diagnostics": []}}
+            return [a["title"] for a in server.send("textDocument/codeAction", params, request=True)["result"] or []]
+
+        found = titles("apart", apart + '(def n (thrice "a"))\n', "(thrice")
+        expect("rechecking: an import is offered from the project", "Import (app upper)" in found, found)
+        found = titles("lower", lower + '(def n (thrice "a"))\n', "(thrice")
+        expect("rechecking: an import that would make a cycle is not offered", found == [], found)
+
+        server.send("shutdown", request=True)
+        server.send("exit")
+        expect("rechecking: server exits cleanly", server.proc.wait(timeout=10) == 0)
+
+
 if wanted("packages"):
     packages()
+
+if wanted("rechecking"):
+    rechecking()
 
 if wanted("renaming_exported"):
     renaming_exported()

@@ -1,0 +1,689 @@
+;; This Source Code Form is subject to the terms of the Mozilla Public
+;; License, v. 2.0. If a copy of the MPL was not distributed with this
+;; file, You can obtain one at http://mozilla.org/MPL/2.0/.
+;;
+;; As a special exception to the Mozilla Public License, version 2.0, if you
+;; compile your application source code and portions of this software are
+;; embedded into the generated object code or executable form as a normal
+;; consequence of the compilation process (such as inline functions,
+;; templates, generics, or macros), you may redistribute such embedded portions
+;; in such object code or executable form without complying with the source code
+;; availability requirements or notice obligations of Section 3 of the MPL 2.0.
+
+;; (bjoc lsp visible) — the names a file sees, as the compiler applies its
+;; imports.
+;;
+;; - A module offers what it exports, every macro and unit it defines, and
+;;   what it re-exports (`exports-of`). An import's modifiers then filter and
+;;   respell what is offered (`respelled`).
+;; - A file sees its own names, what its imports bring, and the prelude,
+;;   unless it imports the prelude itself (`visible-pick`).
+;; - A name in scope twice comes from the file itself, else from its last
+;;   import. The compiler rejects a use of a name that two imports define
+;;   differently.
+;; - Files other than the one asked about are read from disk.
+;; - All of this keeps tables, and is for the serving thread alone.
+
+(export
+  Offer offer-name offer-sym offer-module value-offer? type-offer? listed-as importable?
+  apply-mods-name exports-of visible-pick visible-names import-names-at
+  FieldSlot field-slot
+  Definition definition-sym definition-module definition definition-at visible-definition type-named)
+
+(import (std prelude))
+(import (std mutable map))
+(import (std hashset))
+(import (only (bjoc prelude) builtin-names))
+(import (only (bjoc parse-forms) ident-sym?))
+(import (bjoc lsp text))
+(import (bjoc lsp symbols))
+
+(import/extern
+  (full-path (: System.IO.Path.GetFullPath (-> string string))))
+
+;; A name, what it names, and the module that defines it.
+;; - `name`: the name as it is written where it is offered. An import can
+;;   respell it, so it can differ from the symbol's.
+(type (: Offer (Record (: name string)
+                       (: sym Sym)
+                       (: module Module))))
+
+(: (-> Offer string))
+(defun (offer-name o) (record-ref o name))
+(: (-> Offer Sym))
+(defun (offer-sym o) (record-ref o sym))
+(: (-> Offer Module))
+(defun (offer-module o) (record-ref o module))
+
+;; How modules export a name and imports filter and respell it.
+;; - `OfValue`: a definition or a macro.
+;; - `OfHashMacro`: a `def/hash-extend`.
+;; - `OfType`: a type. `OfCase`: a constructor, which follows its type.
+;; - `OfTrait`: a trait. `OfMethod`: a method, which follows its trait.
+;; - `OfUnit`: a dimension, unit or prefix.
+;; - `OfNothing`: a field or an `impl`, which is no name of its own.
+(type (: NameClass (Union OfValue OfHashMacro OfType OfCase OfTrait OfMethod OfUnit OfNothing)))
+
+(: (-> Sym NameClass))
+(defun (class-of s)
+  (def k (sym-kind s))
+  (cond
+    ((= k kind-function) (if (= (sym-detail s) "def/hash-extend") OfHashMacro OfValue))
+    ((= k kind-variable) OfValue)
+    ((= k kind-enum-member) OfCase)
+    ((or (= k kind-class) (= k kind-struct)) OfType)
+    ((= k kind-interface) OfTrait)
+    ((= k kind-method) OfMethod)
+    ((= k kind-constant) OfUnit)
+    (else OfNothing)))
+
+;; Whether `o` is a definition or a macro, which `only` and `except` name.
+(: (-> Offer bool))
+(defun (value-offer? o)
+  (match (class-of (record-ref o sym))
+    (OfValue #t)
+    (_ #f)))
+
+;; Whether `o` is a type.
+(: (-> Offer bool))
+(defun (type-offer? o)
+  (match (class-of (record-ref o sym))
+    (OfType #t)
+    (_ #f)))
+
+;; The name that lets `o` through an `(only ...)`: its own, or for a
+;; constructor its type's. None for what no `only` withholds.
+(: (-> Offer (Option string)))
+(defun (listed-as o)
+  (def s (record-ref o sym))
+  (match (class-of s)
+    (OfValue (Some (record-ref o name)))
+    (OfType (Some (sym-name s)))
+    (OfCase (Some (sym-detail s)))
+    (_ None)))
+
+;; Whether `o` is a name a use can lack an import for. A hash macro is used
+;; without one, by its brackets.
+(: (-> Offer bool))
+(defun (importable? o)
+  (match (class-of (record-ref o sym))
+    (OfHashMacro #f)
+    (OfNothing #f)
+    (_ #t)))
+
+;; Whether a module exports the macro `s` without an export entry.
+(: (-> Sym bool))
+(defun (macro? s)
+  (list-contains? '("def/macro" "def/pattern" "def/hash-extend" "def/loop-clause" "def/acc-clause")
+                  (sym-detail s)))
+
+;; Applies `f` to each of `xs` until it returns `Some`.
+(: (-> (-> %a (Option %b)) (List %a) (Option %b)))
+(defun (pick f xs)
+  (loop (:for x xs)
+        (:let found (f x))
+        (:finish (some? found) found)
+    => None))
+
+(: (-> string (List (Tuple string Rng)) bool))
+(defun (listed? name items)
+  (any? #(match & ((Tuple n _) (= n name))) items))
+
+;; Pushes a definition's or a macro's name through `mods` (innermost first).
+;; Returns the name visible in the importer or `None` if filtered out.
+(: (-> string (List ImportMod) (Option string)))
+(defun (apply-mods-name name mods)
+  (let go ((ms mods) (cur name))
+    (match ms
+      (Nil (Some cur))
+      ((Cons m rest)
+       (match m
+         ((ModOnly items) (if (listed? cur items) (go rest cur) None))
+         ((ModExcept items) (if (listed? cur items) None (go rest cur)))
+         ((ModRename pairs)
+          (match (pick #(match &
+                          ((Tuple (Tuple from _) (Tuple to _)) (if (= from cur) (Some to) None)))
+                       pairs)
+            ((Some to) (go rest to))
+            (None (go rest cur))))
+         ((ModPrefix a) (go rest (string-append a cur)))
+         ((ModPrefixDefs a) (go rest (string-append a cur)))
+         ((ModPostfix a) (go rest (string-append cur a)))
+         ((ModPostfixDefs a) (go rest (string-append cur a)))
+         ((ModPrefixTypes _) (go rest cur))
+         ((ModPostfixTypes _) (go rest cur)))))))
+
+;; `name` with the affixes of `mods` that apply to types, or to definitions
+;; when `defs?`.
+(: (-> string bool (List ImportMod) string))
+(defun (affixed name defs? mods)
+  (loop (:for m mods)
+        (:acc n (folding name
+                         (match m
+                           ((ModPrefix a) (string-append a n))
+                           ((ModPostfix a) (string-append n a))
+                           ((ModPrefixDefs a) #:when defs? (string-append a n))
+                           ((ModPostfixDefs a) #:when defs? (string-append n a))
+                           ((ModPrefixTypes a) #:when (not defs?) (string-append a n))
+                           ((ModPostfixTypes a) #:when (not defs?) (string-append n a))
+                           (_ n))))))
+
+;; Whether every `only` and `except` of `mods` lets the type `name` through.
+;; They test the type's own name, whatever affix is applied before them.
+(: (-> string (List ImportMod) bool))
+(defun (lets-type? name mods)
+  (all? (fun (m)
+          (match m
+            ((ModOnly items) (listed? name items))
+            ((ModExcept items) (not (listed? name items)))
+            (_ #t)))
+        mods))
+
+;; The name `o` has in a file that imports it with `mods`, or None when they
+;; filter it out.
+;; - A definition or a macro: every modifier but the affixes for types.
+;; - A hash macro: the affixes for definitions, and no filter.
+;; - A type and its constructors: the affixes for types, and `only` and
+;;   `except` by the type's name.
+;; - A trait and its methods: the affixes for types, and no filter.
+;; - A unit: unchanged.
+(: (-> (List ImportMod) Offer (Option string)))
+(defun (respelled mods o)
+  (def s (record-ref o sym))
+  (def name (record-ref o name))
+  (if (list-empty? mods)
+      (Some name)
+      (match (class-of s)
+        (OfValue (apply-mods-name name mods))
+        (OfHashMacro (Some (affixed name #t mods)))
+        (OfType (if (lets-type? (sym-name s) mods) (Some (affixed name #f mods)) None))
+        (OfCase (if (lets-type? (sym-detail s) mods) (Some (affixed name #f mods)) None))
+        (OfUnit (Some name))
+        (_ (Some (affixed name #f mods))))))
+
+;; The grammar the type `s` is a production of.
+(: (-> Sym (Option string)))
+(defun (grammar-of s)
+  (def before "a production of `")
+  (def detail (sym-detail s))
+  (cond
+    ((= detail "grammar") (Some (sym-name s)))
+    ((string-starts-with? detail before)
+     (Some (string-replace (string-drop detail (string-length before)) "`" "")))
+    (else None)))
+
+;; The symbols of `m` it exports, with `exported` the names in its
+;; `(export ...)` forms.
+;; - A type brings its constructors, and a production of a grammar every
+;;   other production.
+;; - A trait brings its methods, and a method its trait.
+;; - Macros and units need no export entry.
+(: (-> Module (HashSet string) (List Offer)))
+(defun (own-exports m exported)
+  (def names (module-names m))
+  (def grammars
+    (loop (:for s names)
+          (:when (hashset-contains? exported (sym-name s)))
+          (:when-let (Some g) (grammar-of s))
+          (:acc out (listing g))
+      => out))
+  (: (-> Sym bool))
+  (defun (exported-type? s)
+    (or (hashset-contains? exported (sym-name s))
+        (match (grammar-of s)
+          ((Some g) (list-contains? grammars g))
+          (None #f))))
+  ;; The types and traits exported, whose constructors and methods follow.
+  (def owners
+    (loop (:for s names)
+          (:when (match (class-of s)
+                   (OfType (exported-type? s))
+                   (OfTrait
+                    (or (hashset-contains? exported (sym-name s))
+                        (any? #(hashset-contains? exported (sym-name &)) (sym-children s))))
+                   (_ #f)))
+          (:acc out (folding (hashset-empty) (hashset-add out (sym-name s))))))
+  (loop (:for s names)
+        (:when (match (class-of s)
+                 (OfValue (or (hashset-contains? exported (sym-name s)) (macro? s)))
+                 (OfHashMacro #t)
+                 (OfUnit #t)
+                 (OfType (hashset-contains? owners (sym-name s)))
+                 (OfTrait (hashset-contains? owners (sym-name s)))
+                 (OfCase (hashset-contains? owners (sym-detail s)))
+                 (OfMethod (hashset-contains? owners (sym-detail s)))
+                 (OfNothing #f)))
+        (:acc out (listing (Offer (name (sym-name s)) (sym s) (module m))))
+    => out))
+
+;; Whether `a` and `b` are of one type or one trait: it, a constructor or a
+;; method.
+(: (-> Offer Offer bool))
+(defun (one-owner? a b)
+  (: (-> Offer (Option string)))
+  (defun (owner o)
+    (def s (record-ref o sym))
+    (match (class-of s)
+      (OfType (Some (sym-name s)))
+      (OfTrait (Some (sym-name s)))
+      (OfCase (Some (sym-detail s)))
+      (OfMethod (Some (sym-detail s)))
+      (_ None)))
+  (def of-a (owner a))
+  (and (some? of-a)
+       (= of-a (owner b))
+       (= (module-file (record-ref a module)) (module-file (record-ref b module)))))
+
+(: (-> Offer string Offer))
+(defun (named-as o name)
+  (if (= (record-ref o name) name) o (record-set o (name name))))
+
+;; What the module of `forms` at the full path `full` imports, the last import
+;; first: each file and the modifiers on it.
+;; - The prelude is the last, unless the module imports it itself or is in
+;;   the standard library.
+(: (-> string (List Syntax) (List (Tuple string (List ImportMod)))))
+(defun (imports-of full forms)
+  (def edges
+    (loop (:for e (import-edges full forms))
+          (:acc out (listing (Tuple (record-ref e target) (record-ref e mods))))
+      => out))
+  (match (Tuple (prelude-file) (home))
+    ((Tuple (Some prelude) (Some root))
+     (def std (string-append (full-path root) "/lib/std/"))
+     (def core (string-append std "prelude/core.bjo"))
+     (def own-prelude?
+       (or (string-starts-with? full std) (any? #(or (= (fst &) prelude) (= (fst &) core)) edges)))
+     (list-append (list-reverse edges) (if own-prelude? '() (list (Tuple prelude '())))))
+    (_ (list-reverse edges))))
+
+;; What a file on disk offers.
+;; - `module`: the module read, and `read`: each file whose offers it took
+;;   names from, with those offers. The offers hold while these are the same
+;;   objects.
+(type (: Known (Record (: module Module)
+                       (: read (List (Tuple string (List Offer))))
+                       (: offers (List Offer)))))
+
+(def known (: (mutablemap) (MutableMap string Known)))
+
+;; An offer of the name `n`, which the module `m` exports at `r` and no form
+;; of it defines: a macro of the module does.
+(: (-> Module string Rng Offer))
+(defun (unseen m n r)
+  (Offer (name n)
+         (sym (Sym (name n)
+                   (detail "exported")
+                   (kind kind-function)
+                   (range r)
+                   (name-range r)
+                   (signature r)
+                   (children '())))
+         (module m)))
+
+;; What the module of the file at the full path `file` offers an import.
+(: (-> string (List Offer)))
+(defun (exports-of file)
+  (exports-in '() file))
+
+;; `exports-of`, inside the files `visiting`, whose offers wait for this one.
+;; A file among them offers nothing here: its imports form a cycle.
+(: (-> (List string) string (List Offer)))
+(defun (exports-in visiting file)
+  (def inside (Cons file visiting))
+  (if (list-contains? visiting file)
+      '()
+      (let ()
+        (def m (module-on-disk file))
+        (match (mutablemap-try-ref known file)
+          ((Some k) #:when (and (eq? (record-ref k module) m)
+                                (all? #(match &
+                                         ((Tuple from offers) (eq? (exports-in inside from) offers)))
+                                      (record-ref k read)))
+           (record-ref k offers))
+          (_
+           (def k (read-exports inside m))
+           (mutablemap-set! known file k)
+           (record-ref k offers))))))
+
+;; What `m` offers: its own names, and the imported ones it re-exports.
+;; - An export entry that names nothing of its own is an imported macro.
+;; - `(re-export name)` brings a type's constructors with it, and with a
+;;   method its trait.
+;; - `(everything-from m)` brings what the import of `m` does, but no unit,
+;;   and no trait an affix respelled.
+;; - A constructor is re-exported under its own name.
+(: (-> (List string) Module Known))
+(defun (read-exports inside m)
+  (def file (module-file m))
+  (def forms (module-forms m))
+  (def entries (export-names-of forms))
+  (def items (re-export-items file forms))
+  (def exported
+    (loop (:for (Tuple n _) entries)
+          (:acc out (folding (hashset-empty) (hashset-add out n)))))
+  (def own (own-exports m exported))
+  (def own-names
+    (loop (:for o own)
+          (:acc out (folding (hashset-empty) (hashset-add out (record-ref o name))))))
+  (def others
+    (loop (:for (Tuple n r) entries)
+          (:when (not (hashset-contains? own-names n)))
+          (:acc out (listing (Tuple n r)))
+      => out))
+  (if (and (list-empty? items) (list-empty? others))
+      (Known (module m) (read '()) (offers own))
+      (let ()
+        (def imported
+          (loop (:for (Tuple target mods) (imports-of file forms))
+                (:acc out (listing (Tuple target mods (exports-in inside target))))
+            => out))
+        (def visible
+          (loop (:for (Tuple _ mods offers) imported)
+                (:subloop)
+                (:for o offers)
+                (:when-let (Some n) (respelled mods o))
+                (:acc out (listing (named-as o n)))
+            => out))
+        (def by-name (: (mutablemap) (MutableMap string Offer)))
+        (loop (:for o visible)
+              (:when (not (mutablemap-contains? by-name (record-ref o name))))
+              (:do (mutablemap-set! by-name (record-ref o name) o)))
+        (: (-> Offer Offer))
+        (defun (crossing o)
+          (match (class-of (record-ref o sym))
+            (OfCase (named-as o (sym-name (record-ref o sym))))
+            (_ o)))
+        (def from-entries
+          (loop (:for (Tuple n r) others)
+                (:acc out (listing (option-ref-or (mutablemap-try-ref by-name n) (unseen m n r))))
+            => out))
+        (: (-> ReExportItem (List Offer)))
+        (defun (re-exported item)
+          (match item
+            ((ReExportName n _)
+             (match (mutablemap-try-ref by-name n)
+               ((Some o)
+                (Cons o
+                      (loop (:for other visible)
+                            (:when (and (not (= (record-ref other name) n)) (one-owner? o other)))
+                            (:acc out (listing (crossing other)))
+                        => out)))
+               (None '())))
+            ((ReExportAll target)
+             (loop (:for (Tuple from mods offers) imported)
+                   (:when (= from target))
+                   (:subloop)
+                   (:for o offers)
+                   (:when-let (Some n) (respelled mods o))
+                   (:when (match (class-of (record-ref o sym))
+                            (OfUnit #f)
+                            (OfTrait (= n (record-ref o name)))
+                            (OfMethod (= n (record-ref o name)))
+                            (_ #t)))
+                   (:acc out (listing (crossing (named-as o n))))
+               => out))))
+        (def from-items
+          (loop (:for item items)
+                (:subloop)
+                (:for o (re-exported item))
+                (:acc out (listing o))
+            => out))
+        (Known (module m)
+               (read (loop (:for (Tuple target _ offers) imported)
+                           (:acc out (listing (Tuple target offers)))
+                       => out))
+               (offers (list-append own (list-append from-entries from-items)))))))
+
+;; The first `Some` that `f` returns for the names the module of `forms` at
+;; the full path `full` imports, the last import first and the prelude last.
+(: (-> string (List Syntax) (-> Offer (Option %a)) (Option %a)))
+(defun (visible-pick full forms f)
+  (pick (fun (imported)
+          (def (Tuple target mods) imported)
+          (pick (fun (o)
+                  (match (respelled mods o)
+                    ((Some n) (f (named-as o n)))
+                    (None None)))
+                (exports-of target)))
+        (imports-of full forms)))
+
+;; Whether `s` is a name of its own: no field and no `impl`.
+(: (-> Sym bool))
+(defun (stands-alone? s)
+  (match (class-of s)
+    (OfNothing #f)
+    (_ #t)))
+
+;; The names the file at `path` sees with `text` as its source: its own, then
+;; the imported ones, in the order they take precedence. A name can come more
+;; than once.
+(: (-> string string (List Offer)))
+(defun (visible-names path text)
+  (def full (full-path path))
+  (def m (module-of-text full text))
+  (def own
+    (loop (:for s (module-names m))
+          (:when (stands-alone? s))
+          (:acc out (listing (Offer (name (sym-name s)) (sym s) (module m))))
+      => out))
+  (def imported
+    (loop (:for (Tuple target mods) (imports-of full (module-forms m)))
+          (:subloop)
+          (:for o (exports-of target))
+          (:when-let (Some n) (respelled mods o))
+          (:acc out (listing (named-as o n)))
+      => out))
+  (list-append own imported))
+
+;; The names that can be listed in the import spec around `line` (from 1) and
+;; `column` of the file of `forms`: what its module offers `only`, `except` or
+;; `rename`. None outside an `(import ...)` form.
+;; - The outermost modifier is the one being written, so it does not apply.
+(: (-> string (List Syntax) int int (Option (List Offer))))
+(defun (import-names-at path forms line column)
+  (: (-> (List ImportMod) (List ImportMod)))
+  (defun (inner mods)
+    (match (list-reverse mods)
+      ((Cons (ModOnly _) rest) (list-reverse rest))
+      ((Cons (ModExcept _) rest) (list-reverse rest))
+      ((Cons (ModRename _) rest) (list-reverse rest))
+      (_ mods)))
+  (match (import-edges-at path forms line column)
+    ((Some edges)
+     (Some (loop (:for e edges)
+                 (:let mods (inner (record-ref e mods)))
+                 (:subloop)
+                 (:for o (exports-of (record-ref e target)))
+                 (:when-let (Some n) (cond
+                                       ((value-offer? o) (respelled mods o))
+                                       ;; `only` tests a type's own name.
+                                       ((type-offer? o) (Some (sym-name (record-ref o sym))))
+                                       (else None)))
+                 (:acc out (listing (named-as o n)))
+             => out)))
+    (None None)))
+
+;; A definition, and the module it is in.
+(type (: Definition (Record (: sym Sym)
+                            (: module Module))))
+
+(: (-> Definition Sym))
+(defun (definition-sym d) (record-ref d sym))
+(: (-> Definition Module))
+(defun (definition-module d) (record-ref d module))
+
+(: (-> Offer Definition))
+(defun (offered o)
+  (Definition (sym (record-ref o sym)) (module (record-ref o module))))
+
+;; What `name` names in `own`, the module of the file at the full path `full`:
+;; a name of its own or a field, else an imported name. Last comes what an
+;; `impl` of its own defines, which is the method's name where the trait is
+;; not found.
+(: (-> string Module string (Option Definition)))
+(defun (seen-in full own name)
+  (: (-> (List Sym) (-> Sym bool) (Option Definition)))
+  (defun (among symbols wanted?)
+    (loop (:for s symbols)
+          (:finish (and (= (sym-name s) name) (wanted? s)) (Some (Definition (sym s) (module own))))
+      => None))
+  (: (-> Sym bool))
+  (defun (any-kind? _) #t)
+  (pick #(&)
+        (list (fun () (among (module-names own) stands-alone?))
+              (fun () (among (module-names own) any-kind?))
+              (fun ()
+                (visible-pick full
+                              (module-forms own)
+                              (fun (o) (if (= (record-ref o name) name) (Some (offered o)) None))))
+              (fun () (among (module-symbols own) any-kind?)))))
+
+;; What `name` names in the file at `path` with `text` as its source. None
+;; for a name the file does not see.
+(: (-> string string string (Option Definition)))
+(defun (visible-definition path text name)
+  (def full (full-path path))
+  (seen-in full (module-of-text full text) name))
+
+;; Where `name` is defined: what the file sees under that name, else, where
+;; it is no builtin:
+;; - what a module that an import or a re-export names offers under it. This
+;;   finds a name in the import form itself, and in an import that is still
+;;   being typed.
+;; - the nearest field of that name in the modules the file imports, directly
+;;   or through others: the type of the record is not known here.
+(: (-> string string string (Option Definition)))
+(defun (definition path text name)
+  (def full (full-path path))
+  (def own (module-of-text full text))
+  (match (seen-in full own name)
+    ((Some found) (Some found))
+    (None
+     (if (hashset-contains? builtin-names (string->symbol name))
+         None
+         (match (pick (fun (file)
+                        (pick #(if (= (record-ref & name) name) (Some (offered &)) None)
+                              (exports-of file)))
+                      (imported-files full (module-forms own)))
+           ((Some found) (Some found))
+           (None
+            (search-visible path text (fun (m)
+                                        (loop (:for s (module-names m))
+                                              (:finish (and (= (sym-kind s) kind-field)
+                                                            (= (sym-name s) name))
+                                                       (Some (Definition (sym s) (module m))))
+                                          => None)))))))))
+
+;; A form that writes a field's name, and how much it says of the record.
+;; - `NoField`: the name is in no such form.
+;; - `SomeField`: a field of a record the form does not name.
+;; - `FieldOf`: a field of the record of this name, if it has one.
+(type (: FieldSlot (Union NoField SomeField (: FieldOf string))))
+
+;; How the name at `line` (from 1) and `column` of `forms` is written.
+;; - `(record-ref r name)`, `(record-set r (name v))` and `(record-set! r
+;;   (name v))` name some field.
+;; - `(Rec (name v))`, a construction or a pattern, may name a field of `Rec`.
+(: (-> (List Syntax) int int FieldSlot))
+(defun (field-slot forms line column)
+  (: (-> Syntax bool))
+  (defun (here? s) (rng-contains? (rng-of s) line column))
+  ;; `outer`: the form around `items`, as `items` are.
+  (: (-> (List Syntax) (List Syntax) FieldSlot))
+  (defun (inside outer items)
+    (match (find here? items)
+      ((Some (SList inner)) (inside items inner))
+      ((Some (SSym _))
+       (match items
+         ((List h _ field) #:when (and (ident-sym? h 'record-ref) (here? field)) SomeField)
+         ((Cons field _) #:when (here? field)
+          (match outer
+            ((Cons h _) #:when (or (ident-sym? h 'record-set) (ident-sym? h 'record-set!)) SomeField)
+            ((Cons h (Cons _ _))
+             (match (ident-text h)
+               ((Some rec) (FieldOf rec))
+               (None NoField)))
+            (_ NoField)))
+         (_ NoField)))
+      (_ NoField)))
+  (inside '() forms))
+
+;; `definition` for the name written at `at` in the file.
+;; - A name where the file defines it is that definition, also where a field
+;;   and a function share it.
+;; - A name written as a field is a field before anything else.
+(: (-> string string string Rng (Option Definition)))
+(defun (definition-at path text name at)
+  (def full (full-path path))
+  (def own (module-of-text full text))
+  (: (-> (Option string) Module (Option Definition)))
+  (defun (field-in rec m)
+    (loop (:for s (module-names m))
+          (:finish (and (= (sym-kind s) kind-field)
+                        (= (sym-name s) name)
+                        (match rec
+                          ((Some r) (= (sym-detail s) r))
+                          (None #t))) (Some (Definition (sym s) (module m))))
+      => None))
+  (def defined-here
+    (loop (:for s (module-names own))
+          (:let r (sym-name-range s))
+          (:finish (and (= (sym-name s) name) (rng-contains? r (record-ref at sl) (record-ref at sc)))
+                   (Some (Definition (sym s) (module own))))
+      => None))
+  (def found
+    (match defined-here
+      ((Some d) (Some d))
+      (None
+       (match (field-slot (module-forms own) (record-ref at sl) (record-ref at sc))
+         (NoField None)
+         (SomeField (search-visible path text #(field-in None &)))
+         ((FieldOf rec)
+          (match (seen-in full own rec)
+            ((Some d) (field-in (Some (sym-name (definition-sym d))) (definition-module d)))
+            (None None)))))))
+  (match found
+    ((Some d) (Some d))
+    (None (definition path text name))))
+
+;; The record, struct or union whose own name is `name`, which a type the
+;; compiler shows names. `qualifier` is what is before the `/` in it: the
+;; module that defines the type.
+;; - The types the file sees come first, then those of the modules it imports
+;;   through others: a value can have a type the file has no name for.
+;; - A type of the module `qualifier` comes before any other.
+(: (-> string string (Option string) string (Option Definition)))
+(defun (type-named path text qualifier name)
+  (def full (full-path path))
+  (def own (module-of-text full text))
+  (: (-> (Option string) Sym Module bool))
+  (defun (fits? wanted s m)
+    (and (= (sym-name s) name)
+         (or (= (sym-kind s) kind-struct) (= (sym-kind s) kind-class))
+         (match wanted
+           ((Some q) (string-ends-with? (module-file m) (string-append/3 "/" q ".bjo")))
+           (None #t))))
+  (: (-> (Option string) (Option Definition)))
+  (defun (seen wanted)
+    (: (-> Module (Option Definition)))
+    (defun (in-module m)
+      (loop (:for s (module-names m))
+            (:finish (fits? wanted s m) (Some (Definition (sym s) (module m))))
+        => None))
+    (pick #(&)
+          (list (fun () (in-module own))
+                (fun ()
+                  (visible-pick full
+                                (module-forms own)
+                                (fun (o)
+                                  (if (fits? wanted (record-ref o sym) (record-ref o module))
+                                      (Some (offered o))
+                                      None))))
+                (fun () (search-visible path text in-module)))))
+  (match qualifier
+    ((Some _)
+     (match (seen qualifier)
+       ((Some found) (Some found))
+       (None (seen None))))
+    (None (seen None))))
