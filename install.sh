@@ -35,14 +35,16 @@
 #    the installed bjoc (or --seed), moved onto the tree's runtime first if
 #    it carries another (stage 0).
 # 3. Stage 2: builds REV again, in a second worktree, with stage 1. This is
-#    what is installed.
+#    what is installed. The library in `home` is marked stale first, so all
+#    of it is compiled by REV: a module's build record names the compiler
+#    that built it, and a newer compiler alone does not make it stale.
 # 4. bundle.sh --r2r makes a copy of stage 2 that runs from any directory.
 # 5. Stage 3: the copy builds REV once more.
 # 6. The copy runs the full run_tests.py and run_bjo_tests.py in this tree.
 #    A run_tests.py failure, of a check or of a numbered test, must be
 #    listed in REV's install-known-failures.txt; run_bjo_tests.py must pass
-#    whole. The copy first builds what of the library in `home` is not
-#    current, and the tests must leave it as it was.
+#    whole. The copy first builds what of the library in `home` stage 2 did
+#    not import, and the tests must leave it as it was.
 # 7. The copy goes to installs/ID, with INSTALL-INFO, and bin becomes a
 #    symbolic link to it, in one rename.
 #
@@ -248,6 +250,8 @@ say "copied the library and runtime of $tree"
 build stage1 "$seed" "${seed_env[@]}"
 stage1_exe="$work/stage1/.bjo/build/src/main.exe"
 [ -f "$stage1_exe" ] || stage1_exe="$work/stage1/src/main.exe"
+# Stage 1 is the first compiler built from REV, so the library waits for it.
+find "$staged/lib" -name '*.bjo' -exec touch {} +
 build stage2 "$stage1_exe"
 
 # 4. The copy.
@@ -263,8 +267,8 @@ staged="$candidate/home"
 build stage3 "$candidate/main.exe"
 
 # 6. The tests. The library the install carries is the one its main.exe
-# links: main.exe builds what of it is not current first, and the tests
-# must not change it.
+# links: main.exe builds the rest of it first, and the tests must not
+# change it.
 start=$SECONDS
 BJOLANG_HOME="$staged" BJOLANG_SERVE=0 dotnet "$candidate/main.exe" --build-graph "$staged/lib" --quiet \
     > "$logs/std.log" 2>&1 || die "the library failed to build; see $logs/std.log"
