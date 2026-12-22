@@ -2536,6 +2536,28 @@ def test_fmt(work, c):
         laid = fmt_text(work, given)
         c.that(f"fmt: {label}", laid.stdout == wanted, f"wanted:\n{wanted!r}\ngot:\n{laid.stdout!r}{laid.stderr}")
 
+    # Forms whose best layout depends on the lines they are written in: what one
+    # layout writes has another one that is better.
+    unsettled = [
+        ("an if that a loop clause has a value after",
+         "(defun (f members)\n  (match members\n    ((TLoop members None)\n     (loop (:for m members)\n"
+         "           (:finish (not (if (loop-called? members None) (clear? (record-ref m body)) "
+         "(tail? (record-ref m body)))) #f)\n       => #t))))\n"),
+        ("a str whose lines fit in one place and not in another",
+         "(defun (f)\n  (loop (:for k constraints)\n        (:do (queue-pin-equation! cx "
+         "(PinEquation (lhs (tassoc (record-ref k trait) a (record-ref k target))) (rhs t)\n"
+         "                 (context (str \"the associated type #:\" (text a) \" of '\" "
+         "(text (record-ref k trait))\n"
+         "                               \"', which the where clause of \" whose \" pins\")) (range r))))))\n"),
+        ("a str with a line break inside one of its arguments",
+         "(match j\n  ((JsonInt n) (str \"i\" (long->string\n n)))\n  (_ \"\"))\n"),
+    ]
+    for label, given in unsettled:
+        once = fmt_text(work, given).stdout
+        twice = fmt_text(work, once).stdout
+        c.that(f"fmt twice is the same as once: {label}", once and twice == once,
+               f"once:\n{once}\ntwice:\n{twice}")
+
     chain = ("(cond\n  (a 1)\n  (:def x (f))\n  (:def (Tuple y z) (g x))\n  ((p y) 2)\n"
              "  (else\n   (def w (h z))\n   (k w)\n   w))\n")
     rewrites = [
