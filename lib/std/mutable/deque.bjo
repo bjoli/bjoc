@@ -12,10 +12,11 @@
 
 ;; A double-ended queue that is written in place.
 ;;
-;; Two lists: `front` holds the front of the deque in order, `back` holds the
-;; rear reversed, so the deque's contents are `front ++ reverse back`. Pushing
-;; at either end is a cons. Popping takes the head of the list on that end, and
-;; when that list is empty the other one is split to refill it.
+;; The elements are in a ring buffer: an array in which the deque starts at
+;; `head` and continues at index 0 after the end. A push or a pop at either end
+;; writes one slot. A push to a full array copies the elements to one of twice
+;; the size, so a push is O(1) amortized and a pop is O(1). Only a push that
+;; grows the array allocates.
 ;;
 ;; **This is the mutable one.** `(deque-push-back! d x)` writes `d`; it answers
 ;; nothing, and everyone holding `d` sees the change. The persistent shape of
@@ -24,12 +25,6 @@
 ;; explicit fold. What this buys is the thing they cannot: a worklist that a
 ;; recursive walk pushes onto and a loop pops from, without either of them
 ;; having to thread a new deque back out.
-;;
-;; **Split in half, not moved wholesale.** Refilling an empty side by moving
-;; *all* of the other one is the textbook queue trick, and it is quadratic on a
-;; deque: pop one end, pop the other, and every pop moves the whole structure
-;; back again. Moving half leaves both ends stocked, so the next n operations at
-;; either end are free. Every operation is O(1) amortized.
 ;;
 ;; **Not a key.** `Deque` has mutable fields, so `eq-hash` refuses and a deque
 ;; cannot go in a `Map` or a `HashSet`. See the `Eq` implementation at the bottom.
@@ -47,28 +42,27 @@
   list->deque deque->list deque-fold deque-for-each
   deque->str)
 
-;; `#:opaque`, so the two lists and the count stay here: which half an element
-;; is in is a fact about the representation and not about the deque, and a
-;; caller that could read `front` would be reading an implementation detail that
-;; every push and pop rearranges. The name still crosses — a signature may say
-;; `(Deque int)`, and the trait implementations below still dispatch — so what
-;; is lost is only the ability to take one apart.
+;; `#:opaque`: a push can replace the array, so only this module reads it.
 ;;
-;; That also settles the mutable fields. A mutable field may be written only by
-;; the module that declared it; opacity makes reading one the same rule, and the
-;; operations below are the whole interface.
-;;
-;; `size` is carried rather than counted so that `deque-length` is O(1). It is
-;; the one field that is not derivable from the others in constant time.
+;; - The length of `items` is 0 or a power of two, so that `slot` can wrap an
+;;   index with a mask.
+;; - Element `i` of the deque is in slot `head + i`, wrapped, for `i` below
+;;   `size`.
+;; - Every other slot holds the default value of %a, so that the deque does not
+;;   keep a removed element alive.
 (type (: (Deque %a)
          #:opaque
-         (Record (: front (List %a) #:mutable)
-                 (: back (List %a) #:mutable)
+         (Record (: items (Array %a) #:mutable)
+                 (: head int #:mutable)
                  (: size int #:mutable))))
+
+(import/extern
+  ;; Copies `n` slots: source, its index, destination, its index, `n`.
+  (array-copy! (: Bjolang.Runtime.BjoArray.Copy (-> (Array %a) int (Array %a) int int void) #:no-raise)))
 
 (: (-> (Deque %a)))
 (defun (deque)
-  (Deque (front Nil) (back Nil) (size 0)))
+  (Deque (items (make-array 0)) (head 0) (size 0)))
 
 (: (-> (Deque %a) int))
 (defun (deque-length d)
@@ -80,62 +74,43 @@
 
 (: (-> (Deque %a) void))
 (defun (deque-clear! d)
-  (record-set! d (front Nil) (back Nil) (size 0)))
+  (def items (record-ref d items))
+  (.Clear (array->span items))
+  (record-set! d (head 0) (size 0)))
 
 ;; ---------------------------------------------------------------------------
-;; Splitting
+;; The ring
 ;; ---------------------------------------------------------------------------
-;;
-;; The prelude has no `list-take` or `list-drop`, deliberately — they invite the
-;; O(n) indexing a cons list cannot support — so the two walks a split needs are
-;; here. Both run once per rebalance, which is once per n operations.
 
-;; Collected reversed and turned once, so a long prefix does not recurse once
-;; per element.
-(: (-> int (List %a) (List %a)))
-(defun (take-n k xs)
-  (let go ((k k)
-           (rest xs)
-           (acc Nil))
-    (if (= k 0)
-        (list-reverse acc)
-        (match rest
-          (Nil (list-reverse acc))
-          ((Cons x more) (go (- k 1) more (Cons x acc)))))))
+;; The slot of element `i`. An `i` of -1 is the slot before the first element.
+;; The array must not be empty.
+(: (-> (Deque %a) int int) #:inline)
+(defun (slot d i)
+  (bitwise-and (+ (record-ref d head) i) (- (array-length (record-ref d items)) 1)))
 
-(: (-> int (List %a) (List %a)))
-(defun (drop-n k xs)
-  (if (= k 0)
-      xs
-      (match xs
-        (Nil Nil)
-        ((Cons _ rest) (drop-n (- k 1) rest)))))
+;; Element `i`, from the front. `i` must be from 0 and below the size.
+(: (-> (Deque %a) int %a) #:inline)
+(defun (item d i)
+  (array-ref (record-ref d items) (slot d i)))
 
-;; `front` is empty and everything is on `back`, reversed. Keep the rear half
-;; where it is and hand the front half over, in order.
-;;
-;; `k` elements stay on `back`, and since `back` is the deque reversed its first
-;; `k` are the deque's *last* `k` — so the ones to move are the rest, reversed
-;; back into order. With `k = n / 2` the front is left non-empty for any n ≥ 1:
-;; a single element has `k = 0` and moves across whole.
-;;
-;; Both fields are written by one `record-set!`, so the deque is never briefly
-;; holding an element twice.
+;; Writes the default value to the slot of element `i`.
+(: (-> (Deque %a) int void))
+(defun (clear-slot! d i)
+  (def at (slot d i))
+  (.Clear (array->span (record-ref d items) #:from at #:to (+ at 1))))
+
+;; Makes room for one more element. Growing puts the first element in slot 0.
 (: (-> (Deque %a) void))
-(defun (refill-front! d)
-  (when (and (list-empty? (record-ref d front)) (not (list-empty? (record-ref d back))))
-    (def b (record-ref d back))
-    (def k (/ (record-ref d size) 2))
-    (record-set! d (front (list-reverse (drop-n k b))) (back (take-n k b)))))
-
-;; The mirror image: everything is on `front`, in order, and the rear half moves
-;; across reversed.
-(: (-> (Deque %a) void))
-(defun (refill-back! d)
-  (when (and (list-empty? (record-ref d back)) (not (list-empty? (record-ref d front))))
-    (def f (record-ref d front))
-    (def k (/ (record-ref d size) 2))
-    (record-set! d (front (take-n k f)) (back (list-reverse (drop-n k f))))))
+(defun (reserve-slot! d)
+  (def old (record-ref d items))
+  (def capacity (array-length old))
+  (when (= (record-ref d size) capacity)
+    (def (: bigger (Array %a)) (make-array (max 4 (* 2 capacity))))
+    (def head (record-ref d head))
+    (def to-end (- capacity head))
+    (array-copy! old head bigger 0 to-end)
+    (array-copy! old 0 bigger to-end head)
+    (record-set! d (items bigger) (head 0))))
 
 ;; ---------------------------------------------------------------------------
 ;; The ends
@@ -143,29 +118,35 @@
 
 (: (-> (Deque %a) %a void))
 (defun (deque-push-front! d x)
-  (record-set! d (front (Cons x (record-ref d front))) (size (+ (record-ref d size) 1))))
+  (reserve-slot! d)
+  (def first (slot d -1))
+  (array-set! (record-ref d items) first x)
+  (record-set! d (head first) (size (+ (record-ref d size) 1))))
 
 (: (-> (Deque %a) %a void))
 (defun (deque-push-back! d x)
-  (record-set! d (back (Cons x (record-ref d back))) (size (+ (record-ref d size) 1))))
+  (reserve-slot! d)
+  (array-set! (record-ref d items) (slot d (record-ref d size)) x)
+  (record-set! d (size (+ (record-ref d size) 1))))
 
 (: (-> (Deque %a) (Option %a)))
 (defun (deque-try-pop-first! d)
-  (refill-front! d)
-  (match (record-ref d front)
-    (Nil None)
-    ((Cons x rest)
-     (record-set! d (front rest) (size (- (record-ref d size) 1)))
-     (Some x))))
+  (if (deque-empty? d)
+      None
+      (let ((x (item d 0)))
+        (clear-slot! d 0)
+        (record-set! d (head (slot d 1)) (size (- (record-ref d size) 1)))
+        (Some x))))
 
 (: (-> (Deque %a) (Option %a)))
 (defun (deque-try-pop-last! d)
-  (refill-back! d)
-  (match (record-ref d back)
-    (Nil None)
-    ((Cons x rest)
-     (record-set! d (back rest) (size (- (record-ref d size) 1)))
-     (Some x))))
+  (if (deque-empty? d)
+      None
+      (let* ((last (- (record-ref d size) 1))
+             (x (item d last)))
+        (clear-slot! d last)
+        (record-set! d (size last))
+        (Some x))))
 
 (import/class
   (EmptyDeque (: System.InvalidOperationException (-> string EmptyDeque) #:no-raise)))
@@ -186,84 +167,74 @@
     ((Some x) x)
     (None (raise (cast Exception (EmptyDeque. "deque-pop-last!: the deque is empty."))))))
 
-;; A look that does not consume — but it still rebalances, hence the `!`.
-;;
-;; Refilling changes how the deque is *stored* and not what it holds, so this is
-;; a read as far as the caller is concerned. Reading the front of an empty
-;; `front` without refilling would mean walking to the end of `back`, which is
-;; the O(n) this structure exists to avoid.
 (: (-> (Deque %a) (Option %a)))
 (defun (deque-peek-front! d)
-  (refill-front! d)
-  (match (record-ref d front)
-    (Nil None)
-    ((Cons x _) (Some x))))
+  (if (deque-empty? d)
+      None
+      (Some (item d 0))))
 
 (: (-> (Deque %a) (Option %a)))
 (defun (deque-peek-back! d)
-  (refill-back! d)
-  (match (record-ref d back)
-    (Nil None)
-    ((Cons x _) (Some x))))
+  (if (deque-empty? d)
+      None
+      (Some (item d (- (record-ref d size) 1)))))
 
 ;; ---------------------------------------------------------------------------
-;; Conversions and walks
+;; Conversions and traversals
 ;; ---------------------------------------------------------------------------
-;;
-;; None of these rebalance: they read both halves as they stand, so a walk is
-;; not a write and a deque may be folded from anywhere.
 
-;; `front` reversed, then consed element by element onto `back` in order: the
-;; front lands first, and nothing recurses per element.
+;; Conses from the last element back, so that each element is one cell.
 (: (-> (Deque %a) (List %a)))
 (defun (deque->list d)
-  (list-foldl (fun (x acc) (Cons x acc))
-              (list-reverse (record-ref d back))
-              (list-reverse (record-ref d front))))
+  (def size (record-ref d size))
+  (loop (:for i (range 0 size))
+        (:acc out (folding Nil (Cons (item d (- size i 1)) out)))))
 
 (: (-> (List %a) (Deque %a)))
 (defun (list->deque xs)
-  (Deque (front xs) (back Nil) (size (list-length xs))))
+  (def d (deque))
+  (loop (:for x xs)
+        (:do (deque-push-back! d x)))
+  d)
 
-;; Front to back. The rear half is reversed once rather than per element.
+;; The size is read at each step here and in `deque-for-each`: if `f` removes
+;; elements, the traversal does not read the slots they left.
 (: (-> (-?-> %a %b %b) %b (Deque %a) %b))
 (defun (deque-fold f init d)
-  (list-foldl f (list-foldl f init (record-ref d front)) (list-reverse (record-ref d back))))
+  (loop (:for i (up-from 0))
+        (:while (< i (record-ref d size)))
+        (:acc acc (folding init (f (item d i) acc)))))
 
 (: (-> (-?-> %a void) (Deque %a) void))
 (defun (deque-for-each f d)
-  (list-for-each f (record-ref d front))
-  (list-for-each f (list-reverse (record-ref d back))))
+  (loop (:for i (up-from 0))
+        (:while (< i (record-ref d size)))
+        (:do (f (item d i)))))
 
-;; Whether the deque holds `x`, compared with `=`. The order of the two lists
-;; does not matter here, so neither is reversed.
+;; Whether the deque holds `x`, compared with `=`.
 (: (-> (Deque %a) %a bool) (where (Eq %a)))
 (defun (deque-contains? d x)
-  (or (list-contains? (record-ref d front) x) (list-contains? (record-ref d back) x)))
+  (loop (:for i (range 0 (record-ref d size)))
+        (:acc found (oring (= (item d i) x)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Equality, and the hash there is not
 ;; ---------------------------------------------------------------------------
 ;;
 ;; Two deques are equal when they hold the same elements in the same order.
-;; *Where* those elements sit is a fact about the representation: pushing three
-;; items on the back and popping one leaves a deque that is `=` to one built by
-;; three pushes on the front, and it would be absurd for it not to be.
+;; Where the elements are in the ring does not matter. The default equality of
+;; a record would compare the arrays and `head`.
 ;;
-;; This implementation is not decoration, then — without it a deque would fall
-;; to the blanket, which is .NET's equality, which for this record is a
-;; field-wise comparison of `front`, `back` and `size`. Two deques holding the
-;; same elements but split differently would have compared unequal, silently.
-;;
-;; `eq-hash` refuses. There is no honest number for a value whose fields move:
-;; a `Map` keyed on a deque would lose the entry at the next push. The
-;; implementation is compiled into `Deque<T>` as its `Equals` and
+;; `eq-hash` raises: a `Map` keyed on a deque would lose the entry at the next
+;; push. The implementation is compiled into `Deque<T>` as its `Equals` and
 ;; `GetHashCode`, so .NET's equality is this one too, and a `Map` or a `HashSet`
-;; that asks for the hash gets the refusal.
+;; that asks for the hash gets the exception.
 (impl (Eq (Deque %a))
   (where (Eq %a))
   (defun (= a b)
-    (and (= (deque-length a) (deque-length b)) (= (deque->list a) (deque->list b))))
+    (and (= (deque-length a) (deque-length b))
+         (loop (:for i (range 0 (deque-length a)))
+               (:acc same (anding (= (item a i) (item b i)))))))
   (defun (eq-hash d)
     (unhashable "Deque")))
 
