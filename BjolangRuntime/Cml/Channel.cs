@@ -21,7 +21,7 @@ namespace Bjoml;
 /// A synchronous, unbuffered channel.
 ///
 /// It IS its own receive event: <see cref="Publish"/> is <see cref="PublishReceive"/>
-/// and <see cref="TryNow"/> is <see cref="TryDirectReceive"/>, so `(chan-recv ch)`
+/// and <see cref="TryNow"/> is <see cref="PollReceive"/>, so `(chan-recv ch)`
 /// hands back the channel rather than wrapping it. A send has to carry the value,
 /// so it still needs an object of its own.
 /// </summary>
@@ -40,19 +40,24 @@ public class Channel<T> : IEvent<T>, INowable<T>, IDirectSyncable<T>
         PublishReceive(state, eventId, onSync);
     }
 
-    bool INowable<T>.TryNow(out T value) => TryDirectReceive(out value);
+    bool INowable<T>.TryNow(out T value) => PollReceive(out value);
 
-    // No gate when nothing is parked. See IEvent.Poll for why a stale read is
-    // allowed.
-    PollResult IEvent<T>.Poll(out T value)
+    PollResult IEvent<T>.Poll(out T value) =>
+        PollReceive(out value) ? PollResult.Ready : PollResult.NotReady;
+
+    /// <summary>
+    /// <see cref="TryDirectReceive"/>, without taking the gate when no sender
+    /// is parked. The read may be stale, so a caller that gets false parks,
+    /// which checks the queue again under the gate.
+    /// </summary>
+    internal bool PollReceive(out T value)
     {
+        if (Volatile.Read(ref _giversHead) is not null) return TryDirectReceive(out value);
         value = default!;
-        return Volatile.Read(ref _giversHead) is not null && TryDirectReceive(out value)
-            ? PollResult.Ready
-            : PollResult.NotReady;
+        return false;
     }
 
-    /// <summary><see cref="IEvent{T}.Poll"/> for a send of <paramref name="value"/>.</summary>
+    /// <summary><see cref="PollReceive"/> for a send of <paramref name="value"/>.</summary>
     internal bool PollSend(T value) => Volatile.Read(ref _takersHead) is not null && TryDirectSend(value);
 
     void IDirectSyncable<T>.SyncDirect(Action<T> onSync) => SyncDirectReceive(onSync);
@@ -1416,7 +1421,7 @@ public readonly struct ChannelReceiveAwaiter<T> : ICriticalNotifyCompletion, ITr
     public ChannelReceiveAwaiter(Channel<T> channel)
     {
         _channel = channel;
-        if (channel.TryDirectReceive(out _result))
+        if (channel.PollReceive(out _result))
         {
             _isCompleted = true;
             _op = null;
@@ -1470,7 +1475,7 @@ public readonly struct ChannelSendAwaiter<T> : ICriticalNotifyCompletion, ITrace
     public ChannelSendAwaiter(Channel<T> channel, T value)
     {
         _channel = channel;
-        if (channel.TryDirectSend(value))
+        if (channel.PollSend(value))
         {
             _isCompleted = true;
             _op = null;

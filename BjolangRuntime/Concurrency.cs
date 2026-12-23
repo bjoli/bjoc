@@ -145,7 +145,7 @@ public static partial class BjolangRuntime {
         }
 
         public SyncAwaiter<Unit> GetAwaiter() {
-            if (_ch.TryDirectSend(_value)) return SyncAwaiter<Unit>.Ready(default);
+            if (_ch.PollSend(_value)) return SyncAwaiter<Unit>.Ready(default);
 
             var side = _ch.SendSide;
             if (_env is null)
@@ -1060,7 +1060,7 @@ public static partial class BjolangRuntime {
     ///
     /// The channel itself. `Channel<T>` implements `IEvent<T>` with
     /// `Publish = PublishReceive` and `INowable<T>` with `TryNow =
-    /// TryDirectReceive`, which is everything a receive event has to be, so
+    /// PollReceive`, which is everything a receive event has to be, so
     /// wrapping it only allocated an object to forward through.
     ///
     /// Bjolang cannot tell: `(Chan a)` and `(Event a)` are different types in
@@ -1162,7 +1162,8 @@ public static partial class BjolangRuntime {
     /// `(Promise %a)` as `(defun (ignore p) (detach p))`, so the blanket
     /// implementation that answers `unit` is not the one a promise takes.
     /// Naming it is still how you say it about an expression that is not a
-    /// promise handle.
+    /// promise handle. An `(ignore (bjo ...))` is compiled as
+    /// `ScopeSpawnIgnored`, which means the same and joins nothing.
     ///
     /// A fiber that stopped because it was cancelled is not reported. Being
     /// cancelled is how a worker normally ends, so reporting it would print an

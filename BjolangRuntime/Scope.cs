@@ -122,7 +122,8 @@ public static partial class BjolangRuntime {
     /// One per spawn, where joining cost a `SyncState`, a join event and a
     /// closure. `detach` cannot use this — it is handed a promise that has
     /// already been started, and may not be a fiber at all — so the joining
-    /// version above stays for it.
+    /// version above stays for it. An `(ignore (bjo ...))` does not reach
+    /// `detach`: see <see cref="ScopeSpawnIgnored{T}"/>.
     /// </summary>
     [NonUserCode]
     private sealed class UnhandledReporter : IFiberLanding {
@@ -649,6 +650,30 @@ public static partial class BjolangRuntime {
         private readonly Landing _silent;
 
         /// <summary>
+        /// The landing of an `(ignore (bjo ...))`: reports a failure as
+        /// `detach` does, then takes the child off the scope's count.
+        ///
+        /// <paramref name="token"/> is the spawning fiber's ambient token. It
+        /// decides whether an `OperationCanceledException` is a failure (see
+        /// <see cref="IsCancellation"/>).
+        /// </summary>
+        [NonUserCode]
+        private sealed class IgnoredLanding(Scope scope, Promise<CancelReason>? token) : IFiberLanding {
+            public void Landed(ExceptionDispatchInfo? error) {
+                if (error is not null && !IsCancellation(error, token))
+                    Scheduler.ReportUnhandled(error.SourceException);
+                scope.Landed(false, error);
+            }
+        }
+
+        /// <summary>
+        /// The landing of ignored children whose ambient token is
+        /// <see cref="Token"/>, made on first use. Two threads may each make
+        /// one, and either can be used.
+        /// </summary>
+        private IgnoredLanding? _ignored;
+
+        /// <summary>
         /// One child has finished. Keep its failure if the failure is the
         /// scope's, then take the child off the count.
         ///
@@ -804,6 +829,20 @@ public static partial class BjolangRuntime {
             // wrote can throw here, and the count cannot be left one too high.
             var landing = reports ? _reporting : _silent;
             return Bjo.Spawn(body, landing);
+        }
+
+        /// <summary>
+        /// Starts <paramref name="body"/> as a child that the scope waits for and
+        /// whose failure is reported, not raised. Starts nothing if the scope is
+        /// closing.
+        /// </summary>
+        internal void StartIgnored<T>(System.Func<ValueTask<T>> body, Promise<CancelReason>? token) {
+            if (!TryEnlist()) return;
+
+            var landing = ReferenceEquals(token, Token)
+                ? _ignored ??= new IgnoredLanding(this, token)
+                : new IgnoredLanding(this, token);
+            _ = Bjo.Spawn(body, landing);
         }
 
         /// <summary>
@@ -1132,6 +1171,21 @@ public static partial class BjolangRuntime {
         // Null means the scope is closing and nothing was started. Nothing to
         // report, and nothing to hand back.
         _ = RequireScope("spawn").Start(body, reports: true);
+        return default;
+    }
+
+    /// <summary>
+    /// `(ignore (bjo (f x)))`: the same as <see cref="ScopeSpawn{T}"/> followed
+    /// by `detach`, without joining the promise.
+    ///
+    /// - The scope waits for the fiber.
+    /// - A failure is reported to the scheduler's unhandled-exception hook. The
+    ///   scope does not raise it, which is the difference from `spawn`.
+    /// - A cancelled fiber is not reported.
+    /// - A closing scope starts nothing.
+    /// </summary>
+    public static Unit ScopeSpawnIgnored<T>(System.Func<ValueTask<T>> body) {
+        RequireScope("bjo").StartIgnored(body, Dyn.Current.Cancel);
         return default;
     }
 

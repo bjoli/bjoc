@@ -103,6 +103,10 @@ internal static class TimerWheel
         }
     }
 
+    /// Runs when the tick has found every wheel empty and has not stopped yet.
+    /// Test-only.
+    internal static Action? BeforeStop;
+
     /// <summary>Link <paramref name="node"/> to fire in <paramref name="ms"/> ms.</summary>
     internal static void Add(WheelNode node, long ms)
     {
@@ -171,6 +175,7 @@ internal static class TimerWheel
         // the tick running did not start it; the exchange orders this stop
         // before the look, and Add's fence orders its count before its read of
         // this flag, so one of the two sees the other.
+        BeforeStop?.Invoke();
         s_tick.Change(Timeout.Infinite, Timeout.Infinite);
         Interlocked.Exchange(ref s_ticking, 0);
         foreach (var w in s_wheels)

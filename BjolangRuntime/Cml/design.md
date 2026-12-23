@@ -3015,6 +3015,47 @@ same runtime and `std`, 1000 clients, closed loop, median of 30 reps:
 The figures of the sections above that compare programs from the F# compiler
 do not hold for programs that `bjoc` built before this change.
 
+### An ignored spawn, and three smaller costs — kept
+
+- **`(ignore (bjo (f x)))` is `ScopeSpawnIgnored`.** It was a spawn followed by
+  `detach`, which joins the promise only to report a failure. The fiber's
+  landing now reports the failure, then takes the fiber off the scope's count,
+  so the report comes before the scope ends. `event-call` in `src/to-ir.bjo`
+  recognises the form, also inside the lets that `split-spawns` puts around the
+  call's operands. 237 B a spawn against 433 for a joined one.
+- **A lone channel operation reads the queue's head before it takes the gate.**
+  `TryNow`, the two channel awaiters and `chan-put` go through `PollReceive` and
+  `PollSend`, as a `choose` already did. The read may be stale. A miss parks,
+  and the park looks again under the gate.
+- **`OnWorkItemComplete` returns at once with the workers on.** Nothing is
+  batched then.
+- **A deferred wrap's value is stored without an `Exchange`.** The awaiter is
+  already marked as completed, and only the resumed fiber uses it.
+
+`bench/service`, each row adding one change to the row above, run in turn;
+medians of 70 reps (all cores), 60 (4 cores) and 24 (a million requests a
+second from 10000 clients):
+
+                    all cores             4 cores               fixed rate
+                    wall  cpu    p99      wall  cpu    p99      cpu     p99
+    before          336   6660   2.80     425   1682   2.30     27354   18.6
+    ignored spawn   307   5858   2.75     416   1638   2.18     26250   18.9
+    queue head      306   5664   2.64     409   1619   2.20     24138   17.2
+    batch           301   5683   2.53     408   1606   2.18
+    exchange        306   5664   2.57     415   1628   2.19
+
+Milliseconds throughout. Bytes a request go from 859 to 792 on all cores and
+from 805 to 727 on 4, all of it from the ignored spawn. At the fixed rate,
+"before" is the old program on the new runtime, which in the closed loop is the
+same as the old one within the noise. The last two changes make no difference
+that this benchmark can measure.
+
+Measured, and not kept: `TimerWheel.Add` fencing and reading the tick's flag only
+for a wheel's first node. It is sound, but made no difference either (303 ms and
+5688 ms of CPU on all cores, 23866 ms and a p99 of 17.3 at the fixed rate).
+`TimerWheel.BeforeStop` stays from it: a test uses it to arm a timeout in the
+window between the tick's two looks.
+
 ## 6. Known issues
 
 ### Channel ordering is not guaranteed

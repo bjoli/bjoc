@@ -216,7 +216,8 @@ public static class Scheduler
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static void OnWorkItemComplete()
     {
-        if (!BatchSpawns) return;
+        // The workers have queues of their own, and nothing is ever batched.
+        if (Workers.Enabled || !BatchSpawns) return;
         SpawnBatch.Current.FlushAndEndRun();
     }
 

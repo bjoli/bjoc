@@ -190,13 +190,16 @@ public sealed class EventAwaiter<T> : ICriticalNotifyCompletion, ICancellableAwa
         // that observes the Sentinel also observes the result.
         _result = value;
 
+        // Already woken: this is a deferred wrap delivering its value from
+        // TakeResult, on the resumed fiber, and no other thread uses this
+        // awaiter.
+        if (ReferenceEquals(_continuation, Sentinel)) return;
+
         var c = Interlocked.Exchange(ref _continuation, Sentinel);
 
         // null  -> completed inline, before anyone asked to be resumed.
-        // Sentinel -> already woken: this is a deferred wrap delivering its
-        //             value from TakeResult, on the resumed fiber.
         // anything else -> the fiber parked; resume it.
-        if (c != null && !ReferenceEquals(c, Sentinel)) c.Resume();
+        if (c != null) c.Resume();
     }
 
     public bool IsCompleted

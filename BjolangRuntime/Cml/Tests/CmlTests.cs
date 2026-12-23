@@ -69,6 +69,7 @@ public static class CmlTests
         Run("a cancelled timeout never fires into a later sync", CancelledTimeoutStaysQuiet);
         Run("timeouts that lose leave nothing in the timer wheel", LosingTimeoutsLeaveTheWheel);
         Run("a timeout more than a lap of the wheel away fires on time", TimeoutBeyondALapFires);
+        Run("a timeout armed as the tick stops fires", TimeoutsArmedAsTheTickStopsFire);
         Run("combinator spec: a timeout becomes available on its own", SpecTimeoutFires);
         Run("combinator spec: a timeout loses to something already available", SpecTimeoutLoses);
 
@@ -896,6 +897,51 @@ public static class CmlTests
         var deadline = DateTime.UtcNow.AddSeconds(2);
         while (TimerWheel.LinkedCount > before && DateTime.UtcNow < deadline) Thread.Sleep(1);
         AssertEqual(before, TimerWheel.LinkedCount, "deadlines still in the wheel after losing");
+    }
+
+    /// <summary>
+    /// The tick stops when every wheel is empty, and arming a timeout starts
+    /// it again. Each round arms a timeout after the tick has found the
+    /// wheels empty and before it stops, so the arming sees the tick running
+    /// and does not start it. In every other round the timeout goes in behind
+    /// a first node that is withdrawn at once.
+    /// </summary>
+    private static void TimeoutsArmedAsTheTickStopsFire()
+    {
+        for (int round = 0; round < 100; round++)
+        {
+            bool behind = (round & 1) != 0;
+            using var fired = new ManualResetEventSlim(false);
+            int armed = 0;
+
+            TimerWheel.BeforeStop = () =>
+            {
+                if (Interlocked.Exchange(ref armed, 1) != 0) return;
+                Channel<int>? ch = null;
+                if (behind)
+                {
+                    ch = new Channel<int>();
+                    Cml.Sync(
+                        Cml.Choose(
+                            Cml.Wrap((IEvent<int>)ch, static v => v),
+                            Cml.Wrap(Cml.Timeout(10_000), static _ => -1)),
+                        static _ => { });
+                }
+                Cml.Sync(Cml.Timeout(1), _ => fired.Set());
+                if (ch is not null) Cml.Sync(new ChannelSendEvent<int>(ch, 1), static _ => { });
+            };
+
+            try
+            {
+                // Starts the tick, which then finds the wheels empty.
+                Cml.Sync(Cml.Timeout(1), static _ => { });
+                Await(fired, $"round {round}: a timeout armed as the tick stopped", 5000);
+            }
+            finally
+            {
+                TimerWheel.BeforeStop = null;
+            }
+        }
     }
 
     /// <summary>

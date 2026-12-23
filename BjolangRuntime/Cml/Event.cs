@@ -881,7 +881,7 @@ public class ChannelSendEvent<T> : IEvent<Unit>, INowable<Unit>, IDirectSyncable
     bool INowable<Unit>.TryNow(out Unit value)
     {
         value = default;
-        return _channel.TryDirectSend(_value);
+        return _channel.PollSend(_value);
     }
 
     PollResult IEvent<Unit>.Poll(out Unit value)
