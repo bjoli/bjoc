@@ -1202,7 +1202,8 @@ local queue is empty.
 
 **`Workers`** puts Go's shape on pool threads: one worker per processor, each
 with a 256-item FIFO queue its owner takes from the head of and others steal
-half of, a `runnext` slot for the item woken last (16 runs in a row at most),
+half of, a `runnext` slot for the item woken last (16 runs in a row at most, now 2:
+see "The `runnext` budget is 2"),
 and a global queue for work from outside a worker, read first every 61st item.
 Pumps — pool work items — bind a worker to their thread and run items until
 there are none; the pool still adds threads when an item blocks one. Spinners
@@ -3168,3 +3169,46 @@ The entry points that take a `Func<ValueTask<T>>` (`ScopeSpawn`, `RunMainFiber`,
 methods. `install.sh` and `bootstrap.sh` run and use such a compiler for stage 0
 until `bootstrap-version` names a release that emits state machines. They can be
 removed then.
+
+### The `runnext` budget is 2 — kept
+
+A worker took from `runnext` up to 16 times in a row before its queue got a
+turn. On saturated cores a few fibers that wake each other then skip the queue
+again and again, and the others wait. `NextBudget` is 2 now.
+
+Closed loops of 1000 clients, medians, p50 / p99 / p99.9 in us. *borrow* is mode
+`nack` of `bench/nack`:
+
+                                budget 16             budget 2              budget 1
+    4 cores
+      service   wall ms       309                   326                   336
+                latency         1 / 3916 / 5083       1 / 2744 / 3895       1 / 2340 / 3524
+      borrow    wall ms       407                   378                   376
+                latency         1 / 3537 / 4928     314 / 1637 / 2913     296 / 1511 / 2518
+    8 cores
+      service   wall ms       264                   252                   254
+                latency         2 / 2160 / 3125      17 / 1795 / 2792      54 / 1617 / 2474
+      borrow    wall ms       301                   297                   282
+                latency       119 / 1851 / 2857     202 / 1518 / 2526     192 / 1359 / 2087
+    all cores
+      service   wall ms       184                   194                   214
+                latency        27 / 1475 / 3605      30 / 1645 / 4314      43 / 1775 / 5115
+      borrow    wall ms       222                   240                   254
+                latency       108 / 1870 / 6565     110 / 2044 / 7012     113 / 2106 / 6603
+
+- The mean latency of a closed loop is clients x wall / requests, so a budget
+  only divides the waiting differently. With 16, half of the borrows took 1 us
+  on four cores and the rest about 800.
+- On all cores the differences are close to the noise between sessions, 10-15%,
+  except that `service` took longer in every session: 5-19% with a budget of 2
+  and 7-28% with 1. That is why it is not 1.
+- Budgets of 1 and 16 give the same latency in an open loop (500k requests/s on
+  four cores, a million on all), and the same time for the rows of `cmlbench`
+  and for 1 to 500 groups of two or four fibers that pass a message round.
+- Not measured: one core, and fibers with much data in the cache.
+
+The tail on all cores is the GC's. With a gen0 of 2 GB, so that a rep has no
+collection, `borrow`'s p99.9 goes from 5.3 to 2.8 ms and that of the race
+between two pools from 6.4 to 3.8. A collection stops all threads for 3-4 ms,
+which is once for every client. An operation with a nack allocates 1000-1600
+bytes, against 500-640 in Go.

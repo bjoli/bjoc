@@ -87,7 +87,11 @@ internal static class Workers
     internal static readonly bool Enabled =
         Environment.GetEnvironmentVariable("BJO_SCHEDULER") != "pool";
 
-    private const int NextBudget = 16;
+    /// How many times in a row a worker takes from <c>runnext</c> before its
+    /// queue gets a turn. A lower budget shortens the tail when the workers are
+    /// saturated, and costs throughput when all hardware threads are in use:
+    /// see "The runnext budget is 2" in BjolangRuntime/Cml/design.md.
+    private const int NextBudget = 2;
     private const int GlobalEvery = 61;
     private const int MonitorPeriodMs = 10;
     /// Rounds of looking for work before a pump gives its worker back. Ten
