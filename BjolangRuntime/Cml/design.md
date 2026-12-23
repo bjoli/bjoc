@@ -2960,6 +2960,35 @@ in the poll one. With the budget of 32 the old runtime stays in the cheap
 rhythm (450 ns, against 517 after this change). With 31 or 33 it does not
 (571-632 ns, against 513-549). Compare the bytes a trip before the times.
 
+### The lowered forms in `bjoc` — kept
+
+"A small `choose` without its array, and a written send as `chan-put`" and
+"The event of a lowered sync comes from the thread" were done in the F#
+compiler only. `bjoc` compiled each of these as the plain calls, so programs
+it built had none of the gain. `event-call` in `src/to-ir.bjo` now emits all
+three:
+
+- `(sync (choose (wrap e f) ...))` with two to four branches, also with
+  `sync/blocking`, as a sync of `Cml.WrapChooseOnce`.
+- Any other `choose` of two or three branches as the overload without an array.
+- `(sync (chan-send ch v))` as `chan-put`.
+
+The names must be the builtins, and the form must be written in place. A warm
+sync of two wraps goes from 128 to 0 B, and a warm send from 34 to 2 B
+(`657_event_calls`).
+
+`bench/service`, compiled by the old and the new `bjoc` and run in turn on the
+same runtime and `std`, 1000 clients, closed loop, median of 30 reps:
+
+    all cores    before   after        4 cores    before   after
+      wall ms       368     316          wall ms     497     430
+      cpu ms       7516    6610          cpu ms     1962    1694
+      B/request    1546     862          B/request  1491     805
+      p99 us       3030    2660          p99 us     2700    2290
+
+The figures of the sections above that compare programs from the F# compiler
+do not hold for programs that `bjoc` built before this change.
+
 ## 6. Known issues
 
 ### Channel ordering is not guaranteed

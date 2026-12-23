@@ -1575,7 +1575,9 @@
                                 t
                                 (lower fx env (list-ref args 0))
                                 (lower fx env (list-ref args 1)))
-                     (builtin-call fx env e member callee args kws)))
+                     (match (if (list-empty? kws) (event-call fx env e member args) None)
+                       ((Some x) x)
+                       (None (builtin-call fx env e member callee args kws)))))
                 (None
                  (match (if (list-empty? kws) (map-try-ref (record-ref reg pit-calls) name) None)
                    ((Some pd)
@@ -1611,6 +1613,114 @@
                                 e
                                 (string-append "a call of " (symbol->string name))))))))))))))))))
     (_ (invoke fx env e callee args))))
+
+;; The callee and the arguments of `e`, a call of the builtin `wanted` with
+;; no keyword arguments. `None` for any other expression, and where a local
+;; variable has the callee's name.
+(: (-> Fx Env Symbol TypedExpr (Option (Tuple TypedExpr (List TypedExpr)))))
+(defun (call-of-builtin fx env wanted e)
+  (match (record-ref e node)
+    ((TApply callee args Nil)
+     (match (record-ref callee node)
+       ((TIdent name _) #:when (and (none? (map-try-ref (record-ref env names) name))
+                                    (= (builtin-of (record-ref fx cx) name) (Some wanted)))
+        (Some (Tuple callee args)))
+       (_ None)))
+    (_ None)))
+
+;; The items of `args`, the one array a rest parameter gets, where the call
+;; writes them out.
+(: (-> (List TypedExpr) (Option (List TypedExpr))))
+(defun (rest-items args)
+  (match args
+    ((Cons a Nil)
+     (match (record-ref a node)
+       ((TArrayMake items) (Some items))
+       (_ None)))
+    (_ None)))
+
+;; `a` in `(Event a)`, as a type argument.
+(: (-> Fx HMType (Option IrType)))
+(defun (event-element fx t)
+  (match (irt fx t)
+    ((IrClr _ (Cons x Nil)) (Some x))
+    (_ None)))
+
+;; `e`, a call of the builtin `member` with `args`, where a cheaper runtime
+;; call has the same meaning. `None` for any other call.
+;; - `(choose a b)` and `(choose a b c)`: the overloads that take two and
+;;   three events, with no array.
+;; - `(sync (choose (wrap e f) ...))` with two to four branches, also under
+;;   `sync/blocking`: a sync of one `Cml.WrapChooseOnce` event. `select`
+;;   expands to this form.
+;; - `(sync (chan-send ch v))`: `(chan-put ch v)`, with no send event.
+;; - The operands are evaluated in the order written.
+(: (-> Fx Env TypedExpr Symbol (List TypedExpr) (Option IrExpr)))
+(defun (event-call fx env e member args)
+  (match (Tuple (symbol->string member) args)
+    ((Tuple "choose" _)
+     (match (rest-items args)
+       ((Some items) #:when (list-contains? (list 2 3) (list-length items))
+        (Some (with-member fx e (resolve-builtin member
+                                                 {listing (value-type fx (record-ref i type))
+                                                          (:for i items)}
+                                                 '()
+                                                 (irt fx (record-ref e type)))
+                #(full-call fx env e & items '()))))
+       (_ None)))
+    ((Tuple (or "sync" "sync/blocking") (Cons event Nil))
+     (match (wrap-choice fx env event)
+       ((Some chosen)
+        (Some (with-member fx e (resolve-builtin member
+                                                 (list (value-type fx (record-ref event type)))
+                                                 '()
+                                                 (irt fx (record-ref e type)))
+                #(call (irt fx (record-ref e type)) (record-ref e range) & (iarray-1 chosen)))))
+       (None
+        (match (if (= member 'sync) (call-of-builtin fx env 'chan-send event) None)
+          ((Some (Tuple sender operands))
+           (Some (builtin-call fx env e 'chan-put sender operands '())))
+          (None None)))))
+    (_ None)))
+
+;; `event`, a `choose` of two to four `wrap`s, as a `Cml.WrapChooseOnce`
+;; event. `None` for any other event.
+;; - The event belongs to the thread that makes it, and can be published
+;;   once: only as the whole argument of a `sync`.
+(: (-> Fx Env TypedExpr (Option IrExpr)))
+(defun (wrap-choice fx env event)
+  ;; The event of the branch `item`, its function and its element type.
+  (: (-> TypedExpr (Option (Tuple TypedExpr TypedExpr IrType))))
+  (defun (branch item)
+    (match (call-of-builtin fx env 'wrap item)
+      ((Some (Tuple _ (Cons ev (Cons f Nil))))
+       (match (event-element fx (record-ref ev type))
+         ((Some element) (Some (Tuple ev f element)))
+         (None None)))
+      (_ None)))
+  (match (call-of-builtin fx env 'choose event)
+    ((Some (Tuple _ args))
+     (match (Tuple (rest-items args) (event-element fx (record-ref event type)))
+       ((Tuple (Some items) (Some result)) #:when (list-contains? (list 2 3 4) (list-length items))
+        (def branches {listing b (:for i items) (:when-let (Some b) (branch i))})
+        (if (= (list-length branches) (list-length items))
+            (Some (with-member fx
+                    event
+                    (resolve-static-method
+                     "Bjoml.Cml"
+                     "WrapChooseOnce"
+                     {listing p (:for _ branches) (:subloop) (:for p (list "IEvent`1" "Func`2"))}
+                     (list-append {listing t (:for (Tuple _ _ t) branches)} (list result)))
+                    #(full-call
+                      fx
+                      env
+                      event
+                      &
+                      {listing x (:for (Tuple ev f _) branches) (:subloop) (:for x (list ev f))}
+                      '())))
+            None))
+       (_ None)))
+    (None None)))
 
 ;; A call of the builtin `member`, a runtime method, by `callee` with `args`
 ;; and the keyword arguments `kws`. With keyword arguments, a rest argument
@@ -2119,13 +2229,15 @@
             (loop (:for m members)
                   (:finish (not (if (loop-called? members (Some body))
                                     (clear? (record-ref m body))
-                                    (tail? (record-ref m body)))) #f)
+                                    (tail? (record-ref m body))))
+                           #f)
               => #t)))
       ((TLoop members None)
        (loop (:for m members)
              (:finish (not (if (loop-called? members None)
                                (clear? (record-ref m body))
-                               (tail? (record-ref m body)))) #f)
+                               (tail? (record-ref m body))))
+                      #f)
          => #t))
       (_ (clear? e))))
   (go e))
