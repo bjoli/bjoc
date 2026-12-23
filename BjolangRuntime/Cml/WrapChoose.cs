@@ -29,6 +29,8 @@ using System;
 //     publishing stops once the state is synchronized.
 //   - A branch's function runs as `WrapSink` runs it: on the syncing side
 //     when the sync has a `WrapHost`, else on the thread that committed.
+// - A sync polls the branches in order before it publishes them, and applies
+//   the function of one that is ready. See `IEvent.Poll`.
 // - Two events carry the branches to the sink:
 //   - `WrapChooseN`: an ordinary event, which can be kept and synced again.
 //   - `WrapChooseOnceN`: what the compiler emits. It is taken from a free
@@ -146,7 +148,7 @@ internal sealed class WrapChooseSink2<T0, T1, R> : IDeferredWrap
 
 /// <summary>A 2-branch <c>WrapChoose</c> that can be kept and synced again.</summary>
 [NonUserCode]
-public sealed class WrapChoose2<T0, T1, R> : IEvent<R>
+public sealed class WrapChoose2<T0, T1, R> : IEvent<R>, INowable<R>
 {
     private readonly IEvent<T0> _e0;
     private readonly Func<T0, R> _f0;
@@ -160,6 +162,38 @@ public sealed class WrapChoose2<T0, T1, R> : IEvent<R>
 
     public void Publish(SyncState state, int eventId, Action<R> onSync) =>
         WrapChooseSink2<T0, T1, R>.Publish(state, eventId, onSync, _e0, _f0, _e1, _f1);
+
+    bool INowable<R>.TryNow(out R value) => Poll(out value) == PollResult.Ready;
+
+    PollResult IEvent<R>.Poll(out R value) => Poll(out value);
+
+    private PollResult Poll(out R value)
+    {
+        value = default!;
+        if (Cml.RandomizeChoice) return PollResult.Unknown;
+
+        PollResult r;
+
+        r = _e0.Poll(out var v0);
+        if (r == PollResult.Ready)
+        {
+            var f = _f0;
+            value = f(v0);
+            return r;
+        }
+        if (r == PollResult.Unknown) return r;
+
+        r = _e1.Poll(out var v1);
+        if (r == PollResult.Ready)
+        {
+            var f = _f1;
+            value = f(v1);
+            return r;
+        }
+        if (r == PollResult.Unknown) return r;
+
+        return PollResult.NotReady;
+    }
 }
 
 /// <summary>
@@ -169,13 +203,15 @@ public sealed class WrapChoose2<T0, T1, R> : IEvent<R>
 /// - Publish reads the branches, clears them and puts this event back in the
 ///   slot before it publishes a branch. A sync that the publish resumes inline
 ///   on this thread can then take it again.
+/// - A poll that commits does the same before it runs the branch's function.
+///   One that does not leaves the event as it was, for the publish.
 /// - A rented event that is never published is dropped, and the slot gets a
 ///   new one at the next rent.
 /// - While <c>FiberTrace</c> is on, each rent is a new event, as a trace
 ///   keeps the event it noted.
 /// </summary>
 [NonUserCode]
-public sealed class WrapChooseOnce2<T0, T1, R> : IEvent<R>
+public sealed class WrapChooseOnce2<T0, T1, R> : IEvent<R>, INowable<R>
 {
     [ThreadStatic] private static WrapChooseOnce2<T0, T1, R>? t_free;
 
@@ -197,9 +233,48 @@ public sealed class WrapChooseOnce2<T0, T1, R> : IEvent<R>
     {
         var e0 = _e0!; var f0 = _f0!;
         var e1 = _e1!; var f1 = _f1!;
+        Release();
+        WrapChooseSink2<T0, T1, R>.Publish(state, eventId, onSync, e0, f0, e1, f1);
+    }
+
+    private void Release()
+    {
         _e0 = null; _f0 = null; _e1 = null; _f1 = null;
         t_free = this;
-        WrapChooseSink2<T0, T1, R>.Publish(state, eventId, onSync, e0, f0, e1, f1);
+    }
+
+    bool INowable<R>.TryNow(out R value) => Poll(out value) == PollResult.Ready;
+
+    PollResult IEvent<R>.Poll(out R value) => Poll(out value);
+
+    private PollResult Poll(out R value)
+    {
+        value = default!;
+        if (Cml.RandomizeChoice) return PollResult.Unknown;
+
+        PollResult r;
+
+        r = _e0!.Poll(out var v0);
+        if (r == PollResult.Ready)
+        {
+            var f = _f0!;
+            Release();
+            value = f(v0);
+            return r;
+        }
+        if (r == PollResult.Unknown) return r;
+
+        r = _e1!.Poll(out var v1);
+        if (r == PollResult.Ready)
+        {
+            var f = _f1!;
+            Release();
+            value = f(v1);
+            return r;
+        }
+        if (r == PollResult.Unknown) return r;
+
+        return PollResult.NotReady;
     }
 }
 
@@ -318,7 +393,7 @@ internal sealed class WrapChooseSink3<T0, T1, T2, R> : IDeferredWrap
 
 /// <summary>A 3-branch <c>WrapChoose</c> that can be kept and synced again.</summary>
 [NonUserCode]
-public sealed class WrapChoose3<T0, T1, T2, R> : IEvent<R>
+public sealed class WrapChoose3<T0, T1, T2, R> : IEvent<R>, INowable<R>
 {
     private readonly IEvent<T0> _e0;
     private readonly Func<T0, R> _f0;
@@ -334,6 +409,47 @@ public sealed class WrapChoose3<T0, T1, T2, R> : IEvent<R>
 
     public void Publish(SyncState state, int eventId, Action<R> onSync) =>
         WrapChooseSink3<T0, T1, T2, R>.Publish(state, eventId, onSync, _e0, _f0, _e1, _f1, _e2, _f2);
+
+    bool INowable<R>.TryNow(out R value) => Poll(out value) == PollResult.Ready;
+
+    PollResult IEvent<R>.Poll(out R value) => Poll(out value);
+
+    private PollResult Poll(out R value)
+    {
+        value = default!;
+        if (Cml.RandomizeChoice) return PollResult.Unknown;
+
+        PollResult r;
+
+        r = _e0.Poll(out var v0);
+        if (r == PollResult.Ready)
+        {
+            var f = _f0;
+            value = f(v0);
+            return r;
+        }
+        if (r == PollResult.Unknown) return r;
+
+        r = _e1.Poll(out var v1);
+        if (r == PollResult.Ready)
+        {
+            var f = _f1;
+            value = f(v1);
+            return r;
+        }
+        if (r == PollResult.Unknown) return r;
+
+        r = _e2.Poll(out var v2);
+        if (r == PollResult.Ready)
+        {
+            var f = _f2;
+            value = f(v2);
+            return r;
+        }
+        if (r == PollResult.Unknown) return r;
+
+        return PollResult.NotReady;
+    }
 }
 
 /// <summary>
@@ -343,13 +459,15 @@ public sealed class WrapChoose3<T0, T1, T2, R> : IEvent<R>
 /// - Publish reads the branches, clears them and puts this event back in the
 ///   slot before it publishes a branch. A sync that the publish resumes inline
 ///   on this thread can then take it again.
+/// - A poll that commits does the same before it runs the branch's function.
+///   One that does not leaves the event as it was, for the publish.
 /// - A rented event that is never published is dropped, and the slot gets a
 ///   new one at the next rent.
 /// - While <c>FiberTrace</c> is on, each rent is a new event, as a trace
 ///   keeps the event it noted.
 /// </summary>
 [NonUserCode]
-public sealed class WrapChooseOnce3<T0, T1, T2, R> : IEvent<R>
+public sealed class WrapChooseOnce3<T0, T1, T2, R> : IEvent<R>, INowable<R>
 {
     [ThreadStatic] private static WrapChooseOnce3<T0, T1, T2, R>? t_free;
 
@@ -374,9 +492,58 @@ public sealed class WrapChooseOnce3<T0, T1, T2, R> : IEvent<R>
         var e0 = _e0!; var f0 = _f0!;
         var e1 = _e1!; var f1 = _f1!;
         var e2 = _e2!; var f2 = _f2!;
+        Release();
+        WrapChooseSink3<T0, T1, T2, R>.Publish(state, eventId, onSync, e0, f0, e1, f1, e2, f2);
+    }
+
+    private void Release()
+    {
         _e0 = null; _f0 = null; _e1 = null; _f1 = null; _e2 = null; _f2 = null;
         t_free = this;
-        WrapChooseSink3<T0, T1, T2, R>.Publish(state, eventId, onSync, e0, f0, e1, f1, e2, f2);
+    }
+
+    bool INowable<R>.TryNow(out R value) => Poll(out value) == PollResult.Ready;
+
+    PollResult IEvent<R>.Poll(out R value) => Poll(out value);
+
+    private PollResult Poll(out R value)
+    {
+        value = default!;
+        if (Cml.RandomizeChoice) return PollResult.Unknown;
+
+        PollResult r;
+
+        r = _e0!.Poll(out var v0);
+        if (r == PollResult.Ready)
+        {
+            var f = _f0!;
+            Release();
+            value = f(v0);
+            return r;
+        }
+        if (r == PollResult.Unknown) return r;
+
+        r = _e1!.Poll(out var v1);
+        if (r == PollResult.Ready)
+        {
+            var f = _f1!;
+            Release();
+            value = f(v1);
+            return r;
+        }
+        if (r == PollResult.Unknown) return r;
+
+        r = _e2!.Poll(out var v2);
+        if (r == PollResult.Ready)
+        {
+            var f = _f2!;
+            Release();
+            value = f(v2);
+            return r;
+        }
+        if (r == PollResult.Unknown) return r;
+
+        return PollResult.NotReady;
     }
 }
 
@@ -514,7 +681,7 @@ internal sealed class WrapChooseSink4<T0, T1, T2, T3, R> : IDeferredWrap
 
 /// <summary>A 4-branch <c>WrapChoose</c> that can be kept and synced again.</summary>
 [NonUserCode]
-public sealed class WrapChoose4<T0, T1, T2, T3, R> : IEvent<R>
+public sealed class WrapChoose4<T0, T1, T2, T3, R> : IEvent<R>, INowable<R>
 {
     private readonly IEvent<T0> _e0;
     private readonly Func<T0, R> _f0;
@@ -532,6 +699,56 @@ public sealed class WrapChoose4<T0, T1, T2, T3, R> : IEvent<R>
 
     public void Publish(SyncState state, int eventId, Action<R> onSync) =>
         WrapChooseSink4<T0, T1, T2, T3, R>.Publish(state, eventId, onSync, _e0, _f0, _e1, _f1, _e2, _f2, _e3, _f3);
+
+    bool INowable<R>.TryNow(out R value) => Poll(out value) == PollResult.Ready;
+
+    PollResult IEvent<R>.Poll(out R value) => Poll(out value);
+
+    private PollResult Poll(out R value)
+    {
+        value = default!;
+        if (Cml.RandomizeChoice) return PollResult.Unknown;
+
+        PollResult r;
+
+        r = _e0.Poll(out var v0);
+        if (r == PollResult.Ready)
+        {
+            var f = _f0;
+            value = f(v0);
+            return r;
+        }
+        if (r == PollResult.Unknown) return r;
+
+        r = _e1.Poll(out var v1);
+        if (r == PollResult.Ready)
+        {
+            var f = _f1;
+            value = f(v1);
+            return r;
+        }
+        if (r == PollResult.Unknown) return r;
+
+        r = _e2.Poll(out var v2);
+        if (r == PollResult.Ready)
+        {
+            var f = _f2;
+            value = f(v2);
+            return r;
+        }
+        if (r == PollResult.Unknown) return r;
+
+        r = _e3.Poll(out var v3);
+        if (r == PollResult.Ready)
+        {
+            var f = _f3;
+            value = f(v3);
+            return r;
+        }
+        if (r == PollResult.Unknown) return r;
+
+        return PollResult.NotReady;
+    }
 }
 
 /// <summary>
@@ -541,13 +758,15 @@ public sealed class WrapChoose4<T0, T1, T2, T3, R> : IEvent<R>
 /// - Publish reads the branches, clears them and puts this event back in the
 ///   slot before it publishes a branch. A sync that the publish resumes inline
 ///   on this thread can then take it again.
+/// - A poll that commits does the same before it runs the branch's function.
+///   One that does not leaves the event as it was, for the publish.
 /// - A rented event that is never published is dropped, and the slot gets a
 ///   new one at the next rent.
 /// - While <c>FiberTrace</c> is on, each rent is a new event, as a trace
 ///   keeps the event it noted.
 /// </summary>
 [NonUserCode]
-public sealed class WrapChooseOnce4<T0, T1, T2, T3, R> : IEvent<R>
+public sealed class WrapChooseOnce4<T0, T1, T2, T3, R> : IEvent<R>, INowable<R>
 {
     [ThreadStatic] private static WrapChooseOnce4<T0, T1, T2, T3, R>? t_free;
 
@@ -575,8 +794,67 @@ public sealed class WrapChooseOnce4<T0, T1, T2, T3, R> : IEvent<R>
         var e1 = _e1!; var f1 = _f1!;
         var e2 = _e2!; var f2 = _f2!;
         var e3 = _e3!; var f3 = _f3!;
+        Release();
+        WrapChooseSink4<T0, T1, T2, T3, R>.Publish(state, eventId, onSync, e0, f0, e1, f1, e2, f2, e3, f3);
+    }
+
+    private void Release()
+    {
         _e0 = null; _f0 = null; _e1 = null; _f1 = null; _e2 = null; _f2 = null; _e3 = null; _f3 = null;
         t_free = this;
-        WrapChooseSink4<T0, T1, T2, T3, R>.Publish(state, eventId, onSync, e0, f0, e1, f1, e2, f2, e3, f3);
+    }
+
+    bool INowable<R>.TryNow(out R value) => Poll(out value) == PollResult.Ready;
+
+    PollResult IEvent<R>.Poll(out R value) => Poll(out value);
+
+    private PollResult Poll(out R value)
+    {
+        value = default!;
+        if (Cml.RandomizeChoice) return PollResult.Unknown;
+
+        PollResult r;
+
+        r = _e0!.Poll(out var v0);
+        if (r == PollResult.Ready)
+        {
+            var f = _f0!;
+            Release();
+            value = f(v0);
+            return r;
+        }
+        if (r == PollResult.Unknown) return r;
+
+        r = _e1!.Poll(out var v1);
+        if (r == PollResult.Ready)
+        {
+            var f = _f1!;
+            Release();
+            value = f(v1);
+            return r;
+        }
+        if (r == PollResult.Unknown) return r;
+
+        r = _e2!.Poll(out var v2);
+        if (r == PollResult.Ready)
+        {
+            var f = _f2!;
+            Release();
+            value = f(v2);
+            return r;
+        }
+        if (r == PollResult.Unknown) return r;
+
+        r = _e3!.Poll(out var v3);
+        if (r == PollResult.Ready)
+        {
+            var f = _f3!;
+            Release();
+            value = f(v3);
+            return r;
+        }
+        if (r == PollResult.Unknown) return r;
+
+        return PollResult.NotReady;
     }
 }

@@ -390,18 +390,24 @@ public static class CmlTests
     /// it: a `request` function the client loop calls. A call restores its
     /// caller's environment when it returns, so a registration kept in a new
     /// environment built by the callee would be built, registered and lost on
-    /// every call. All 4000 calls must see the one registration.
+    /// every call. A call that finds its sender waiting needs none, so the first
+    /// calls may see none. All calls after the first that builds one must see it.
     /// </summary>
     private static void CalledSyncReusesRegistration()
     {
         var token = new Promise<global::BjolangRuntime.CancelReason>();
         var ch = new Channel<int>();
         var idle = new Channel<int>();
-        var cells = new HashSet<object?>();
+        var cells = new HashSet<object>();
+        int lost = 0;
 
         var receiver = UnderToken(token, async () =>
         {
-            for (int i = 0; i < 4000; i++) cells.Add(await ReceiveAndShowCell(ch, idle));
+            for (int i = 0; i < 4000; i++)
+            {
+                if (await ReceiveAndShowCell(ch, idle) is { } cell) cells.Add(cell);
+                else if (cells.Count > 0) lost++;
+            }
             return default;
         });
 
@@ -415,13 +421,12 @@ public static class CmlTests
         receiver.ToTask().GetAwaiter().GetResult();
         sender.ToTask().GetAwaiter().GetResult();
 
-        Assert(!cells.Contains(null), "a call's choose ran without a registration");
+        AssertEqual(0, lost, "calls that lost the registration an earlier call made");
         AssertEqual(1, cells.Count, "registrations the receiving fiber's 4000 calls saw");
     }
 
-    /// A `choose`, because a choose is raced against the token through the
-    /// registration whether or not it parks; a lone receive that finds its
-    /// sender waiting never builds one.
+    /// A `choose`, which is raced against the token through the registration
+    /// whenever it is published: when no branch is available yet.
     private static async ValueTask<object?> ReceiveAndShowCell(Channel<int> ch, Channel<int> idle)
     {
         await global::BjolangRuntime.sync(Cml.Choose<int>(ch, idle));

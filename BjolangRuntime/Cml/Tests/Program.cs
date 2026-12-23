@@ -41,6 +41,7 @@ public static class Program
         PooledStateTests.RunAll();
         WrapChooseTests.RunAll();
         NackEventTests.RunAll();
+        PollTests.RunAll();
         SpawnTests.RunAll();
         if (OperatingSystem.IsLinux()) JobTests.RunAll();
 

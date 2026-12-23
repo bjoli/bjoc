@@ -1159,6 +1159,13 @@ internal sealed class Gate<T> : IEvent<T>, INowable<T>
         return false;
     }
 
+    PollResult IEvent<T>.Poll(out T value)
+    {
+        bool set = IsSet;
+        value = set ? _value : default!;
+        return set ? PollResult.Ready : PollResult.NotReady;
+    }
+
     /// <summary>
     /// Unlinks the nodes whose sync has committed on another branch, and
     /// answers how many are left. A committed sync cannot commit again, so
@@ -1217,6 +1224,9 @@ internal sealed class InboxRecvEvent<T> : IEvent<T>, INowable<T>
         _inbox.PublishReceive(state, eventId, onSync);
 
     bool INowable<T>.TryNow(out T value) => _inbox.TryReceiveNow(out value);
+
+    PollResult IEvent<T>.Poll(out T value) =>
+        _inbox.TryReceiveNow(out value) ? PollResult.Ready : PollResult.NotReady;
 }
 
 [NonUserCode]

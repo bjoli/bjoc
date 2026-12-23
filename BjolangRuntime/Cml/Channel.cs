@@ -42,6 +42,19 @@ public class Channel<T> : IEvent<T>, INowable<T>, IDirectSyncable<T>
 
     bool INowable<T>.TryNow(out T value) => TryDirectReceive(out value);
 
+    // No gate when nothing is parked. See IEvent.Poll for why a stale read is
+    // allowed.
+    PollResult IEvent<T>.Poll(out T value)
+    {
+        value = default!;
+        return Volatile.Read(ref _giversHead) is not null && TryDirectReceive(out value)
+            ? PollResult.Ready
+            : PollResult.NotReady;
+    }
+
+    /// <summary><see cref="IEvent{T}.Poll"/> for a send of <paramref name="value"/>.</summary>
+    internal bool PollSend(T value) => Volatile.Read(ref _takersHead) is not null && TryDirectSend(value);
+
     void IDirectSyncable<T>.SyncDirect(Action<T> onSync) => SyncDirectReceive(onSync);
 
     Operation IDirectSyncable<T>.RentPark() => GetOp<T>.RentDirect();

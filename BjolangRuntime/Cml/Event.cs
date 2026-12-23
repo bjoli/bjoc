@@ -19,6 +19,42 @@ using System.Threading.Tasks;
 public interface IEvent<T>
 {
     void Publish(SyncState sharedState, int eventId, Action<T> onSync);
+
+    /// <summary>
+    /// Commits this event if it is available now, without a
+    /// <see cref="SyncState"/>. <paramref name="value"/> is set only when the
+    /// answer is <see cref="PollResult.Ready"/>.
+    ///
+    /// - Called at the start of a sync, on the syncing side, before any of the
+    ///   sync's branches is published. A wrap's function runs here.
+    /// - A miss leaves no trace, and the caller publishes the event after it.
+    ///   So an implementation may miss a partner that arrives meanwhile, and
+    ///   may look without a lock.
+    /// - An event that has to run user code to find out what it is, such as a
+    ///   guard, keeps this default answer.
+    /// </summary>
+    [NonUserCode]
+    internal PollResult Poll(out T value)
+    {
+        value = default!;
+        return PollResult.Unknown;
+    }
+}
+
+/// <summary>What <see cref="IEvent{T}.Poll"/> found.</summary>
+internal enum PollResult
+{
+    /// <summary>
+    /// Only a publish can tell. A <c>choose</c> stops polling here, because
+    /// this branch has priority over the ones after it.
+    /// </summary>
+    Unknown,
+
+    /// <summary>Not available now.</summary>
+    NotReady,
+
+    /// <summary>Available, and committed by the poll.</summary>
+    Ready,
 }
 
 /// <summary>
@@ -26,9 +62,9 @@ public interface IEvent<T>
 /// commit it.
 ///
 /// Answering true PERFORMS the rendezvous, so an implementation must not be
-/// asked unless the caller is prepared to have committed. Only the two channel
-/// operations implement it: everything else either cannot commit without
-/// publishing or has no partner to commit against.
+/// asked unless the caller is prepared to have committed. A <c>choose</c> and a
+/// <c>wrap</c> implement it with <see cref="IEvent{T}.Poll"/>, which asks their
+/// branches in publish order.
 ///
 /// It is a type test at the point of use, never a name the compiler knows. That
 /// is what keeps the fast path attached to the VALUE rather than to the syntax,
@@ -328,7 +364,7 @@ internal static class ChoiceRng
 /// Optimized binary choice between two events, avoiding array allocation and loop overhead.
 /// </summary>
 [NonUserCode]
-public sealed class PairChooseEvent<T> : IEvent<T>
+public sealed class PairChooseEvent<T> : IEvent<T>, INowable<T>
 {
     private readonly IEvent<T> _ev1;
     private readonly IEvent<T> _ev2;
@@ -337,6 +373,20 @@ public sealed class PairChooseEvent<T> : IEvent<T>
     {
         _ev1 = ev1;
         _ev2 = ev2;
+    }
+
+    bool INowable<T>.TryNow(out T value) => Poll(out value) == PollResult.Ready;
+
+    PollResult IEvent<T>.Poll(out T value) => Poll(out value);
+
+    // A random choice is made by the publish alone: a poll before it would
+    // give the branches that can be polled a second chance.
+    private PollResult Poll(out T value)
+    {
+        value = default!;
+        if (Cml.RandomizeChoice) return PollResult.Unknown;
+        var r = _ev1.Poll(out value);
+        return r == PollResult.NotReady ? _ev2.Poll(out value) : r;
     }
 
     public void Publish(SyncState sharedState, int eventId, Action<T> onSync)
@@ -358,7 +408,7 @@ public sealed class PairChooseEvent<T> : IEvent<T>
 /// Optimized ternary choice between three events, avoiding array allocation and loop overhead.
 /// </summary>
 [NonUserCode]
-public sealed class TripleChooseEvent<T> : IEvent<T>
+public sealed class TripleChooseEvent<T> : IEvent<T>, INowable<T>
 {
     private readonly IEvent<T> _ev1;
     private readonly IEvent<T> _ev2;
@@ -369,6 +419,20 @@ public sealed class TripleChooseEvent<T> : IEvent<T>
         _ev1 = ev1;
         _ev2 = ev2;
         _ev3 = ev3;
+    }
+
+    bool INowable<T>.TryNow(out T value) => Poll(out value) == PollResult.Ready;
+
+    PollResult IEvent<T>.Poll(out T value) => Poll(out value);
+
+    // As PairChooseEvent.
+    private PollResult Poll(out T value)
+    {
+        value = default!;
+        if (Cml.RandomizeChoice) return PollResult.Unknown;
+        var r = _ev1.Poll(out value);
+        if (r == PollResult.NotReady) r = _ev2.Poll(out value);
+        return r == PollResult.NotReady ? _ev3.Poll(out value) : r;
     }
 
     public void Publish(SyncState sharedState, int eventId, Action<T> onSync)
@@ -403,10 +467,27 @@ public sealed class TripleChooseEvent<T> : IEvent<T>
 /// The first event to successfully claim the shared state wins, and all others are discarded.
 /// </summary>
 [NonUserCode]
-public class ChooseEvent<T> : IEvent<T>
+public class ChooseEvent<T> : IEvent<T>, INowable<T>
 {
     private readonly IEvent<T>[] _events;
     public ChooseEvent(params IEvent<T>[] events) { _events = events; }
+
+    bool INowable<T>.TryNow(out T value) => Poll(out value) == PollResult.Ready;
+
+    PollResult IEvent<T>.Poll(out T value) => Poll(out value);
+
+    // As PairChooseEvent.
+    private PollResult Poll(out T value)
+    {
+        value = default!;
+        if (Cml.RandomizeChoice) return PollResult.Unknown;
+        foreach (var ev in _events)
+        {
+            var r = ev.Poll(out value);
+            if (r != PollResult.NotReady) return r;
+        }
+        return PollResult.NotReady;
+    }
 
     public void Publish(SyncState sharedState, int eventId, Action<T> onSync)
     {
@@ -445,7 +526,7 @@ public class ChooseEvent<T> : IEvent<T>
 /// into a unified type before passing them to Choose.
 /// </summary>
 [NonUserCode]
-public class WrapEvent<T, U> : IEvent<U>
+public class WrapEvent<T, U> : IEvent<U>, INowable<U>
 {
     private readonly IEvent<T> _ev;
     private readonly Func<T, U> _mapper;
@@ -454,6 +535,17 @@ public class WrapEvent<T, U> : IEvent<U>
     {
         _ev = ev;
         _mapper = mapper;
+    }
+
+    bool INowable<U>.TryNow(out U value) => Poll(out value) == PollResult.Ready;
+
+    PollResult IEvent<U>.Poll(out U value) => Poll(out value);
+
+    private PollResult Poll(out U value)
+    {
+        var r = _ev.Poll(out var inner);
+        value = r == PollResult.Ready ? _mapper(inner) : default!;
+        return r;
     }
 
     public void Publish(SyncState sharedState, int eventId, Action<U> onSync)
@@ -659,6 +751,8 @@ internal sealed class NackEvent : NackNode, IEvent<Unit>, INowable<Unit>
         return IsFired;
     }
 
+    PollResult IEvent<Unit>.Poll(out Unit value) => TryNow(out value) ? PollResult.Ready : PollResult.NotReady;
+
     public void Publish(SyncState state, int eventId, Action<Unit> onSync)
     {
         if (IsFired)
@@ -724,6 +818,12 @@ public class AlwaysEvent<T> : IEvent<T>
     private readonly T _value;
     public AlwaysEvent(T value) { _value = value; }
 
+    PollResult IEvent<T>.Poll(out T value)
+    {
+        value = _value;
+        return PollResult.Ready;
+    }
+
     public void Publish(SyncState sharedState, int eventId, Action<T> onSync)
     {
         // Commit outright, bypassing the queues entirely.
@@ -739,6 +839,12 @@ public class AlwaysEvent<T> : IEvent<T>
 [NonUserCode]
 public class NeverEvent<T> : IEvent<T>
 {
+    PollResult IEvent<T>.Poll(out T value)
+    {
+        value = default!;
+        return PollResult.NotReady;
+    }
+
     public void Publish(SyncState sharedState, int eventId, Action<T> onSync)
     {
         // Do nothing. It never synchronizes, mimicking an event that never occurs.
@@ -776,6 +882,12 @@ public class ChannelSendEvent<T> : IEvent<Unit>, INowable<Unit>, IDirectSyncable
     {
         value = default;
         return _channel.TryDirectSend(_value);
+    }
+
+    PollResult IEvent<Unit>.Poll(out Unit value)
+    {
+        value = default;
+        return _channel.PollSend(_value) ? PollResult.Ready : PollResult.NotReady;
     }
 
     void IDirectSyncable<Unit>.SyncDirect(Action<Unit> onSync) =>

@@ -33,6 +33,8 @@ using System;
 //     publishing stops once the state is synchronized.
 //   - A branch's function runs as `WrapSink` runs it: on the syncing side
 //     when the sync has a `WrapHost`, else on the thread that committed.
+// - A sync polls the branches in order before it publishes them, and applies
+//   the function of one that is ready. See `IEvent.Poll`.
 // - Two events carry the branches to the sink:
 //   - `WrapChooseN`: an ordinary event, which can be kept and synced again.
 //   - `WrapChooseOnceN`: what the compiler emits. It is taken from a free
@@ -54,6 +56,35 @@ internal static class WrapChooseOrder
     public static int Start(int n) => Cml.RandomizeChoice ? (int)(ChoiceRng.Next() % (uint)n) : 0;
 }
 '''
+
+# The poll of both events. RELEASE runs before the branch's function, which is
+# user code that can sync again on this thread.
+def poll(n, bang, release):
+    out = ['''
+    bool INowable<R>.TryNow(out R value) => Poll(out value) == PollResult.Ready;
+
+    PollResult IEvent<R>.Poll(out R value) => Poll(out value);
+
+    private PollResult Poll(out R value)
+    {
+        value = default!;
+        if (Cml.RandomizeChoice) return PollResult.Unknown;
+
+        PollResult r;
+''']
+    for i in range(n):
+        out.append(f'''
+        r = _e{i}{bang}.Poll(out var v{i});
+        if (r == PollResult.Ready)
+        {{
+            var f = _f{i}{bang};
+{release}            value = f(v{i});
+            return r;
+        }}
+        if (r == PollResult.Unknown) return r;
+''')
+    out.append("\n        return PollResult.NotReady;\n    }\n")
+    return "".join(out)
 
 def gen(n):
     ts = [f"T{i}" for i in range(n)]
@@ -146,7 +177,7 @@ internal sealed class WrapChooseSink{n}<{tp}> : IDeferredWrap
     out.append(f'''
 /// <summary>A {n}-branch <c>WrapChoose</c> that can be kept and synced again.</summary>
 [NonUserCode]
-public sealed class WrapChoose{n}<{tp}> : IEvent<R>
+public sealed class WrapChoose{n}<{tp}> : IEvent<R>, INowable<R>
 {{
 ''')
     for i in range(n): out.append(f"    private readonly IEvent<T{i}> _e{i};\n    private readonly Func<T{i}, R> _f{i};\n")
@@ -158,8 +189,9 @@ public sealed class WrapChoose{n}<{tp}> : IEvent<R>
 
     public void Publish(SyncState state, int eventId, Action<R> onSync) =>
         WrapChooseSink{n}<{tp}>.Publish(state, eventId, onSync, {fieldargs});
-}}
 ''')
+    out.append(poll(n, "", ""))
+    out.append("}\n")
     # Once event
     out.append(f'''
 /// <summary>
@@ -169,13 +201,15 @@ public sealed class WrapChoose{n}<{tp}> : IEvent<R>
 /// - Publish reads the branches, clears them and puts this event back in the
 ///   slot before it publishes a branch. A sync that the publish resumes inline
 ///   on this thread can then take it again.
+/// - A poll that commits does the same before it runs the branch's function.
+///   One that does not leaves the event as it was, for the publish.
 /// - A rented event that is never published is dropped, and the slot gets a
 ///   new one at the next rent.
 /// - While <c>FiberTrace</c> is on, each rent is a new event, as a trace
 ///   keeps the event it noted.
 /// </summary>
 [NonUserCode]
-public sealed class WrapChooseOnce{n}<{tp}> : IEvent<R>
+public sealed class WrapChooseOnce{n}<{tp}> : IEvent<R>, INowable<R>
 {{
     [ThreadStatic] private static WrapChooseOnce{n}<{tp}>? t_free;
 
@@ -195,12 +229,18 @@ public sealed class WrapChooseOnce{n}<{tp}> : IEvent<R>
     {{
 ''')
     for i in range(n): out.append(f"        var e{i} = _e{i}!; var f{i} = _f{i}!;\n")
-    out.append("        " + " ".join(f"_e{i} = null; _f{i} = null;" for i in range(n)) + "\n")
-    out.append(f'''        t_free = this;
+    out.append(f'''        Release();
         WrapChooseSink{n}<{tp}>.Publish(state, eventId, onSync, {args});
     }}
-}}
+
+    private void Release()
+    {{
+        {" ".join(f"_e{i} = null; _f{i} = null;" for i in range(n))}
+        t_free = this;
+    }}
 ''')
+    out.append(poll(n, "!", "            Release();\n"))
+    out.append("}\n")
     return "".join(out)
 
 print(HEADER + "".join(gen(n) for n in (2, 3, 4)), end="")

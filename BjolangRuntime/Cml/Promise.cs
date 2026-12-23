@@ -824,6 +824,21 @@ public class Promise<T> : IEvent<Result<T>>,
         return false;
     }
 
+    PollResult IEvent<global::BjolangRuntime.Result<Exception, T>>.Poll(
+        out global::BjolangRuntime.Result<Exception, T> value)
+    {
+        bool landed = IsCompleted;
+        value = landed ? ForJoin(Outcome) : default;
+        return landed ? PollResult.Ready : PollResult.NotReady;
+    }
+
+    PollResult IEvent<Result<T>>.Poll(out Result<T> value)
+    {
+        bool landed = IsCompleted;
+        value = landed ? Outcome : default;
+        return landed ? PollResult.Ready : PollResult.NotReady;
+    }
+
     /// <summary>
     /// `(promise-join p)` is this promise, as an event carrying Bjolang's
     /// result. Converting in the waiter rather than through `Cml.Wrap` saves
@@ -904,6 +919,8 @@ internal sealed class PromiseValue<T> : IEvent<T>, INowable<T>
         value = default!;
         return false;
     }
+
+    PollResult IEvent<T>.Poll(out T value) => TryNow(out value) ? PollResult.Ready : PollResult.NotReady;
 
     public void Publish(SyncState state, int eventId, Action<T> onSync)
     {

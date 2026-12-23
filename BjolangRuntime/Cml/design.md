@@ -2906,6 +2906,60 @@ against 152 B).
 
 ---
 
+### A `choose` polls its branches before it publishes them — kept
+
+`SyncOp.GetAwaiter` asked only a lone channel operation, a landed promise
+and a fired nack whether they could commit at once (`INowable`). A `choose`
+published its branches in order until one committed, so a ready branch after
+a receive paid for the park of that receive, and one after a timeout for
+the timeout's node.
+
+Now `IEvent.Poll` commits an event that is available, with no `SyncState`,
+and the `choose` and `wrap` events implement `INowable` with it.
+
+- Branches are polled in publish order, so priority does not change.
+- A branch that only a publish can answer (a guard, a `with-nack`, a byte
+  port) answers `Unknown`. The poll stops there, and the sync publishes, as
+  that branch has priority over the ones after it.
+- With `RandomizeChoice` nothing is polled.
+- A channel is polled without its gate when nothing is parked. A partner
+  that arrives meanwhile is found by the publish.
+- A sync that commits in the poll does not make the fiber's cancellation
+  registration, as a lone receive did not.
+
+A `choose` that has a ready branch, one fiber, ns a sync:
+
+                              before   after
+      ready, recv                 48      18
+      recv, ready                 70      21
+      recv, recv, ready           94      23
+      timeout, ready             126      20    (272 to 64 B)
+      recv, timeout, ready       145      26    (280 to 72 B)
+
+A `choose` that has none: a round trip through two relays to a three-branch
+choice is 1125 ns before and 1118 after on one core, 1047 and 1043 on all,
+with the same 784 B.
+
+`bench/service`, closed loop, run in turn, medians (40 reps of each on all
+cores, 50 on four):
+
+    all cores    before   after        4 cores    before   after
+      wall ms       423     394          wall ms     547     503
+      cpu ms       8289    7646          cpu ms     2149    1973
+      B/request    1675    1546          B/request  1595    1491
+      p50 us         34      38          p50 us      137     186
+      p99 us       3733    3235          p99 us     3198    2778
+
+At a fixed 200k and 800k requests a second on four cores, p50 and p99 are
+the same within noise.
+
+A two-fiber ping-pong misleads here. It has two rhythms, one where the reply
+waits for the `choose` and one where the `choose` waits for the reply. The
+inline budget decides which: a hit in the publish spends two of it and a hit
+in the poll one. With the budget of 32 the old runtime stays in the cheap
+rhythm (450 ns, against 517 after this change). With 31 or 33 it does not
+(571-632 ns, against 513-549). Compare the bytes a trip before the times.
+
 ## 6. Known issues
 
 ### Channel ordering is not guaranteed

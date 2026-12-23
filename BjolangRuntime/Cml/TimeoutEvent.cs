@@ -46,6 +46,12 @@ internal sealed class TimeoutEvent : IEvent<Unit>, ISleepEvent
         => TimeoutNode.Arm(state, eventId, onSync, _ms);
 
     long ISleepEvent.SleepMs() => _ms;
+
+    PollResult IEvent<Unit>.Poll(out Unit value)
+    {
+        value = default;
+        return _ms <= 0 ? PollResult.Ready : PollResult.NotReady;
+    }
 }
 
 /// <summary>
@@ -79,6 +85,12 @@ internal sealed class AtEvent : IEvent<Unit>, ISleepEvent
         => TimeoutNode.Arm(state, eventId, onSync, Remaining());
 
     long ISleepEvent.SleepMs() => Remaining();
+
+    PollResult IEvent<Unit>.Poll(out Unit value)
+    {
+        value = default;
+        return Remaining() <= 0 ? PollResult.Ready : PollResult.NotReady;
+    }
 
     // Any two DateTimes are less than a long of milliseconds apart.
     private long Remaining()
