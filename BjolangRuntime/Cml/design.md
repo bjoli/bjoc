@@ -1435,6 +1435,21 @@ turn, median of 30 reps on four cores and 20 on all:
     4 cores    wall 449 -> 444 ms   cpu 1756 -> 1726 ms   1611 -> 1578 B/req
     all cores  wall 266 -> 266 ms   cpu 5746 -> 5623 ms   1782 -> 1697 B/req
 
+**A with-nack is its own nack — kept.** The same for `with-nack`, which was a
+`Promise<Unit>`, its `PromiseValue`, a closure, a delegate and a `NackNode` per
+publish. `NackEvent` derives from `NackNode` and is the event the generator
+gets. It must stay persistent, so it cannot be a channel, and it must drop
+abandoned listeners, so it holds the first listener itself and moves to a
+`Promise<Unit>` when a second one is live. The delegate form of `RegisterNack`
+had no other user and is gone, with `NackNode`'s delegate field.
+`MarkSynchronized` unlinks each node it takes from the list: a listener may
+keep its node, and `Next` would keep the sync's other nodes.
+`(choose X (always 1))`, where X loses, old and new runtimes in turn:
+
+    X = (with-nack (fun (nack) (never)))   98-108 -> 74-78 ns   304 -> 152 B
+    X = (timeout (seconds 60))             119-125 -> 119-124 ns   304 -> 296 B
+    X = (spawn-evt ...)                    2.75-2.92 -> 2.36-2.47 us   3149 -> 2984 B
+
 **A small `choose` without its array, and a written send as `chan-put` —
 kept.** Two things from an allocation trace of the service. The compiler
 gathers a `choose`'s branches into an array, as it does for every rest

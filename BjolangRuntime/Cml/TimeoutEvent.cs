@@ -94,7 +94,7 @@ internal sealed class AtEvent : IEvent<Unit>, ISleepEvent
 ///
 /// A <see cref="NackNode"/>, because a <see cref="TimeoutNode"/> is its own
 /// nack and C# has one base class. A <see cref="SleepNode"/> does not use the
-/// nack fields, and pays 24 B for them.
+/// nack fields, and pays 16 B for them.
 /// </summary>
 [NonUserCode]
 internal abstract class WheelNode : NackNode
@@ -298,6 +298,9 @@ internal sealed class SleepNode : WheelNode, IParkable<Unit>
 
     /// <summary>A sleep carries no value.</summary>
     public Unit TakeParked(Operation op) => default;
+
+    /// Never called: a lone sleep has no branches, so it registers no nack.
+    public override void Fire() { }
 
     /// <summary>The token's withdrawal. Called once, by the fiber's watch.</summary>
     public Withdrawal CancelParked(Operation op, int gen)

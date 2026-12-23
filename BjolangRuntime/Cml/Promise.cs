@@ -863,7 +863,7 @@ public class Promise<T> : IEvent<Result<T>>,
 
     /// <summary>
     /// This promise's value as an event, for a promise that is only ever
-    /// completed with a value: a cancellation token, a timer, a nack. See
+    /// completed with a value: a cancellation token, a timer. See
     /// <see cref="PromiseValue{T}"/>.
     /// </summary>
     internal IEvent<T> ValueEvent() => new PromiseValue<T>(this);

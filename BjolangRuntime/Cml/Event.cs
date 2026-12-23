@@ -580,34 +580,32 @@ public class WithNackEvent<T> : IEvent<T>
 
     public void Publish(SyncState sharedState, int eventId, Action<T> onSync)
     {
-        // The nack is carried by a Promise, not a Channel.
+        // The nack is a persistent event, not a Channel.
         //
         // A channel-based nack is EPHEMERAL: firing it parks a PutOp that only a
         // receiver can consume, so a nack nobody listens to leaves an operation
-        // stranded in a channel that is then unreachable forever. A promise is
-        // PERSISTENT, which is also the better semantics: "this branch lost" is a
+        // stranded in a channel that is then unreachable forever. A NackEvent
+        // is PERSISTENT, which is also the better semantics: "this branch lost" is a
         // fact, not a message, so every listener should see it and a listener that
         // arrives late should still see it.
         int i0 = eventId;
-        var nack = new Promise<Unit>();
+        var nack = new NackEvent();
 
         // Register Nack interval starting at i0.
-        var nackNode = sharedState.RegisterNack(i0, [NonUserCode] () => nack.TrySetResult(default));
+        bool registered = sharedState.RegisterNack(nack, i0);
 
-        // A nack promise is only ever completed successfully, so its value is
-        // the event.
-        var ev = _generator(nack.ValueEvent());
+        var ev = _generator(nack);
         
         // Publish the generated event with our starting eventId.
         ev.Publish(sharedState, eventId, onSync);
 
         // Subtree ends after the last minted branch index.
         int i1 = Math.Max(sharedState.CurrentEventId, i0 + 1);
-        if (nackNode != null)
+        if (registered)
         {
             // Fenced, because MarkSynchronized may still come, and it must read
             // this interval if the winner's id below reads as not written.
-            Interlocked.Exchange(ref nackNode.I1, i1);
+            Interlocked.Exchange(ref nack.I1, i1);
             if (sharedState.IsSynchronized)
             {
                 // A partner that paired with a parked op marks the state
@@ -618,10 +616,105 @@ public class WithNackEvent<T> : IEvent<T>
                 int winner = sharedState.WinningEventId;
                 if (winner >= 0 && (winner < i0 || i1 <= winner))
                 {
-                    nack.TrySetResult(default);
+                    nack.Fire();
                 }
             }
         }
+    }
+}
+
+/// <summary>
+/// The nack of one published <c>with-nack</c>: the node in the sync's nack
+/// list, and the event that the generator gets.
+///
+/// - **Persistent.** Once fired, it is available to every sync, also to one
+///   that starts later. Firing it again does nothing.
+/// - **Listeners.** Usually none or one, which this object holds itself. A
+///   second live listener moves both to a <see cref="Promise{T}"/>, which
+///   prunes the abandoned ones.
+/// - **Not pooled**, for the reason <see cref="TimeoutNode"/> is not.
+/// </summary>
+[NonUserCode]
+internal sealed class NackEvent : NackNode, IEvent<Unit>, INowable<Unit>
+{
+    private static readonly object s_fired = new();
+
+    /// Null, one <see cref="Listener"/>, a <see cref="Promise{T}"/> that holds
+    /// several, or <see cref="s_fired"/>, which is final.
+    private object? _listeners;
+
+    private bool IsFired => ReferenceEquals(Volatile.Read(ref _listeners), s_fired);
+
+    /// <summary>The branch lost: wake the listeners. Runs no user code.</summary>
+    public override void Fire()
+    {
+        var old = Interlocked.Exchange(ref _listeners, s_fired);
+        if (old is Listener one) Promise<Unit>.Wake(one);
+        else if (old is Promise<Unit> several) several.TrySetResult(default);
+    }
+
+    public bool TryNow(out Unit value)
+    {
+        value = default;
+        return IsFired;
+    }
+
+    public void Publish(SyncState state, int eventId, Action<Unit> onSync)
+    {
+        if (IsFired)
+        {
+            if (state.TryCommit(state.Gen, eventId)) Scheduler.DispatchOwn(onSync, default);
+            return;
+        }
+
+        Register(new Listener(state, eventId, onSync));
+    }
+
+    /// <summary>
+    /// Add a listener, or signal it here if the nack fired meanwhile. An
+    /// abandoned single listener is replaced.
+    /// </summary>
+    private void Register(Listener listener)
+    {
+        while (true)
+        {
+            var current = Volatile.Read(ref _listeners);
+            if (ReferenceEquals(current, s_fired))
+            {
+                if (!listener.IsAbandoned) listener.Signal();
+                return;
+            }
+
+            if (current is Promise<Unit> several)
+            {
+                // Fire completes the promise after it takes it from the field,
+                // and a promise signals a listener that comes too late.
+                several.Register(listener);
+                return;
+            }
+
+            object next = listener;
+            if (current is Listener one && !one.IsAbandoned)
+            {
+                var promise = new Promise<Unit>();
+                promise.Register(one);
+                promise.Register(listener);
+                next = promise;
+            }
+
+            if (Interlocked.CompareExchange(ref _listeners, next, current) == current) return;
+        }
+    }
+
+    [NonUserCode]
+    private sealed class Listener : CommitWaiter
+    {
+        private readonly Action<Unit> _onSync;
+
+        public Listener(SyncState state, int eventId, Action<Unit> onSync)
+            : base(state, eventId) => _onSync = onSync;
+
+        protected override void Dispatch() => Scheduler.Dispatch(_onSync, default);
     }
 }
 

@@ -185,6 +185,7 @@ internal static class FiberReport
         if (def == typeof(WrapEvent<,>)) return new("waiting for a wrapped event", null, false);
         if (def == typeof(GuardEvent<>)) return new("waiting in a guard", null, false);
         if (def == typeof(WithNackEvent<>)) return new("waiting in a with-nack", null, false);
+        if (target is NackEvent) return new("waiting for a nack", null, false);
         if (def == typeof(Gate<>) || def == typeof(InboxRecvEvent<>)) return new("waiting for an inbox", null, false);
         if (def == typeof(InboxSendEvent<>)) return new("waiting to send to an inbox", null, false);
 

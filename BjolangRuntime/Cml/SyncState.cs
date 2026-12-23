@@ -21,34 +21,18 @@ namespace Bjoml;
 /// An intrusive singly-linked record for negative acknowledgements (NACKs).
 /// Follows Hopac's interval-based choice tracking: each NACK guards an index interval [I0, I1).
 ///
-/// A subclass can be its own nack by overriding <see cref="Fire"/>, as
-/// <see cref="TimeoutNode"/> does: one object per armed timeout, where a
-/// delegate and a node were two more.
+/// The subclass is the nack: <see cref="NackEvent"/> for a <c>with-nack</c>,
+/// and <see cref="TimeoutNode"/> for an armed timeout.
 /// </summary>
 [NonUserCode]
-public class NackNode
+internal abstract class NackNode
 {
-    public readonly Action? Action;
     public int I0;
-    public int I1;
+    public int I1 = int.MaxValue;
     public NackNode? Next;
 
-    public NackNode(Action action, int i0, NackNode? next)
-    {
-        Action = action;
-        I0 = i0;
-        I1 = int.MaxValue;
-        Next = next;
-    }
-
-    /// For a subclass that is its own nack: no delegate, no separate node.
-    protected NackNode()
-    {
-        I1 = int.MaxValue;
-    }
-
     /// The branch lost. Must not run user code; see MarkSynchronized.
-    public virtual void Fire() => Action!();
+    public abstract void Fire();
 }
 
 /// <summary>
@@ -424,15 +408,22 @@ public class SyncState
                     curr.Next = toFireHead;
                     toFireHead = curr;
                 }
+                else curr.Next = null;
                 curr = next;
             }
         }
 
+        // Each node is unlinked, because a with-nack's listener may keep its
+        // node for long, and the link would keep the other nodes of this sync.
         while (toFireHead != null)
         {
+            var node = toFireHead;
+            toFireHead = node.Next;
+            node.Next = null;
+
             // Fired INLINE, not enqueued. A nack action is required to never run
             // user code (see FiberContext's limitation note) — the built-in ones
-            // close a timeout node's gate or TrySetResult a nack promise — so the
+            // close a timeout node's gate or wake a nack's listeners — so the
             // committing thread can run it directly and skip a pool work item,
             // which costs several times what the action does (a cross-thread pool
             // item is ~185 ns before it wakes anyone; see the queue-cost table in
@@ -449,51 +440,17 @@ public class SyncState
             // The try/catch is load-bearing: this runs inside the rendezvous
             // commit path, and a throwing nack must not unwind into a channel
             // matching loop.
-            try { toFireHead.Fire(); }
+            try { node.Fire(); }
             catch (Exception ex) { Scheduler.ReportUnhandled(ex); }
-            toFireHead = toFireHead.Next;
         }
     }
 
     /// <summary>
-    /// Register a NACK callback for the interval starting at <paramref name="i0"/>.
-    /// Returns the <see cref="NackNode"/> whose <c>I1</c> should be updated after
-    /// publishing the guarded subtree.
-    /// </summary>
-    public NackNode? RegisterNack(int i0, Action nack)
-    {
-        NackNode? registered = null;
-        lock (this)
-        {
-            if (!IsSynchronized)
-            {
-                var node = new NackNode(nack, i0, _nacks);
-                _nacks = node;
-                registered = node;
-            }
-        }
-
-        if (registered is not null)
-        {
-            // The store into the list is fenced before the caller looks at
-            // IsSynchronized, which MarkSynchronized's check without the lock
-            // depends on (see there).
-            Interlocked.MemoryBarrier();
-            return registered;
-        }
-
-        // Another branch won before we finished publishing this one.
-        // Fire it now if the winning event is outside [i0, +inf).
-        if (_winningEventId < i0)
-        {
-            Scheduler.Enqueue(nack);
-        }
-
-        return null;
-    }
-
-    /// <summary>
-    /// <see cref="RegisterNack(int, Action)"/> for a node that is its own nack.
+    /// Register <paramref name="node"/> as the nack of the interval that
+    /// starts at <paramref name="i0"/>. The caller sets the node's <c>I1</c>
+    /// when it knows where the interval ends, and looks at
+    /// <see cref="IsSynchronized"/> after that.
+    ///
     /// False when the block synchronised first; the node's nack is then queued
     /// if the winner is an earlier branch.
     /// </summary>
@@ -513,7 +470,9 @@ public class SyncState
 
         if (registered)
         {
-            // As in the other overload.
+            // The store into the list is fenced before the caller looks at
+            // IsSynchronized, which MarkSynchronized's check without the lock
+            // depends on (see there).
             Interlocked.MemoryBarrier();
             return true;
         }
