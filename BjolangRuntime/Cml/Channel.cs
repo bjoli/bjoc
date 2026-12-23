@@ -1409,7 +1409,7 @@ public class Channel<T> : IEvent<T>, INowable<T>, IDirectSyncable<T>
 }
 
 [NonUserCode]
-public readonly struct ChannelReceiveAwaiter<T> : ICriticalNotifyCompletion, ITraceAwaiter
+public readonly struct ChannelReceiveAwaiter<T> : ICriticalNotifyCompletion, IFiberAwaiter, ITraceAwaiter
 {
     private readonly Channel<T> _channel;
 
@@ -1460,10 +1460,16 @@ public readonly struct ChannelReceiveAwaiter<T> : ICriticalNotifyCompletion, ITr
         _op!.DirectResume = Resumes.Of(continuation, _channel);
         _channel.ParkDirectReceive(_op);
     }
+
+    void IFiberAwaiter.ParkFiber(IFiberResume box)
+    {
+        _op!.DirectResume = box;
+        _channel.ParkDirectReceive(_op);
+    }
 }
 
 [NonUserCode]
-public readonly struct ChannelSendAwaiter<T> : ICriticalNotifyCompletion, ITraceAwaiter
+public readonly struct ChannelSendAwaiter<T> : ICriticalNotifyCompletion, IFiberAwaiter, ITraceAwaiter
 {
     private readonly Channel<T> _channel;
 
@@ -1506,6 +1512,12 @@ public readonly struct ChannelSendAwaiter<T> : ICriticalNotifyCompletion, ITrace
     public void UnsafeOnCompleted(Action continuation)
     {
         _op!.ResumePut = Resumes.Of(continuation, _channel.SendSide);
+        _channel.ParkDirectSend(_op);
+    }
+
+    void IFiberAwaiter.ParkFiber(IFiberResume box)
+    {
+        _op!.ResumePut = box;
         _channel.ParkDirectSend(_op);
     }
 }

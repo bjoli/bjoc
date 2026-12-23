@@ -1,0 +1,727 @@
+;; (bjoc ir-state-machine) — makes each bjoroutine a method that starts a
+;; state machine, as Roslyn does for an `async` method. It runs after every
+;; other pass of `(bjoc ir)`.
+;;
+;; - The method (the kickoff) makes the state machine, a struct on its
+;;   stack, stores its parameters in it, and starts it with the runtime's
+;;   `Bjoml.FiberMethodBuilder`. It returns the builder's `Fiber<P>`.
+;; - The struct `<name>d__N` is nested in the module class. Its type
+;;   parameters are those of the bjoroutine's class and its own. Its
+;;   `MoveNext` is the body.
+;; - The locals of the body are locals of `MoveNext`. An await that suspends
+;;   stores those live after it in fields, and reads them back when
+;;   `MoveNext` is called again. A field is used by every await, for one
+;;   live local of its type at each. A parameter has a field of its own.
+;; - The awaits are numbered from 1, in the order they stand. A suspension
+;;   stores its number in the field `<>1__state`, and a `switch` at the
+;;   start of `MoveNext` jumps to the code after that await. State 0, the
+;;   default value, is the start.
+;; - A jump into a `try` is not valid IL. The `switch` jumps to just before
+;;   the `try`, and a second `switch` at its start jumps on.
+;; - A suspension leaves through the `finally` blocks around it, which test
+;;   for one and do nothing then.
+;;
+;; Requires that nothing waits on the stack at an await (`(bjoc ir-spill)`),
+;; and that no await stands in a handler (`(bjoc ir-async)`).
+;; Rejects a reference or a ref struct that is live across an await.
+
+(export lower-state-machines)
+
+(import (std prelude))
+(import (std mutable map))
+(import (std hashset))
+(import (bjoc iarray-util))
+(import (bjoc ir))
+(import (only (bjoc resolve)
+              clr-definition
+              clr-named
+              resolve-clr-member
+              resolve-exact-method
+              resolve-static-method))
+(import (only (bjoc clr-reflect) ClrType try-resolve-type))
+(import (only (bjoc fail) fail format-pos))
+(import (only (bjoc ast) SrcRange))
+
+(def t-int (clr-named "System.Int32"))
+(def t-bool (clr-named "System.Boolean"))
+(def t-void (clr-named "System.Void"))
+(def t-exception (clr-named "System.Exception"))
+(def t-machine (clr-named "System.Runtime.CompilerServices.IAsyncStateMachine"))
+
+(: (-> IrType SrcRange IrNode IrExpr))
+(defun (mk t r node) (IrExpr (type t) (range r) (node node)))
+
+(: (-> SrcRange IrNode IrExpr))
+(defun (step r node) (mk t-void r node))
+
+(: (-> IrExpr IrNode IrExpr))
+(defun (with-node e node) (mk (record-ref e type) (record-ref e range) node))
+
+(: (-> SrcRange int IrExpr))
+(defun (int r n) (mk t-int r (ILit (CNumber (int->string n) t-int))))
+
+(: (-> SrcRange IrExpr))
+(defun (nothing r) (step r (ISeq (iarray-empty))))
+
+(: (-> SrcRange (List IrExpr) IrExpr))
+(defun (steps r xs) (step r (ISeq (list->iarray xs))))
+
+(: (-> IrType bool))
+(defun (void? t) (ir-type-named? t "System" "Void"))
+
+(: (-> (Result string IrMember) IrMember))
+(defun (ok m)
+  (match m
+    ((Ok y) y)
+    ((Err why) (fail why))))
+
+;; The awaiter's local, its type, and whether it is critical, where `e` is
+;; an await as `to-ir` writes it: a call of `AsyncHelpers.UnsafeAwaitAwaiter`
+;; or `AwaitAwaiter`.
+(: (-> IrExpr (Option (Tuple int IrType bool))))
+(defun (await-of e)
+  (match (record-ref e node)
+    ((ICall (IrMethod mb on targs) xs)
+     #:when (ir-type-named? on "System.Runtime.CompilerServices" "AsyncHelpers")
+     (match (Tuple targs (record-ref (iarray-ref xs 0) node))
+       ((Tuple (Cons awaiter Nil) (ILocal k))
+        (Some (Tuple k awaiter (= (.-Name mb) "UnsafeAwaitAwaiter"))))
+       (_ (fail (string-append "an await of no awaiter: " (.-Name mb))))))
+    (_ None)))
+
+;; Whether `e` awaits.
+(: (-> IrExpr bool))
+(defun (awaits? e)
+  (or (some? (await-of e)) (any? awaits? (ir-children e))))
+
+;; The largest label `e` uses, or -1.
+(: (-> IrExpr int))
+(defun (max-label e)
+  (def own
+    (match (record-ref e node)
+      ((IJoin _ blocks)
+       (loop (:for (Tuple l _) blocks)
+             (:acc m (folding -1 (max m l)))
+         => m))
+      ((IGoto l) l)
+      ((ILabel l) l)
+      (_ -1)))
+  (loop (:for x (ir-children e))
+        (:acc m (folding own (max m (max-label x))))
+    => m))
+
+;; ---------------------------------------------------------------------------
+;; The locals live across each await
+;; ---------------------------------------------------------------------------
+
+;; The locals live at each label, and after each await, by its awaiter's
+;; local. Both only grow, and `changed?` tells that a label's did.
+(type (: Live (Record (: labels (MutableMap int (HashSet int)))
+                      (: awaits (MutableMap int (HashSet int)))
+                      (: changed? bool #:mutable))))
+
+(: (-> Live int (HashSet int)))
+(defun (live-at lv l) (mutablemap-ref-or (record-ref lv labels) l (hashset-empty)))
+
+(: (-> Live int (HashSet int) Unit))
+(defun (add-live-at! lv l live)
+  (def known (live-at lv l))
+  (def all (hashset-union known live))
+  (when (> (hashset-length all) (hashset-length known))
+    (mutablemap-set! (record-ref lv labels) l all)
+    (record-set! lv (changed? #t))))
+
+;; The locals live before `e`, where those of `out` are live after it, and
+;; those of `raised` where an exception raised in `e` goes.
+;; - `out` holds `raised`, and so does each result: any part of a `try` can
+;;   raise.
+;; - Uses the labels' sets as they are known so far.
+(: (-> Live IrExpr (HashSet int) (HashSet int) (HashSet int)))
+(defun (live-before lv e out raised)
+  (match (record-ref e node)
+    ((ILocal n) (hashset-add out n))
+    ((IAddrLocal n) (hashset-add out n))
+    ((ISetLocal n v)
+     (live-before lv v (if (hashset-contains? raised n) out (hashset-remove out n)) raised))
+    ((IIf c a b)
+     (live-before lv
+                  c
+                  (hashset-union (live-before lv a out raised) (live-before lv b out raised))
+                  raised))
+    ((IJoin entry blocks)
+     (loop (:for (Tuple l b) (list-reverse blocks))
+           (:do (add-live-at! lv l (live-before lv b out raised))))
+     (live-before lv entry out raised))
+    ((IGoto l) (hashset-union (live-at lv l) raised))
+    ((ILabel l)
+     (add-live-at! lv l out)
+     out)
+    ((ISwitch v ls)
+     (live-before lv
+                  v
+                  (loop (:for l ls)
+                        (:acc live (folding out (hashset-union live (live-at lv l))))
+                    => live)
+                  raised))
+    ((IReturn v) (live-before lv v raised raised))
+    ((IThrow v) (live-before lv v raised raised))
+    ((ITryFinally a b)
+     (def handler (live-before lv b out raised))
+     (live-before lv a handler handler))
+    ((ITryFault a b)
+     (def handler (live-before lv b raised raised))
+     (live-before lv a (hashset-union out handler) handler))
+    ((ITryCatch a n f b)
+     (def caught (live-before lv b out raised))
+     (def filtered
+       (match f
+         ((Some x) (live-before lv x (hashset-union caught raised) raised))
+         (None caught)))
+     (def handler
+       (hashset-union raised (if (hashset-contains? out n) filtered (hashset-remove filtered n))))
+     (live-before lv a (hashset-union out handler) handler))
+    (_
+     (match (await-of e)
+       ((Some (Tuple k _ _))
+        (def awaits (record-ref lv awaits))
+        (mutablemap-set! awaits k (hashset-union out (mutablemap-ref-or awaits k (hashset-empty))))
+        (hashset-add out k))
+       (None
+        (loop (:for x (list-reverse (ir-children e)))
+              (:acc live (folding out (live-before lv x live raised)))
+          => live))))))
+
+;; The locals live after each await of `body`, by its awaiter's local.
+(: (-> IrExpr (MutableMap int (HashSet int))))
+(defun (live-after-awaits body)
+  (def lv (Live (labels (mutablemap)) (awaits (mutablemap)) (changed? #f)))
+  (let go ()
+    (record-set! lv (changed? #f))
+    (ignore (live-before lv body (hashset-empty) (hashset-empty)))
+    (when (record-ref lv changed?)
+      (go)))
+  (record-ref lv awaits))
+
+;; ---------------------------------------------------------------------------
+;; The state machine
+;; ---------------------------------------------------------------------------
+
+;; The builder of a method that returns `result`, and its payload.
+;; - A `Fiber<P>`, a bjoroutine's result, has the runtime's builder.
+;; - A `Task<P>`, the result of a body that .NET code calls (`task-event`),
+;;   has the framework's.
+(: (-> IrType (Tuple IrType IrType)))
+(defun (builder-for result)
+  (: (-> string IrType (Tuple IrType IrType)))
+  (defun (of name payload)
+    (match (clr-definition name 1)
+      ((Some d) (Tuple (IrClr d (list payload)) payload))
+      (None (fail (string-append "no " name)))))
+  (match result
+    ((IrClr d (Cons p Nil)) #:when (= (.-FullName d) "Bjoml.Fiber`1")
+     (of "Bjoml.FiberMethodBuilder" p))
+    ((IrClr d (Cons p Nil)) #:when (= (.-FullName d) "System.Threading.Tasks.Task`1")
+     (of "System.Runtime.CompilerServices.AsyncTaskMethodBuilder" p))
+    (_ (fail (string-append "a method that awaits and returns " (canonical-type result))))))
+
+;; The definition of the .NET type `t`.
+(: (-> IrType ClrType))
+(defun (definition-of t)
+  (match t
+    ((IrClr d _) d)
+    (_ (fail (string-append "no .NET type: " (canonical-type t))))))
+
+;; One bjoroutine's lowering.
+;; - `locals`: those of `MoveNext`, newest first, and how many there are.
+;; - `fields`: those that hold locals across awaits, newest first; `slots`
+;;   has the names of each type's, in the order they were made.
+;; - `held`: the field of the local of a parameter, and whether the body
+;;   stores to it.
+;; - `states`: how many awaits have a number.
+;; - `targets`: where the `switch` of the enclosing `try`, or of `MoveNext`,
+;;   jumps for each of its states, newest first.
+;; - `resume`: the local with the state `MoveNext` was called in, 0 once
+;;   its code runs, or -1 while it leaves for a suspension.
+(type (: Sm (Record (: self IrType)
+                    (: path string)
+                    (: builder IrType)
+                    (: locals (List IrLocal) #:mutable)
+                    (: local-types (MutableMap int IrType))
+                    (: next-local int #:mutable)
+                    (: next-label int #:mutable)
+                    (: fields (List IrClassField) #:mutable)
+                    (: slots (MutableMap string (List string)))
+                    (: held (MutableMap int (Tuple string bool)))
+                    (: live (MutableMap int (HashSet int)) #:mutable)
+                    (: states int #:mutable)
+                    (: targets (List int) #:mutable)
+                    (: resume int #:mutable)
+                    (: result int #:mutable)
+                    (: done int #:mutable))))
+
+(: (-> Sm string IrType bool int))
+(defun (new-local! sm name t hidden)
+  (def n (record-ref sm next-local))
+  (mutablemap-set! (record-ref sm local-types) n t)
+  (record-set! sm (next-local (+ n 1))
+                  (locals (Cons (IrLocal (name name) (type t) (hidden hidden))
+                                (record-ref sm locals))))
+  n)
+
+(: (-> Sm int))
+(defun (new-label! sm)
+  (def l (record-ref sm next-label))
+  (record-set! sm (next-label (+ l 1)))
+  l)
+
+(: (-> Sm string IrType Unit))
+(defun (add-field! sm name t)
+  (record-set! sm (fields (Cons (IrClassField (name name) (type t) (attributes 6))
+                                (record-ref sm fields)))))
+
+(: (-> Sm string IrMember))
+(defun (field sm name)
+  (IrOwnField (record-ref sm self) (string-append/4 "F:" (record-ref sm path) "." name)))
+
+;; `this` in a method of the state machine, and its address.
+(: (-> Sm SrcRange IrExpr))
+(defun (this sm r) (mk (record-ref sm self) r IThis))
+(: (-> Sm SrcRange IrExpr))
+(defun (this-address sm r) (mk (IrByRef (record-ref sm self)) r IThis))
+
+;; A call of the builder's method `name`, whose parameters' types have the
+;; names `params`, at `targs`, on the builder of the state machine `on`.
+;; - The builder is called through its address: its methods change it.
+(: (-> Sm SrcRange IrExpr string (List string) (List IrType) (List IrExpr) IrExpr))
+(defun (call-builder sm r on name params targs args)
+  (def builder (record-ref sm builder))
+  (match (ok (resolve-exact-method builder name params))
+    ((IrMethod mb at _)
+     (step r (ICall (IrMethod mb at targs) (list->iarray (Cons (builder-of sm r on) args)))))
+    (_ (fail (string-append "the builder's " name)))))
+
+;; The address of the builder of the state machine `on`.
+(: (-> Sm SrcRange IrExpr IrExpr))
+(defun (builder-of sm r on)
+  (mk (IrByRef (record-ref sm builder)) r (IAddrField (field sm "<>t__builder") on)))
+
+;; Rejects a value of type `t` across an await, where it is a reference or a
+;; ref struct, which no field can hold.
+(: (-> SrcRange IrType Unit))
+(defun (check-storable! r t)
+  (when (match t
+          ((IrByRef _) #t)
+          ((IrClr c _) (.-IsByRefLike c))
+          (_ #f))
+    (fail (str "a " (canonical-type t) " is used both before and after an await, at " (format-pos r)
+               ". It cannot be kept while the bjoroutine is suspended."))))
+
+;; The stores of the locals `live` into fields and the reads back, for the
+;; await at `r`.
+;; - A parameter has its value in its field already, unless the body stores
+;;   to it.
+(: (-> Sm SrcRange (List int) (Tuple (List IrExpr) (List IrExpr))))
+(defun (saves-and-restores sm r live)
+  ;; How many locals of each type have a field at this await.
+  (def used (mutablemap))
+  (: (-> IrType string))
+  (defun (slot t)
+    (def key (canonical-type t))
+    (def i (mutablemap-ref-or used key 0))
+    (mutablemap-set! used key (+ i 1))
+    (def names (mutablemap-ref-or (record-ref sm slots) key '()))
+    (if (< i (list-length names))
+        (list-ref names i)
+        (let ((name (str "<>s__" (int->string (list-length (record-ref sm fields))))))
+          (add-field! sm name t)
+          (mutablemap-set! (record-ref sm slots) key (list-append names (list name)))
+          name)))
+  ;; The live locals that hold a value: each one, its type and field, and
+  ;; whether it is stored here.
+  (def kept
+    {listing (Tuple n t (field sm name) store?)
+             (:for n live)
+             (:let t (mutablemap-ref (record-ref sm local-types) n))
+             (:when (not (void? t)))
+             (:do (check-storable! r t))
+             (:let (Tuple name store?) (match (mutablemap-try-ref (record-ref sm held) n)
+                                         ((Some h) h)
+                                         (None (Tuple (slot t) #t))))})
+  (Tuple {listing (step r (IWrite f [(this sm r) (mk t r (ILocal n))]))
+                  (:for (Tuple n t f store?) kept)
+                  (:when store?)}
+         {listing (step r (ISetLocal n (mk t r (IRead f (iarray-1 (this sm r))))))
+                  (:for (Tuple n t f _) kept)}))
+
+;; The builder's method that suspends on an awaiter of the type `awaiter`.
+;; - The runtime's own awaiters take the fiber's box itself, which only its
+;;   own builder can give them.
+(: (-> Sm IrType bool string))
+(defun (await-method sm awaiter critical?)
+  (cond
+    ((and (= (.-Name (definition-of (record-ref sm builder))) "FiberMethodBuilder`1")
+          (match (try-resolve-type "Bjoml.IFiberAwaiter")
+            ((Some i) (.IsAssignableFrom i (definition-of awaiter)))
+            (None #f)))
+     "AwaitFiber")
+    (critical? "AwaitUnsafeOnCompleted")
+    (else "AwaitOnCompleted")))
+
+;; The await `e` of the awaiter in the local `k`: the suspension, then the
+;; code its state resumes at.
+;; - Reads nothing of the state machine after it gives it to the awaiter:
+;;   another thread may be running it by then.
+(: (-> Sm IrExpr int IrType bool IrExpr))
+(defun (suspension sm e k awaiter critical?)
+  (def r (record-ref e range))
+  (def state (+ (record-ref sm states) 1))
+  (def label (new-label! sm))
+  (record-set! sm (states state) (targets (Cons label (record-ref sm targets))))
+  (def resume (record-ref sm resume))
+  (def live (list-sort (hashset->list (mutablemap-ref-or (record-ref sm live) k (hashset-empty)))))
+  (def (Tuple saves restores) (saves-and-restores sm r live))
+  (with-node
+    e
+    (ISeq (list->iarray
+           (list-append saves
+                        (list-append
+                         (list (step r (IWrite (field sm "<>1__state") [(this sm r) (int r state)]))
+                               (step r (ISetLocal resume (int r -1)))
+                               (call-builder sm
+                                             r
+                                             (this sm r)
+                                             (await-method sm awaiter critical?)
+                                             (list "TAwaiter&" "TStateMachine&")
+                                             (list awaiter (record-ref sm self))
+                                             (list (mk (IrByRef awaiter) r (IAddrLocal k))
+                                                   (this-address sm r)))
+                               (step r (IReturn (nothing r)))
+                               (step r (ILabel label))
+                               (step r (ISetLocal resume (int r 0))))
+                         restores))))))
+
+;; The `try` `e`, with body `a`: `make` gives its node from the lowered body
+;; and whether that awaits.
+;; - Where it awaits, a label stands before it, where the outer `switch`
+;;   jumps for each of its states, and a `switch` of its own at its start.
+(: (-> Sm IrExpr IrExpr (-> IrExpr bool IrNode) IrExpr))
+(defun (lower-try sm e a make)
+  (def r (record-ref e range))
+  (def outer (record-ref sm targets))
+  (def first (+ (record-ref sm states) 1))
+  (record-set! sm (targets '()))
+  (def body (lower sm a))
+  (def inner (list-reverse (record-ref sm targets)))
+  (if (list-empty? inner)
+      (let ()
+        (record-set! sm (targets outer))
+        (with-node e (make body #f)))
+      (let ()
+        (def label (new-label! sm))
+        (record-set! sm (targets (loop (:for _ inner)
+                                       (:acc ls (folding outer (Cons label ls)))
+                                   => ls)))
+        (def state
+          (mk t-int
+              r
+              (ICall (IrOperator "op_Subtraction" t-int)
+                     [(mk t-int r (ILocal (record-ref sm resume))) (int r first)])))
+        (with-node e
+          (ISeq [(step r (ILabel label))
+                 (with-node e
+                   (make (with-node a (ISeq [(step r (ISwitch state inner)) body])) #t))])))))
+
+;; `e` as code of `MoveNext`: its awaits as suspensions, and a `return` a
+;; store of the result and a jump to the end.
+(: (-> Sm IrExpr IrExpr))
+(defun (lower sm e)
+  (def r (record-ref e range))
+  (match (record-ref e node)
+    ((IReturn v)
+     (with-node e
+       (ISeq [(step r (ISetLocal (record-ref sm result) (lower sm v)))
+              (step r (IGoto (record-ref sm done)))])))
+    ((ITryFinally a b)
+     (lower-try sm e a (fun (body awaits)
+                         (ITryFinally body
+                                      (if awaits
+                                          (step r (IIf (suspending sm r) (nothing r) (lower sm b)))
+                                          (lower sm b))))))
+    ((ITryFault a b) (lower-try sm e a (fun (body _) (ITryFault body (lower sm b)))))
+    ((ITryCatch a n f b) (lower-try sm e a (fun (body _) (ITryCatch body n f (lower sm b)))))
+    (_
+     (match (await-of e)
+       ((Some (Tuple k awaiter critical?)) (suspension sm e k awaiter critical?))
+       (None (map-children #(lower sm &) e))))))
+
+;; Whether `MoveNext` is leaving for a suspension.
+(: (-> Sm SrcRange IrExpr))
+(defun (suspending sm r)
+  (mk t-bool
+      r
+      (ICall (IrOperator "op_Equality" t-int)
+             [(mk t-int r (ILocal (record-ref sm resume))) (int r -1)])))
+
+;; The parameters `e` reads or stores to, those it stores to, and the type
+;; of `this` where it reads that.
+(type (: Used (Record (: params (MutableMap int bool))
+                      (: this (Option IrType) #:mutable))))
+
+(: (-> IrExpr Used))
+(defun (used-in e)
+  (def u (Used (params (mutablemap)) (this None)))
+  (def params (record-ref u params))
+  (def/mutable self (: (fun (_) unit) (-> IrExpr Unit)))
+  (: (-> IrExpr Unit))
+  (defun (note! x)
+    (match (record-ref x node)
+      ((IArg n) (mutablemap-set! params n (mutablemap-ref-or params n #f)))
+      ((ISetArg n _) (mutablemap-set! params n #t))
+      (IThis (record-set! u (this (Some (record-ref x type)))))
+      (_ unit))
+    (iter-ir-children self x))
+  (set! self note!)
+  (note! e)
+  u)
+
+;; `e` with each parameter `n` read and stored as the local `params` gives,
+;; and `this` as the local `object`.
+(: (-> (MutableMap int int) int IrExpr IrExpr))
+(defun (as-locals params object e)
+  (def x (map-children #(as-locals params object &) e))
+  (match (record-ref x node)
+    ((IArg n) (with-node x (ILocal (mutablemap-ref params n))))
+    ((ISetArg n v) (with-node x (ISetLocal (mutablemap-ref params n) v)))
+    (IThis (with-node x (ILocal object)))
+    (_ x)))
+
+;; The method `name` of the state machine, with `locals` and `body`.
+(: (-> string (List (Tuple string IrType)) (List IrLocal) IrExpr IrMethodDef))
+(defun (machine-method name params locals body)
+  (IrMethodDef (function (IrFunction (async #f)
+                                     (name name)
+                                     (type-params '())
+                                     (params params)
+                                     (result t-void)
+                                     (locals locals)
+                                     (body body)))
+               (attributes 486)
+               (overrides None)))
+
+;; The kickoff of the bjoroutine `f`, whose `MoveNext` is made with `sm`:
+;; `stores` has the field each parameter is stored in, and `object` the type
+;; of `this` where the body reads it.
+(: (-> Sm IrFunction (List (Tuple int string)) (Option IrType) IrFunction))
+(defun (kickoff sm f stores object)
+  (def r (record-ref (record-ref f body) range))
+  (def self (record-ref sm self))
+  (def builder (record-ref sm builder))
+  (def machine (mk self r (ILocal 0)))
+  (: (-> string IrExpr IrExpr))
+  (defun (store name v) (step r (IWrite (field sm name) [machine v])))
+  (def create
+    (match (ok (resolve-static-method (.-FullName (definition-of builder)) "Create" '() '()))
+      ((IrMethod mb _ _) (IrMethod mb builder '()))
+      (_ (fail "the builder's Create"))))
+  (def params
+    {listing (store name (mk t r (IArg n)))
+             (:for (Tuple n name) stores)
+             (:let (Tuple _ t) (list-ref (record-ref f params) n))})
+  (def this-store
+    (match object
+      ((Some t) (list (store "<>4__this" (mk t r IThis))))
+      (None '())))
+  (def before
+    (Cons (step r (ISetLocal 0 (mk self r (IDefault self)))) (list-append this-store params)))
+  (def start
+    (list (store "<>t__builder" (mk builder r (ICall create (iarray-empty))))
+          (call-builder sm
+                        r
+                        machine
+                        "Start"
+                        (list "TStateMachine&")
+                        (list self)
+                        (list (mk (IrByRef self) r (IAddrLocal 0))))
+          (mk (record-ref f result)
+              r
+              (IRead (ok (resolve-clr-member builder "Task")) (iarray-1 (builder-of sm r machine))))))
+  (record-set f (async #f)
+                (locals (list (IrLocal (name "machine") (type self) (hidden #t))))
+                (body (mk (record-ref f result) r (ISeq (list->iarray (list-append before start)))))))
+
+;; The bjoroutine `f`, of a class with the type parameters `scope`, as its
+;; kickoff and its state machine, the class `name` nested in the module
+;; class `outer`.
+(: (-> IrType (List string) string IrFunction (Tuple IrFunction IrClass)))
+(defun (state-machine outer scope name f)
+  (def body (record-ref f body))
+  (def r (record-ref body range))
+  (def (Tuple builder payload) (builder-for (record-ref f result)))
+  (def type-params (list-append scope (record-ref f type-params)))
+  (def outer-path
+    (match outer
+      ((IrOwn "" n _) n)
+      ((IrOwn ns n _) (string-append/3 ns "." n))
+      (_ (canonical-type outer))))
+  (def self (IrNested outer name {listing (IrParam p) (:for p type-params)}))
+  (def arity (list-length type-params))
+  (def sm
+    (Sm (self self)
+        (path (str outer-path "." name (if (= arity 0) "" (string-append "`" (int->string arity)))))
+        (builder builder)
+        (locals (list-reverse (record-ref f locals)))
+        (local-types (mutablemap))
+        (next-local (list-length (record-ref f locals)))
+        (next-label (+ (max-label body) 1))
+        (fields '())
+        (slots (mutablemap))
+        (held (mutablemap))
+        (live (mutablemap))
+        (states 0)
+        (targets '())
+        (resume 0)
+        (result 0)
+        (done 0)))
+  (loop (:for l (record-ref f locals))
+        (:with n 0 (+ n 1))
+        (:do (mutablemap-set! (record-ref sm local-types) n (record-ref l type))))
+  (add-field! sm "<>1__state" t-int)
+  (add-field! sm "<>t__builder" builder)
+  ;; Each parameter the body uses, in a field and a local of its own.
+  (def used (used-in body))
+  (def params (mutablemap))
+  ;; A new local for the field `field-name`, read at the start.
+  (: (-> string string IrType bool int))
+  (defun (hold! field-name local-name t stored?)
+    (check-storable! r t)
+    (add-field! sm field-name t)
+    (def n (new-local! sm local-name t #f))
+    (mutablemap-set! (record-ref sm held) n (Tuple field-name stored?))
+    n)
+  (def object
+    (match (record-ref used this)
+      ((Some t) (hold! "<>4__this" "this" t #f))
+      (None -1)))
+  (def stores
+    (loop (:for (Tuple pname t) (record-ref f params))
+          (:with n 0 (+ n 1))
+          (:when-let (Some stored?) (mutablemap-try-ref (record-ref used params) n))
+          (:let field-name (str "<" (int->string n) ">p__" pname))
+          (:do (mutablemap-set! params n (hold! field-name pname t stored?)))
+          (:acc out (listing (Tuple n field-name)))
+      => out))
+  (def loads
+    {listing (step r
+                   (ISetLocal n
+                              (mk (mutablemap-ref (record-ref sm local-types) n)
+                                  r
+                                  (IRead (field sm name) (iarray-1 (this sm r))))))
+             (:for (Tuple n (Tuple name _)) (mutablemap->list (record-ref sm held)))})
+  (def code (as-locals params object body))
+  (def awaits (awaits? code))
+  (when awaits
+    (record-set! sm (live (live-after-awaits code)) (resume (new-local! sm "resume" t-int #t))))
+  (record-set! sm (result (new-local! sm "result" payload #t)) (done (new-label! sm)))
+  (def exn (new-local! sm "exception" t-exception #t))
+  (def lowered (lower sm code))
+  (def dispatch
+    (if awaits
+        (let ((start (new-label! sm)))
+          (list (step r
+                      (ISetLocal (record-ref sm resume)
+                                 (mk t-int r (IRead (field sm "<>1__state") (iarray-1 (this sm r))))))
+                (step r
+                      (ISwitch (mk t-int r (ILocal (record-ref sm resume)))
+                               (Cons start (list-reverse (record-ref sm targets)))))
+                (step r (ILabel start))))
+        '()))
+  (def run
+    (steps r
+           (list-append dispatch
+                        (list-append loads
+                                     (list (step r (ISetLocal (record-ref sm result) lowered))
+                                           (step r (IGoto (record-ref sm done))))))))
+  (def failed
+    (steps r
+           (list (call-builder sm
+                               r
+                               (this sm r)
+                               "SetException"
+                               (list "Exception")
+                               '()
+                               (list (mk t-exception r (ILocal exn))))
+                 (step r (IReturn (nothing r))))))
+  (def finished
+    (call-builder sm
+                  r
+                  (this sm r)
+                  "SetResult"
+                  (list (loop (:for p (.GetGenericArguments (definition-of builder)))
+                              (:finish #t (.-Name p))
+                          => ""))
+                  '()
+                  (list (mk payload r (ILocal (record-ref sm result))))))
+  (def move-next
+    (step r
+          (IJoin (step r (ITryCatch run exn None failed))
+                 (list (Tuple (record-ref sm done) finished)))))
+  (Tuple
+   (kickoff sm f stores (record-ref used this))
+   (IrClass
+    (namespace "")
+    (name name)
+    (outer (Some outer-path))
+    (attributes 1048837)
+    (type-params type-params)
+    (base (Some (clr-named "System.ValueType")))
+    (interfaces (list t-machine))
+    (fields (list-reverse (record-ref sm fields)))
+    (properties '())
+    (methods
+     (list
+      (machine-method "MoveNext" '() (list-reverse (record-ref sm locals)) move-next)
+      (machine-method "SetStateMachine" (list (Tuple "stateMachine" t-machine)) '() (nothing r))))
+    (custom '()))))
+
+;; `m` with each bjoroutine, a function, a closure's method or a class's
+;; method, as a kickoff and a state machine.
+(: (-> IrModule IrModule))
+(defun (lower-state-machines m)
+  (def names (mutablemap))
+  (loop (:for k (record-ref m classes))
+        (:do (mutablemap-set! names (record-ref k name) #t)))
+  (def/mutable machines (: '() (List IrClass)))
+  (def/mutable count 0)
+  ;; The name of a new state machine of the bjoroutine `base`.
+  (: (-> string string))
+  (defun (new-name base)
+    (def name (string-append/4 "<" base ">d__" (int->string count)))
+    (set! count (+ count 1))
+    (if (mutablemap-contains? names name) (new-name base) name))
+  (: (-> (List string) string IrFunction IrFunction))
+  (defun (lowered scope base f)
+    (if (record-ref f async)
+        (let ()
+          (def (Tuple start machine) (state-machine (record-ref m class) scope (new-name base) f))
+          (set! machines (Cons machine machines))
+          start)
+        f))
+  (def functions {listing (lowered '() (record-ref f name) f) (:for f (record-ref m functions))})
+  (def closures
+    {listing (record-set k
+                         (methods {listing (record-set x (function (lowered (record-ref k type-params)
+                                                                            (record-ref k name)
+                                                                            (record-ref x function))))
+                                           (:for x (record-ref k methods))}))
+             (:for k (record-ref m closures))})
+  (def classes
+    {listing
+     (record-set k (methods {listing (record-set d (function
+                                                    (lowered (record-ref k type-params)
+                                                             (record-ref (record-ref d function) name)
+                                                             (record-ref d function))))
+                                     (:for d (record-ref k methods))}))
+     (:for k (record-ref m classes))})
+  (record-set m (functions functions)
+                (closures closures)
+                (classes (list-append classes (list-reverse machines)))))

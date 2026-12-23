@@ -39,7 +39,7 @@ namespace Bjoml;
 /// What a parked fiber, or any other waiter, is resumed through: run it here,
 /// or queue it as the work item it is.
 /// </summary>
-internal interface IResume : IThreadPoolWorkItem
+public interface IResume : IThreadPoolWorkItem
 {
     /// <summary>Resume on this thread. The caller owns the inline budget.</summary>
     void Resume();
@@ -201,15 +201,21 @@ public interface IFiberLanding
 
 /// <summary>
 /// The promise of a spawned fiber, and the work item that runs its body.
-/// - The body is a <c>Func&lt;ValueTask&lt;T&gt;&gt;</c>. It runs with the
-///   context the spawn inherited, and the promise settles from the value task
-///   it returns, at once or when it completes.
+/// - This class runs a <c>Func&lt;Fiber&lt;T&gt;&gt;</c>;
+///   <see cref="TaskFiberCore{T}"/> runs a <c>Func&lt;ValueTask&lt;T&gt;&gt;</c>.
+/// - The body runs with the context the spawn inherited.
 /// - Before the promise lands, the fiber's context is told the fiber ended
 ///   (<see cref="IFiberContext.FiberEnded"/>), then <see cref="Landing"/> is.
 /// </summary>
 [NonUserCode]
 public class FiberCore<T> : Promise<T>, IThreadPoolWorkItem
 {
+    /// <summary>
+    /// The core whose body is starting on this thread. The builder of the body
+    /// takes it (<see cref="TakeSpawning"/>) and completes it directly.
+    /// </summary>
+    [ThreadStatic] private static FiberCore<T>? t_spawning;
+
     /// <summary>
     /// Who to tell when this fiber lands, or null for a fiber nobody owns.
     /// Assigned before the core is enqueued, because the fiber can be running
@@ -230,23 +236,144 @@ public class FiberCore<T> : Promise<T>, IThreadPoolWorkItem
         catch (Exception ex) { Scheduler.ReportUnhandled(ex); }
     }
 
-    /// <summary>The body until the fiber starts. Cleared when it starts.</summary>
-    private object? _body;
+    /// <summary>
+    /// The body until the fiber starts, then the box of its state machine from
+    /// the first suspension.
+    /// </summary>
+    private object? _bodyOrBox;
 
     /// <summary>The context the fiber starts with, until it ends.</summary>
     private object? _root;
 
-    /// <summary>The body's value task while it is suspended.</summary>
-    private ValueTask<T> _pending;
-
     internal FiberCore(object body, object? inherited)
     {
-        _body = body;
+        _bodyOrBox = body;
         _root = inherited;
     }
 
-    /// <summary>Run the body, and settle from the value task it returns.</summary>
-    private protected virtual void RunBody(object body) => Settle(((Func<ValueTask<T>>)body)());
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static FiberCore<T>? TakeSpawning()
+    {
+        ref var slot = ref t_spawning;
+        var core = slot;
+        if (core is not null) slot = null;
+        return core;
+    }
+
+    /// <summary>Runs the body, and settles from what it returns.</summary>
+    private protected virtual void RunBody(object body) => RunFiber((Func<Fiber<T>>)body);
+
+    private void RunFiber(Func<Fiber<T>> body)
+    {
+        t_spawning = this;
+        Fiber<T> fiber;
+        try
+        {
+            fiber = body();
+        }
+        finally
+        {
+            t_spawning = null;
+        }
+
+        // The body's builder took this core, and completes it.
+        if (ReferenceEquals(fiber.Core, this)) return;
+
+        // The body is not itself a bjoroutine, and returned the fiber of a call.
+        SettleFrom(fiber);
+    }
+
+    private void SettleFrom(Fiber<T> fiber)
+    {
+        var source = fiber.Core;
+        if (source is null)
+        {
+            BodyEnded();
+            TrySetResult(fiber.Result);
+            return;
+        }
+
+        source.OnCompleted([NonUserCode] () =>
+        {
+            var outcome = source.Outcome;
+            BodyEnded();
+            if (outcome.IsError) TrySetException(outcome.Error!);
+            else TrySetResult(outcome.Value);
+        });
+    }
+
+    /// <summary>
+    /// The box that resumes this fiber. The first suspension boxes the state
+    /// machine. Every suspension captures the current context.
+    /// </summary>
+    internal IFiberResume GetResumeBox<TStateMachine>(ref TStateMachine stateMachine)
+        where TStateMachine : IAsyncStateMachine
+    {
+        if (_bodyOrBox is FiberStateMachineBox<TStateMachine> existing)
+        {
+            existing.Context = FiberContext.Current;
+            return existing;
+        }
+
+        var box = new FiberStateMachineBox<TStateMachine>
+        {
+            StateMachine = stateMachine,
+            Context = FiberContext.Current,
+        };
+        _bodyOrBox = box;
+        return box;
+    }
+
+    internal override void BodyEnded()
+    {
+        var root = _root;
+        _root = null;
+        if (root is IFiberContext context) context.FiberEnded();
+        if (FiberTrace.Enabled) FiberTrace.Ended(this);
+    }
+
+    void IThreadPoolWorkItem.Execute()
+    {
+        var body = _bodyOrBox;
+
+        // Cleared before the body runs: the box takes the same slot, and a
+        // long-lived promise must not pin the body.
+        _bodyOrBox = null;
+
+        var root = _root;
+        var prev = FiberContext.Current;
+        bool hasContextChange = !ReferenceEquals(prev, root);
+        if (hasContextChange) FiberContext.Current = root;
+        var prevFiber = FiberTrace.Enabled ? FiberTrace.EnterFiber(this) : null;
+
+        try
+        {
+            if (body is not null) RunBody(body);
+        }
+        catch (Exception e)
+        {
+            BodyEnded();
+            TrySetException(e);
+        }
+        finally
+        {
+            if (FiberTrace.Enabled) FiberTrace.LeaveFiber(prevFiber);
+            if (hasContextChange) FiberContext.Current = prev;
+            Scheduler.OnWorkItemComplete();
+        }
+    }
+}
+
+/// <summary>A spawned fiber whose body is a <c>Func&lt;ValueTask&lt;T&gt;&gt;</c>.</summary>
+[NonUserCode]
+internal class TaskFiberCore<T> : FiberCore<T>
+{
+    /// <summary>The body's value task while it is suspended.</summary>
+    private ValueTask<T> _pending;
+
+    internal TaskFiberCore(object body, object? inherited) : base(body, inherited) { }
+
+    private protected override void RunBody(object body) => Settle(((Func<ValueTask<T>>)body)());
 
     /// <summary>
     /// Lands now if the body completed, or when it completes. A callback
@@ -281,51 +408,13 @@ public class FiberCore<T> : Promise<T>, IThreadPoolWorkItem
         }
         catch (Exception e)
         {
-            Ended();
+            BodyEnded();
             TrySetException(e);
             return;
         }
 
-        Ended();
+        BodyEnded();
         TrySetResult(value);
-    }
-
-    private void Ended()
-    {
-        var root = _root;
-        _root = null;
-        if (root is IFiberContext context) context.FiberEnded();
-        if (FiberTrace.Enabled) FiberTrace.Ended(this);
-    }
-
-    void IThreadPoolWorkItem.Execute()
-    {
-        var body = _body;
-
-        // Cleared before the body runs: a long-lived promise must not pin it.
-        _body = null;
-
-        var root = _root;
-        var prev = FiberContext.Current;
-        bool hasContextChange = !ReferenceEquals(prev, root);
-        if (hasContextChange) FiberContext.Current = root;
-        var prevFiber = FiberTrace.Enabled ? FiberTrace.EnterFiber(this) : null;
-
-        try
-        {
-            if (body is not null) RunBody(body);
-        }
-        catch (Exception e)
-        {
-            Ended();
-            TrySetException(e);
-        }
-        finally
-        {
-            if (FiberTrace.Enabled) FiberTrace.LeaveFiber(prevFiber);
-            if (hasContextChange) FiberContext.Current = prev;
-            Scheduler.OnWorkItemComplete();
-        }
     }
 }
 
@@ -335,7 +424,7 @@ public class FiberCore<T> : Promise<T>, IThreadPoolWorkItem
 /// body starts, so the promise does not pin the spawn arguments.
 /// </summary>
 [NonUserCode]
-internal sealed class StatefulFiberCore<TState, T> : FiberCore<T>
+internal sealed class StatefulFiberCore<TState, T> : TaskFiberCore<T>
 {
     internal TState SpawnState;
 
@@ -397,7 +486,7 @@ public static class Foreign
 }
 
 [NonUserCode]
-public readonly struct ForeignAwaiter<T> : ICriticalNotifyCompletion
+public readonly struct ForeignAwaiter<T> : ICriticalNotifyCompletion, IFiberAwaiter
 {
     private readonly ConfiguredValueTaskAwaitable<T>.ConfiguredValueTaskAwaiter _inner;
 
@@ -421,10 +510,13 @@ public readonly struct ForeignAwaiter<T> : ICriticalNotifyCompletion
 
     public void UnsafeOnCompleted(Action continuation) =>
         _inner.UnsafeOnCompleted(ActionResume.Rent(continuation, null).AsAction());
+
+    // The box installs the fiber's context itself.
+    void IFiberAwaiter.ParkFiber(IFiberResume box) => _inner.UnsafeOnCompleted(box.MoveNextAction);
 }
 
 [NonUserCode]
-public readonly struct ForeignAwaiter : ICriticalNotifyCompletion
+public readonly struct ForeignAwaiter : ICriticalNotifyCompletion, IFiberAwaiter
 {
     private readonly ConfiguredValueTaskAwaitable.ConfiguredValueTaskAwaiter _inner;
 
@@ -448,4 +540,7 @@ public readonly struct ForeignAwaiter : ICriticalNotifyCompletion
 
     public void UnsafeOnCompleted(Action continuation) =>
         _inner.UnsafeOnCompleted(ActionResume.Rent(continuation, null).AsAction());
+
+    // The box installs the fiber's context itself.
+    void IFiberAwaiter.ParkFiber(IFiberResume box) => _inner.UnsafeOnCompleted(box.MoveNextAction);
 }

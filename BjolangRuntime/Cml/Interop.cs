@@ -54,7 +54,20 @@ public static class Bjo
     public static Promise<T> Spawn<T>(Func<ValueTask<T>> body, IFiberLanding? landing)
     {
         var inherited = FiberContext.ForChild();
-        var core = new FiberCore<T>(body, inherited);
+        var core = new TaskFiberCore<T>(body, inherited);
+        core.Landing = landing;
+        Scheduler.EnqueueSpawn(core);
+        return core;
+    }
+
+    /// <summary>
+    /// <see cref="Spawn{T}(Func{ValueTask{T}}, IFiberLanding)"/> for a
+    /// bjoroutine compiled to a state machine. A name of its own, because an
+    /// async lambda converts to both delegate types.
+    /// </summary>
+    public static Promise<T> SpawnFiber<T>(Func<Fiber<T>> body, IFiberLanding? landing = null)
+    {
+        var core = new FiberCore<T>(body, FiberContext.ForChild());
         core.Landing = landing;
         Scheduler.EnqueueSpawn(core);
         return core;
@@ -124,6 +137,29 @@ public static class Bjo
 
         WaitFor(p, fiber);
         return p.GetAwaiter().GetResult();
+    }
+
+    /// <summary>
+    /// <see cref="RunToCompletion{T}"/> for a bjoroutine compiled to a state
+    /// machine.
+    /// </summary>
+    public static T RunFiberToCompletion<T>(Func<Fiber<T>> body)
+    {
+        var key = FiberTrace.Enabled ? new object() : null;
+        var prevFiber = FiberTrace.Enabled ? FiberTrace.EnterFiber(key) : null;
+        Fiber<T> fiber;
+        try
+        {
+            fiber = body();
+        }
+        finally
+        {
+            if (FiberTrace.Enabled) FiberTrace.LeaveFiber(prevFiber);
+        }
+
+        if (fiber.Core is { IsCompleted: false } pending) WaitFor(pending, key);
+        if (key is not null) FiberTrace.Ended(key);
+        return fiber.GetAwaiter().GetResult();
     }
 
     /// <summary>

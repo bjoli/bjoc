@@ -500,6 +500,36 @@ public class Promise<T> : IEvent<Result<T>>,
     /// </summary>
     protected virtual void OnLanded(ExceptionDispatchInfo? error) { }
 
+    /// <summary>
+    /// Called by a bjoroutine's builder when the body has ended, before the
+    /// promise lands. A spawned fiber's promise reports the end to the fiber's
+    /// context.
+    /// </summary>
+    internal virtual void BodyEnded() { }
+
+    /// <summary>
+    /// Called by the single read of a called bjoroutine's outcome, after the
+    /// outcome is copied. <see cref="CalledFiber{TStateMachine, T}"/> returns
+    /// to its pool here. Any other promise ignores it.
+    /// </summary>
+    internal virtual void ReleaseAfterRead() { }
+
+    /// <summary>
+    /// Returns a completed promise to its initial state. The caller must hold
+    /// the only reference that is still read. The completing thread may store
+    /// <see cref="_drained"/> after this, which only a commit watcher reads.
+    /// </summary>
+    private protected void ResetForReuse()
+    {
+        _value = default!;
+        _error = null;
+        _pruneAt = 8;
+        _drained = false;
+        _hasCommit = false;
+        _claimed = 0;
+        Volatile.Write(ref _waiters, null);
+    }
+
     // ---- waiter registration ----------------------------------------------
 
     /// <summary>
@@ -951,7 +981,7 @@ internal sealed class PromiseValue<T> : IEvent<T>, INowable<T>
 }
 
 [NonUserCode]
-public readonly struct PromiseAwaiter<T> : ICriticalNotifyCompletion, ITraceAwaiter
+public readonly struct PromiseAwaiter<T> : ICriticalNotifyCompletion, IFiberAwaiter, ITraceAwaiter
 {
     private readonly Promise<T> _p;
     public PromiseAwaiter(Promise<T> p) => _p = p;
@@ -981,4 +1011,6 @@ public readonly struct PromiseAwaiter<T> : ICriticalNotifyCompletion, ITraceAwai
     // No ExecutionContext capture, by design. See FiberContext. The resume
     // installs the fiber's own context instead.
     public void UnsafeOnCompleted(Action continuation) => _p.OnCompleted(Resumes.Of(continuation, _p));
+
+    void IFiberAwaiter.ParkFiber(IFiberResume box) => _p.OnCompleted(box);
 }

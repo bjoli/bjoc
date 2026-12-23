@@ -54,6 +54,26 @@ public static class FnPorts {
         new FnOutputStream(write, flush, close);
 
     /// <summary>
+    /// <see cref="InputStream(Func{ValueTask{ByteChunk}}, Func{Unit})"/> for a
+    /// bjoroutine compiled to a state machine.
+    /// </summary>
+    public static Stream InputStream(Func<Fiber<ByteChunk>> read, Func<Unit> close) =>
+        new FnInputStream([NonUserCode] () => AsTask(read()), close);
+
+    /// <summary>
+    /// <see cref="OutputStream(Func{byte[], ValueTask{Unit}}, Func{ValueTask{Unit}}, Func{ValueTask{Unit}})"/>
+    /// for bjoroutines compiled to state machines.
+    /// </summary>
+    public static Stream OutputStream(Func<byte[], Fiber<Unit>> write, Func<Fiber<Unit>> flush, Func<Fiber<Unit>> close) =>
+        new FnOutputStream(
+            [NonUserCode] (bytes) => AsTask(write(bytes)),
+            [NonUserCode] () => AsTask(flush()),
+            [NonUserCode] () => AsTask(close()));
+
+    /// <summary>A call's outcome as a task. A call that has completed allocates nothing.</summary>
+    private static async ValueTask<T> AsTask<T>(Fiber<T> fiber) => await fiber;
+
+    /// <summary>
     /// Calls one of the port's functions.
     /// - A call that suspends returns with the function's own fiber context
     ///   still installed, from wherever it suspended. This restores the

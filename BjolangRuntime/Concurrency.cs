@@ -781,7 +781,7 @@ public static partial class BjolangRuntime {
     /// Forwards to whichever awaiter the sync ended up with, or to nothing at
     /// all when the rendezvous already happened.
     [NonUserCode]
-    public readonly struct SyncAwaiter<T> : System.Runtime.CompilerServices.ICriticalNotifyCompletion, ITraceAwaiter {
+    public readonly struct SyncAwaiter<T> : System.Runtime.CompilerServices.ICriticalNotifyCompletion, IFiberAwaiter, ITraceAwaiter {
         private const byte Ready_ = 0;
         private const byte Direct_ = 1;
         private const byte Event_ = 2;
@@ -909,6 +909,8 @@ public static partial class BjolangRuntime {
         /// The continuation the runtime suspends the fiber with. Its resume
         /// installs the fiber's context.
         public void UnsafeOnCompleted(System.Action k) => Park(Resumes.Of(k, FiberTrace.Enabled ? TraceTarget : null));
+
+        void IFiberAwaiter.ParkFiber(IFiberResume box) => Park(box);
 
         /// Never reached in the ready case: `IsCompleted` was true, and the
         /// await contract does not ask for a continuation then.

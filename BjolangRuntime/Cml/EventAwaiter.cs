@@ -76,7 +76,7 @@ internal interface ICancellableAwaiter
 /// on the other side of the channel can call <see cref="OnSync"/> concurrently.
 /// </summary>
 [NonUserCode]
-public sealed class EventAwaiter<T> : ICriticalNotifyCompletion, ICancellableAwaiter, IWrapHost
+public sealed class EventAwaiter<T> : ICriticalNotifyCompletion, IFiberAwaiter, ICancellableAwaiter, IWrapHost
 {
     /// <summary>Marks "already completed" so a late continuation runs immediately.</summary>
     private static readonly IResume Sentinel = new CompletedMarker();
@@ -307,6 +307,8 @@ public sealed class EventAwaiter<T> : ICriticalNotifyCompletion, ICancellableAwa
     /// reinstates it on resume.
     /// </summary>
     public void UnsafeOnCompleted(Action continuation) => Park(Resumes.Of(continuation, this));
+
+    void IFiberAwaiter.ParkFiber(IFiberResume box) => Park(box);
 
     /// <summary>The resume to run when the event completes.</summary>
     internal void Park(IResume continuation)

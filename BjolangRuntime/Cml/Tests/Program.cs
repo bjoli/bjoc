@@ -30,6 +30,7 @@ public static class Program
 
         CmlTests.RunAll();
         FiberTests.RunAll();
+        StateMachineTests.RunAll();
         SpawnBatchTests.RunAll();
         BytePortTests.RunAll();
         InputPortTextTests.RunAll();

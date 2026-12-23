@@ -831,6 +831,12 @@ public static partial class BjolangRuntime {
             return Bjo.Spawn(body, landing);
         }
 
+        /// <summary><see cref="Start{T}"/> for a bjoroutine compiled to a state machine.</summary>
+        internal Promise<T>? StartFiber<T>(System.Func<Fiber<T>> body, bool reports) {
+            if (!TryEnlist()) return null;
+            return Bjo.SpawnFiber(body, reports ? _reporting : _silent);
+        }
+
         /// <summary>
         /// Starts <paramref name="body"/> as a child that the scope waits for and
         /// whose failure is reported, not raised. Starts nothing if the scope is
@@ -838,12 +844,19 @@ public static partial class BjolangRuntime {
         /// </summary>
         internal void StartIgnored<T>(System.Func<ValueTask<T>> body, Promise<CancelReason>? token) {
             if (!TryEnlist()) return;
+            _ = Bjo.Spawn(body, IgnoredLandingFor(token));
+        }
 
-            var landing = ReferenceEquals(token, Token)
+        /// <summary><see cref="StartIgnored{T}"/> for a bjoroutine compiled to a state machine.</summary>
+        internal void StartIgnoredFiber<T>(System.Func<Fiber<T>> body, Promise<CancelReason>? token) {
+            if (!TryEnlist()) return;
+            _ = Bjo.SpawnFiber(body, IgnoredLandingFor(token));
+        }
+
+        private IgnoredLanding IgnoredLandingFor(Promise<CancelReason>? token) =>
+            ReferenceEquals(token, Token)
                 ? _ignored ??= new IgnoredLanding(this, token)
                 : new IgnoredLanding(this, token);
-            _ = Bjo.Spawn(body, landing);
-        }
 
         /// <summary>
         /// End the scope: cancel the children if something went wrong, then wait
@@ -1300,6 +1313,42 @@ public static partial class BjolangRuntime {
             _ = dynsubrestore_BANG(saved);
         }
     }
+
+    // -----------------------------------------------------------------------
+    // The spawn forms for a bjoroutine compiled to a state machine
+    //
+    // Each has the contract of the form without `Fiber` in its name.
+    // -----------------------------------------------------------------------
+
+    public static Promise<T> ScopeSpawnFiber<T>(System.Func<Fiber<T>> body) {
+        var child = RequireScope("bjo").StartFiber(body, reports: false);
+        if (child is not null) return child;
+
+        var stillborn = new Promise<T>();
+        stillborn.TrySetException(
+            new Bjolang.Runtime.Cancelled(CancelReason.ScopesubEnded.Instance));
+        return stillborn;
+    }
+
+    public static Unit ScopeSpawnUnitFiber<T>(System.Func<Fiber<T>> body) {
+        _ = RequireScope("spawn").StartFiber(body, reports: true);
+        return default;
+    }
+
+    public static Unit ScopeSpawnIgnoredFiber<T>(System.Func<Fiber<T>> body) {
+        RequireScope("bjo").StartIgnoredFiber(body, Dyn.Current.Cancel);
+        return default;
+    }
+
+    public static Unit ScopeSpawnDaemonFiber<T>(System.Func<Fiber<T>> body) {
+        var scope = RequireScope("spawn/daemon");
+        if (scope.IsClosed) return default;
+        _ = Bjo.SpawnFiber(body, new UnhandledReporter(scope.Token));
+        return default;
+    }
+
+    public static Unit ScopeSpawnDetachedFiber<T>(System.Func<Fiber<T>> body) =>
+        ScopeSpawnDetached([NonUserCode] async ValueTask<T> () => await body());
 
     // -----------------------------------------------------------------------
     // What `with-cancel`, `with-deadline` and `with-shield` expand to
@@ -1827,6 +1876,50 @@ public static partial class BjolangRuntime {
             _ = dynsubrestore_BANG(saved);
         }
     }
+
+    /// <summary>
+    /// `RunMainFiber` for a bjoroutine compiled to a state machine.
+    /// </summary>
+    public static async Fiber<T> RunMainBjoroutine<T>(System.Func<Fiber<T>> body) {
+        RunInvariant();
+        InstallStandardPorts();
+
+        var scope = OpenMainScope();
+        var saved = scopesubpush_BANG(scope);
+        Bjolang.Runtime.MainExit.Started(scope);
+        try {
+            T answer;
+            try {
+                answer = await body();
+            } catch (System.Exception e) {
+                Bjolang.Runtime.MainExit.Failed(e);
+                try {
+                    await Foreign.Of(FiberContext.Current, scope.Close(new Option<System.Exception>(e)));
+                } finally {
+                    Bjolang.Runtime.MainExit.Closed();
+                }
+                if (InterruptedBy(e)) return ExitInterrupted<T>();
+                throw;
+            }
+
+            Bjolang.Runtime.MainExit.Returned();
+            try {
+                await Foreign.Of(FiberContext.Current, scope.Close(default));
+            } finally {
+                Bjolang.Runtime.MainExit.Closed();
+            }
+            return Bjolang.Runtime.MainExit.Interrupted ? ExitInterrupted<T>() : answer;
+        } finally {
+            _ = dynsubrestore_BANG(saved);
+        }
+    }
+
+    /// <summary>
+    /// `RunMainBjoroutine` for a `main` whose result is not the exit code: the
+    /// result is discarded and the exit code is 0.
+    /// </summary>
+    public static Fiber<int> RunMainBjoroutineUnit<T>(System.Func<Fiber<T>> body) =>
+        RunMainBjoroutine([NonUserCode] async Fiber<int> () => { _ = await body(); return 0; });
 
     /// <summary>
     /// The entry point for an ordinary `main`.
