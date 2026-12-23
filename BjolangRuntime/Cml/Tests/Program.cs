@@ -42,6 +42,7 @@ public static class Program
         WrapChooseTests.RunAll();
         NackEventTests.RunAll();
         PollTests.RunAll();
+        WorkersTests.RunAll();
         SpawnTests.RunAll();
         if (OperatingSystem.IsLinux()) JobTests.RunAll();
 

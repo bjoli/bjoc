@@ -13,6 +13,7 @@
 
 using System;
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Threading;
 
@@ -37,7 +38,8 @@ namespace Bjoml;
 ///
 /// # The shape
 ///
-/// <see cref="Worker"/>s are Go's Ps: one per processor, each with a FIFO run
+/// <see cref="Worker"/>s are Go's Ps: one per processor, or as many as
+/// <c>BJO_WORKERS</c> in the environment says, each with a FIFO run
 /// queue of 256 items that its owner takes from the head and others steal half
 /// of, and a <c>runnext</c> slot for the item woken most recently, so that a
 /// fiber woken by a rendezvous runs next and on the same core. A worker takes
@@ -96,8 +98,19 @@ internal static class Workers
     /// thief waits before taking a running worker's runnext. Go waits 3 µs.
     private const int RunnextGraceSpins = 100;
 
-    private static readonly int s_procs = Math.Max(1, Environment.ProcessorCount);
-    private static readonly Worker[] s_workers = CreateWorkers(s_procs * 4);
+    /// The most workers that `BJO_WORKERS` can ask for.
+    private const int MaxInitialWorkers = 1024;
+
+    /// The number of workers at the start.
+    private static readonly int s_procs =
+        InitialWorkers(Environment.GetEnvironmentVariable("BJO_WORKERS"), Environment.ProcessorCount);
+
+    /// Room for the workers that <see cref="Monitor"/> adds. A low
+    /// `BJO_WORKERS` does not lower it: blocked items need as many workers
+    /// as before.
+    private static readonly Worker[] s_workers =
+        CreateWorkers(Math.Max(s_procs, Environment.ProcessorCount) * 4);
+
     private static readonly ConcurrentQueue<IThreadPoolWorkItem> s_global = new();
 
     /// <summary>
@@ -126,6 +139,17 @@ internal static class Workers
     private static int s_monitorStarted;
 
     [ThreadStatic] private static Worker? t_worker;
+
+    /// <summary>
+    /// The number of workers to start with, from the value of
+    /// <c>BJO_WORKERS</c>: a positive decimal integer, at most
+    /// <see cref="MaxInitialWorkers"/>. Returns <paramref name="processors"/>
+    /// for any other value, and when the variable is not set.
+    /// </summary>
+    internal static int InitialWorkers(string? text, int processors) =>
+        int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out int n) && n > 0
+            ? Math.Min(n, MaxInitialWorkers)
+            : Math.Max(1, processors);
 
     private static Worker[] CreateWorkers(int n)
     {

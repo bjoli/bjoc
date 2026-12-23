@@ -2904,6 +2904,32 @@ about 880 ms.
 161-183 against 223-245, spawn burst about 200 against about 197 (136 B
 against 152 B).
 
+**Fewer workers than processors — `BJO_WORKERS`, default unchanged.** Since
+runtime async, `bench/service` in a closed loop is slower with 24 workers than
+with 14, on 24 hardware threads. With only the number of workers changed:
+
+    workers    wall          CPU          p99
+    24         319-342 ms    6.6 s        2.6 ms
+    18         295 ms        5.2 s        3.0 ms
+    14         273-281 ms    3.9-4.4 s    1.8 ms
+
+With the builder the wall time was the same from 18 to 24. At 24 workers, 20
+to 30% of the cycles are idle workers looking for work, against 4% with the
+builder. In an open loop, a million requests a second from 10000 clients, p99
+is 16-17 ms with 14, 18 or 24 workers, and was 8 ms with the builder.
+
+One worker per processor stays the default: this is one program on one
+machine, and a program that computes needs every processor.
+
+Measured, and not changed:
+
+- `AnyWork` counts the `runnext` of other workers, which a pump mostly may not
+  take, so 87% of the pumps that give up start again at once. Counting only
+  the queues: about -5% wall and CPU, close to the noise, and nothing at a
+  fixed rate.
+- No clear gain from the number of spin rounds, a cap on spinners, or an
+  inline budget of 8 or 128.
+
 ---
 
 ### A `choose` polls its branches before it publishes them — kept
