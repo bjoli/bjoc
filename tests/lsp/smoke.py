@@ -1877,6 +1877,137 @@ def acting(server, tmp):
     server.diagnostics_after("textDocument/didClose", uri)
 
 
+# What a client is told of an action: the errors it is for, whether it is the
+# one to apply without asking, and the kinds of action it asks for.
+DEFINER = """(export defadder)
+(import (std syntax-match))
+
+(def/macro (defadder form inject compare)
+  (syntax-match form
+    ((_ name n) #'(defun (,name x) (+ x ,n)))))
+"""
+
+DEFINED = """(import (std prelude))
+(import "definer.bjo")
+
+(defadder add-two 2)
+
+(defun (twice n) (* 2 n))
+
+(: (-> int int))
+(defun (signed n) n)
+
+(defun (thrice n)
+  (string-append "a" (int->string (* 3 n))))
+"""
+
+ONE_LACKING = """(import (std prelude))
+
+(defun (twice n) (* 2 n))
+"""
+
+UNBOUND = """(import (std prelude))
+
+(def/mutable seen (hashset-empty))
+
+(: main (-> (IArray string) int))
+(defun (main args)
+  (sort-of-thing seen))
+"""
+
+
+def kinds_of_action(server, tmp):
+    def open_(name, text):
+        path = os.path.join(tmp, name)
+        uri = "file://" + path
+        with open(path, "w") as f:
+            f.write(text)
+        return uri, server.diagnostics_after("textDocument/didOpen", uri, text)
+
+    def actions(uri, text, needle, offset=1, diagnostics=(), only=None):
+        at = position_of(text, needle, 0, offset)
+        context = {"diagnostics": list(diagnostics)}
+        if only is not None:
+            context["only"] = only
+        params = {"textDocument": {"uri": uri}, "range": {"start": at, "end": at}, "context": context}
+        return server.send("textDocument/codeAction", params, request=True)["result"] or []
+
+    def titles(found):
+        return [a["title"] for a in found]
+
+    # The diagnostics an action is for, and whether it is preferred.
+    uri, found = open_("two-matches.bjo", INCOMPLETE)
+    for needle in ["(match s", "(match o"]:
+        start = position_of(INCOMPLETE, needle, 0, 0)
+        clauses = actions(uri, INCOMPLETE, needle, 1, found)
+        expect(f"action kinds: the clauses {needle} lacks are for its error alone, and preferred",
+               [[d["range"]["start"] for d in a.get("diagnostics", [])] for a in clauses] == [[start]]
+               and all(a["diagnostics"][0] in found and a.get("isPreferred") for a in clauses), clauses)
+    clauses = actions(uri, INCOMPLETE, "(match s", 1)
+    expect("action kinds: an action names no diagnostic that the client did not send",
+           clauses != [] and all("diagnostics" not in a for a in clauses), clauses)
+    server.diagnostics_after("textDocument/didClose", uri)
+
+    uri, found = open_("unbound.bjo", UNBOUND)
+    expect("action kinds: both unbound names are reported", len(found) == 2, found)
+    imports = actions(uri, UNBOUND, "(hashset-empty", 2, found)
+    expect("action kinds: an import is for the error that names what it imports",
+           imports != [] and all([d["message"] for d in a.get("diagnostics", [])] == ["Unbound variable: hashset-empty"]
+                                 for a in imports), imports)
+    expect("action kinds: the import of the only module is preferred, that of the name alone is not",
+           [(a["title"], a.get("isPreferred", False)) for a in imports]
+           == [("Import (std hashset)", True), ("Import hashset-empty from (std hashset)", False)], imports)
+    server.diagnostics_after("textDocument/didClose", uri)
+
+    uri, found = open_("filling.bjo", HOLES)
+    fills = actions(uri, HOLES, "(list-foldl _", 12, found)
+    expect("action kinds: what fills a hole is for the hole's error, and none is preferred",
+           fills != [] and all([d["message"][:7] for d in a.get("diagnostics", [])] == ["Hole at"]
+                               and "isPreferred" not in a for a in fills), fills)
+
+    # The kinds a client asks for.
+    expect("action kinds: asked for quick fixes, those are returned",
+           actions(uri, HOLES, "(list-foldl _", 12, only=["quickfix"]) == actions(uri, HOLES, "(list-foldl _", 12))
+    expect("action kinds: asked for refactorings, no quick fix is returned",
+           actions(uri, HOLES, "(list-foldl _", 12, only=["refactor"]) == [])
+    server.diagnostics_after("textDocument/didClose", uri)
+
+    # Every missing signature at once.
+    with open(os.path.join(tmp, "definer.bjo"), "w") as f:
+        f.write(DEFINER)
+    uri, _ = open_("defined.bjo", DEFINED)
+    every = "Write the 2 missing signatures"
+    found = actions(uri, DEFINED, "(defun (twice", 1)
+    expect("action kinds: at a function without a signature, all of them are offered too",
+           [a["kind"] for a in found if a["title"] == every] == ["source.addMissingSignatures"] and len(found) == 2,
+           titles(found))
+    expect("action kinds: no signature is offered above a macro call",
+           actions(uri, DEFINED, "(defadder", 1) == [], actions(uri, DEFINED, "(defadder", 1))
+    for only in ["source", "source.addMissingSignatures"]:
+        found = actions(uri, DEFINED, "(import (std", 1, only=[only])
+        expect(f"action kinds: asked for {only}, all signatures are offered anywhere", titles(found) == [every], found)
+    expect("action kinds: asked for another source action, none is",
+           actions(uri, DEFINED, "(defun (twice", 1, only=["source.organizeImports"]) == [])
+    fixed = applied(DEFINED, found[0]["edit"]["changes"][uri] if found else [])
+    expect("action kinds: each signature goes above its definition",
+           "\n(: (-> (int %a) (int %a)))\n(defun (twice n)" in fixed
+           and "\n(: (-> int string))\n(defun (thrice n)" in fixed and fixed.count("(: (->") == 3, fixed)
+    server.change(uri, fixed, 2)
+    after = server.next_diagnostics(uri)
+    expect("action kinds: with them written, the file checks",
+           not any(d["severity"] == 1 for d in after), after)
+    expect("action kinds: and none is missing",
+           actions(uri, fixed, "(import (std", 1, only=["source"]) == [])
+    server.diagnostics_after("textDocument/didClose", uri)
+
+    uri, _ = open_("one-lacking.bjo", ONE_LACKING)
+    found = titles(actions(uri, ONE_LACKING, "(defun (twice", 1))
+    expect("action kinds: one missing signature is offered once", len(found) == 1, found)
+    found = titles(actions(uri, ONE_LACKING, "(import", 1, only=["source"]))
+    expect("action kinds: asked for source actions, it is offered anywhere", found == ["Write the missing signature"], found)
+    server.diagnostics_after("textDocument/didClose", uri)
+
+
 CHAIN_MACROS = """;; Two macros, one expanding to the other.
 (import (std syntax-match))
 
@@ -2132,6 +2263,8 @@ with tempfile.TemporaryDirectory() as tmp:
         referencing(server, tmp)
     if wanted("acting"):
         acting(server, tmp)
+    if wanted("kinds_of_action"):
+        kinds_of_action(server, tmp)
     if wanted("expanding"):
         expanding(server, tmp)
 

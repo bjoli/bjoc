@@ -23,26 +23,57 @@
 ;;   above the definition: the type its body gives it.
 ;; - Import a name that nothing in the file defines, from each module that
 ;;   exports it (`(bjoc lsp imports)`).
-;; - The others are from the file's last check (`(bjoc lsp fixes)`), and are
-;;   offered only while the text is still what was checked.
+;; - Write the signature of every such function in the file, a source action:
+;;   offered where one of several is, and anywhere to a client that asks for
+;;   source actions.
+;; - All but the imports are from the file's last check (`(bjoc lsp fixes)`),
+;;   and are offered only while the text is still what was checked.
+;; - An action names the diagnostics it is for, of those the client sent.
 
-(export actions-json)
+(export actions-json signatures-kind)
 
 (import (std prelude))
 (import (only (text json) Json))
 (import (only (bjoc parse-forms) ident-sym?))
+(import (only (bjoc lexer) symbol-char-code?))
 (import (bjoc lsp rpc))
 (import (bjoc lsp text))
 (import (only (bjoc lsp symbols) rng-of forms-of))
 (import (only (bjoc lsp types) checked-text))
 (import (bjoc lsp fixes))
-(import (only (bjoc lsp imports) edit-range edit-text imports-for))
+(import (only (bjoc lsp imports)
+              edit-range
+              edit-text
+              fix-title
+              fix-edit
+              fix-name
+              fix-uses
+              fix-sole?
+              imports-for))
 
-;; An edit to offer. `range`: the text to replace, or an empty range to
-;; insert at.
+;; The kind of the action that writes every missing signature.
+(: string)
+(def signatures-kind "source.addMissingSignatures")
+
+;; A replacement of the text at `range`, or an insertion at an empty one.
+(type (: Edit (Record (: range Rng)
+                      (: new-text string))))
+
+;; Edits to offer.
+;; - `solves`: the client's diagnostics that the action is for.
+;; - `preferred?`: whether it is the one sensible fix of those, which an
+;;   editor may apply without asking.
 (type (: Action (Record (: title string)
-                        (: range Rng)
-                        (: new-text string))))
+                        (: kind string)
+                        (: edits (List Edit))
+                        (: solves (List Json))
+                        (: preferred? bool))))
+
+;; An error that the client sent with its request: where it is, its message
+;; and the diagnostic as sent.
+(type (: Shown (Record (: range Rng)
+                       (: message string)
+                       (: sent Json))))
 
 ;; How many bindings that fit a hole are offered. The hole's message names
 ;; the rest of them.
@@ -70,21 +101,98 @@
 (: (-> Rng Rng))
 (defun (at-end r) (record-set r (sl (record-ref r el)) (sc (record-ref r ec))))
 
+;; The outermost list form that starts at line `l` and column `c` and whose
+;; head `head?` accepts.
+(: (-> int int (-> Syntax bool) (List Syntax) (Option Syntax)))
+(defun (form-at l c head? forms)
+  (loop (:for form forms)
+        (:let found (match form
+                      ((SList (Cons h _)) #:when (and (= (record-ref (rng-of form) sl) l)
+                                                      (= (record-ref (rng-of form) sc) c)
+                                                      (head? h))
+                       (Some form))
+                      ((SList items) #:when (rng-contains? (rng-of form) l c)
+                       (form-at l c head? items))
+                      (_ None)))
+        (:finish (some? found) found)
+    => None))
+
 ;; The `(match ...)` form that starts at line `l` and column `c`: its
 ;; scrutinee, its clauses and where it is.
 (: (-> int int (List Syntax) (Option (Tuple Syntax (List Syntax) Rng))))
 (defun (match-at l c forms)
-  (loop (:for form forms)
-        (:let found (match form
-                      ((SList (Cons h (Cons scrutinee clauses)))
-                       #:when (and (ident-sym? h 'match)
-                                   (= (record-ref (rng-of form) sl) l)
-                                   (= (record-ref (rng-of form) sc) c))
-                       (Some (Tuple scrutinee clauses (rng-of form))))
-                      ((SList items) (match-at l c items))
-                      (_ None)))
-        (:finish (some? found) found)
-    => None))
+  (match (form-at l c #(ident-sym? & 'match) forms)
+    ((Some form)
+     (match form
+       ((SList (Cons _ (Cons scrutinee clauses))) (Some (Tuple scrutinee clauses (rng-of form))))
+       (_ None)))
+    (None None)))
+
+;; Whether a function's definition is written at line `l` and column `c`. A
+;; macro call that makes one is not: no signature can go above it.
+(: (-> int int (List Syntax) bool))
+(defun (definition-at? l c forms)
+  (some? (form-at l c (fun (h) (any? #(ident-sym? h &) '(defun defbjo defbjouble))) forms)))
+
+;; The errors among the diagnostics in `context`, a request's `context`.
+(: (-> Json (List Shown)))
+(defun (errors-shown context)
+  (match (jref context '("diagnostics"))
+    ((Some (JsonArr sent))
+     {listing (Shown (range (Rng (file "") (sl (+ sl 1)) (sc sc) (el (+ el 1)) (ec ec)))
+                     (message message)
+                     (sent d))
+              (:for d sent)
+              (:when (= (option-ref-or (jint-at d '("severity")) 1) 1))
+              (:when-let (Some message) (jstring-at d '("message")))
+              (:when-let (Some sl) (jint-at d '("range" "start" "line")))
+              (:when-let (Some sc) (jint-at d '("range" "start" "character")))
+              (:when-let (Some el) (jint-at d '("range" "end" "line")))
+              (:when-let (Some ec) (jint-at d '("range" "end" "character")))})
+    (_ '())))
+
+;; The diagnostics of `errors` that start where `r` does and whose message
+;; holds `said`.
+(: (-> (List Shown) Rng string (List Json)))
+(defun (starting-at errors r said)
+  {listing (record-ref e sent)
+           (:for e errors)
+           (:let at (record-ref e range))
+           (:when (and (= (record-ref at sl) (record-ref r sl))
+                       (= (record-ref at sc) (record-ref r sc))
+                       (string-contains? (record-ref e message) said)))})
+
+;; Whether `message` holds `name` as a whole name.
+(: (-> string string bool))
+(defun (says-name? message name)
+  (def chars (string->vec message))
+  (def wanted (string->vec name))
+  (def n (vec-length wanted))
+  (: (-> int bool))
+  (defun (boundary? i)
+    (or (< i 0) (>= i (vec-length chars)) (not (symbol-char-code? (char->int (vec-ref chars i))))))
+  (loop (:for i (range 0 (+ 1 (- (vec-length chars) n))))
+        (:finish (and (boundary? (- i 1)) (boundary? (+ i n)) (= (vec-slice chars i n) wanted)) #t)
+    => #f))
+
+;; The diagnostics of `errors` that name `name` and cover one of `uses`.
+(: (-> (List Shown) string (List Rng) (List Json)))
+(defun (naming errors name uses)
+  (: (-> Rng Rng bool))
+  (defun (covers? range use)
+    (rng-contains? range (record-ref use sl) (record-ref use sc)))
+  {listing (record-ref e sent)
+           (:for e errors)
+           (:when (and (any? #(covers? (record-ref e range) &) uses)
+                       (says-name? (record-ref e message) name)))})
+
+;; Whether a client that asks for the kinds `only` wants an action of
+;; `kind`: a kind includes its subkinds, `source` includes `source.fixAll`,
+;; and the empty one includes all. No kinds asks for every action.
+(: (-> (List string) string bool))
+(defun (wants? only kind)
+  (or (list-empty? only)
+      (any? #(or (= & "") (= & kind) (string-starts-with? kind (string-append & "."))) only)))
 
 ;; The parameters a `fun` of `n` of them is written with.
 (: (-> int (List string)))
@@ -107,8 +215,11 @@
 
 ;; The actions for the code from `first` to `last`, each a line from 1 and
 ;; a column, of `path`, whose text is `text`, as the last check left it.
-(: (-> string string (Tuple int int) (Tuple int int) (List Action)))
-(defun (actions-at path text first last)
+;; - `errors` are those the client sent.
+;; - With `every-signature?`, the action that writes every missing signature
+;;   is offered wherever the code is.
+(: (-> string string (Tuple int int) (Tuple int int) (List Shown) bool (List Action)))
+(defun (actions-at path text first last errors every-signature?)
   (def facts (fixes-of path))
   (def forms (option-ref-or (forms-of path text) '()))
   (def clauses
@@ -129,13 +240,15 @@
                                                (string-append/3 "Add the "
                                                                 (int->string (list-length several))
                                                                 " missing clauses"))))
-                                     (range after)
-                                     (new-text (string-join-list
-                                                (loop (:for p patterns)
-                                                      (:acc out (listing (str "\n" (spaces column) "("
-                                                                              p " _)")))
-                                                  => out)
-                                                "")))))
+                                     (kind "quickfix")
+                                     (edits (list (Edit (range after)
+                                                        (new-text (string-join-list
+                                                                   {listing (str "\n" (spaces column)
+                                                                                 "(" p " _)")
+                                                                            (:for p patterns)}
+                                                                   "")))))
+                                     (solves (starting-at errors r "does not cover every value"))
+                                     (preferred? #t))))
       => out))
   (def fills
     (loop (:for h (record-ref facts holes))
@@ -155,60 +268,113 @@
           (:subloop)
           (:for filler (distinct (list-append fits (list-append (hole-constructors h) functions))))
           (:acc out (listing (Action (title (string-append "Fill with " filler))
-                                     (range r)
-                                     (new-text filler))))
+                                     (kind "quickfix")
+                                     (edits (list (Edit (range r) (new-text filler))))
+                                     (solves (starting-at errors r "Hole"))
+                                     ;; The type fits, which does not make it right.
+                                     (preferred? #f))))
       => out))
+  (: (-> SignatureAt Edit))
+  (defun (writing s)
+    (def r (signature-range s))
+    (Edit (range (at-start r))
+          (new-text (string-append/3 (signature-text s) "\n" (spaces (record-ref r sc))))))
+  (: (-> SignatureAt bool))
+  (defun (writable? s)
+    (def r (signature-range s))
+    (definition-at? (record-ref r sl) (record-ref r sc) forms))
   ;; Offered on the definition's first line, where the diagnostic is, and
   ;; not in its body.
-  (def signatures
+  (def here
     (loop (:for s (record-ref facts signatures))
           (:let r (signature-range s))
           (:when (and (touches? r first last)
                       (= (match first ((Tuple l _) l)) (record-ref r sl))
-                      (string-starts-with? (slice-of text r) "(")))
+                      (writable? s)))
           (:acc out (listing (Action (title (string-append "Write the signature " (signature-text s)))
-                                     (range (at-start r))
-                                     (new-text (string-append/3 (signature-text s)
-                                                                "\n"
-                                                                (spaces (record-ref r sc)))))))
+                                     (kind "quickfix")
+                                     (edits (list (writing s)))
+                                     (solves '())
+                                     (preferred? #f))))
       => out))
-  (list-append clauses (list-append fills signatures)))
+  (def all
+    (if (or every-signature? (not (list-empty? here)))
+        {listing s (:for s (record-ref facts signatures)) (:when (writable? s))}
+        '()))
+  (def count (list-length all))
+  (def every
+    (if (> count (if every-signature? 0 1))
+        (list (Action
+               (title (if (= count 1)
+                          "Write the missing signature"
+                          (string-append/3 "Write the " (int->string count) " missing signatures")))
+               (kind signatures-kind)
+               (edits (list-map writing all))
+               (solves '())
+               (preferred? #f)))
+        '()))
+  (list-append clauses (list-append fills (list-append here every))))
+
+;; `a` as a `CodeAction` with its edit, of the file at `uri`.
+(: (-> string Action Json))
+(defun (action-json uri a)
+  (def edits
+    {listing (jobj (list (Tuple "range" (range->json (record-ref e range)))
+                         (Tuple "newText" (jstr (record-ref e new-text)))))
+             (:for e (record-ref a edits))})
+  (def fields
+    (list (Tuple "title" (jstr (record-ref a title)))
+          (Tuple "kind" (jstr (record-ref a kind)))
+          (Tuple "edit" (jobj (list (Tuple "changes" (jobj (list (Tuple uri (jarr edits))))))))))
+  (def solves
+    (match (record-ref a solves)
+      (Nil '())
+      (some-of (list (Tuple "diagnostics" (jarr some-of))))))
+  (def preferred (if (record-ref a preferred?) (list (Tuple "isPreferred" (jbool #t))) '()))
+  (jobj (list-append fields (list-append solves preferred))))
 
 ;; The `textDocument/codeAction` result for the span from `first` to `last`,
 ;; LSP positions as a line from 0 and a character, of the file at `uri`,
 ;; whose text is `text`.
+;; - `context` is the request's: the diagnostics the client shows there, and
+;;   in `only` the kinds of action it asks for, when it asks for some.
 ;; - A file that the last check found no error in lacks no import.
-(: (-> string string (Tuple int int) (Tuple int int) Json))
-(defun (actions-json uri text first last)
+(: (-> string string (Tuple int int) (Tuple int int) Json Json))
+(defun (actions-json uri text first last context)
   (def path (uri->path uri))
   (: (-> (Tuple int int) (Tuple int int)))
   (defun (from-1 p)
     (match p ((Tuple l c) (Tuple (+ l 1) c))))
+  (def only
+    (match (jref context '("only"))
+      ((Some (JsonArr kinds))
+       (loop (:for k kinds)
+             (:when-let (Some kind) (jstring-at k '()))
+             (:acc out (listing kind))
+         => out))
+      (_ '())))
+  (def errors (errors-shown context))
   (def current?
     (match (checked-text path)
       ((Some seen) (= seen text))
       (None #f)))
-  (def from-check (if current? (actions-at path text (from-1 first) (from-1 last)) '()))
+  ;; Whether the client asks for source actions by name.
+  (def source? (any? #(and (not (= & "")) (wants? (list &) signatures-kind)) only))
+  (def from-check
+    (if current? (actions-at path text (from-1 first) (from-1 last) errors source?) '()))
   (def from-imports
-    (if (and current? (not (record-ref (fixes-of path) failed?)))
+    (if (or (not (wants? only "quickfix")) (and current? (not (record-ref (fixes-of path) failed?))))
         '()
-        (loop (:for (Tuple title edit)
-                    (imports-for path text #(touches? & (from-1 first) (from-1 last))))
-              (:acc out (listing (Action (title title)
-                                         (range (edit-range edit))
-                                         (new-text (edit-text edit)))))
+        (loop (:for f (imports-for path text #(touches? & (from-1 first) (from-1 last))))
+              (:let edit (fix-edit f))
+              (:acc out (listing (Action (title (fix-title f))
+                                         (kind "quickfix")
+                                         (edits (list (Edit (range (edit-range edit))
+                                                            (new-text (edit-text edit)))))
+                                         (solves (naming errors (fix-name f) (fix-uses f)))
+                                         (preferred? (fix-sole? f)))))
           => out)))
-  (def actions (list-append from-check from-imports))
-  (jarr
-   (loop (:for a actions)
-         (:let edit (jobj (list (Tuple "range" (range->json (record-ref a range)))
-                                (Tuple "newText" (jstr (record-ref a new-text))))))
-         (:acc out (listing
-                    (jobj (list (Tuple "title" (jstr (record-ref a title)))
-                                (Tuple "kind" (jstr "quickfix"))
-                                (Tuple "edit"
-                                       (jobj (list (Tuple "changes"
-                                                          (jobj (list (Tuple
-                                                                       uri
-                                                                       (jarr (list edit)))))))))))))
-     => out)))
+  (jarr (loop (:for a (list-append from-check from-imports))
+              (:when (wants? only (record-ref a kind)))
+              (:acc out (listing (action-json uri a)))
+          => out)))
