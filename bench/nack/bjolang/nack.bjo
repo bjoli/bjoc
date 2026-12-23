@@ -1,0 +1,351 @@
+;; This Source Code Form is subject to the terms of the Mozilla Public
+;; License, v. 2.0. If a copy of the MPL was not distributed with this
+;; file, You can obtain one at http://mozilla.org/MPL/2.0/.
+;;
+;; As a special exception to the Mozilla Public License, version 2.0, if you
+;; compile your application source code and portions of this software are
+;; embedded into the generated object code or executable form as a normal
+;; consequence of the compilation process (such as inline functions,
+;; templates, generics, or macros), you may redistribute such embedded portions
+;; in such object code or executable form without complying with the source code
+;; availability requirements or notice obligations of Section 3 of the MPL 2.0.
+;;
+;; A deadline and a withdrawn request, against bench/nack/go/main.go, whose
+;; header has the specification. Same servers, same counts, same work.
+;;
+;;     nack MODE [REPS [CLIENTS [REQUESTS]]]
+;;
+;; The modes:
+;;
+;; - within: `(within d ev)`, a function that takes any event.
+;; - within-inline: the same `choose`, written in the `sync`.
+;; - nack: `within` of `(pool-get p)`, an event built on `with-nack`.
+;; - race: `within` of a `choose` of two `pool-get`s.
+;;
+;; A post to a full inbox drops the request, where a send on Go's channel
+;; waits. dropped counts them, and must be 0.
+
+(import (std prelude))
+(import (std inbox))
+(import (std mutable deque))
+(import (std mutable vec))
+
+(import/class
+  (Exception (: System.Exception))
+  (ArgumentException (: System.ArgumentException (-> string ArgumentException)))
+  (Process (: System.Diagnostics.Process))
+  (TimeSpan (: System.TimeSpan)))
+
+(import/extern
+  (gc-collect (: System.GC.Collect (-> void)))
+  (total-allocated (: System.GC.GetTotalAllocatedBytes (-> bool long)))
+  (gc-wait-finalizers (: System.GC.WaitForPendingFinalizers (-> void)))
+  (timestamp (: System.Diagnostics.Stopwatch.GetTimestamp (-> long)))
+  (stopwatch-frequency (: System.Diagnostics.Stopwatch.Frequency #:get))
+  (current-process (: System.Diagnostics.Process.GetCurrentProcess (-> Process)))
+  (processor-time (: System.Diagnostics.Process.TotalProcessorTime (-> Process TimeSpan) #:get))
+  (timespan-ms (: System.TimeSpan.TotalMilliseconds (-> TimeSpan double) #:get))
+  (gc-count (: System.GC.CollectionCount (-> int int)))
+  (gc-pause (: System.GC.GetTotalPauseDuration (-> TimeSpan))))
+
+(def servers 16)
+(def per-pool 8)
+(def key-space 16384)
+(def decode-work 100)
+(def serve-work 20)
+(def deadline (seconds 1))
+
+(type
+  (: Mode (Union Within WithinInline Nack Race))
+  (: Req (Record (: key int)
+                 (: reply (Chan int))))
+  (: Get (Record (: reply (Chan int))
+                 (: withdrawn (Event Unit))))
+  (: Pool (Record (: gets (Inbox Get))
+                  (: puts (Chan int))
+                  (: quit (Chan int))))
+  ;; What a pool did with the messages it can receive.
+  (: PoolMsg (Union (: Asked Get)
+                    (: Returned int)
+                    Quit))
+  (: PoolOut (Record (: free int)
+                     (: nacks int)))
+  (: ClientOut (Record (: samples (MutableVec long))
+                       (: timeouts int)
+                       (: work long))))
+
+(: (-> long long))
+(defun (ns-since t0)
+  (/ (* (- (timestamp) t0) 1000000000L) stopwatch-frequency))
+
+(: (-> long))
+(defun (cpu-ms)
+  (cast System.Int64 (timespan-ms (processor-time (current-process)))))
+
+(: (-> int int int))
+(defun (crunch n seed)
+  (let go ((i 0)
+           (x seed))
+    (if (= i n)
+        x
+        (go (+ i 1) (% (+ (* x 31) i) 1000003)))))
+
+(: (-> Duration (Event %a) (Event (Option %a))))
+(defun (within d ev)
+  (choose (wrap ev (fun (v) (Some v))) (wrap (timeout d) (fun (_) None))))
+
+;; ---------------------------------------------------------------------------
+;; The shards of mode within
+;; ---------------------------------------------------------------------------
+
+(: (-bjo-> (Chan Req) (Chan int) void))
+(defbjo (shard requests quit)
+  (let go ()
+    (match (sync (choose (wrap (chan-recv requests) (fun (r) (Some r)))
+                         (wrap (chan-recv quit) (fun (_) None))))
+      ((Some r)
+       (sync (chan-send (record-ref r reply) (crunch serve-work (record-ref r key))))
+       (go))
+      (None unit))))
+
+(: (-bjo-> (Chan Req) int (Option int)))
+(defbjo (request requests key)
+  (def reply (make-chan))
+  (sync (chan-send requests (Req (key key) (reply reply))))
+  (sync (within deadline (chan-recv reply))))
+
+(: (-bjo-> (Chan Req) int (Option int)))
+(defbjo (request-inline requests key)
+  (def reply (make-chan))
+  (sync (chan-send requests (Req (key key) (reply reply))))
+  (sync (choose (wrap (chan-recv reply) (fun (v) (Some v)))
+                (wrap (timeout deadline) (fun (_) None)))))
+
+;; ---------------------------------------------------------------------------
+;; The pools
+;; ---------------------------------------------------------------------------
+
+;; A connection from `p`. If the event loses, the pool keeps the connection.
+(: (-> Pool (Event int)))
+(defun (pool-get p)
+  (with-nack
+    (fun (nack)
+      (def reply (make-chan))
+      (ignore (inbox-post! (record-ref p gets) (Get (reply reply) (withdrawn nack))))
+      (chan-recv reply))))
+
+;; Whether the borrower took the connection.
+(: (-bjo-> Get int bool))
+(defbjo (offer g conn)
+  (sync (choose (wrap (chan-send (record-ref g reply) conn) (fun (_) #t))
+                (wrap (record-ref g withdrawn) (fun (_) #f)))))
+
+;; Offers `conn` to those waiting, in order. Returns whether one took it, and
+;; how many had withdrawn.
+(: (-bjo-> (Deque Get) int (Tuple bool int)))
+(defbjo (hand-over waiting conn)
+  (let go ((refused 0))
+    (match (deque-try-pop-first! waiting)
+      ((Some g)
+       (if (offer g conn)
+           (Tuple #t refused)
+           (go (+ refused 1))))
+      (None (Tuple #f refused)))))
+
+(: (-bjo-> int Pool PoolOut))
+(defbjo (serve id p)
+  (def conns (mutablevec-with-capacity per-pool))
+  (loop (:for i (range 0 per-pool))
+        (:do (mutablevec-add! conns (+ (* id per-pool) i))))
+  (def waiting (deque))
+  (let go ((nacks 0))
+    (match (sync (choose (wrap (inbox-recv (record-ref p gets)) (fun (g) (Asked g)))
+                         (wrap (chan-recv (record-ref p puts)) (fun (c) (Returned c)))
+                         (wrap (chan-recv (record-ref p quit)) (fun (_) Quit))))
+      ((Asked g)
+       (def n (mutablevec-length conns))
+       (cond
+         ((= n 0)
+          (deque-push-back! waiting g)
+          (go nacks))
+         ((offer g (mutablevec-ref conns (- n 1)))
+          (mutablevec-remove-at! conns (- n 1))
+          (go nacks))
+         (else (go (+ nacks 1)))))
+      ((Returned c)
+       (def (Tuple taken refused) (hand-over waiting c))
+       (unless taken
+         (mutablevec-add! conns c))
+       (go (+ nacks refused)))
+      (Quit (PoolOut (free (mutablevec-length conns)) (nacks nacks))))))
+
+;; Works with the connection and returns it.
+(: (-bjo-> (Vec Pool) (Option int) int (Option int)))
+(defbjo (use pools conn key)
+  (match conn
+    ((Some c)
+     (def w (crunch serve-work key))
+     (sync (chan-send (record-ref (vec-ref pools (/ c per-pool)) puts) c))
+     (Some w))
+    (None None)))
+
+;; ---------------------------------------------------------------------------
+;; The clients
+;; ---------------------------------------------------------------------------
+
+(: (-bjo-> Mode int int (Vec (Chan Req)) (Vec Pool) ClientOut))
+(defbjo (client mode c requests reqs pools)
+  (def samples (mutablevec-with-capacity (+ (/ requests 8) 1)))
+  (let go ((i 0)
+           (s (cast System.Int64 (+ c 1)))
+           (timeouts 0)
+           (work 0L))
+    (if (= i requests)
+        (ClientOut (samples samples) (timeouts timeouts) (work work))
+        (let ()
+          (def sampled (= (% i 8) 0))
+          (def t0 (if sampled (timestamp) 0L))
+          (def s2 (% (+ (* s 1103515245L) 12345L) 2147483648L))
+          (def key (cast System.Int32 (% s2 (cast System.Int64 key-space))))
+          (def d (crunch decode-work key))
+          (def at (% key servers))
+          ;; Another pool than `at`.
+          (def other (% (+ at 1 (% (/ key servers) (- servers 1))) servers))
+          (def answer
+            (match mode
+              (Within (request (vec-ref reqs at) key))
+              (WithinInline (request-inline (vec-ref reqs at) key))
+              (Nack (use pools (sync (within deadline (pool-get (vec-ref pools at)))) key))
+              (Race
+               (use pools
+                    (sync (within deadline
+                                  (choose (pool-get (vec-ref pools at))
+                                          (pool-get (vec-ref pools other)))))
+                    key))))
+          (when sampled
+            (mutablevec-add! samples (ns-since t0)))
+          ;; Go's shards do not return their work, so neither does this.
+          (def served
+            (match answer
+              ((Some w) #:when (pooled? mode) (+ w d))
+              (_ d)))
+          (go (+ i 1)
+              s2
+              (if (some? answer) timeouts (+ timeouts 1))
+              (+ work (cast System.Int64 served)))))))
+
+(: (-> Mode bool))
+(defun (pooled? mode)
+  (match mode
+    ((or Nack Race) #t)
+    (_ #f)))
+
+(: (-> (MutableVec long) int int long))
+(defun (percentile sorted per of)
+  (mutablevec-ref sorted (/ (* (mutablevec-length sorted) per) of)))
+
+(: (-bjo-> (Promise %a) %a))
+(defbjo (joined p)
+  (match (sync (promise-join p))
+    ((Ok v) v)
+    ((Err e) (raise e))))
+
+(: (-bjo-> Mode int int int void))
+(defbjo (run-rep mode n clients requests)
+  (def reqs
+    (loop (:for _ (range 0 servers))
+          (:acc v (vecing (make-chan)))))
+  (def quits
+    (loop (:for _ (range 0 servers))
+          (:acc v (vecing (make-chan)))))
+  (def pools
+    (loop (:for i (range 0 servers))
+          (:acc v (vecing (Pool (gets (make-inbox (* 64 clients) DropNewest))
+                                (puts (make-chan))
+                                (quit (vec-ref quits i)))))))
+  (def shard-ps
+    (if (pooled? mode)
+        (vec-empty)
+        (loop (:for i (range 0 servers))
+              (:acc v (vecing (bjo (shard (vec-ref reqs i) (vec-ref quits i))))))))
+  (def pool-ps
+    (if (pooled? mode)
+        (loop (:for i (range 0 servers))
+              (:acc v (vecing (bjo (serve i (vec-ref pools i))))))
+        (vec-empty)))
+  (gc-collect)
+  (gc-wait-finalizers)
+  (gc-collect)
+
+  (def a0 (total-allocated #t))
+  (def t0 (timestamp))
+  (def c0 (cpu-ms))
+  (def gc0 (gc-count 0))
+  (def pause0 (timespan-ms (gc-pause)))
+  (def client-ps
+    (loop (:for c (range 0 clients))
+          (:acc v (vecing (bjo (client mode c requests reqs pools))))))
+  (def outs
+    (loop (:for p client-ps)
+          (:acc v (vecing (joined p)))))
+  (def wall (/ (ns-since t0) 1000000L))
+  (def cpu (- (cpu-ms) c0))
+  (def alloc (- (total-allocated #t) a0))
+  (def gcs (- (gc-count 0) gc0))
+  (def pause-us (cast System.Int64 (* 1000.0 (- (timespan-ms (gc-pause)) pause0))))
+
+  (loop (:for q quits)
+        (:do (sync (chan-send q 0))))
+  (loop (:for p shard-ps)
+        (:do (joined p)))
+  (def pool-outs
+    (loop (:for p pool-ps)
+          (:acc v (vecing (joined p)))))
+  (def free
+    (loop (:for o pool-outs)
+          (:acc t (summing (record-ref o free)))))
+  (def nacks
+    (loop (:for o pool-outs)
+          (:acc t (summing (record-ref o nacks)))))
+  (def lost (if (pooled? mode) (- (* servers per-pool) free) 0))
+  (def dropped
+    (loop (:for p pools)
+          (:acc t (summing (inbox-dropped-count (record-ref p gets))))))
+  (def timeouts
+    (loop (:for o outs)
+          (:acc t (summing (record-ref o timeouts)))))
+  (def sorted (mutablevec-with-capacity (* clients (+ (/ requests 8) 1))))
+  (loop (:for o outs)
+        (:do (mutablevec-add-all! sorted (mutablevec->seq (record-ref o samples)))))
+  (mutablevec-sort! sorted)
+  (def work
+    (let go ((i 0)
+             (sum 0L))
+      (if (= i clients)
+          sum
+          (go (+ i 1) (+ sum (record-ref (vec-ref outs i) work))))))
+  (when (> n 0)
+    (println #"rep ${n} wall_ms ${wall} cpu_ms ${cpu} p50_ns ${(percentile sorted 50 100)} p99_ns \
+               ${(percentile sorted 99 100)} p999_ns ${(percentile sorted 999 1000)} timeouts \
+               ${timeouts} lost ${lost} dropped ${dropped} nacks ${nacks} work ${work} alloc_b \
+               ${alloc} gcs ${gcs} pause_us ${pause-us}")))
+
+(: (-> string Mode))
+(defun (mode-named s)
+  (match s
+    ("within" Within)
+    ("within-inline" WithinInline)
+    ("nack" Nack)
+    ("race" Race)
+    (_ (raise (cast Exception (ArgumentException. #"no mode called ${s}"))))))
+
+(defbjo (main args)
+  (defun (arg i default)
+    (if (> (length args) i) (string->int/raise (ref args i)) default))
+  (def mode (mode-named (ref args 0)))
+  (def reps (arg 1 5))
+  (def clients (arg 2 1000))
+  (def requests (arg 3 1000))
+  (loop (:for n (range 0 (+ reps 1)))
+        (:do (run-rep mode n clients requests)))
+  0)

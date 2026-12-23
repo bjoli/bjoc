@@ -6,7 +6,7 @@ This repository contains the compiler (bjoc, written in Bjolang), the runtime, t
 
 ## Installing
 
-Bjolang needs .NET 11. Running programs only needs the runtime, while building from source, `bjo publish`, and Native AOT need the SDK. Earlier versions of .NET will not work, since CML relies on runtime async.
+Bjolang needs .NET 11. Running programs only needs the runtime, while building from source, `bjo publish`, and Native AOT need the SDK. Earlier versions of .NET will not work, since the runtime library is built for .NET 11.
 
 ### From a release
 
@@ -63,9 +63,9 @@ To put this in perspective, fsc compiles the old compiler (89k lines of F#) at 4
 
 This work is ongoing. Some of the design decisions of bjolang has made this harder than it had to be. The inlining of templates, and division between always-inlined traits and not-necessarily-but-most-often-inlined traits.
 
-The only thing people might notice is that anything using fibers is slower. Previously we used a custom AsyncMethodBuilder to build the state machines used by the concurrentML in bjolang. The new compiler did not want to have anything to do with that, so we moved to dotnet11 and the new runtime async. The result is a much simpler compiler, but quite a bit slower cml for things that actually suspend. Operations that do not suspend (such as 2 fibers rendezvousing directly or doing a http request that finishes directly) will usually be faster.
+Fibers are faster too. For a while the new compiler used the runtime async of .NET 11, which made the compiler simpler, but made CML slower for things that actually suspend. Now it builds state machines again, as the old compiler did. `bench/service`, a sharded key-value store under load, takes 188ms on all cores and 314ms on four. With the old compiler it took 254ms and 407ms.
 
-The repl is also worse, since the old dependency on the pretty terminal library was dropped.
+The repl is worse, since the old dependency on the pretty terminal library was dropped.
 
 ## The repository
 
