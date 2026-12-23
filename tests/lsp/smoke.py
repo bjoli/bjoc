@@ -1915,6 +1915,14 @@ UNBOUND = """(import (std prelude))
   (sort-of-thing seen))
 """
 
+EXPORTING = """(import (std prelude))
+(export label name)
+
+(defun (label x) (string-append "a" x))
+
+(defun (name x) (string-length x))
+"""
+
 
 def kinds_of_action(server, tmp):
     def open_(name, text):
@@ -2005,6 +2013,32 @@ def kinds_of_action(server, tmp):
     expect("action kinds: one missing signature is offered once", len(found) == 1, found)
     found = titles(actions(uri, ONE_LACKING, "(import", 1, only=["source"]))
     expect("action kinds: asked for source actions, it is offered anywhere", found == ["Write the missing signature"], found)
+    server.diagnostics_after("textDocument/didClose", uri)
+
+    # An exported function without a signature, which is an error.
+    uri, found = open_("exporting.bjo", EXPORTING)
+    messages = [d["message"] for d in found]
+    expect("action kinds: each export without a signature is an error",
+           len(found) == 2 and all("has no type signature" in m for m in messages), found)
+    shown = server.send("textDocument/hover", {"textDocument": {"uri": uri},
+                                               "position": position_of(EXPORTING, "(string-length x)", 0, 15)},
+                        request=True)["result"]
+    expect("action kinds: the types in such a file are known", "string" in json.dumps(shown), shown)
+    at_export = actions(uri, EXPORTING, "(export", 1, found)
+    expect("action kinds: at that error, the signature of each is offered, and all of them",
+           titles(at_export) == ["Write the signature of label, (: (-> string string))",
+                                 "Write the signature of name, (: (-> string int))",
+                                 "Write the 2 missing signatures"], at_export)
+    expect("action kinds: each names the error it is for",
+           [[d["message"] for d in a.get("diagnostics", [])] for a in at_export]
+           == [messages[:1], messages[1:], messages], at_export)
+    expect("action kinds: at its definition, the signature is offered too",
+           titles(actions(uri, EXPORTING, "(defun (name", 1))
+           == ["Write the signature (: (-> string int))", "Write the 2 missing signatures"])
+    fixed = applied(EXPORTING, at_export[-1]["edit"]["changes"][uri] if at_export else [])
+    server.change(uri, fixed, 2)
+    after = server.next_diagnostics(uri)
+    expect("action kinds: with the exported signatures written, the file checks", after == [], after)
     server.diagnostics_after("textDocument/didClose", uri)
 
 
