@@ -3108,6 +3108,60 @@ object for each frame that suspends, and this runtime cannot pool it.
 - The standard library's DLLs are 2.6% larger, and a build of it with one
   worker takes 2% longer.
 
+#### Against Go and Hopac
+
+`bench/service/drive.py`, all three programs in one session: Go 1.27.5, .NET 11,
+a Ryzen 9 5900X. The closed loop:
+
+    1000 clients x 1000 requests; all cores; median of 3 x 5 reps
+                              wall ms      req/s     cpu ms      cores     p50 us     p99 us   p99.9 us      B/req        gcs   pause ms    peak MB
+    Go                            405      2.47M       5465       13.5         14       4421       5628        490        107         18         28
+    Hopac                         522      1.92M      11131       21.3        116       3970       8363       1751          7         33        382
+    Bjolang                       188      5.32M       4244       22.6         26       1571       3147        469          1          5        378
+    Go, 381 MiB                   290      3.45M       4343       15.0         17       2994       4007        490          1          0        357
+
+    1000 clients x 1000 requests; 4 cores; median of 3 x 5 reps
+                              wall ms      req/s     cpu ms      cores     p50 us     p99 us   p99.9 us      B/req        gcs   pause ms    peak MB
+    Go                            469      2.13M       1817        3.9        182       2433       3402        492        109          6         23
+    Hopac                         323      3.10M       1253        3.9          1       2646       4056       1885         46         41        113
+    Bjolang                       314      3.18M       1245        4.0          1       3983       5088        365          8          9        112
+    Go, 113 MiB                   426      2.35M       1689        4.0        184       2115       3258        490          5          0        108
+
+The open loop, with `--trials 5`:
+
+    10000 clients, open loop, 3 s a rep; all cores; median of 5 x 3 reps
+                              wall ms      req/s     cpu ms      cores     p50 us     p99 us   p99.9 us      B/req        gcs   pause ms    peak MB    svc p99  svc p99.9
+    Go @0.5M                     3005      0.50M      10500        3.5        914      11119      15853        506         23         23        179      10330      14702
+    Hopac @0.5M                  3011      0.50M      64412       21.4      13112      28541      35072       2093         14        121        403      20967      26460
+    Bjolang @0.5M                3001      0.50M       9167        3.1        677       1990       2214        560          3         21        417         29         48
+    Go, 416 MiB @0.5M            3001      0.50M       9543        3.2        855       2098       2404        495          2          4        438        168        639
+    Go @1M                       3023      0.99M      26637        8.8       1159      34489      37726        518         40         82        205      34448      37709
+    Hopac @1M                    3014      1.00M      66634       22.1      10392      28483      36570       2029         26        223       1273      24582      34208
+    Bjolang @1M                  3005      1.00M      19806        6.6        821       4963       7187        665          8         57        460       1142       2800
+    Go, 1272 MiB @1M             3014      1.00M      19994        6.6        940      53456      59304        493          1          3       1306      53456      59304
+
+    10000 clients, open loop, 3 s a rep; 4 cores; median of 5 x 3 reps
+                              wall ms      req/s     cpu ms      cores     p50 us     p99 us   p99.9 us      B/req        gcs   pause ms    peak MB    svc p99  svc p99.9
+    Go @0.25M                    3001      0.25M       3119        1.0       1039       6999       9168        500         15          6        156       5355       8525
+    Hopac @0.25M                 3001      0.25M       4770        1.6        751       4051       5794       2356         13         59        236         15        131
+    Bjolang @0.25M               3000      0.25M       2293        0.8        684       1797       2021        470          2          7        246          5         16
+    Go, 246 MiB @0.25M           3001      0.25M       2981        1.0       1028       2024       2225        494          3          3        317        245        391
+    Go @0.5M                     3028      0.50M       6345        2.1       1228      32343      38608        522         23         32        189      30990      36999
+    Hopac @0.5M                  3001      0.50M       7694        2.6        941       9869      10786       2387         28        101        241         10         78
+    Bjolang @0.5M                3001      0.50M       3789        1.3        685       1985       2263        477         11         30        244          5         16
+    Go, 244 MiB @0.5M            3030      0.50M       6266        2.1       1268      35128      42108        508         15         16        323      34591      41651
+
+The p99 of a rep, in ms, where it varies most:
+
+                            lowest   median   highest
+    Go, same memory, 0.5M      2.0      2.1      56.6
+    Go, 0.5M                   4.4     11.1      40.7
+    Go, same memory, 1M       21.7     53.5     177.2
+    Bjolang, 0.5M              2.0      2.0       3.0
+    Bjolang, 1M                3.4      5.0      12.6
+
+All five rows are on all cores.
+
 The entry points that take a `Func<ValueTask<T>>` (`ScopeSpawn`, `RunMainFiber`,
 `Bjo.Spawn`, `Colour.Lift` and their kin), with `TaskFiberCore` and
 `ActionResume`, are for programs built by a `bjoc` that emits runtime-async
