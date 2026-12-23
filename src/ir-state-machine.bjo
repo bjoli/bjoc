@@ -25,7 +25,7 @@
 ;; and that no await stands in a handler (`(bjoc ir-async)`).
 ;; Rejects a reference or a ref struct that is live across an await.
 
-(export lower-state-machines)
+(export lower-state-machines kickoff-machine)
 
 (import (std prelude))
 (import (std mutable map))
@@ -35,18 +35,38 @@
 (import (only (bjoc resolve)
               clr-definition
               clr-named
+              resolve-constructor
               resolve-clr-member
               resolve-exact-method
               resolve-static-method))
 (import (only (bjoc clr-reflect) ClrType try-resolve-type))
 (import (only (bjoc fail) fail format-pos))
-(import (only (bjoc ast) SrcRange))
+
+(import/class
+  (ClrString (: System.String))
+  (SrcRange (: Bjolang.Runtime.SrcRange (-> ClrString int int int int ClrString int int SrcRange) #:no-raise)))
+
+(import/extern
+  (clr-string (: BjolangRuntime.StringToClr (-> string ClrString) #:no-raise)))
 
 (def t-int (clr-named "System.Int32"))
 (def t-bool (clr-named "System.Boolean"))
 (def t-void (clr-named "System.Void"))
 (def t-exception (clr-named "System.Exception"))
 (def t-machine (clr-named "System.Runtime.CompilerServices.IAsyncStateMachine"))
+
+;; The mark on a state machine that makes .NET look for its bjoroutine when
+;; it writes a stack trace.
+(def compiler-generated
+  (match (resolve-constructor (clr-named "System.Runtime.CompilerServices.CompilerGeneratedAttribute")
+                              '()
+                              '())
+    ((Ok ctor) (IrCustomAttribute (ctor ctor) (args '())))
+    ((Err e) (fail e))))
+
+;; The range of code that is not in the source: the kickoff, and what
+;; `MoveNext` does around the body. A debugger does not stop there.
+(def no-range (SrcRange. (clr-string "") 0 0 0 0 (clr-string "") -1 -1))
 
 (: (-> IrType SrcRange IrNode IrExpr))
 (defun (mk t r node) (IrExpr (type t) (range r) (node node)))
@@ -305,16 +325,36 @@
 (defun (builder-of sm r on)
   (mk (IrByRef (record-ref sm builder)) r (IAddrField (field sm "<>t__builder") on)))
 
+;; Whether a field can hold a value of type `t`: not a reference or a ref
+;; struct.
+(: (-> IrType bool))
+(defun (storable? t)
+  (match t
+    ((IrByRef _) #f)
+    ((IrClr c _) (not (.-IsByRefLike c)))
+    (_ #t)))
+
 ;; Rejects a value of type `t` across an await, where it is a reference or a
 ;; ref struct, which no field can hold.
 (: (-> SrcRange IrType Unit))
 (defun (check-storable! r t)
-  (when (match t
-          ((IrByRef _) #t)
-          ((IrClr c _) (.-IsByRefLike c))
-          (_ #f))
+  (unless (storable? t)
     (fail (str "a " (canonical-type t) " is used both before and after an await, at " (format-pos r)
                ". It cannot be kept while the bjoroutine is suspended."))))
+
+;; Adds the locals that a debugger shows to those live after each await, so
+;; that it shows their values after a suspension too. A local that cannot be
+;; stored is left out.
+(: (-> Sm (MutableMap int (HashSet int)) Unit))
+(defun (keep-shown! sm live)
+  (def shown
+    (loop (:for l (list-reverse (record-ref sm locals)))
+          (:with n 0 (+ n 1))
+          (:when (and (not (record-ref l hidden)) (storable? (record-ref l type))))
+          (:acc ns (folding (hashset-empty) (hashset-add ns n)))
+      => ns))
+  (loop (:for (Tuple k ns) (mutablemap->list live))
+        (:do (mutablemap-set! live k (hashset-union ns shown)))))
 
 ;; The stores of the locals `live` into fields and the reads back, for the
 ;; await at `r`.
@@ -347,10 +387,10 @@
              (:let (Tuple name store?) (match (mutablemap-try-ref (record-ref sm held) n)
                                          ((Some h) h)
                                          (None (Tuple (slot t) #t))))})
-  (Tuple {listing (step r (IWrite f [(this sm r) (mk t r (ILocal n))]))
+  (Tuple {listing (step no-range (IWrite f [(this sm r) (mk t r (ILocal n))]))
                   (:for (Tuple n t f store?) kept)
                   (:when store?)}
-         {listing (step r (ISetLocal n (mk t r (IRead f (iarray-1 (this sm r))))))
+         {listing (step no-range (ISetLocal n (mk t r (IRead f (iarray-1 (this sm r))))))
                   (:for (Tuple n t f _) kept)}))
 
 ;; The builder's method that suspends on an awaiter of the type `awaiter`.
@@ -373,13 +413,13 @@
 ;;   another thread may be running it by then.
 (: (-> Sm IrExpr int IrType bool IrExpr))
 (defun (suspension sm e k awaiter critical?)
-  (def r (record-ref e range))
+  (def r no-range)
   (def state (+ (record-ref sm states) 1))
   (def label (new-label! sm))
   (record-set! sm (states state) (targets (Cons label (record-ref sm targets))))
   (def resume (record-ref sm resume))
   (def live (list-sort (hashset->list (mutablemap-ref-or (record-ref sm live) k (hashset-empty)))))
-  (def (Tuple saves restores) (saves-and-restores sm r live))
+  (def (Tuple saves restores) (saves-and-restores sm (record-ref e range) live))
   (with-node
     e
     (ISeq (list->iarray
@@ -406,7 +446,7 @@
 ;;   jumps for each of its states, and a `switch` of its own at its start.
 (: (-> Sm IrExpr IrExpr (-> IrExpr bool IrNode) IrExpr))
 (defun (lower-try sm e a make)
-  (def r (record-ref e range))
+  (def r no-range)
   (def outer (record-ref sm targets))
   (def first (+ (record-ref sm states) 1))
   (record-set! sm (targets '()))
@@ -440,7 +480,7 @@
     ((IReturn v)
      (with-node e
        (ISeq [(step r (ISetLocal (record-ref sm result) (lower sm v)))
-              (step r (IGoto (record-ref sm done)))])))
+              (step no-range (IGoto (record-ref sm done)))])))
     ((ITryFinally a b)
      (lower-try sm e a (fun (body awaits)
                          (ITryFinally body
@@ -513,7 +553,7 @@
 ;; of `this` where the body reads it.
 (: (-> Sm IrFunction (List (Tuple int string)) (Option IrType) IrFunction))
 (defun (kickoff sm f stores object)
-  (def r (record-ref (record-ref f body) range))
+  (def r no-range)
   (def self (record-ref sm self))
   (def builder (record-ref sm builder))
   (def machine (mk self r (ILocal 0)))
@@ -549,13 +589,24 @@
                 (locals (list (IrLocal (name "machine") (type self) (hidden #t))))
                 (body (mk (record-ref f result) r (ISeq (list->iarray (list-append before start)))))))
 
+;; The state machine that `f` starts, when `f` is a kickoff: the type of its
+;; only local.
+(: (-> IrFunction (Option IrType)))
+(defun (kickoff-machine f)
+  (match (record-ref f locals)
+    ((List l) #:when (and (record-ref l hidden) (= (record-ref l name) "machine"))
+     (match (record-ref l type)
+       ((IrNested _ name _) #:when (string-starts-with? name "<") (Some (record-ref l type)))
+       (_ None)))
+    (_ None)))
+
 ;; The bjoroutine `f`, of a class with the type parameters `scope`, as its
 ;; kickoff and its state machine, the class `name` nested in the module
 ;; class `outer`.
-(: (-> IrType (List string) string IrFunction (Tuple IrFunction IrClass)))
-(defun (state-machine outer scope name f)
+(: (-> IrType (List string) string bool IrFunction (Tuple IrFunction IrClass)))
+(defun (state-machine outer scope name debug? f)
   (def body (record-ref f body))
-  (def r (record-ref body range))
+  (def r no-range)
   (def (Tuple builder payload) (builder-for (record-ref f result)))
   (def type-params (list-append scope (record-ref f type-params)))
   (def outer-path
@@ -593,7 +644,7 @@
   ;; A new local for the field `field-name`, read at the start.
   (: (-> string string IrType bool int))
   (defun (hold! field-name local-name t stored?)
-    (check-storable! r t)
+    (check-storable! (record-ref body range) t)
     (add-field! sm field-name t)
     (def n (new-local! sm local-name t #f))
     (mutablemap-set! (record-ref sm held) n (Tuple field-name stored?))
@@ -620,7 +671,10 @@
   (def code (as-locals params object body))
   (def awaits (awaits? code))
   (when awaits
-    (record-set! sm (live (live-after-awaits code)) (resume (new-local! sm "resume" t-int #t))))
+    (def live (live-after-awaits code))
+    (when debug?
+      (keep-shown! sm live))
+    (record-set! sm (live live) (resume (new-local! sm "resume" t-int #t))))
   (record-set! sm (result (new-local! sm "result" payload #t)) (done (new-label! sm)))
   (def exn (new-local! sm "exception" t-exception #t))
   (def lowered (lower sm code))
@@ -681,12 +735,13 @@
      (list
       (machine-method "MoveNext" '() (list-reverse (record-ref sm locals)) move-next)
       (machine-method "SetStateMachine" (list (Tuple "stateMachine" t-machine)) '() (nothing r))))
-    (custom '()))))
+    (custom (list compiler-generated)))))
 
 ;; `m` with each bjoroutine, a function, a closure's method or a class's
-;; method, as a kickoff and a state machine.
-(: (-> IrModule IrModule))
-(defun (lower-state-machines m)
+;; method, as a kickoff and a state machine. `debug?` keeps every local that
+;; a debugger shows across the awaits.
+(: (-> IrModule bool IrModule))
+(defun (lower-state-machines m debug?)
   (def names (mutablemap))
   (loop (:for k (record-ref m classes))
         (:do (mutablemap-set! names (record-ref k name) #t)))
@@ -702,7 +757,8 @@
   (defun (lowered scope base f)
     (if (record-ref f async)
         (let ()
-          (def (Tuple start machine) (state-machine (record-ref m class) scope (new-name base) f))
+          (def (Tuple start machine)
+            (state-machine (record-ref m class) scope (new-name base) debug? f))
           (set! machines (Cons machine machines))
           start)
         f))

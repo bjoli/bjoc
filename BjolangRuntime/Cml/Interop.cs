@@ -101,10 +101,6 @@ public static class Bjo
     /// </summary>
     public static T RunToCompletion<T>(Func<ValueTask<T>> body)
     {
-        // The trace's key for this fiber, which has no core.
-        var fiber = FiberTrace.Enabled ? new object() : null;
-        var prevFiber = FiberTrace.Enabled ? FiberTrace.EnterFiber(fiber) : null;
-
         // A body that suspends returns here with its own context still
         // installed, from wherever it suspended. This thread goes on with
         // its own.
@@ -117,25 +113,19 @@ public static class Bjo
         finally
         {
             FiberContext.Current = context;
-            if (FiberTrace.Enabled) FiberTrace.LeaveFiber(prevFiber);
         }
 
-        if (task.IsCompleted)
-        {
-            if (fiber is not null) FiberTrace.Ended(fiber);
-            return task.GetAwaiter().GetResult();
-        }
+        if (task.IsCompleted) return task.GetAwaiter().GetResult();
 
         var p = new Promise<T>();
         var awaiter = task.ConfigureAwait(false).GetAwaiter();
         awaiter.UnsafeOnCompleted([NonUserCode] () =>
         {
-            if (fiber is not null) FiberTrace.Ended(fiber);
             try { p.TrySetResult(awaiter.GetResult()); }
             catch (Exception e) { p.TrySetException(e); }
         });
 
-        WaitFor(p, fiber);
+        WaitFor(p);
         return p.GetAwaiter().GetResult();
     }
 
@@ -145,20 +135,8 @@ public static class Bjo
     /// </summary>
     public static T RunFiberToCompletion<T>(Func<Fiber<T>> body)
     {
-        var key = FiberTrace.Enabled ? new object() : null;
-        var prevFiber = FiberTrace.Enabled ? FiberTrace.EnterFiber(key) : null;
-        Fiber<T> fiber;
-        try
-        {
-            fiber = body();
-        }
-        finally
-        {
-            if (FiberTrace.Enabled) FiberTrace.LeaveFiber(prevFiber);
-        }
-
-        if (fiber.Core is { IsCompleted: false } pending) WaitFor(pending, key);
-        if (key is not null) FiberTrace.Ended(key);
+        var fiber = body();
+        if (fiber.Core is { IsCompleted: false } pending) WaitFor(pending);
         return fiber.GetAwaiter().GetResult();
     }
 
@@ -168,7 +146,7 @@ public static class Bjo
     /// Uses a monitor rather than a ManualResetEventSlim because the completing
     /// thread must not be able to touch a disposed handle after we wake.
     /// </summary>
-    private static void WaitFor<T>(Promise<T> p, object? fiber)
+    private static void WaitFor<T>(Promise<T> p)
     {
         var gate = new object();
         bool completed = false;
@@ -183,7 +161,7 @@ public static class Bjo
         });
 
         // The trace shows this thread as the outermost frame of the fiber.
-        var traced = FiberTrace.Enabled && !completed ? FiberTrace.ThreadWaiting(fiber ?? p) : null;
+        var traced = FiberTrace.Enabled && !completed ? FiberTrace.ThreadWaiting(p) : null;
         try
         {
             lock (gate)

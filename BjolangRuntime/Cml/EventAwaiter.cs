@@ -202,15 +202,7 @@ public sealed class EventAwaiter<T> : ICriticalNotifyCompletion, IFiberAwaiter, 
         if (c != null) c.Resume();
     }
 
-    public bool IsCompleted
-    {
-        get
-        {
-            bool done = ReferenceEquals(Volatile.Read(ref _continuation), Sentinel);
-            if (!done && FiberTrace.Enabled) FiberTrace.NoteFrames();
-            return done;
-        }
-    }
+    public bool IsCompleted => ReferenceEquals(Volatile.Read(ref _continuation), Sentinel);
 
     /// <summary>
     /// Return the result and recycle this awaiter.
@@ -306,7 +298,7 @@ public sealed class EventAwaiter<T> : ICriticalNotifyCompletion, IFiberAwaiter, 
     /// BjoML wants: the fiber carries its own dynamic environment and the builder
     /// reinstates it on resume.
     /// </summary>
-    public void UnsafeOnCompleted(Action continuation) => Park(Resumes.Of(continuation, this));
+    public void UnsafeOnCompleted(Action continuation) => Park(Resumes.Of(continuation));
 
     void IFiberAwaiter.ParkFiber(IFiberResume box) => Park(box);
 

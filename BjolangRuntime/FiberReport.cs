@@ -191,10 +191,11 @@ internal static class FiberReport
 
         if (scope is not null && ReferenceEquals(target, scope.AllDone))
             return new("closing this scope, waiting for its children", null, true);
-        if (def == typeof(FiberCore<>) || def == typeof(TaskFiberCore<>) || def == typeof(StatefulFiberCore<,>)
-            || def == typeof(CalledFiber<,>))
+        if (def == typeof(FiberCore<>) || def == typeof(TaskFiberCore<>) || def == typeof(StatefulFiberCore<,>))
             return new("waiting for a fiber to land", null, true);
-        if (ReferenceEquals(target, FiberTrace.Running)) return new("running, or ready to run", null, false);
+        // The frame it calls has not suspended, so it is running or queued to run.
+        if (def == typeof(CalledFiber<,>)) return new("running, or ready to run", null, false);
+        if (ReferenceEquals(target, FiberTrace.DotNetTask)) return new("waiting for a .NET task", null, false);
         if (def == typeof(Promise<>) || def == typeof(PromiseValue<>)) return new("waiting for a promise", null, false);
 
         var name = def.Name;

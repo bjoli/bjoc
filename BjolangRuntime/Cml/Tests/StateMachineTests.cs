@@ -41,6 +41,8 @@ public static class StateMachineTests
         Run("a callee's context ends when it returns or suspends", CalleeContext);
         Run("the context survives a suspension", ContextSurvives);
         Run("a .NET task resumes with the fiber's context", ForeignTask);
+        Run("an AsyncLocal does not survive a channel await", AsyncLocalAcrossChannel);
+        Run("an AsyncLocal does not survive a .NET task", AsyncLocalAcrossTask);
 
         Section("State machine spawns");
         Run("a spawned fiber returns its value", SpawnReturns);
@@ -56,6 +58,51 @@ public static class StateMachineTests
         Run("LiftFiber returns the value and raises through the fiber", Lifted);
         Run("ports made from state machines read and write", Ports);
     }
+
+    private static readonly AsyncLocal<string?> s_ambient = new();
+
+    /// The value of <see cref="s_ambient"/> after an await, and whether the
+    /// fiber was resumed on another thread than it set it on.
+    private static async Fiber<(string? Seen, bool Moved)> SetsAmbient(Channel<int> ch)
+    {
+        s_ambient.Value = "set in the fiber";
+        int thread = Environment.CurrentManagedThreadId;
+        await ch.Receive();
+        return (s_ambient.Value, Environment.CurrentManagedThreadId != thread);
+    }
+
+    /// <summary>
+    /// The runtime does not flow an ExecutionContext. Only a fiber that was
+    /// resumed on another thread shows it, so the test repeats until one is.
+    /// </summary>
+    private static void AsyncLocalAcrossChannel()
+    {
+        int moved = 0;
+        for (int i = 0; i < 200 && moved < 5; i++)
+        {
+            var ch = new Channel<int>();
+            var p = Bjo.SpawnFiber(() => SetsAmbient(ch));
+            Thread.Sleep(1);
+            var sender = new Thread(() => Cml.Sync(new ChannelSendEvent<int>(ch, 1), _ => { }));
+            sender.UnsafeStart();
+            sender.Join();
+            var (seen, other) = Join(p);
+            if (!other) continue;
+            moved++;
+            AssertEqual(null, seen, "the AsyncLocal after the await");
+        }
+        Assert(moved > 0, "no fiber was resumed on another thread");
+    }
+
+    private static async Fiber<string?> SetsAmbientBeforeTask()
+    {
+        s_ambient.Value = "set in the fiber";
+        await Task.Yield();
+        return s_ambient.Value;
+    }
+
+    private static void AsyncLocalAcrossTask() =>
+        AssertEqual(null, Join(Bjo.SpawnFiber(() => SetsAmbientBeforeTask())), "the AsyncLocal after the task");
 
     private static T RunMain<T>(Func<Fiber<T>> body) => Bjo.RunFiberToCompletion(body);
 

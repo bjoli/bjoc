@@ -453,7 +453,7 @@ public static class FiberTests
     }
 
     /// <summary>
-    /// A bjoroutine is a runtime-async method, and the .NET runtime saves and
+    /// This probe is a runtime-async method, and the .NET runtime saves and
     /// restores the ExecutionContext of an async method across each of its
     /// awaits. BjoML's own enqueues stay unsafe, so a spawn does not carry it
     /// (<see cref="SpawnDoesNotFlowAsyncLocal"/>).

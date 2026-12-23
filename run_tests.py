@@ -2584,6 +2584,7 @@ def run_pdb_tests():
     # under the names it wrote, and none of the compiler's; the PDB still the
     # one the assembly names. Read by `TestFiles/pdb/locals.fsx`.
     SOURCE = Path("TestFiles/pdb/locals.bjo")
+    BJOROUTINE = Path("TestFiles/pdb/bjoroutine.bjo")
     READER = Path("TestFiles/pdb/locals.fsx")
     p_total, p_failed = 0, 0
     p_failures = []
@@ -2595,12 +2596,11 @@ def run_pdb_tests():
             p_failed += 1
             p_failures.append(f"{label}{': ' + str(detail) if detail else ''}")
 
-    def build_and_read(env=None):
-        built = subprocess.run(["dotnet", COMPILER_DLL, "-d", str(SOURCE)], capture_output=True, text=True,
-                               env={**os.environ, **(env or {})})
+    def build_and_read(source=SOURCE):
+        built = subprocess.run(["dotnet", COMPILER_DLL, "-d", str(source)], capture_output=True, text=True)
         if built.returncode != 0:
             return None, built.stdout
-        read = subprocess.run(["dotnet", "fsi", str(READER), str(SOURCE.with_suffix(".exe"))],
+        read = subprocess.run(["dotnet", "fsi", str(READER), str(source.with_suffix(".exe"))],
                               capture_output=True, text=True)
         facts = [line.split(" ", 1) for line in read.stdout.splitlines() if " " in line]
         return facts, read.stdout + read.stderr
@@ -2672,6 +2672,25 @@ def run_pdb_tests():
                    not [n for n in field_names
                         if (re.search(r"__\d+$", n) or n.startswith("_")) and n != "bysubhowsubmuch"],
                    fields)
+
+    facts, output = build_and_read(BJOROUTINE)
+    if facts is None:
+        check_that("the bjoroutine builds", False, output)
+    else:
+        lines = BJOROUTINE.read_text().splitlines()
+        heads = [i + 1 for i, text in enumerate(lines) if text.startswith("(defbjo")]
+        stops = [v.split(" ") for k, v in facts if k == "line"]
+        check_that("a debugger stops in a bjoroutine only in its state machine",
+                   {method for method, _ in stops} == {"MoveNext"}, stops)
+        check_that("and only at the lines of the bjoroutines",
+                   stops != [] and all(int(n) >= heads[0] and lines[int(n) - 1].strip() for _, n in stops), stops)
+        # The fields of the first state machine, of `waits`: a slot each for the
+        # awaiter, `unread` and `text`.
+        fields = [v for k, v in facts if k == "field"]
+        waits = fields[:fields.index("<>1__state", 1)] if fields.count("<>1__state") == 2 else []
+        check_that("a local that is not read after an await is kept across it",
+                   len([f for f in waits if f.startswith("<>s__")]) == 3, fields)
+    remove_artifacts(BJOROUTINE)
 
     # The runtime is not the user's code: a step into a builtin steps over it,
     # under netcoredbg's rule for what counts. A runtime type or lambda without

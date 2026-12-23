@@ -52,16 +52,14 @@ internal static class Resumes
     /// The resume for a continuation the runtime handed an awaiter of this
     /// runtime. Call it at the park, on the parking thread: it captures the
     /// fiber's context there.
-    /// - <paramref name="traceTarget"/> is what the fiber waits on, for the
-    ///   fiber trace. Read only when the trace is on.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static IResume Of(Action continuation, object? traceTarget = null) =>
-        ActionResume.Rent(continuation, traceTarget);
+    internal static IResume Of(Action continuation) => ActionResume.Rent(continuation);
 }
 
 /// <summary>
-/// A continuation with the fiber context it was parked under.
+/// A continuation with the fiber context it was parked under, for an awaiter
+/// that gets a delegate: one in a runtime-async method.
 /// - Pooled per thread. A resume runs once; it is returned to the pool before
 ///   the continuation runs, so the continuation may park again at once.
 /// - <c>Resume</c> and <c>Execute</c> install the context and restore the
@@ -78,13 +76,10 @@ internal sealed class ActionResume : IResume
     private Action? _action;
     private object? _context;
 
-    /// <summary>The fiber's key in the trace. Null while the trace is off.</summary>
-    private object? _fiber;
-
     private ActionResume() { }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static ActionResume Rent(Action action, object? traceTarget)
+    internal static ActionResume Rent(Action action)
     {
         var r = t_free;
         if (r is null)
@@ -99,7 +94,6 @@ internal sealed class ActionResume : IResume
 
         r._action = action;
         r._context = FiberContext.Current;
-        if (FiberTrace.Enabled) r._fiber = FiberTrace.Parked(traceTarget);
         return r;
     }
 
@@ -108,7 +102,6 @@ internal sealed class ActionResume : IResume
     {
         _action = null;
         _context = null;
-        _fiber = null;
         var head = t_free;
         int depth = head is null ? 0 : head._depth;
         if (depth >= MaxCached) return;
@@ -121,24 +114,20 @@ internal sealed class ActionResume : IResume
     {
         var action = _action!;
         var context = _context;
-        var fiber = _fiber;
         Return();
-        if (FiberTrace.Enabled) Traced(action, context, fiber);
-        else Run(action, context);
+        Run(action, context);
     }
 
     public void Execute()
     {
         var action = _action!;
         var context = _context;
-        var fiber = _fiber;
         Return();
 
         Scheduler.InlineDepth = 0;
         try
         {
-            if (FiberTrace.Enabled) Traced(action, context, fiber);
-            else Run(action, context);
+            Run(action, context);
         }
         catch (Exception ex)
         {
@@ -149,21 +138,6 @@ internal sealed class ActionResume : IResume
             // The fiber has run to its next suspension and this thread is about
             // to go back to the pool, so publish anything it spawned.
             Scheduler.OnWorkItemComplete();
-        }
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void Traced(Action action, object? context, object? fiber)
-    {
-        FiberTrace.Resumed(fiber);
-        var prev = FiberTrace.EnterFiber(fiber);
-        try
-        {
-            Run(action, context);
-        }
-        finally
-        {
-            FiberTrace.LeaveFiber(prev);
         }
     }
 
@@ -329,7 +303,6 @@ public class FiberCore<T> : Promise<T>, IThreadPoolWorkItem
         var root = _root;
         _root = null;
         if (root is IFiberContext context) context.FiberEnded();
-        if (FiberTrace.Enabled) FiberTrace.Ended(this);
     }
 
     void IThreadPoolWorkItem.Execute()
@@ -344,7 +317,6 @@ public class FiberCore<T> : Promise<T>, IThreadPoolWorkItem
         var prev = FiberContext.Current;
         bool hasContextChange = !ReferenceEquals(prev, root);
         if (hasContextChange) FiberContext.Current = root;
-        var prevFiber = FiberTrace.Enabled ? FiberTrace.EnterFiber(this) : null;
 
         try
         {
@@ -357,14 +329,17 @@ public class FiberCore<T> : Promise<T>, IThreadPoolWorkItem
         }
         finally
         {
-            if (FiberTrace.Enabled) FiberTrace.LeaveFiber(prevFiber);
             if (hasContextChange) FiberContext.Current = prev;
             Scheduler.OnWorkItemComplete();
         }
     }
 }
 
-/// <summary>A spawned fiber whose body is a <c>Func&lt;ValueTask&lt;T&gt;&gt;</c>.</summary>
+/// <summary>
+/// A spawned fiber whose body is a <c>Func&lt;ValueTask&lt;T&gt;&gt;</c>, as in a
+/// program built by a <c>bjoc</c> that emits runtime-async methods. The fiber
+/// trace does not show such a fiber.
+/// </summary>
 [NonUserCode]
 internal class TaskFiberCore<T> : FiberCore<T>
 {
@@ -486,60 +461,48 @@ public static class Foreign
 }
 
 [NonUserCode]
-public readonly struct ForeignAwaiter<T> : ICriticalNotifyCompletion, IFiberAwaiter
+public readonly struct ForeignAwaiter<T> : ICriticalNotifyCompletion, IFiberAwaiter, ITraceAwaiter
 {
     private readonly ConfiguredValueTaskAwaitable<T>.ConfiguredValueTaskAwaiter _inner;
 
     internal ForeignAwaiter(ValueTask<T> task) => _inner = task.ConfigureAwait(false).GetAwaiter();
 
+    object? ITraceAwaiter.TraceTarget => FiberTrace.DotNetTask;
+
     public ForeignAwaiter<T> GetAwaiter() => this;
 
-    public bool IsCompleted
-    {
-        get
-        {
-            bool done = _inner.IsCompleted;
-            if (!done && FiberTrace.Enabled) FiberTrace.NoteFrames();
-            return done;
-        }
-    }
+    public bool IsCompleted => _inner.IsCompleted;
 
     public T GetResult() => _inner.GetResult();
 
     public void OnCompleted(Action continuation) => UnsafeOnCompleted(continuation);
 
     public void UnsafeOnCompleted(Action continuation) =>
-        _inner.UnsafeOnCompleted(ActionResume.Rent(continuation, null).AsAction());
+        _inner.UnsafeOnCompleted(ActionResume.Rent(continuation).AsAction());
 
     // The box installs the fiber's context itself.
     void IFiberAwaiter.ParkFiber(IFiberResume box) => _inner.UnsafeOnCompleted(box.MoveNextAction);
 }
 
 [NonUserCode]
-public readonly struct ForeignAwaiter : ICriticalNotifyCompletion, IFiberAwaiter
+public readonly struct ForeignAwaiter : ICriticalNotifyCompletion, IFiberAwaiter, ITraceAwaiter
 {
     private readonly ConfiguredValueTaskAwaitable.ConfiguredValueTaskAwaiter _inner;
 
     internal ForeignAwaiter(ValueTask task) => _inner = task.ConfigureAwait(false).GetAwaiter();
 
+    object? ITraceAwaiter.TraceTarget => FiberTrace.DotNetTask;
+
     public ForeignAwaiter GetAwaiter() => this;
 
-    public bool IsCompleted
-    {
-        get
-        {
-            bool done = _inner.IsCompleted;
-            if (!done && FiberTrace.Enabled) FiberTrace.NoteFrames();
-            return done;
-        }
-    }
+    public bool IsCompleted => _inner.IsCompleted;
 
     public void GetResult() => _inner.GetResult();
 
     public void OnCompleted(Action continuation) => UnsafeOnCompleted(continuation);
 
     public void UnsafeOnCompleted(Action continuation) =>
-        _inner.UnsafeOnCompleted(ActionResume.Rent(continuation, null).AsAction());
+        _inner.UnsafeOnCompleted(ActionResume.Rent(continuation).AsAction());
 
     // The box installs the fiber's context itself.
     void IFiberAwaiter.ParkFiber(IFiberResume box) => _inner.UnsafeOnCompleted(box.MoveNextAction);

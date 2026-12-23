@@ -790,9 +790,7 @@ public static partial class BjolangRuntime {
         /// Where a single operation parks: the channel, its send side or a
         /// timer node. Null for an event; the trace has the event from
         /// `FiberTrace.NoteEvent`.
-        object? ITraceAwaiter.TraceTarget => TraceTarget;
-
-        private object? TraceTarget =>
+        object? ITraceAwaiter.TraceTarget =>
             _kind == Direct_ ? _link
             : _kind == Watched_ ? Unsafe.As<FiberWatch>(_link!).ParkedSite
             : null;
@@ -854,14 +852,9 @@ public static partial class BjolangRuntime {
         /// The direct form is never complete here: `INowable` has already
         /// answered for a partner that was waiting, and the park itself happens
         /// on suspension.
-        public bool IsCompleted {
-            get {
-                bool done = _kind == Ready_
-                    || (_kind == Event_ && Unsafe.As<EventAwaiter<T>>(_obj!).IsCompleted);
-                if (!done && FiberTrace.Enabled) FiberTrace.NoteFrames();
-                return done;
-            }
-        }
+        public bool IsCompleted =>
+            _kind == Ready_
+            || (_kind == Event_ && Unsafe.As<EventAwaiter<T>>(_obj!).IsCompleted);
 
         /// The raise happens here rather than in the event continuation. That
         /// continuation runs on whichever thread completed the rendezvous, and
@@ -908,7 +901,7 @@ public static partial class BjolangRuntime {
 
         /// The continuation the runtime suspends the fiber with. Its resume
         /// installs the fiber's context.
-        public void UnsafeOnCompleted(System.Action k) => Park(Resumes.Of(k, FiberTrace.Enabled ? TraceTarget : null));
+        public void UnsafeOnCompleted(System.Action k) => Park(Resumes.Of(k));
 
         void IFiberAwaiter.ParkFiber(IFiberResume box) => Park(box);
 

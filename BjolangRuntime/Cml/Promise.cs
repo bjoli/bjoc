@@ -988,15 +988,7 @@ public readonly struct PromiseAwaiter<T> : ICriticalNotifyCompletion, IFiberAwai
 
     object? ITraceAwaiter.TraceTarget => _p;
 
-    public bool IsCompleted
-    {
-        get
-        {
-            bool done = _p.IsCompleted;
-            if (!done && FiberTrace.Enabled) FiberTrace.NoteFrames();
-            return done;
-        }
-    }
+    public bool IsCompleted => _p.IsCompleted;
 
     // Called from inside MoveNext, so throwing here is converted to SetException by
     // the state machine. This is the correct place for a failure to surface.
@@ -1010,7 +1002,7 @@ public readonly struct PromiseAwaiter<T> : ICriticalNotifyCompletion, IFiberAwai
 
     // No ExecutionContext capture, by design. See FiberContext. The resume
     // installs the fiber's own context instead.
-    public void UnsafeOnCompleted(Action continuation) => _p.OnCompleted(Resumes.Of(continuation, _p));
+    public void UnsafeOnCompleted(Action continuation) => _p.OnCompleted(Resumes.Of(continuation));
 
     void IFiberAwaiter.ParkFiber(IFiberResume box) => _p.OnCompleted(box);
 }

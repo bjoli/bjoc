@@ -12,6 +12,7 @@
  */
 
 using System;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading;
 
@@ -31,6 +32,8 @@ namespace Bjoml;
 //   a separate box.
 // - The awaiters of this runtime take the box itself (`IFiberAwaiter`). Any
 //   other awaiter takes a delegate, made at the await.
+// - The types here are hidden from the text of a stack trace, which then has
+//   one line per bjoroutine.
 // ---------------------------------------------------------------------------
 
 /// <summary>The box of a suspended state machine, which resumes with its own context.</summary>
@@ -51,6 +54,7 @@ public interface IFiberAwaiter
 
 /// <summary>Resumes a boxed state machine, for both kinds of box.</summary>
 [NonUserCode]
+[StackTraceHidden]
 internal static class FiberResume
 {
     /// <summary>
@@ -101,6 +105,7 @@ internal static class FiberResume
 /// suspension. <c>MoveNext</c> then runs on this copy.
 /// </summary>
 [NonUserCode]
+[StackTraceHidden]
 internal sealed class FiberStateMachineBox<TStateMachine> : IFiberResume
     where TStateMachine : IAsyncStateMachine
 {
@@ -111,9 +116,17 @@ internal sealed class FiberStateMachineBox<TStateMachine> : IFiberResume
 
     public Action MoveNextAction => Resume;
 
-    public void Resume() => FiberResume.Run(ref StateMachine, Context);
+    public void Resume()
+    {
+        if (FiberTrace.Enabled) FiberTrace.Resumed(this);
+        FiberResume.Run(ref StateMachine, Context);
+    }
 
-    public void Execute() => FiberResume.Execute(ref StateMachine, Context);
+    public void Execute()
+    {
+        if (FiberTrace.Enabled) FiberTrace.Resumed(this);
+        FiberResume.Execute(ref StateMachine, Context);
+    }
 }
 
 /// <summary>
@@ -129,6 +142,7 @@ internal sealed class FiberStateMachineBox<TStateMachine> : IFiberResume
 ///   without a body after it publishes the outcome.
 /// </summary>
 [NonUserCode]
+[StackTraceHidden]
 internal sealed class CalledFiber<TStateMachine, T> : Promise<T>, IFiberResume
     where TStateMachine : IAsyncStateMachine
 {
@@ -176,9 +190,17 @@ internal sealed class CalledFiber<TStateMachine, T> : Promise<T>, IFiberResume
 
     public Action MoveNextAction => Resume;
 
-    public void Resume() => FiberResume.Run(ref StateMachine, Context);
+    public void Resume()
+    {
+        if (FiberTrace.Enabled) FiberTrace.Resumed(this);
+        FiberResume.Run(ref StateMachine, Context);
+    }
 
-    public void Execute() => FiberResume.Execute(ref StateMachine, Context);
+    public void Execute()
+    {
+        if (FiberTrace.Enabled) FiberTrace.Resumed(this);
+        FiberResume.Execute(ref StateMachine, Context);
+    }
 }
 
 /// <summary>
@@ -213,6 +235,7 @@ public readonly struct Fiber<T>
 
 /// <summary>Awaits the result, or the promise of a call that suspended.</summary>
 [NonUserCode]
+[StackTraceHidden]
 public readonly struct FiberAwaiter<T> : ICriticalNotifyCompletion, IFiberAwaiter, ITraceAwaiter
 {
     private readonly Promise<T>? _p;
@@ -242,7 +265,7 @@ public readonly struct FiberAwaiter<T> : ICriticalNotifyCompletion, IFiberAwaite
     public void UnsafeOnCompleted(Action continuation)
     {
         if (_p is null) continuation();
-        else _p.OnCompleted(Resumes.Of(continuation, _p));
+        else _p.OnCompleted(Resumes.Of(continuation));
     }
 
     void IFiberAwaiter.ParkFiber(IFiberResume box)
@@ -254,6 +277,7 @@ public readonly struct FiberAwaiter<T> : ICriticalNotifyCompletion, IFiberAwaite
 
 /// <summary>The builder of a bjoroutine's state machine.</summary>
 [NonUserCode]
+[StackTraceHidden]
 public struct FiberMethodBuilder<T>
 {
     /// <summary>
@@ -322,6 +346,7 @@ public struct FiberMethodBuilder<T>
         where TStateMachine : IAsyncStateMachine
     {
         var box = GetResumeBox(ref stateMachine);
+        if (FiberTrace.Enabled) FiberTrace.Parked(box, ref awaiter, ref stateMachine);
         if (awaiter is IFiberAwaiter)
             ((IFiberAwaiter)awaiter).ParkFiber(box);
         else
@@ -340,6 +365,7 @@ public struct FiberMethodBuilder<T>
         where TStateMachine : IAsyncStateMachine
     {
         var box = GetResumeBox(ref stateMachine);
+        if (FiberTrace.Enabled) FiberTrace.Parked(box, ref awaiter, ref stateMachine);
         if (awaiter is IFiberAwaiter)
             ((IFiberAwaiter)awaiter).ParkFiber(box);
         else
@@ -355,8 +381,12 @@ public struct FiberMethodBuilder<T>
     public void AwaitFiber<TAwaiter, TStateMachine>(
         ref TAwaiter awaiter, ref TStateMachine stateMachine)
         where TAwaiter : IFiberAwaiter
-        where TStateMachine : IAsyncStateMachine =>
-        awaiter.ParkFiber(GetResumeBox(ref stateMachine));
+        where TStateMachine : IAsyncStateMachine
+    {
+        var box = GetResumeBox(ref stateMachine);
+        if (FiberTrace.Enabled) FiberTrace.Parked(box, ref awaiter, ref stateMachine);
+        awaiter.ParkFiber(box);
+    }
 
     /// <summary>
     /// The box that resumes the fiber, with the current context captured.

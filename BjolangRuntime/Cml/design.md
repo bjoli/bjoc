@@ -84,28 +84,24 @@ path and the common case: the thread that completes a rendezvous simply keeps go
 **`MaxInlineDepth` is load-bearing.** It is the only bound on stack growth for a
 chain of continuations that each complete another rendezvous.
 
-### ExecutionContext flows within a fiber, not into a spawn
+### ExecutionContext is never flowed
 
 Nothing in this runtime captures or restores an `ExecutionContext`:
 
 | Path | Mechanism |
 |---|---|
 | scheduler enqueue | `UnsafeQueueUserWorkItem` |
-| fiber suspension | the awaiter's `UnsafeOnCompleted` |
+| fiber suspension | `IFiberAwaiter.ParkFiber`, or the awaiter's `UnsafeOnCompleted` |
 | `Task` bridging | `ConfigureAwait(false)` + `UnsafeOnCompleted`, never `ContinueWith` |
 
-The .NET runtime does, for a runtime-async method: it saves the method's
-`ExecutionContext` when the method suspends and restores it when it resumes.
-That cannot be turned off per method. So:
+So an `AsyncLocal`, which .NET libraries use for `Activity` spans and some
+logging scopes:
 
-- An `AsyncLocal` set inside a fiber survives the fiber's awaits.
-- A spawned fiber starts with no `ExecutionContext`, whatever the spawner had.
-- While no `AsyncLocal` is set, the context is the default one, and saving it
-  costs nothing.
+- does not survive a fiber's awaits;
+- does not reach a spawned fiber.
 
-The language's own dynamic environment is `FiberContext` (below), not an
-`AsyncLocal`. The regression tests under "ExecutionContext" in
-`Tests/FiberTests.cs` pin all three.
+A value that must follow a fiber belongs in `FiberContext` (below). The tests
+are under "State machine context" in `Tests/StateMachineTests.cs`.
 
 ---
 
@@ -115,27 +111,24 @@ The language's own dynamic environment is `FiberContext` (below), not an
 about the payload; the language owns it, so installing a context is one pointer
 store.
 
-A bjoroutine is a .NET 11 runtime-async method: no state machine and no
-builder, so the shim lives in the awaiters and at the synchronous call
-boundaries:
+A bjoroutine is a state machine with `FiberMethodBuilder<T>` as its builder, so
+the shim lives in the builder and the boxes:
 
-- **at suspend** — every CML awaiter parks a resume made by `Resumes.Of`, which
-  captures `FiberContext.Current` at that moment. Capturing at each suspension
-  is what makes a `(parameterize ...)` that spans an await work.
-- **at resume** — `ActionResume` saves the ambient context, installs the
-  fiber's, runs the runtime's continuation, and restores in a `finally`.
+- **at suspend** — `GetResumeBox` stores `FiberContext.Current` in the state
+  machine's box. Storing it at each suspension is what makes a
+  `(parameterize ...)` that spans an await work.
+- **at resume** — `FiberResume.Run` saves the thread's context, installs the
+  fiber's, calls `MoveNext`, and restores in a `finally`.
+- **a call** — `FiberMethodBuilder.Start` restores the caller's context when the
+  body returns or suspends.
 - **a .NET task** — the compiler emits `await Foreign.Of(FiberContext.Current,
-  task)`. The awaiter parks through the same resume, and `Of` reinstates the
-  caller's context when the task is already complete.
-- **a synchronous caller** — when the runtime calls a bjoroutine from ordinary
-  code (`FnPorts.Call`, `Bjo.RunToCompletion`), it saves and restores the
-  context around the call. A callee that suspends returns to its caller with
-  its own context still installed.
+  task)`. `Of` reinstates the caller's context after the .NET call.
 
-A called bjoroutine allocates nothing until it suspends; then the runtime keeps
-its frame as a continuation object. A *spawned* fiber's promise, a `FiberCore`,
-exists before its body runs, and settles from the `ValueTask<T>` the body
-returns.
+A called bjoroutine allocates nothing until it suspends: its result is in the
+`Fiber<T>`. Then it gets a `CalledFiber`, pooled per thread, which is both the
+promise its caller waits on and the box of its state machine. A *spawned*
+fiber's promise, a `FiberCore`, exists before its body runs, so its box is a
+separate `FiberStateMachineBox`.
 
 The save/restore is not optional. Continuations run inline on whichever thread
 completed the rendezvous, and that thread may be several frames deep inside a
@@ -156,11 +149,11 @@ respects this (its nack callback only cancels a token).
 
 | Type | What it is | Language surface |
 |---|---|---|
-| `ValueTask<T>` | return type of a compiled bjoroutine; a compiler artifact | not first-class |
+| `Fiber<T>` | return type of a compiled bjoroutine; a compiler artifact | not first-class |
 | `Promise<T>` | write-once cell that is **also** a persistent `IEvent` | first-class; what `spawn` returns |
 | `IEvent<T>` | a CML event | first-class; what `sync` takes |
 
-`Bjo.Spawn` returns a `Promise<T>`, not a `ValueTask<T>`. That is the whole point: a
+A spawn returns a `Promise<T>`, not a `Fiber<T>`. That is the whole point: a
 promise is composable with `choose`, which a `Task` can never be.
 
 ```csharp
@@ -753,9 +746,9 @@ stays; it costs nothing it would be worth reasoning away.
 
 ## 5. Hardware counters, against Hopac
 
-The measurements in this section up to "Runtime Async" were taken with the
-`Fiber<T>` builder, before bjoroutines became runtime-async methods. Their
-`FiberStateMachineBox` and `CalledFiber` no longer exist.
+Bjoroutines have been state machines, then .NET runtime-async methods, and are
+state machines again. The measurements from "Runtime Async" up to "State machines
+again" were taken with runtime async.
 
 Hopac allocates six times what this runtime does on the ring (208 B/op against
 0) and was faster on it, so allocation is not what separates the two. What does
@@ -2869,8 +2862,10 @@ This compares Bjolang with Go, not this build with the one before it.
 
 ### Runtime Async
 
-Bjoroutines are .NET 11 runtime-async methods, and `Fiber<T>`, its builder,
-`FiberStateMachineBox` and `CalledFiber` are gone. The .NET runtime allocates
+**Replaced.** See "State machines again".
+
+Bjoroutines were .NET 11 runtime-async methods, without `Fiber<T>`, its builder,
+`FiberStateMachineBox` and `CalledFiber`. The .NET runtime allocates
 a continuation object for every async frame that suspends; this runtime does
 not control its size.
 
@@ -3068,3 +3063,54 @@ manual so the runtime is not held to FIFO later.
 
 `Bjo.RunToCompletion` blocks the calling thread. Do not call it from a thread-pool
 thread: the fiber needs pool threads to make progress and you are holding one hostage.
+
+### State machines again — kept
+
+`bjoc` compiles a bjoroutine to a kickoff method and a state machine
+(`src/ir-state-machine.bjo`), as Roslyn does for an `async` method, with the
+builder in `StateMachines.cs`. .NET's runtime async allocates a continuation
+object for each frame that suspends, and this runtime cannot pool it.
+
+`bench/service`, compiled by `bjoc` before and after, medians:
+
+                              runtime async   state machines
+    all cores    wall ms            309             203
+                 cpu ms            5834            4331
+                 B/request          787             468
+                 p99 us            2820            1700
+    4 cores      wall ms            413             311
+                 cpu ms            1633            1235
+                 B/request          725             364
+                 p50 us             158             0.8
+                 p99 us            2182            3963
+    1M/s, open   cpu ms           25710           19282
+                 B/request          980             659
+                 p99 us           18726       4336-6818
+
+- The open loop's p99 varies between runs: the row has the lowest and the
+  highest of four medians.
+- An awaiter of this runtime takes the box itself (`IFiberAwaiter`), so a park
+  makes no delegate. `AwaitFiber` is a constrained call: a type test on the
+  awaiter boxes it in code that is not optimized yet.
+- **The p99 on four cores is higher in the closed loop.** Half the requests now
+  complete on the client's own core within a microsecond, and the mean falls by
+  a quarter. The clients that wait are fewer and wait longer. This is what
+  `WorkerInlineBudget` decides:
+
+      4 cores              wall ms   p50 us   p99 us
+      budget 32 (kept)         309      0.8     3882
+      budget 16                325      0.8     3728
+      budget 8                 336      0.9     3015
+
+  A `runnext` budget of 4 in place of 16 gives the same p99 there.
+- Rejected: not counting the resume of a caller, when its callee ends, against
+  the inline budget. No difference.
+- The standard library's DLLs are 2.6% larger, and a build of it with one
+  worker takes 2% longer.
+
+The entry points that take a `Func<ValueTask<T>>` (`ScopeSpawn`, `RunMainFiber`,
+`Bjo.Spawn`, `Colour.Lift` and their kin), with `TaskFiberCore` and
+`ActionResume`, are for programs built by a `bjoc` that emits runtime-async
+methods. `install.sh` and `bootstrap.sh` run and use such a compiler for stage 0
+until `bootstrap-version` names a release that emits state machines. They can be
+removed then.
