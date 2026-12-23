@@ -26,18 +26,20 @@
 #    skips the check). An install with no commit recorded, or one this
 #    repository does not have (a release, in a shallow clone), may be
 #    replaced by any.
-# 2. The installation the install carries (`home`): a copy of this tree's
+# 2. An installation for stage 1 (`stage1-home`): a copy of this tree's
 #    lib/ and runtime/, with their file times, after build_runtime.sh has
-#    brought the runtime up to date. Every step below builds and tests
-#    against it (BJOLANG_HOME), so the standard library bjoc runs on is the
-#    one it compiles against.
+#    brought the runtime up to date.
 #    Stage 1: checks REV out in a worktree of its own, and builds it with
 #    the installed bjoc (or --seed), moved onto the tree's runtime first if
 #    it carries another (stage 0).
 # 3. Stage 2: builds REV again, in a second worktree, with stage 1. This is
-#    what is installed. The library in `home` is marked stale first, so all
-#    of it is compiled by REV: a module's build record names the compiler
-#    that built it, and a newer compiler alone does not make it stale.
+#    what is installed. It gets the installation that the install carries
+#    (`home`): a second copy, with the sources of the library and no build
+#    output, so all of the library is compiled by REV. Every later step
+#    builds and tests against it (BJOLANG_HOME), so the standard library bjoc
+#    runs on is the one it compiles against. Stage 1 runs on the library it was built against: if it rebuilt
+#    that one in place, modules would be compiled against the assemblies the
+#    process has loaded, not against the ones it just wrote.
 # 4. bundle.sh --r2r makes a copy of stage 2 that runs from any directory.
 # 5. Stage 3: the copy builds REV once more.
 # 6. The copy runs the full run_tests.py and run_bjo_tests.py in this tree.
@@ -235,23 +237,31 @@ for name in "${runtime_names[@]}"; do
 done
 say "installing $short (stage 1 is built by $seeded_by)"
 
-# 2. The installation it carries.
-staged="$work/home"
-mkdir -p "$staged/runtime"
-cp -a "$tree/lib" "$staged/lib"
-for name in "${runtime_names[@]}"; do
-    for ext in dll pdb xml; do
-        if [ -f "$tree/runtime/$name.$ext" ]; then cp -a "$tree/runtime/$name.$ext" "$staged/runtime/"; fi
+# Copies the tree's library and runtime to the new directory DIR.
+copy_installation() {
+    mkdir -p "$1/runtime"
+    cp -a "$tree/lib" "$1/lib"
+    local name ext
+    for name in "${runtime_names[@]}"; do
+        for ext in dll pdb xml; do
+            if [ -f "$tree/runtime/$name.$ext" ]; then cp -a "$tree/runtime/$name.$ext" "$1/runtime/"; fi
+        done
     done
-done
+}
+
+# 2. The installation stage 1 is built against, and runs on.
+staged="$work/stage1-home"
+copy_installation "$staged"
 say "copied the library and runtime of $tree"
 
 # Stage 1 and stage 2.
 build stage1 "$seed" "${seed_env[@]}"
 stage1_exe="$work/stage1/.bjo/build/src/main.exe"
 [ -f "$stage1_exe" ] || stage1_exe="$work/stage1/src/main.exe"
-# Stage 1 is the first compiler built from REV, so the library waits for it.
-find "$staged/lib" -name '*.bjo' -exec touch {} +
+# The installation it carries, whose library stage 1 compiles from nothing.
+staged="$work/home"
+copy_installation "$staged"
+find "$staged/lib" -type f \( -name '*.dll' -o -name '*.pdb' -o -name '*.bjoi' -o -name '*.bjobuild' \) -delete
 build stage2 "$stage1_exe"
 
 # 4. The copy.
