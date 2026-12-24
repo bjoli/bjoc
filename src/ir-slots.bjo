@@ -1,22 +1,18 @@
-;; (bjoc ir-slots) — lets the compiler's temporaries of a method share local
-;; slots, as Roslyn's release build reuses the slot of a local whose scope
-;; has ended.
+;; (bjoc ir-slots) — coalesces non-overlapping hidden temporary locals into
+;; shared IL local slots.
 ;;
-;; - Only a local a debugger hides (`source-name`) shares a slot, and only
-;;   with locals of the same type whose live ranges it does not overlap. A
-;;   local the debugger shows keeps a slot of its own, so it never shows
-;;   another local's value. A hidden local nothing reads or writes gets no
-;;   slot.
-;; - A live range runs from the first to the last reference of the local
-;;   in the order the emitter writes the code. A loop is a join whose
-;;   blocks are jumped to again, so the range of a local that is used in a
-;;   join's blocks covers the whole join, unless the local is fresh there:
-;;   all its references are in one block, and the first is a write that
-;;   runs each time the block does (`fresh-in?`).
-;; - A method with an `ILabel`, which a jump reaches from anywhere (an
-;;   iterator's `MoveNext`), is left as it is. So is a local a `catch`
-;;   filter reads or writes: the filter runs before the `finally` blocks
-;;   inside the `try`, which may still read their locals.
+;; Rules:
+;; - Only debugger-hidden (`source-name` is `None`), non-by-ref locals share
+;;   slots, and only with locals of the same type whose live ranges do not
+;;   overlap. Source-named locals always keep their own slots. Unused hidden
+;;   locals are dropped.
+;; - A local's live range spans its first to last reference in IL emission
+;;   order. Because a join's blocks can loop, any local referenced in a join
+;;   block has its live range extended to cover the entire join unless it is
+;;   freshly initialized there (`fresh-in?`).
+;; - Methods containing `ILabel` (e.g., iterator `MoveNext`) are skipped.
+;; - Locals referenced inside a `catch` filter are pinned because filters run
+;;   before inner `finally` blocks that may still read their own locals.
 
 (export share-slots)
 
@@ -25,21 +21,20 @@
 (import (bjoc ir))
 (import (only (bjoc ast-util) source-name))
 
-;; A reference to a local: its position, whether it writes the local, and
-;; the join blocks it is in, innermost first, as (join, block, conditional?).
-;; - The block is -1 for a join's entry.
-;; - `conditional?`: something between the start of that block and the
-;;   reference may not run each time the block does: a branch of an `if`, a
-;;   `try`, a handler, or the blocks of a join inside it.
+;; A local reference: its emission-order position, whether it writes the local,
+;; and enclosing join frames (innermost first) as `(join-id, block-index, conditional?)`.
+;; - `block-index` is -1 for a join's entry expression.
+;; - `conditional?` is true when control flow inside the block (`if`, `try`,
+;;   handler, or inner join block) may skip this reference.
 (type (: Ref (Record (: at int)
                      (: write? bool)
                      (: frames (List (Tuple int int bool))))))
 
-;; What the walk of a body collects.
-;; - `refs`: the references of each local, newest first.
-;; - `joins`: the first and last position of each join.
-;; - `pinned`: the locals a `catch` filter refers to.
-;; - `labelled?`: the body has an `ILabel`.
+;; State collected while traversing a method body:
+;; - `refs`: references per local index, newest first.
+;; - `joins`: maps join ID to its `[start, end]` position span.
+;; - `pinned`: marks locals referenced in a `catch` filter.
+;; - `labelled?`: true if the body contains an `ILabel`.
 (type (: Walk (Record (: position int #:mutable)
                       (: joins-made int #:mutable)
                       (: refs (Array (List Ref)))
@@ -66,13 +61,13 @@
   (when (record-ref w in-filter?)
     (array-set! (record-ref w pinned) n #t)))
 
-;; `frames` with every block marked conditional.
+;; Returns `frames` with every entry marked conditional.
 (: (-> (List (Tuple int int bool)) (List (Tuple int int bool))))
 (defun (conditional frames)
   {listing (Tuple j b #t) (:for (Tuple j b _) frames)})
 
-;; Records the references of `e` and of what is inside it, in the order the
-;; emitter writes them, without allocating per-node closures or child lists.
+;; Traverses `e` in emission order and records all local references without
+;; allocating per-node closures or child lists.
 (: (-> Walk IrExpr Unit))
 (defun (walk! w e)
   (match (record-ref e node)
@@ -134,9 +129,9 @@
      (record-set! w (frames saved)))
     (_ (iter-ir-children (record-ref w visit) e))))
 
-;; Whether the local with references `refs` (oldest first) is fresh in the
-;; join `j`: all of them are in one block of it, and the first writes the
-;; local each time that block runs.
+;; Returns whether a local with references `refs` (oldest first) is freshly
+;; initialized in join `j`: all references lie in one non-entry block of `j`
+;; and the first unconditionally writes it.
 (: (-> (List Ref) int bool))
 (defun (fresh-in? refs j)
   (: (-> Ref (Option (Tuple int bool))))
@@ -157,8 +152,9 @@
        (_ #f)))
     (Nil #t)))
 
-;; The live range of a local with the references `refs` (oldest first),
-;; given each join's first and last position.
+;; Computes the `[start, end]` live range of a local from its references `refs`
+;; (oldest first), extending across any enclosing join where it is not freshly
+;; initialized.
 (: (-> (List Ref) (MutableMap int (Tuple int int)) (Tuple int int)))
 (defun (live-range refs joins)
   (def first (record-ref (list-head refs) at))
@@ -166,7 +162,7 @@
     (loop (:for r refs)
           (:acc m (folding first (max m (record-ref r at))))
       => m))
-  ;; The joins whose blocks hold a reference.
+  ;; Joins whose non-entry blocks contain a reference.
   (def looped
     (loop (:for r refs)
           (:subloop)
@@ -180,15 +176,13 @@
         (:acc span (folding (Tuple first last) (Tuple (min (fst span) s) (max (snd span) e))))
     => span))
 
-;; `e` with the node `node`.
+;; Replaces the node of `e` while preserving its type and source range.
 (: (-> IrExpr IrNode IrExpr))
 (defun (with-node e node)
   (IrExpr (type (record-ref e type)) (range (record-ref e range)) (node node)))
 
-;; The function that gives each local of an expression the slot `slots`
-;; maps it to.
-;; - Makes the function once, so that `map-children` is given the same one
-;;   at every node.
+;; Returns a reusable rewriter that remaps local indices according to `slots`.
+;; Constructed once so `map-children` reuses the same closure at every node.
 (: (-> (Array int) (-> IrExpr IrExpr)))
 (defun (renumberer slots)
   (defun (slot n) (array-ref slots n))
@@ -196,7 +190,7 @@
   (: (-> IrExpr IrExpr))
   (defun (renumbered e)
     (def inner (map-children self e))
-    ;; `inner` itself where the local keeps its number.
+    ;; Reuse `inner` when the local index is unchanged.
     (match (record-ref inner node)
       ((ILocal n) #:when (not (= (slot n) n)) (with-node e (ILocal (slot n))))
       ((IAddrLocal n) #:when (not (= (slot n) n)) (with-node e (IAddrLocal (slot n))))
@@ -206,16 +200,16 @@
   (set! self renumbered)
   self)
 
-;; `f` with its hidden locals in shared slots (see the module's header).
-;; - Returns `f` itself when no local could share: each then keeps its slot.
+;; Rewrites `f` so non-overlapping hidden locals share slots. Returns `f`
+;; unchanged if no local is eligible for sharing.
 (: (-> IrFunction IrFunction))
 (defun (share-slots f)
   (if (any? #(may-share? &) (record-ref f locals))
       (share-slots* f)
       f))
 
-;; Whether the local `l` is of a kind that may share a slot: one a debugger
-;; hides, and not a reference.
+;; Returns whether local `l` may share a slot (hidden from the debugger and not
+;; a by-ref type).
 (: (-> IrLocal bool))
 (defun (may-share? l)
   (and (none? (source-name (record-ref l name) (record-ref l hidden)))
@@ -223,7 +217,8 @@
               ((IrByRef _) #t)
               (_ #f)))))
 
-;; `share-slots` of a function with a local that may share a slot.
+;; Performs liveness analysis and greedy slot assignment for a function with
+;; shareable locals.
 (: (-> IrFunction IrFunction))
 (defun (share-slots* f)
   (def locals (record-ref f locals))
@@ -250,10 +245,9 @@
   (if (record-ref w labelled?)
       f
       (let ()
-        ;; Each local's group: its own for one that keeps its slot, a
-        ;; shared one otherwise, or -1 for a hidden one never used.
-        ;; Groups are numbered as they are made; a shared group is open to
-        ;; a local whose range starts after the group's last ends.
+        ;; Assign each local to a group: its own group if pinned/named, a shared
+        ;; group if shareable, or -1 if unused and hidden. A shared group accepts
+        ;; a local whose live range starts after the group's current end.
         (def group-of (: (make-array n-locals) (Array int)))
         (def group-end (: (make-array n-locals) (Array int)))
         (def group-type (: (make-array n-locals) (Array (Option IrType))))
@@ -284,7 +278,7 @@
                                      (list->vec ranged))))))
         (loop (:for (Tuple n (Tuple start end) t) sorted-ranged)
               (:do (match (loop (:for g (range 0 groups))
-                                ;; The end first: comparing types costs more.
+                                ;; Check live-range end before comparing types (cheaper).
                                 (:finish (and (< (array-ref group-end g) start)
                                               (match (array-ref group-type g)
                                                 ((Some gt) (same-ir-type? gt t))
@@ -303,8 +297,8 @@
                          (and (list-empty? (array-ref refs-arr n))
                               (not (none? (source-name (record-ref l name) (record-ref l hidden)))))))
               (:do (ignore (new-group! n))))
-        ;; Slots in the order of the locals: a group's slot is the place of
-        ;; its first local.
+        ;; Assign slot indices in declaration order; each group takes the slot of
+        ;; its first member.
         (def slot-of-group (: (make-array groups) (Array int)))
         (loop (:for i (range 0 groups))
               (:do (array-set! slot-of-group i -1)))

@@ -1,14 +1,14 @@
-;; (bjoc name) — interned names, as `Name` in the F# compiler.
+;; (bjoc name) — process-wide interned name table.
 ;;
-;; - A name is an `int`: the index of its spelling in the table. 0 is never a
-;;   name.
-;; - `intern-span` returns the name of the UTF-8 bytes from `from` to `to` of
-;;   an array. It allocates only for a spelling the table has not seen.
-;; - The table is per process and grows; nothing is removed.
-;; - Not safe to use from several threads until `share-names!` is called.
-;;   After it, interning and `name-keyword` take a lock. Reading the text,
-;;   bytes or symbol of a name already interned takes none: a name's entries
-;;   are written before it is published, and a resize copies them.
+;; - A name is a non-zero `int` index into the table (0 is reserved as empty).
+;; - `intern-span` returns the ID for UTF-8 bytes [from, to) of an array,
+;;   allocating only when the spelling has not been seen before.
+;; - The table grows dynamically and entries are never removed.
+;; - Thread safety: single-threaded until `share-names!` is called. Once
+;;   shared, interning and lazy `name-keyword` creation take a lock; reading
+;;   the text, bytes, or symbol of an already-interned name is lock-free
+;;   because entry fields are published with a memory barrier before the
+;;   slot is written and resizes copy existing entries.
 
 (export
   intern-span intern-string name-text name-bytes name-fresh-shaped? name-symbol name-keyword
@@ -26,15 +26,13 @@
 
 (import (only (std interop) clr-default))
 
-;; - `slots`: open addressing, a power of two long. 0 is an empty slot,
-;;   anything else is a name.
-;; - `hashes`, `spellings`, `texts`, `fresh`: by name. `fresh` is whether the
-;;   spelling has the shape of a generated name (`fresh-shaped?`).
-;; - `symbols`: by name, the runtime `Symbol` of the spelling, made when the
-;;   name is interned.
-;; - `keywords`: by name, the runtime `Keyword` of the spelling, made the
-;;   first time one is asked for.
-;; - `next`: the name the next new spelling gets.
+;; - `slots`: open-addressing hash table (power-of-two length); 0 is empty,
+;;   any non-zero value is a name ID.
+;; - `hashes`, `spellings`, `texts`, `fresh`: parallel arrays indexed by name ID.
+;;   `fresh` records whether the spelling matches `fresh-shaped?`.
+;; - `symbols`: indexed by name ID; runtime `Symbol` created on interning.
+;; - `keywords`: indexed by name ID; runtime `Keyword` created lazily on first lookup.
+;; - `next`: next name ID to assign.
 (type (: Table (Record (: slots (Array int) #:mutable)
                        (: hashes (Array int) #:mutable)
                        (: spellings (Array (Array byte)) #:mutable)
@@ -63,7 +61,7 @@
         (go (+ i 1) (* (bitwise-xor h (cast int (array-ref b i))) 16777619))
         h)))
 
-;; Whether `spelling` is the bytes from `from` to `to` of `b`.
+;; Returns true if `spelling` equals bytes [from, to) of `b`.
 (: (-> (Array byte) (Array byte) int int bool))
 (defun (same-bytes? spelling b from to)
   (and (= (array-length spelling) (- to from))
@@ -92,8 +90,8 @@
            (go (bitwise-and (+ i 1) mask))))
       (else (go (bitwise-and (+ i 1) mask))))))
 
-;; The slot of the spelling with hash `h` from `from` to `to` of `b`: the slot
-;; that holds its name, or the empty slot where it goes.
+;; Finds the slot for the spelling with hash `h` in bytes [from, to) of `b`:
+;; either its existing slot or the first empty slot where it can be inserted.
 (: (-> (Array int) (Array int) (Array (Array byte)) int (Array byte) int int int))
 (defun (find-slot slots hashes spellings h b from to)
   (def mask (- (array-length slots) 1))
@@ -104,14 +102,14 @@
       ((and (= (array-ref hashes name) h) (same-bytes? (array-ref spellings name) b from to)) i)
       (else (go (bitwise-and (+ i 1) mask))))))
 
-;; Whether more than one thread uses the table (`share-names!`).
+;; True once `share-names!` has been called to enable multi-threaded access.
 (def/mutable shared? #f)
 
-;; What interning locks once the table is shared.
+;; Lock guarding interning and lazy keyword creation when `shared?` is true.
 (: ClrObject)
 (def table-lock (ClrObject.))
 
-;; Doubles the slots and places every name again.
+;; Doubles `slots` and rehashes all interned names.
 (: (-> void))
 (defun (grow-slots!)
   (def hashes (record-ref table hashes))
@@ -128,7 +126,7 @@
     (memory-barrier!))
   (record-set! table (slots slots)))
 
-;; Makes room in the arrays by name for one more name.
+;; Doubles the capacity of all per-name arrays.
 (: (-> void))
 (defun (grow-names!)
   (def n (* 2 (array-length (record-ref table hashes))))
@@ -139,8 +137,8 @@
                      (symbols (array-resize (record-ref table symbols) n))
                      (keywords (array-resize (record-ref table keywords) n))))
 
-;; Whether the bytes from `from` to `to` of `b` are `base__N`, the shape of a
-;; name `Gensym.fresh` makes: `__` and then one or more ASCII digits at the end.
+;; Returns true if bytes [from, to) of `b` match `base__N` (a generated name
+;; ending in `__` followed by one or more ASCII digits).
 (: (-> (Array byte) int int bool))
 (defun (fresh-shaped? b from to)
   (defun (digit? i)
@@ -155,15 +153,15 @@
        (= (cast int (array-ref b (- start 1))) 95)
        (= (cast int (array-ref b (- start 2))) 95)))
 
-;; Makes the table safe to use from several threads, from now on: interning
-;; takes a lock. Call it before a second thread uses the table.
+;; Enables thread-safe locking for interning and lazy keyword creation.
+;; Call before a second thread accesses the table.
 (: (-> void))
 (defun (share-names!)
   (set! shared? #t))
 
-;; The name of the bytes from `from` to `to` of `b`, interning it if it is new.
-;; - When shared, probes lock-free first and takes `table-lock` only on a miss
-;;   or concurrent resize.
+;; Returns the name ID for bytes [from, to) of `b`, interning it if new.
+;; When shared, probes lock-free first and takes `table-lock` only on a miss
+;; or concurrent resize.
 (: (-> (Array byte) int int int))
 (defun (intern-span b from to)
   (def h (hash-bytes b from to))
@@ -218,35 +216,35 @@
     (grow-slots!))
   name)
 
-;; The name whose text is `text`, interning it if it is new.
+;; Returns the name ID for `text`, interning it if new.
 (: (-> string int))
 (defun (intern-string text)
   (def b (string->bytes text))
   (intern-span b 0 (array-length b)))
 
-;; The text of `name`.
+;; Returns the string text of `name`.
 (: (-> int string))
 (defun (name-text name)
   (array-ref (record-ref table texts) name))
 
-;; The UTF-8 bytes of `name`. The caller must not change them.
+;; Returns the UTF-8 bytes of `name`. Callers must not mutate the array.
 (: (-> int (Array byte)))
 (defun (name-bytes name)
   (array-ref (record-ref table spellings) name))
 
-;; Whether `name` has the shape of a name `Gensym.fresh` makes: `base__N`.
+;; Returns true if `name` matches the generated-name pattern `base__N`.
 (: (-> int bool))
 (defun (name-fresh-shaped? name)
   (array-ref (record-ref table fresh) name))
 
-;; The runtime `Symbol` of `name`.
+;; Returns the runtime `Symbol` of `name`.
 (: (-> int Symbol))
 (defun (name-symbol name)
   (array-ref (record-ref table symbols) name))
 
-;; The runtime `Keyword` of `name`.
-;; - Reads the `Keyword` reference lock-free; takes `table-lock` only on first
-;;   creation when the table is shared.
+;; Returns the runtime `Keyword` of `name`.
+;; Reads lock-free when already initialized; takes `table-lock` only on first
+;; creation when shared.
 (: (-> int Keyword))
 (defun (name-keyword name)
   (def keywords (record-ref table keywords))
@@ -275,7 +273,7 @@
         (array-set! keywords name k)
         k)))
 
-;; How many names there are.
+;; Returns the number of interned names.
 (: (-> int))
 (defun (name-count)
   (- (record-ref table next) 1))

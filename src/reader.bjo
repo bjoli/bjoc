@@ -1,15 +1,12 @@
-;; (bjoc reader) — forms from tokens, as `Pipeline.read` in the F# compiler.
+;; (bjoc reader) — parses a token array into `SExpr` forms.
 ;;
-;; - `read-forms` returns the forms of a file's tokens, or the message of the
-;;   error the F# reader raises.
-;; - The forms and their ranges are the F# reader's, including what it writes
-;;   for `'(...)`, `#(...)`, `#[...]`, `#name(...)`, `[...]`, `{...}`, `#'`
-;;   and a dot in `(...)`.
-;; - It reads with a stack of open forms instead of a recursion per level. A
-;;   form's items are taken off the stack in one pass when it closes, and the
-;;   `#'` and dot passes run only for a form that has one.
-;; - A fresh name from `#(...)`, `&N__M`, numbers M from 1 in each call, and
-;;   skips the names of that shape the tokens contain.
+;; - `read-forms` returns the parsed top-level forms or an error message.
+;; - Expands reader syntax (`'(...)`, `#(...)`, `#[...]`, `#name(...)`, `[...]`,
+;;   `{...}`, `#'`, and dotted tuples in `(...)`) while preserving source ranges.
+;; - Uses an explicit frame stack instead of recursion. Items are popped in one
+;;   pass when a form closes; `#'` and dot-tuple passes only run when present.
+;; - Generated `#(...)` parameter names (`&N__M`) number M from 1 per call and
+;;   skip any matching names already present in the token stream.
 
 (export SExpr read-forms)
 
@@ -18,24 +15,22 @@
 (import (bjoc lexer))
 
 (import/class
-  ;; What a reader error raises inside this module. `read-forms` catches it.
+  ;; Internal exception raised on syntax errors and caught by `read-forms`.
   (ReadFailure (: System.FormatException (-> string ReadFailure) #:no-raise)))
 
-;; - `SAtom`: a token.
-;; - `SList`: the items, and the range: start line, start column, end line,
-;;   end column.
+;; - `SAtom`: a single token.
+;; - `SList`: child forms and source range (start line, start col, end line, end col).
 (type (: SExpr (Union (: SAtom Token)
                       (: SList (List SExpr) int int int int))))
 
-;; An open form. A frame is reused for every form opened at its depth.
-;; - `bracket`: the token that opened it.
-;; - `from`: the token its range starts at: the bracket, or the `'`, `#` or
-;;   `#name` before it.
-;; - `head`: the name put first, or 0 for none.
-;; - `dot-tuple`: a dot among its items makes it a tuple. Only `(...)`.
-;; - `lambda`: it is a `#(...)`.
-;; - `dotted`, `quoted`: a `.` or a `#'` is among its items.
-;; - `mark`: where its items start on the stack.
+;; An open delimiter frame, reused across forms at the same nesting depth.
+;; - `bracket`: the opening bracket token.
+;; - `from`: token where the form's range begins (the bracket, or a leading `'`, `#`, or `#name`).
+;; - `head`: interned symbol ID to prepend as the head, or 0 for none.
+;; - `dot-tuple`: if #t, a `.` among items rewrites the form as a `Tuple` (only for `(...)`).
+;; - `lambda`: if #t, this is a `#(...)` shorthand lambda.
+;; - `dotted`, `quoted`: whether a `.` or `#'` token appeared in this form.
+;; - `mark`: starting index of this form's items on `stack`.
 (type (: Frame (Record (: bracket Token #:mutable)
                        (: from Token #:mutable)
                        (: head int #:mutable)
@@ -45,12 +40,12 @@
                        (: quoted bool #:mutable)
                        (: mark int #:mutable))))
 
-;; - `stack`, `top`: the items of the open forms, innermost last.
-;; - `frames`, `depth`: the open forms. Frame 0 is the file.
-;; - `counter`: the last fresh name's number.
-;; - `written`: the names of the shape of a fresh name among the tokens, once
-;;   a `#(...)` needs them.
-;; - `message`: the error, once one is raised.
+;; Reader state:
+;; - `stack`, `top`: item stack for all open forms, innermost last.
+;; - `frames`, `depth`: open delimiter frames (frame 0 is the top-level file).
+;; - `counter`: monotonic counter for generated `#(...)` parameter names.
+;; - `written`: lazily cached set of token symbol IDs matching the generated-name pattern.
+;; - `message`: error message set before raising `ReadFailure`.
 (type (: Reader (Record (: toks (Array Token))
                         (: label string)
                         (: stack (Array SExpr) #:mutable)
@@ -89,7 +84,7 @@
 ;; Errors and tokens
 ;; ---------------------------------------------------------------------------
 
-;; `Lexer.formatPos` of `t`.
+;; Formats the start position of token `t` as `label:line:col` (1-based column).
 (: (-> Reader Token string))
 (defun (pos rd t)
   (str (record-ref rd label) ":" (int->string (record-ref t sl)) ":"
@@ -122,7 +117,7 @@
     ((or TLBrace TRBrace) 3)
     (_ 0)))
 
-;; The bracket that closes the bracket of `kind`.
+;; Returns the closing bracket token for `kind`.
 (: (-> int Tok))
 (defun (closer-of kind)
   (case kind
@@ -130,12 +125,12 @@
     (3 TRBrace)
     (else TRParen)))
 
-;; Whether the name `n` starts with `#`.
+;; Returns #t if interned name `n` starts with `#`.
 (: (-> int bool))
 (defun (hash-name? n)
   (= (cast int (array-ref (name-bytes n) 0)) 35))
 
-;; The symbol `name` at the range of `t`.
+;; Creates a symbol `SAtom` for `name` using the source range of `t`.
 (: (-> int Token SExpr))
 (defun (symbol-at name t)
   (SAtom (Token (tok (TSymbol name))
@@ -211,8 +206,7 @@
                  (quoted #f)
                  (mark (record-ref rd top))))
 
-;; `collapseSynQuote`: `#'` and the item after it as `(syntax-quote item)`.
-;; `items` is what comes after the `#'` `q`.
+;; Wraps the first element of `items` after `#'` token `q` in `(syntax-quote item)`.
 (: (-> Reader Token (List SExpr) (List SExpr)))
 (defun (quote-first rd q items)
   (def (Cons form rest) items
@@ -224,15 +218,15 @@
                (end-col form))
         rest))
 
-;; `t` when `s` is the atom `#'`.
+;; Returns `(Some token)` if `s` is a `#'` atom, otherwise `None`.
 (: (-> SExpr (Option Token)))
 (defun (syn-quote s)
   (match s
     ((SAtom (and t (Token (tok TSynQuote)))) (Some t))
     (_ None)))
 
-;; Takes the items of `f` off the stack, with each `#'` folded into the item
-;; after it.
+;; Pops the items of frame `f` from the stack, folding any `#'` into the
+;; following form.
 (: (-> Reader Frame (List SExpr)))
 (defun (take-items! rd f)
   (def stack (record-ref rd stack))
@@ -254,8 +248,8 @@
 ;; #(...)
 ;; ---------------------------------------------------------------------------
 
-;; The value of the bytes from `from` of `b` when `Int32.TryParse` reads them
-;; as an integer above 0, or 0: an optional sign and ASCII digits.
+;; Parses a positive 32-bit decimal integer (optional `+`/`-` sign and ASCII
+;; digits) from `b` starting at `from`. Returns 0 if invalid or <= 0.
 (: (-> (Array byte) int int))
 (defun (positive-int32 b from)
   (def n (array-length b))
@@ -272,8 +266,8 @@
       0
       (cast int value)))
 
-;; `collectPositionalArgs` after `expandBareArg`: the largest N of an `&N` in
-;; `s`, where `&` is `&1`, or 0.
+;; Returns the highest positional placeholder index N in `s` (`&` counts as `&1`),
+;; or 0 if none appear.
 (: (-> SExpr int))
 (defun (max-positional s)
   (match s
@@ -286,7 +280,8 @@
     ((SAtom _) 0)
     ((SList items _ _ _ _) (fold (fun (item m) (max m (max-positional item))) 0 items))))
 
-;; The names the file's tokens have of the shape of a fresh name.
+;; Lazily collects all symbol IDs in the token stream that match the generated
+;; placeholder-name pattern, so `fresh!` can avoid collisions.
 (: (-> Reader (List int)))
 (defun (written-names rd)
   (match (record-ref rd written)
@@ -301,8 +296,8 @@
      (record-set! rd (written (Some w)))
      w)))
 
-;; `Gensym.fresh`: `prefix__N`, with N one more than the last, and not a name
-;; the tokens have.
+;; Generates a unique interned name `prefix__N` that does not collide with any
+;; symbol in the token stream.
 (: (-> Reader string int))
 (defun (fresh! rd prefix)
   (record-set! rd (counter (+ (record-ref rd counter) 1)))
@@ -311,8 +306,8 @@
       (fresh! rd prefix)
       name))
 
-;; `renamePlaceholders` after `expandBareArg`: `s` with `&` as the name of
-;; `&1` in `fresh`, and each `&k` in `placeholders` as the name of `&k`.
+;; Replaces `&` (as `&1`) and each `&k` in `placeholders` with its generated
+;; parameter name from `fresh`.
 (: (-> (Array int) (Array int) SExpr SExpr))
 (defun (renamed placeholders fresh s)
   (match s
@@ -336,7 +331,7 @@
             el
             ec))))
 
-;; The `#(...)` whose items are `body` and whose `#` is `hash`, as
+;; Expands `#(...)` with body `body` and `#` token `hash` into
 ;; `(fun (&1__M ...) body)`.
 (: (-> Reader SExpr Token SExpr))
 (defun (lambda-of rd body hash)
@@ -491,8 +486,8 @@
                  "' opened here is never closed. The file ends first."))
       (take-items! rd f)))
 
-;; The forms of `toks`, the tokens of the file labelled `label`, or the
-;; message of the reader's error.
+;; Parses `toks` (from source `label`) into top-level `SExpr` forms, or returns
+;; a syntax error message.
 (: (-> string (Array Token) (Result string (List SExpr))))
 (defun (read-forms label toks)
   (def frames (make-array 16))

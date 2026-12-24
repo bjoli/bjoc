@@ -1,15 +1,8 @@
-;; (bjoc parser) — expressions, patterns and bodies from `Syntax`, as the
-;; `parseExpr` group of `Parser.fs` in the F# compiler.
+;; (bjoc parser) — parses `Syntax` trees into AST expressions, patterns, and bodies.
 ;;
-;; - Every function reads what its F# counterpart reads, makes the same tree,
-;;   and raises the same message (through `fail`) where it rejects a form.
-;; - A head is dispatched on its symbol. An identifier a template wrote keeps
-;;   its symbol and has a mark, so dispatch needs no stripping.
-;; - Where an identifier is read as a name, a marked one is its fresh name
-;;   (`(bjoc marks)`), as the F# compiler's renamed one is.
-;; - Macros are reached through `Hooks`, which the driver sets. Without them
-;;   no form is a macro.
-;; - Not ported yet: the `Codegen` markers of a published body.
+;; - Special forms and macros dispatch on the head's base symbol (hygiene marks
+;;   are preserved on identifiers and mapped to fresh names via `(bjoc marks)`).
+;; - Macro expansion is wired in via `Hooks` (defaulting to no macros).
 
 (export
   parse-warnings
@@ -56,24 +49,19 @@
   (sym-at (: Bjolang.Runtime.Syntax.SymAt (-> Symbol SrcRange SyntaxOrigin Syntax) #:no-raise))
   (list-at (: Bjolang.Runtime.Syntax.ListAt (-> (List Syntax) SrcRange SyntaxOrigin Syntax) #:no-raise)))
 
-;; A `def` clause as `parse-def-tail` reads it.
-;; - `Leaves`: the pattern, its scrutinee and what happens when it does not
-;;   match.
-;; - `Defaults`: `:default`, the pattern's one binder and the expression it is
-;;   bound to.
+;; Parsed tail of a pattern `def` clause.
+;; - `Leaves`: pattern, scrutinee, and failure handling (`DefFailure`).
+;; - `Defaults`: `:default` form reduced to its single binder and bound expression.
 (type (: DefTail (Union (: Leaves Pattern Expr DefFailure)
                         (: Defaults Symbol Expr))))
 
-;; How the parser reaches macros. Each expander returns the expansion of a
-;; form, or `None` when its head is no macro of that kind.
-;; - The parser reads an expansion's `form` where the call was, then applies
-;;   its `resolve` to what it read, with no names bound, as `Parser.fs` does.
-;; - `expand`: a form in expression or body position.
-;; - `expand-pattern`: a pattern.
-;; - `expand-hash`: a `#name(...)` form.
-;; - `macro?`: whether a name is a macro, for body position.
-;; - `any-macro?`: whether a name is a macro, a pattern macro or a hash
-;;   macro, for an `(:alias ...)`.
+;; Macro-expansion callbacks supplied to the parser. Each expander returns
+;; `(Some Expanded)` or `None` if the head is not a macro of that kind.
+;; - `expand`: expression or body-position macros.
+;; - `expand-pattern`: pattern macros.
+;; - `expand-hash`: `#name(...)` hash macros.
+;; - `expand-clause` / `expand-acc`: loop clause and accumulator macros.
+;; - `macro?` / `clause-macro?` / `acc-macro?` / `any-macro?`: name predicates.
 (type (: Hooks (Record (: expand (-> Syntax (Option Expanded)))
                        (: expand-pattern (-> Syntax (Option Expanded)))
                        (: expand-hash (-> Syntax (Option Expanded)))
@@ -84,7 +72,8 @@
                        (: acc-macro? (-> Symbol bool))
                        (: any-macro? (-> Symbol bool)))))
 
-;; What a head was read as, for the check in `parse-headed-checked`.
+;; Classification of a list head used by `parse-headed-checked` to detect
+;; shadowed special forms and macros.
 (type (: HeadReading (Union SpecialForm MacroCall PlainCall)))
 
 (type (: Reading (Record (: as HeadReading #:mutable))))
@@ -101,16 +90,11 @@
          (acc-macro? (fun (_) #f))
          (any-macro? (fun (_) #f))))
 
-;; The parser's state in the current compilation. `parser-state` holds it,
-;; and is unbound outside a compilation on a thread of its own
-;; (`(bjoc compilation)`).
-;; - `hooks`: how the parser reaches macros.
-;; - `current-module`: the key of the module being parsed, which
-;;   `(current-module)` returns.
-;; - `parameter-patterns`: the pattern of each parameter written as a
-;;   pattern, by the fresh name that stands for it in the parameter list.
-;; - `warned`: the warnings parsing raised since `clear-parse-warnings!`, the
-;;   last first: a deprecated clause spelling in a loop.
+;; Per-compilation parser state held in `parser-state`.
+;; - `hooks`: active macro expansion hooks.
+;; - `current-module`: key of the module being parsed (returned by `(current-module)`).
+;; - `parameter-patterns`: maps generated parameter names to their destructuring patterns.
+;; - `warned`: parse warnings accumulated since `clear-parse-warnings!` (newest first).
 (type (: ParserState (Record (: hooks Hooks #:mutable)
                              (: current-module string #:mutable)
                              (: parameter-patterns (MutableMap Symbol Pattern))
@@ -133,8 +117,7 @@
 (: (-> (MutableMap Symbol Pattern)))
 (defun (parameter-patterns) (record-ref (state) parameter-patterns))
 
-;; How the parser reaches macros now. A module that imports `hooks` itself
-;; would hold the value it had when it was loaded.
+;; Returns the active `Hooks` for the current compilation.
 (: (-> Hooks))
 (defun (current-hooks)
   (hooks))
@@ -151,15 +134,14 @@
   (def st (state))
   (record-set! st (current-module key)))
 
-;; Forgets the state of the last compilation: local bindings, parameter
-;; patterns, fresh names and the fresh-name counter.
+;; Resets per-compilation parser state (locals, marks, parameter patterns, and
+;; gensym counter outside REPL entries).
 (: (-> void))
 (defun (parser-reset!)
   (locals-reset!)
   (marks-reset!)
   (mutablemap-clear! (parameter-patterns))
-  ;; A REPL entry keeps counting, so that its fresh names are not an
-  ;; earlier entry's (`(bjoc repl-entry)`).
+  ;; Keep gensym counters monotonic across REPL entries to avoid name collisions.
   (unless (compiling-repl-entry?)
     (gensym-reset!)
     (next-compilation!)))
@@ -172,20 +154,19 @@
 (defun (range-of s)
   (.-Range s))
 
-;; The expression an expansion reads as, its introduced names resolved.
+;; Parses a macro expansion's `form` and resolves its macro-introduced free names.
 (: (-> Expanded Expr))
 (defun (expanded-expr e)
   ((record-ref e resolve) (hashset-empty) (parse-expr (record-ref e form))))
 
-;; Whether `marker` is what `(include-bytes ...)` is rewritten to, without
-;; its `%`. `Ast.includeBytesNames`.
+;; Returns `#t` if `marker` is a lowered `(include-bytes ...)` marker name (without `%`).
 (: (-> Symbol bool))
 (defun (include-bytes-marker? marker)
   (match marker
     ((or 'include-bytes-byte 'include-bytes-int 'include-bytes-long) #t)
     (_ #f)))
 
-;; Whether hygiene marked `s`: a template wrote it.
+;; Returns `#t` if `s` carries a non-zero hygiene mark (originated from a macro template).
 (: (-> Syntax bool))
 (defun (marked? s)
   (not (= (.-Mark s) 0)))
@@ -194,7 +175,7 @@
 (defun (text n)
   (symbol->string n))
 
-;; `(name args...)`, with `name` resolved where it is written.
+;; Builds an application of resolved symbol `name` to `args` at `r`.
 (: (-> string (List Expr) SrcRange Expr))
 (defun (resolved-call name args r)
   (EApp (EResolved (string->symbol name) r) args r))
@@ -222,8 +203,7 @@
     ((SKey k) (Some (keyword->string k)))
     (_ None)))
 
-;; The items of `items` that are no `,`. Returns `items` itself when it holds
-;; no `,`.
+;; Removes comma punctuation from `items`, returning `items` unchanged if none are present.
 (: (-> (List Syntax) (List Syntax)))
 (defun (without-commas items)
   (if (has-comma? items)
@@ -259,12 +239,12 @@
     ((Cons 'Tuple rest) rest)
     (_ raw)))
 
-;; A parameter written `_` gets a name of its own.
+;; Replaces a wildcard `_` parameter with a generated name.
 (: (-> Symbol Symbol))
 (defun (unused-parameter name)
   (if (= name '_) (gensym "unused") name))
 
-;; Every name a pattern binds, at the pattern.
+;; Returns all variables bound by `p` paired with `p`'s source range.
 (: (-> Pattern (List (Tuple Symbol SrcRange))))
 (defun (pattern-locals p)
   (def at (pattern-range p))
@@ -272,18 +252,18 @@
         (:acc out (listing (Tuple n at)))
     => out))
 
-;; Whether a name is the fresh name of a parameter written as a pattern.
+;; Returns `#t` if `name` is a generated placeholder for a pattern parameter.
 (: (-> Symbol bool))
 (defun (pattern-parameter? name)
   (mutablemap-has-key? (parameter-patterns) name))
 
-;; Where a local binding gives the name `sym`, when the author wrote the head
-;; `head`. A head a template wrote means the form the template meant.
+;; Returns the local binding range for `sym` if `head` is unmarked
+;; (macro-introduced heads are not shadowed by user locals).
 (: (-> Syntax Symbol (Option SrcRange)))
 (defun (local-binding-at head sym)
   (if (marked? head) None (local-binding-of sym)))
 
-;; Raises for a special form or a macro whose name a local binding gives.
+;; Raises a syntax error when a local binding shadows a special form or macro in head position.
 (: (-> Symbol HeadReading SrcRange SrcRange %a))
 (defun (refuse-shadowed-head sym reading list-range bound-at)
   (def kind
@@ -296,8 +276,9 @@
              " is chosen by its name before what is in scope is known, so a local binding with that \
               name cannot be called. Give the local binding another name.")))
 
-;; Whether a call's head may be a record type or a union case: its name after
-;; any module prefix starts with a capital. `Foo.` is a .NET constructor.
+;; Returns `#t` if `sym` starts with an uppercase letter after any module/type
+;; prefix (e.g. a record or union constructor; `Foo.` is a .NET constructor and
+;; returns `#f`).
 (: (-> Symbol bool))
 (defun (constructor-name? sym)
   ;; Whether the next character is the first after a separator.
@@ -315,8 +296,8 @@
                (else unit))))
   upper?)
 
-;; Whether a list with this head is a pattern in a parameter list: a
-;; constructor's name, which is capitalized.
+;; Returns `#t` if `head` can start a destructuring pattern in a parameter list
+;; (uppercase initial).
 (: (-> Symbol bool))
 (defun (pattern-head? head)
   (upper-initial? (text head)))
@@ -325,7 +306,7 @@
 ;; Operators
 ;; ---------------------------------------------------------------------------
 
-;; How many operands an operator `Codegen` emits as C# syntax takes.
+;; Returns the arity of a built-in operator emitted directly as C# syntax, or `None`.
 (: (-> Symbol (Option int)))
 (defun (operator-arity op)
   (match op
@@ -349,13 +330,12 @@
     ((or '< '> '<= '>= '=) #t)
     (_ #f)))
 
-;; A reference to the operator `op`, written as `head`: resolved where it is
-;; written when a template wrote it.
+;; Returns an `EResolved` reference if `head` is macro-marked, otherwise `EIdent`.
 (: (-> Syntax Symbol SrcRange Expr))
 (defun (operator-ref head op r)
   (if (marked? head) (EResolved op r) (EIdent op r)))
 
-;; An operator used as a value: the lambda it stands for.
+;; Eta-expands an operator used in value position into a lambda of its arity.
 (: (-> Syntax Symbol int SrcRange Expr))
 (defun (operator-lambda s op arity r)
   (def ps
@@ -371,14 +351,13 @@
         Ordinary
         r))
 
-;; `(op args...)` at the arity it was written with, as
-;; `Parser.desugarOperator`.
-;; - No operands: `+` is 0 and `*` is 1.
-;; - One: `-` is `negate` and `/` is `recip`; `+`, `*` and the bitwise
-;;   operators are the operand, checked as an operand of the operator.
-;; - Two: the application.
-;; - Three or more: the prelude's `#fl` or `#ch` hash macro.
-;; - Raises on an arity the operator does not take.
+;; Desugars an operator application `(op args...)` by arity:
+;; - 0 args: `+` -> `0`, `*` -> `1`.
+;; - 1 arg: `-` -> `negate`, `/` -> `recip`; `+`, `*`, and bitwise ops return the
+;;   operand while still type-checking it against the operator.
+;; - 2 args: direct binary application.
+;; - 3+ args: delegates to the prelude's `#fl` (folding) or `#ch` (chaining) hash macro.
+;; - Raises on invalid arity.
 (: (-> Syntax Symbol (List Syntax) SrcRange Expr))
 (defun (desugar-operator head op args r)
   (def items (without-commas args))
@@ -423,7 +402,7 @@
 ;; Expressions
 ;; ---------------------------------------------------------------------------
 
-;; The expression `s` is, as `Parser.parseExpr`.
+;; Parses syntax node `s` into an `Expr`.
 (: (-> Syntax Expr))
 (defun (parse-expr s)
   (def r (range-of s))
@@ -448,7 +427,7 @@
     ((SPunct "'") (fail (string-append "Unexpected quote at " (format-pos r))))
     (_ (fail (string-append "Unexpected expression at " (format-pos r))))))
 
-;; A list with a head.
+;; Parses a non-empty list expression.
 (: (-> Syntax SrcRange Syntax (List Syntax) Expr))
 (defun (parse-list s r head args)
   (match (head-symbol head)
@@ -463,8 +442,7 @@
     ((Some sym) (parse-headed-checked s r head sym args))
     (None
      (match head
-       ;; The two readings of a field or a call, as a published body writes
-       ;; them (`process-constructor-args`).
+       ;; Serialized `%field-or-call` node emitted by `process-constructor-args`.
        ((SDatum 'field-or-call)
         (match args
           ((List label value call)
@@ -481,7 +459,7 @@
            (fail (string-append/3 "Invalid %field-or-call at "
                                   (format-pos r)
                                   ": expected a label, a value and a call.")))))
-       ;; A `:panic` arm of a def, as a published body writes it.
+       ;; Serialized `%def-panic` / `%def-panic-with` node from a `:panic` def arm.
        ((SDatum (and marker (or 'def-panic 'def-panic-with)))
         (EApp (EResolved (string->symbol (string-append "%" (symbol->string marker))) r)
               {listing (parse-expr a) (:for a args)}
@@ -493,8 +471,7 @@
           (_
            (fail
             (string-append/3 "Invalid %call-error at " (format-pos r) ": expected a message.")))))
-       ;; `(include-bytes ...)`, as `(bjoc front)` rewrites it: the data in
-       ;; base64.
+       ;; Lowered `(include-bytes ...)` node carrying base64-encoded bytes.
        ((SDatum marker) #:when (include-bytes-marker? marker)
         (def name (string->symbol (string-append "%" (symbol->string marker))))
         (match args
@@ -502,7 +479,7 @@
           (_
            (fail (str "Invalid %" (symbol->string marker) " at " (format-pos r)
                       ": expected the data as a string.")))))
-       ;; `(: value Type)`: the value, bound with its type written.
+       ;; Type annotation `(: value Type)` desugared to an annotated `let`.
        ((SPunct ":")
         (match args
           ((List value t)
@@ -522,19 +499,18 @@
         (:acc out (listing (parse-expr item)))
     => out))
 
-;; The message of what `read` raises, or what it returns.
+;; Runs `read`, returning `(Ok value)` or `(Err exception-message)`.
 (: (-> (-> %a) (Result string %a)))
 (defun (attempt read)
   (match (try (read) #:catch (System.Exception))
     ((Ok v) (Ok v))
     ((Err e) (Err (.-Message e)))))
 
-;; The arguments of a call whose head may be a record type, as
-;; `Parser.processConstructorArgs`.
-;; - `(label value)` is a field or a call. Where both readings are one
-;;   expression, it is that. Otherwise both are kept under `%field-or-call`, and
-;;   a call reading that failed becomes a `%call-error`.
-;; - Raises when neither reading can be read, with the call's message.
+;; Parses arguments for a call whose head may be a record constructor.
+;; - A `(label value)` argument is ambiguous between a named field and a call;
+;;   when both readings differ, wraps them in `%field-or-call` (with any failed
+;;   call reading recorded as `%call-error`).
+;; - Raises the call error if neither reading parses.
 (: (-> (List Syntax) (List Expr)))
 (defun (process-constructor-args items)
   (loop (:for item items)
@@ -565,9 +541,8 @@
                           ar))))))
     (_ (parse-expr item))))
 
-;; A list whose head is a name, as `Parser.parseHeadedChecked`. When a local
-;; binding gives the name and the list is read as a special form or a macro,
-;; raises naming the binding.
+;; Parses a symbol-headed list and raises if a local binding shadows a special
+;; form or macro in head position.
 (: (-> Syntax SrcRange Syntax Symbol (List Syntax) Expr))
 (defun (parse-headed-checked s r head sym args)
   (def reading (Reading (as SpecialForm)))
@@ -587,8 +562,7 @@
        (refuse-shadowed-head sym (record-ref reading as) r at))
      e)))
 
-;; A list read by its head `sym`, with `reading` set to what it was read as,
-;; as `Parser.parseHeaded`.
+;; Dispatches a symbol-headed list on `sym`, updating `reading` to record how it was parsed.
 (: (-> Syntax SrcRange Syntax Symbol (List Syntax) Reading Expr))
 (defun (parse-headed s r head sym args reading)
   (match sym
@@ -859,7 +833,7 @@
 (defun (keyword-text-some? s)
   (some? (keyword-text s)))
 
-;; The parser's functions and hooks, as `(bjoc loop-desugar)` takes them.
+;; Builds the `ParseFns` callback record for `(bjoc loop-desugar)`.
 (: (-> ParseFns))
 (defun (loop-fns)
   (ParseFns (expr parse-expr)
@@ -914,12 +888,10 @@
                                          ": expected (field-name value)"))))))
     => out))
 
-;; `(let ((x a) (y b)) body...)`, whose bindings are simultaneous, and the
-;; named `(let name ((x a) ...) body...)`, as `Parser.parseHeaded` reads them.
-;; - The group is nested single bindings. `simultaneous` renames apart a
-;;   binder that a later init reads, and the body reads the new name.
-;; - Raises on a name bound twice, a boolean binder, and a binding of any
-;;   other shape.
+;; Parses simultaneous `(let ((x a) ...) body...)` and named `(let name ((x a) ...) body...)`.
+;; - Simultaneous bindings are lowered to nested `let`s using `simultaneous` to
+;;   alpha-rename any binder referenced by a later initializer.
+;; - Raises on duplicate binders, boolean literals as binders, or malformed bindings.
 (: (-> SrcRange (List Syntax) Expr))
 (defun (parse-let r args)
   (match args
@@ -931,8 +903,7 @@
              (:acc out (listing name))
          => out))
      (def body (with-locals bound #(parse-body body-exprs r)))
-     ;; Each binding as its names, its init, its range and whether it is a
-     ;; tuple.
+     ;; Parsed bindings: `(Tuple names init range tuple?)`.
      (def parsed
        (loop (:for b bindings)
              (:acc out (listing (let-binding b)))
@@ -983,7 +954,7 @@
               r))
     (_ (fail "Invalid let syntax"))))
 
-;; The names a `let` binding gives the body, each at the binding.
+;; Extracts the bound names and source range from a `let` binding.
 (: (-> Syntax (List (Tuple Symbol SrcRange))))
 (defun (binding-names b)
   (def at (range-of b))
@@ -999,8 +970,7 @@
        => out))
     (_ Nil)))
 
-;; One `let` binding: its names, its init, its range and whether it binds a
-;; tuple.
+;; Parses a single `let` binding into `(Tuple names init range tuple?)`.
 (: (-> Syntax (Tuple (List Symbol) Expr SrcRange bool)))
 (defun (let-binding b)
   (def br (range-of b))
@@ -1016,8 +986,7 @@
                 ": it is a boolean literal, not a name.")))
     (_ (fail "Invalid let binding"))))
 
-;; Raises when a `let` binds a name twice, at the second binding. `_` may
-;; repeat.
+;; Raises a syntax error if a `let` binds the same name (other than `_`) more than once.
 (: (-> (List (Tuple (List Symbol) Expr SrcRange bool)) void))
 (defun (check-let-repeats parsed)
   (def seen (: (mutablemap) (MutableMap Symbol int)))
@@ -1049,8 +1018,7 @@
                  meant to see the first, or give one of them another name.")))
     (None unit)))
 
-;; `(by-colour (#:sync body...) (#:bjo body...))`, as the `%by-colour` marker
-;; with the two bodies.
+;; Parses `(by-colour (#:sync body...) (#:bjo body...))` into a `%by-colour` call.
 (: (-> SrcRange (List Syntax) Expr))
 (defun (parse-by-colour r args)
   (: (-> string (Option Expr)))
@@ -1084,8 +1052,8 @@
                             (format-pos r)
                             ": it takes one (#:sync body...) and one (#:bjo body...).")))))
 
-;; `(fun (params...) body...)` and `(bjoroutine ...)`. A parameter is a name,
-;; or a pattern that cannot fail.
+;; Parses `(fun (params...) body...)` and `(bjoroutine (params...) body...)`.
+;; Parameters may be names or irrefutable patterns.
 (: (-> SrcRange Symbol (List Syntax) Expr))
 (defun (parse-fun r sym args)
   (def colour (if (= sym 'bjoroutine) Suspending Ordinary))
@@ -1159,11 +1127,10 @@
 (defun (quotient* a b)
   (/ (- a (% a b)) b))
 
-;; `(case key ((datum ...) body...) ... (else body...))`, as a `match` over
-;; or-patterns of literals.
-;; - Raises on a name as a datum, a repeated datum, an `else` that is not
-;;   last, a clause with no data or no body, and a `case` that covers neither
-;;   every bool nor has an `else`.
+;; Parses `(case key ((datum ...) body...) ... (else body...))` into an `EMatch`
+;; over literal or-patterns.
+;; - Raises on non-literal datums, duplicate datums, non-final `else`, empty
+;;   datum lists or bodies, and non-exhaustive `case` without `else`.
 (: (-> SrcRange (List Syntax) Expr))
 (defun (parse-case r args)
   (match args
@@ -1248,7 +1215,7 @@
                             ": the data of a clause are literals — a number, string, character, \
                              boolean, keyword or quoted symbol.")))))
 
-;; One clause of a `case`, the `i`th.
+;; Parses the `i`th clause of a `case` expression.
 (: (-> Syntax int int (-> Pattern void) (Tuple Pattern (Option Expr) Expr)))
 (defun (case-clause clause i last-index note-datum)
   (def cr (range-of clause))
@@ -1485,17 +1452,15 @@
 ;; Patterns
 ;; ---------------------------------------------------------------------------
 
-;; The pattern `s` is, as `Parser.parsePattern`. Raises when it binds a name
-;; twice.
+;; Parses syntax node `s` into a `Pattern`, raising if any variable is bound twice.
 (: (-> Syntax Pattern))
 (defun (parse-pattern s)
   (def p (parse-pattern-shape (unmark-pattern-head s)))
   (refuse-repeated-names "pattern" (pattern-binder-sites p) (range-of s))
   p)
 
-;; `s` with the mark taken off the head of a list and off a capitalized name,
-;; as `parsePattern` strips them: a constructor is dispatched on, not bound.
-;; A lowercase name keeps its mark, as a binder.
+;; Strips the hygiene mark from a list head or uppercase symbol (constructors
+;; are matched rather than bound), leaving lowercase binders marked.
 (: (-> Syntax Syntax))
 (defun (unmark-pattern-head s)
   (: (-> Syntax Syntax))
@@ -1521,7 +1486,7 @@
   (def r (range-of s))
   (match s
     ((SSym '_) #:when (ident? s) (PWildcard r))
-    ;; A `PFieldOr` as a published body writes it.
+    ;; Serialized `PFieldOr` pattern node.
     ((SList (List (SDatum marker) (SList (List (SSym label) field-form)) other-form))
      #:when (= (string-append "%" (symbol->string marker)) field-or-pattern-marker)
      (def other
@@ -1706,9 +1671,8 @@
      (fail (str "Invalid (:" form " ...) at " (format-pos r) ": it takes one bound, as in (:" form
                 " 10).")))))
 
-;; An argument of a constructor pattern, which is a field if the constructor
-;; is a record type: `(label p)`, or a bare `label`. Where the two readings
-;; differ, both are kept in a `PFieldOr`.
+;; Parses an argument of a constructor pattern, wrapping ambiguous record-field
+;; vs. positional readings in `PFieldOr`.
 (: (-> Syntax Pattern))
 (defun (parse-constructor-pattern-arg arg)
   (match arg
@@ -1730,7 +1694,7 @@
        (other (PFieldOr (string->symbol (base-name (text label))) (PIdent label ar) other ar))))
     (_ (parse-pattern arg))))
 
-;; A pattern macro's expansion, read as a pattern.
+;; Expands a pattern macro and resolves macro-introduced names in any `:view` steps.
 (: (-> Syntax (Option Pattern)))
 (defun (expand-pattern-macro s)
   (match ((record-ref (hooks) expand-pattern) s)
@@ -1739,9 +1703,8 @@
      (Some (map-pattern-steps resolve (parse-pattern (record-ref expansion form)))))
     (None None)))
 
-;; The step of a `(:view step p)`, as the function the view applies. A name
-;; and a `(fun ...)` are that function; any other form is threaded over a
-;; fresh name, in a lambda.
+;; Parses the transform expression of `(:view step p)`: an identifier or lambda
+;; is used directly; any other form is wrapped in a lambda threading over `&`.
 (: (-> Syntax SrcRange Expr))
 (defun (parse-view-step step r)
   (match step
@@ -1755,8 +1718,7 @@
      (def hole-atom (sym-at hole (range-of step) SyntaxOrigin.CallSite))
      (EFun (list hole) (parse-expr (thread-step hole-atom step)) Ordinary r))))
 
-;; The fixed elements of a sequence pattern, and the rest pattern after the
-;; last element when `...` follows it.
+;; Parses sequence pattern elements and an optional trailing `rest ...` spread pattern.
 (: (-> SrcRange (List Syntax) (Tuple (List Pattern) (Option Pattern))))
 (defun (parse-spread-args r args)
   (match args
@@ -1773,7 +1735,7 @@
 ;; Parameter lists
 ;; ---------------------------------------------------------------------------
 
-;; The argument list of a `defun`. Raises when it binds a name twice.
+;; Parses a `defun` parameter list, raising on duplicate parameter names.
 (: (-> (List Syntax) (List DefunArg)))
 (defun (parse-defun-args args)
   (def parsed (parse-defun-arg-list args))
@@ -1818,8 +1780,8 @@
      (Cons arg (parse-defun-arg-list rest)))
     ((Cons bad _) (fail (string-append "Invalid defun argument at " (format-pos (range-of bad)))))))
 
-;; A parameter written as a pattern: a fresh name for the parameter list,
-;; with the pattern recorded for `with-parameters`.
+;; Parses a pattern parameter, recording it under a generated parameter name for
+;; `with-parameters`.
 (: (-> Syntax Symbol))
 (defun (pattern-parameter form)
   (def pattern (parse-pattern form))
@@ -1827,17 +1789,15 @@
   (mutablemap-set! (parameter-patterns) name pattern)
   name)
 
-;; The optional `: type` between a `defun`'s arguments and its body.
+;; Extracts an optional `: return-type` annotation before a `defun` body.
 (: (-> (List Syntax) (Tuple (Option FType) (List Syntax))))
 (defun (parse-defun-return rest)
   (match rest
     ((Cons (SPunct ":") (Cons t body)) (Tuple (Some (parse-type t)) body))
     (body (Tuple None body))))
 
-;; Reads the body after a parameter list, with the parameters in scope, as
-;; `Parser.withParameters`. A parameter written as a pattern becomes a
-;; `def` of the pattern from its fresh name, around the body. `extra` is
-;; what else is in scope.
+;; Parses a function body with `args` and `extra` in local scope, wrapping the
+;; body in `EDefMatch` bindings for any pattern parameters.
 (: (-> (List (Tuple Symbol SrcRange)) (List DefunArg) SrcRange (-> Expr) Expr))
 (defun (with-parameters extra args at read)
   (def names (all-arg-names args))
@@ -1878,17 +1838,15 @@
 ;; Bodies
 ;; ---------------------------------------------------------------------------
 
-;; A definition in a run: its name, whether it is a function, its parameters,
-;; its type and its value.
+;; A local definition: `(Tuple name is-fun args type-annotation value)`.
 (type (: LocalDef (Tuple Symbol bool (List DefunArg) (Option FType) Expr)))
 
-;; A run of definitions that is one recursive group, or a value that reads
-;; its own name.
+;; A contiguous run of local definitions: either a mutually recursive `Group`
+;; or a non-recursive `Lone` binding.
 (type (: Segment (Union (: Group (List LocalDef))
                         (: Lone LocalDef))))
 
-;; Whether the parts of a `(: ...)` in a body make it a declaration: a name
-;; and a type, or a signature without a name.
+;; Returns `#t` if the parts after `:` in a body form a type declaration (named or nameless).
 (: (-> (List Syntax) bool))
 (defun (declaration? parts)
   (match parts
@@ -1896,14 +1854,15 @@
     ((Cons n _) (ident? n))
     (_ #f)))
 
-;; Whether `form` is a `(: ...)` that is a declaration.
+;; Returns `#t` if `form` is a body-level `(: ...)` type declaration.
 (: (-> Syntax bool))
 (defun (declaration-form? form)
   (match form
     ((SList (Cons (SPunct ":") parts)) (declaration? parts))
     (_ #f)))
 
-;; Whether a value reads its own name outside a lambda.
+;; Returns `#t` if a non-function `LocalDef` references its own name outside a
+;; lambda (shadowing an outer binding).
 (: (-> LocalDef bool))
 (defun (reads-itself? d)
   (def (Tuple name fun? _ _ value) d)
@@ -1917,11 +1876,10 @@
                      value))
   found)
 
-;; A run of definitions in front of `sequel`, as `parseBody`'s `groupDefs`.
-;; - A run is one `ELetRec`, so local functions may call each other.
-;; - A name the run already defines starts a new group.
-;; - A value that reads its own name outside a lambda is a plain `ELet`,
-;;   which reads the name from before it.
+;; Wraps `sequel` in `ELetRec` / `ELet` bindings for a run of local `defs`:
+;; - Adjacent distinct definitions share an `ELetRec` so local functions can be mutually recursive.
+;; - Redefining a name starts a new group.
+;; - A value referencing its own name outside a lambda is emitted as a non-recursive `ELet`.
 (: (-> (List LocalDef) Expr SrcRange Expr))
 (defun (group-defs defs sequel r)
   ;; The segments in reverse order, and the open run in reverse order.
@@ -1949,16 +1907,15 @@
                             (ELet name fun? args type-ann value e r)))))
     => e))
 
-;; A clause in front of its sequel.
+;; Wraps `sequel` with the binding produced by `tail`.
 (: (-> DefTail Expr SrcRange Expr))
 (defun (bind-def-tail tail sequel r)
   (match tail
     ((Leaves pattern scrutinee failure) (EDefMatch pattern scrutinee failure sequel r))
     ((Defaults name bound) (ELet name #f Nil None bound sequel r))))
 
-;; The clauses of a `def*`, in source order, each with what it binds. Raises
-;; when there are none, a clause has the wrong shape, or two clauses bind one
-;; name.
+;; Parses `def*` clauses in source order with their bound names; raises if
+;; empty, malformed, or binding a name twice.
 (: (-> SrcRange (List Syntax) (List (Tuple DefTail (List Symbol) SrcRange))))
 (defun (parse-def-star-clauses r clause-forms)
   (when (list-empty? clause-forms)
@@ -2007,9 +1964,8 @@
                            Bind it once.")))))
   clauses)
 
-;; A declaration in a body, `(: name type)`: its name, its type and its range.
-;; Raises on markers, a nameless signature, a `(where ...)`, and any other
-;; shape.
+;; Parses a body-level `(: name type)` declaration; raises on markers, nameless
+;; signatures, `where` clauses, or invalid shapes.
 (: (-> Syntax (Tuple Symbol Syntax SrcRange)))
 (defun (parse-declaration form)
   (def (Tuple _ markers) (split-signature-markers form))
@@ -2074,19 +2030,20 @@
   (refuse-either-colour name r t)
   t)
 
-;; The types of a declared arrow moved onto the parameters and the return
-;; type of a local `defun`. Raises on `-bjo->`, keyword or rest parameters, a
-;; count that differs, and a type given in two places.
-;; `n` and `word`, plural when `n` is not 1.
+;; Formats `n` with singular or plural `word`.
 (: (-> int string string))
 (defun (counted n word)
   (if (= n 1) (string-append "1 " word) (string-append/4 (int->string n) " " word "s")))
 
-;; Raises `why` about the declaration of the local function `name` at `r`.
+;; Raises a syntax error for a local function declaration at `r`.
 (: (-> Symbol SrcRange string %a))
 (defun (refuse-local-signature name r why)
   (fail (str "Syntax error at " (format-pos r) ": the declaration of the local function '" (text name)
              "' " why)))
+
+;; Applies a body-level arrow signature to a local `defun`'s parameters and
+;; return type. Raises on `-bjo->`, keyword/rest parameters, arity mismatch,
+;; or duplicate annotations.
 
 (: (-> Symbol Syntax SrcRange (List DefunArg) (Option FType) (Tuple (List DefunArg) (Option FType))))
 (defun (apply-signature name t-type r args ret-type)
@@ -2145,8 +2102,7 @@
                              "is not an arrow, and a defun is a function. Write its type as \
                               (-> parameter-types ... return-type)."))))
 
-;; Each declared name with its type and where it was declared, in the order
-;; they were declared.
+;; Pending body-level type declarations in source order: `(Tuple name type-syntax range)`.
 (type (: Declared (List (Tuple Symbol Syntax SrcRange))))
 
 (: (-> Declared Symbol (Option (Tuple Syntax SrcRange))))
@@ -2164,7 +2120,7 @@
         (:acc out (listing entry))
     => out))
 
-;; The first entry by name, as `Name.entriesByText` orders them.
+;; Returns the lexicographically first pending declaration by name.
 (: (-> Declared (Option (Tuple Symbol Syntax SrcRange))))
 (defun (first-declared declared)
   (loop (:for d declared)
@@ -2176,10 +2132,9 @@
                               (None (Some d)))))
     => best))
 
-;; The run of definitions at the start of `remaining`, and what follows it,
-;; as `parseBody`'s `collectDefs`. Raises on a declaration that no
-;; definition in the run uses, a name declared twice, a type given in two
-;; places, and a body-local `defbjo`.
+;; Collects a contiguous run of body-level declarations and definitions (`def`,
+;; `defun`) and returns `(Tuple defs remaining)`. Raises on unused or duplicate
+;; declarations, duplicate type annotations, or body-local `defbjo`.
 (: (-> (List LocalDef) Declared (List Syntax) (Tuple (List LocalDef) (List Syntax))))
 (defun (collect-defs acc declared remaining)
   (: (-> (Tuple (List LocalDef) (List Syntax))))
@@ -2251,19 +2206,16 @@
                    rest*))
     (_ (close))))
 
-;; The head of `form` if it is a list headed by a name.
+;; Returns the unmarked head symbol of `form` if it is a symbol-headed list.
 (: (-> Syntax (Option Symbol)))
 (defun (form-head form)
   (head-ident form))
 
-;; A body: forms where a definition scopes over what follows it, as
-;; `Parser.parseBody`.
-;; - `def`, `def*`, `defun`, `defbjo`, `def/mutable` and `begin` are consumed
-;;   here, and so are reserved in body position.
-;; - A run of definitions is one recursive group (see `group-defs`).
-;; - A macro in body position is expanded here, because it may expand to a
-;;   definition.
-;; - An empty body, and `(begin)`, is `unit`.
+;; Parses a sequence of body forms where definitions scope over subsequent forms.
+;; - Handles `def`, `def*`, `defun`, `defbjo`, `def/mutable`, and `begin`.
+;; - Groups adjacent definitions via `group-defs`.
+;; - Expands body-position macros before classifying forms (they may expand to definitions).
+;; - An empty body or `(begin)` evaluates to `unit`.
 (: (-> (List Syntax) SrcRange Expr))
 (defun (parse-body exprs fallback-range)
   (: (-> (List Syntax) Expr))
@@ -2405,9 +2357,8 @@
        (_ #f)))
     (_ #f)))
 
-;; A `def` clause from its binder on, as `Parser.parseDefTail`. The failure
-;; part is nothing, `:propagate`, `:leave-with value`, `:leave arm ...`,
-;; `:default value` or `:panic [message]`. Raises on any other shape.
+;; Parses a pattern `def` clause from its binder onward, with optional failure
+;; handling (`:propagate`, `:leave-with`, `:leave`, `:default`, or `:panic`).
 (: (-> SrcRange Syntax Syntax (List Syntax) DefTail))
 (defun (parse-def-tail r binder scrutinee forms)
   (def pattern (parse-pattern binder))

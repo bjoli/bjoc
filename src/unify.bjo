@@ -1,26 +1,16 @@
-;; (bjoc unify) — making types the same, the F# compiler's `Unification`:
-;; pruning, the resolution of associated types, instantiation, unification
-;; and generalization.
+;; (bjoc unify) — type pruning, associated type resolution, instantiation,
+;; unification, and generalization.
 ;;
-;; How it differs from the F# one, by design (`potential-speedups-
-;; typechecker.org`):
-;; - The state is a `Checker`, passed, not per-compilation globals: the cells,
-;;   where inference is, the projections that wait, and the signature's
-;;   variables. The registry, with the pins in force, is a value passed with
-;;   it, as the F# one is part of the environment.
-;; - A type's flags say what can be in it, so a walk skips what has nothing
-;;   to change: `prune` a type without cells or projections, `instantiate`
-;;   a part without variables.
-;; - What a pending obligation holds back from generalization is a count on
-;;   each metavariable (`meta-held`), kept by whoever makes and settles
-;;   obligations, not a set built for each generalization. The unit cells an
-;;   open literal holds are walked for, as in F#: a unit can cancel.
-;; - A mismatch is returned, and each level on the way out adds where it was;
-;;   the F# one raises it and catches it again at each level.
-;;
-;; Not here yet: the recording of where each metavariable was bound
-;; (`recordBindings`, `decisionOf`), the loops without an exit, the overlap of
-;; implementations and `numericNewtype`.
+;; Key design invariants:
+;; - Mutable unification state lives in a `Checker` passed explicitly (cells,
+;;   inference site, deferred projections, scoped type variables, and ground
+;;   lookup caches), paired with an immutable `Registry` carrying active pins.
+;; - Type flags (`has-flags?`) allow traversals (`prune`, `instantiate`,
+;;   `occurs-and-lower`, `free-vars`) to skip subtrees that cannot change.
+;; - Pending obligations prevent generalization via a per-metavariable hold
+;;   count (`meta-held`) updated when obligations are created or resolved.
+;; - Unification returns an `(Option Mismatch)` and attaches path context on
+;;   the way out, raising only at the top-level entry points.
 
 (export
   erase-newtypes
@@ -96,16 +86,19 @@
                                (: order int)
                                (: bound-to HMType))))
 
-;; - `site`: the expression inference is in (`inferenceSite`).
-;; - `deferred`: the equations between a projection that waits on a
-;;   metavariable and the type it met, the latest first
-;;   (`deferredProjections`).
-;; - `scoped`: the type variables of the signature whose body is checked
-;;   (`scopedTypeVars`).
-;; - `recording?` and `recorded`: whether bindings of metavariables are
-;;   recorded, and the ones recorded, by metavariable (`recordBindings`).
-;;   Not copied by `copy-checker-into!`, as the F# compiler keeps them for
-;;   the whole compilation.
+;; Result of resolving an associated type at a concrete implementor:
+;; - `Resolved`: resolved to a unique type.
+;; - `Undecided`: multiple implementations match until a metavariable in the
+;;   implementor is solved.
+;; - `NoImplementation`: no matching implementation exists.
+;;
+;; `Checker` fields:
+;; - `site`: current expression range during inference.
+;; - `deferred`: pending equations between deferred projections and their
+;;   expected types, stored newest first.
+;; - `scoped`: type variables bound by the enclosing signature.
+;; - `recording?` / `recorded`: optional metavariable binding log for
+;;   `decision-of`; not copied by `copy-checker-into!`.
 (type (: AssocResolution (Union (: Resolved HMType) Undecided NoImplementation)))
 
 (type (: Checker
@@ -143,17 +136,17 @@
     (mutablemap-clear! (record-ref ch ground-impls))
     (mutablemap-clear! (record-ref ch ground-assocs))))
 
-;; Starts or stops recording where metavariables are bound, and drops what
-;; was recorded (`recordBindings`).
-;; - `check-defun` records while it checks a function without a signature,
-;;   and reads where each parameter's type was decided with `decision-of`.
+;; Enables or disables recording of metavariable bindings and clears any
+;; previously recorded entries.
+;; - `check-defun` enables this for unannotated functions so `decision-of`
+;;   can report where each parameter's type was determined.
 (: (-> Checker bool void))
 (defun (record-bindings! ch on)
   (record-set! ch (recording? on))
   (mutablemap-clear! (record-ref ch recorded)))
 
-;; Records that metavariable `i` was bound to `t` at `site`, while recording
-;; is on (`recordBinding`).
+;; Records that metavariable `i` was bound to `t` at `site` when recording
+;; is enabled.
 (: (-> Checker int HMType (Option SrcRange) void))
 (defun (record-binding! ch i t site)
   (when (record-ref ch recording?)
@@ -194,10 +187,9 @@
           (_ None)))))
     (_ (Some (Tuple t latest)))))
 
-;; Where the type `t` was decided, from the recorded bindings
-;; (`decisionOf`): for its head and for each argument of the head, the site
-;; of the latest binding on the way to it.
-;; - An argument that came with the head, or that is still open, has the
+;; Determines where `t` was decided from the recorded bindings: returns the
+;; site of the latest binding for the head and for each of its type arguments.
+;; - An argument introduced with the head or still unsolved inherits the
 ;;   head's site.
 (: (-> Checker HMType Decision))
 (defun (decision-of ch t)
@@ -274,12 +266,10 @@
 (defun (deferred-projections ch)
   (list-reverse (record-ref ch deferred)))
 
-;; Sets the equations that wait, given in the order they were met.
-;; - The cells of each waiting projection are held from generalization
-;;   (`heldProjections`). Generalized, the projection's implementor would be
-;;   rigid and never known; held, the binding stays monomorphic and its use
-;;   site decides the implementor.
-;; - The equations replaced are let go of, and `eqs` are held.
+;; Replaces the list of deferred projection equations (given oldest first).
+;; - Releases holds on the previous equations and holds the metavariables of
+;;   `eqs` from generalization so their implementors remain solvable at use
+;;   sites instead of becoming rigid type variables.
 (: (-> Checker (List (Tuple HMType HMType (Option SrcRange))) void))
 (defun (set-deferred-projections! ch eqs)
   (def c (record-ref ch cells))
@@ -372,14 +362,10 @@
 (: prune-flags int)
 (def prune-flags (bitwise-ior flag-meta (bitwise-ior flag-assoc flag-umeta)))
 
-;; What an associated type is at an implementor that is not a variable.
-;; - `Undecided`: more than one implementation fits until a metavariable in
-;;   the implementor is known.
-
-;; `t` with each solved metavariable replaced by its solution, and each
-;; associated type whose implementor is known resolved, under `pins`.
-;; - `t` itself, and each part of it, where nothing in it changed.
-;; - Each metavariable on the way is pointed at the end of its chain.
+;; Replaces every solved metavariable in `t` with its solution and resolves
+;; associated types whose implementors are known under `reg`.
+;; - Preserves physical identity when nothing inside `t` changes.
+;; - Performs path compression on metavariable chains.
 (: (-> Checker Registry HMType HMType))
 (defun (prune ch reg t)
   (if (not (has-flags? t prune-flags))
@@ -466,8 +452,8 @@
        ((Some rhs) (again rhs))
        (None (tassoc tr a impl))))))
 
-;; "Missing implementation of Trait for type", and for a trait spelled with a
-;; `!` whose persistent twin the type implements, why.
+;; Formats a "Missing implementation of Trait for type" error, adding a hint
+;; when a mutating trait (`!`) has a persistent counterpart implemented by `impl`.
 (: (-> Checker Registry Symbol HMType string))
 (defun (missing-implementation ch reg tr impl)
   (def shown (show-type (record-ref ch cells) impl))
@@ -655,9 +641,9 @@
                 (string-join-list written " and ")
                 " both fit it. Say what the type is with an annotation.")))))
 
-;; The constraints at type variables that `trait` at `t` comes down to: a
-;; variable answers itself, a ground type what its implementation's
-;; `(where ...)` needs one level down.
+;; Returns the leaf `(trait, type-var)` constraints required for `trait` at
+;; `t`: a type variable returns itself; a concrete type recurses into its
+;; implementation's `(where ...)` constraints.
 (: (-> Checker Registry Symbol HMType (List (Tuple Symbol Symbol))))
 (defun (leaf-constraints ch reg trait t)
   (match (prune ch reg t)
@@ -722,11 +708,11 @@
       (_ acc)))
   (if (has-flags? t (bitwise-ior flag-num flag-meta)) (list-reverse (go '() t)) '()))
 
-;; A fresh metavariable for each variable of `s`, an `-?->` a fresh effect
-;; cell, the one cell for all of them, and a unit variable a fresh unit
-;; cell. The type, the metavariables of the variables that are types, in the
-;; scheme's order, and the constraints. The pins in force do not reach into
-;; a scheme: its variables are its own.
+;; Instantiates scheme `s` with fresh metavariables, a single shared fresh
+;; effect cell for `-?->`, and fresh unit cells for unit variables.
+;; Returns `(Tuple type fresh-type-metas constraints)`.
+;; Active registry pins are stripped so they do not affect the scheme's own
+;; bound variables.
 (: (-> Checker Registry Scheme (Tuple HMType (List HMType) (List TraitConstraint))))
 (defun (instantiate ch reg s)
   (match s
@@ -738,7 +724,7 @@
      (if (has-flags? t mono-instantiate-flags) (instantiate-poly ch reg '() '() t) (Tuple t '() '())))
     ((Poly vars constraints t) (instantiate-poly ch reg vars constraints t))))
 
-;; Top-level substitution walkers for `instantiate-poly`, avoiding per-call
+;; Top-level substitution helpers for `instantiate-poly`, avoiding per-call
 ;; closure allocation.
 (: (-> Checker Registry Cells (List (Tuple Symbol HMType)) (List (Tuple string UnitTerm))
        (Option Effect) HMType
@@ -861,9 +847,8 @@
         (:acc out (listing (Tuple n t)))
     => out))
 
-;; The number type `t` is at run time, when `t` is a newtype that implements
-;; `Num` by the number it wraps (`numericNewtype`): a number literal may
-;; stand for a value of it.
+;; Returns the underlying runtime numeric type if `t` is a newtype that
+;; derives `Num` via its wrapped type, allowing numeric literals to type as `t`.
 (: (-> Checker Registry HMType (Option HMType)))
 (defun (numeric-newtype ch reg t)
   (match (prune ch reg t)
@@ -876,9 +861,8 @@
        (None None)))
     (_ None)))
 
-;; `t` as it is at run time: each newtype the type it wraps
-;; (`eraseNewtypesIn`).
-;; - `t` itself, and each part of it, where nothing in it changed.
+;; Erases all newtypes in `t` to their underlying runtime representations.
+;; Preserves physical identity where nothing changes.
 (: (-> Registry HMType HMType))
 (defun (erase-newtypes reg t)
   (match t
@@ -917,10 +901,9 @@
 ;; Binding
 ;; ---------------------------------------------------------------------------
 
-;; Whether metavariable `i` occurs in `t`, and, in the same walk, each cell in
-;; `t` lowered to `level`, `i`'s: once `i` is `t`, all of `t` is reachable
-;; wherever `i` is. Every part is walked, past a hit too, so that each is
-;; lowered.
+;; Checks whether metavariable `i` occurs in `t`, while lowering every
+;; metavariable and unit cell in `t` to at most `level`. Always traverses the
+;; entire type even after finding a hit so all levels are updated.
 (: (-> Checker Registry int int HMType bool))
 (defun (occurs-and-lower ch reg i level t)
   (def c (record-ref ch cells))
@@ -999,8 +982,9 @@
        (_ #f)))
     (_ #f)))
 
-;; Two arrows meet only at the same effect, but for an ordinary function
-;; where a bjoroutine is expected. `e1` is the expectation.
+;; Unifies two arrow effects (`e1` is expected, `e2` is found).
+;; A sync function (`ESync`) is accepted where an async bjoroutine (`EAsync`)
+;; is expected, but not vice versa.
 (: (-> Checker Effect Effect void))
 (defun (unify-effect ch e1 e2)
   (def c (record-ref ch cells))
@@ -1030,10 +1014,9 @@
 ;; Unification
 ;; ---------------------------------------------------------------------------
 
-;; Where two types parted: the innermost pair that differed, the way down to
-;; it from the pair given, and anything to say about the pair.
-;; - `arity`: how many arguments each side's function takes, when that is
-;;   the difference.
+;; Describes a unification failure: the innermost differing pair, the path of
+;; steps from the top-level types, optional function arities, and any extra
+;; diagnostic note.
 (type (: Mismatch (Record (: steps (List string))
                           (: left HMType)
                           (: right HMType)
@@ -1303,7 +1286,7 @@
   (str "Type error: these types do not match.\n  " (vec-ref shown 0) "\n  " (vec-ref shown 1)
        (where-they-part ch reg m) (arity-line "The first" "the second" m) (record-ref m note)))
 
-;; Makes two types the same, or fails saying where they differ.
+;; Unifies `t1` and `t2`, or raises a formatted type error.
 (: (-> Checker Registry HMType HMType void))
 (defun (unify ch reg t1 t2)
   (match (unify-in ch reg Top t1 t2)
@@ -1547,7 +1530,7 @@
   (def c (record-ref ch cells))
   (generalize-with ch reg #(> (meta-held c &) 0) (unit-held-test c) '() t))
 
-;; The metavariables of `t` as C# sees them: a newtype is what it wraps.
+;; Returns the metavariables of `t` after erasing newtypes.
 (: (-> Checker Registry HMType (List int)))
 (defun (emitted-free-vars ch reg t)
   (def r reg)
@@ -1577,10 +1560,10 @@
        => out))
     (other (free-vars ch reg other))))
 
-;; Generalizes a binding local to a function body: what `generalize` holds,
-;; what `held-local?` holds, and a variable only a function's result has,
-;; which C# could not infer at a call, stay as they are; the signature's own
-;; type variables are not the local's to quantify.
+;; Generalizes a binding local to a function body.
+;; Holds back anything held by `generalize` or `held-local?`, any metavariable
+;; that appears only in a function's return type (not inferrable from call-site
+;; arguments), and any type variable already bound by the enclosing signature.
 (: (-> Checker Registry (-> int bool) HMType Scheme))
 (defun (generalize-local ch reg held-local? t)
   (def c (record-ref ch cells))

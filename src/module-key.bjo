@@ -1,19 +1,15 @@
-;; (bjoc module-key) — the module key of a source or assembly path, as
-;; `Naming.moduleKeyOfPath` makes it.
+;; (bjoc module-key) — computes module keys, package roots, module lookups,
+;; and `_`-directory import visibility rules.
 ;;
-;; - A file under a package root is named after the package and the
-;;   directories below it. The roots are the standard library's, each
-;;   directory of `BJOLANG_HOME/lib`, then those `configure-roots!` adds (a
-;;   `--roots` file). A file under a root reached by another spelling of its
-;;   directory, such as a bind mount, belongs to that root
-;;   (`Paths.respelled`).
-;; - `find-module` returns the file a module path names (`Paths.findModule`).
-;; - Any other file is named after its directory and a hash of the
-;;   directory's device and inode, or of its path where it has none.
-;; - `import-refusal` returns why a file may not import or include another
-;;   under a `_` directory (`Paths.importRefusal`).
-;; - Not ported: the check that another package shadows the name
-;;   (`Paths.shadowedBy`).
+;; - Files under a package root (standard library directories under
+;;   `BJOLANG_HOME/lib`, plus roots from `--roots` via `configure-roots!`) are
+;;   named from their package and relative path. Alternate spellings of a root
+;;   (e.g. bind mounts) are resolved by filesystem identity (`respelled`).
+;; - Files outside any package root are named from their parent directory and a
+;;   short hash of its filesystem ID/inode (or device/inode, or path).
+;; - `find-module` resolves a module path to its `.bjo` file.
+;; - `import-refusal` checks whether importing a target under a `_` directory
+;;   is allowed.
 
 (export
   Root
@@ -51,13 +47,12 @@
   (sub-directories (: System.IO.Directory.GetDirectories (-> string (Array string))))
   (filesystem-id (: Bjolang.Runtime.FsListing.FilesystemId (-> string (Array long)))))
 
-;; A package root (`Paths.PackageRoot`):
-;; - `name`: the package's name, `(bjolang http)` as `("bjolang" "http")`.
-;; - `dir`: its directory, absolute, with no trailing `/`.
-;; - `standard?`: a package of the standard library (`IsStandardLibrary`).
-;; - `built-by`: the project that builds the package's modules, when it is
-;;   not this build (a `(built-by ...)` in a `--roots` file).
-;; - Nothing reads `built-by` yet.
+;; A package root:
+;; - `name`: package name segments, e.g. `(bjolang http)` as `("bjolang" "http")`.
+;; - `dir`: absolute directory path with no trailing `/`.
+;; - `standard?`: `#t` for standard library packages.
+;; - `built-by`: external project building this package, from `(built-by ...)`
+;;   in a `--roots` file.
 (type (: Root (Record (: name (List string))
                       (: dir string)
                       (: standard? bool)
@@ -68,9 +63,8 @@
 (defun (package-text name)
   (string-append/3 "(" (string-join-list name " ") ")"))
 
-;; The roots a `--roots` file adds, after the standard library's.
-;; - Held per compilation: `configured-roots-state` is unbound outside a
-;;   compilation on a thread of its own (`(bjoc compilation)`).
+;; Per-compilation package roots added via `--roots` (appended after standard
+;; library roots).
 (: (-> (Box (List Root))))
 (defun (new-configured-roots) (make-box '()))
 
@@ -83,10 +77,10 @@
 (: (-> (List Root) void))
 (defun (set-configured-roots! v) (box-set! (parameter-ref configured-roots-state) v))
 
-;; What `module-key-of-path` reads once:
-;; - `roots`: the package roots, by name.
-;; - `respelled`: each full path already looked up by identity.
-;; - `keys`: each path's key so far.
+;; Cached state for module path resolution and key generation:
+;; - `roots`: package roots (standard library first, then configured roots).
+;; - `respelled`: cache of paths mapped to their canonical root spelling.
+;; - `keys`: cache of logical paths to module keys.
 (type (: KeyMaker (Record (: roots (List Root))
                           (: respelled (SharedMap string (Option string)))
                           (: keys (SharedMap string string)))
@@ -99,8 +93,7 @@
             (respelled (shared-map))
             (keys (shared-map))))
 
-;; The packages of the standard library of the installation at `home`: one
-;; per directory of its `lib`, by name.
+;; Returns the standard library package roots under `<home>/lib`, sorted by name.
 (: (-> string (List Root)))
 (defun (standard-roots home)
   (def lib (full-path (string-append home "/lib")))
@@ -111,10 +104,10 @@
                                        (array->vec (sub-directories lib)))))}
       Nil))
 
-;; The maker of each installation asked for so far, by its directory.
+;; Cached `KeyMaker` instances keyed by installation home directory.
 (def makers (: (shared-map) (SharedMap string KeyMaker)))
 
-;; The maker for the installation at `home`, made once.
+;; Returns the cached `KeyMaker` for `home`, creating it on first use.
 (: (-> string KeyMaker))
 (defun (maker-for home)
   (match (shared-map-try-ref makers home)
@@ -128,29 +121,25 @@
 (: (-> KeyMaker (List Root)))
 (defun (roots-of maker) (record-ref maker roots))
 
-;; Sets the roots a `--roots` file adds (`Paths.setConfiguredRoots`).
-;; - Call it once, before any module key is made: it drops the makers made
-;;   so far, and with them the keys they computed.
+;; Sets the configured package roots from `--roots` and clears cached makers.
+;; Must be called before computing module keys.
 (: (-> (List Root) Unit))
 (defun (configure-roots! roots)
   (set-configured-roots! roots)
   (shared-map-clear! makers))
 
-;; What a module path names (`Paths.ModuleLookup`):
-;; - `ModuleFile`: the root of the package that holds it, and the full path
-;;   of its `.bjo`, which may not exist.
-;; - `NoPackage`: no package holds it; the package it would be in.
-;; - `PackageItself`: the path is a package's name, not a module's.
+;; Result of resolving a module path:
+;; - `ModuleFile`: owning package root and full `.bjo` path (may not exist).
+;; - `NoPackage`: no package owns the path; holds the expected package name.
+;; - `PackageItself`: the path names a package root rather than a module.
 (type (: ModuleLookup (Union (: ModuleFile Root string)
                              (: NoPackage (List string))
                              (: PackageItself Root))))
 
-;; The module path `parts` against the roots of `maker` (`Paths.findModule`).
-;; - The package is the root with the longest name that is a proper prefix of
-;;   `parts`, so `(bjolang http)` holds `(bjolang http client)` before
-;;   `(bjolang)` does.
-;; - The package `NoPackage` names is `parts` less its last part, or `parts`
-;;   when it has one.
+;; Resolves module path `parts` against `maker`'s package roots.
+;; - Selects the root with the longest name that is a proper prefix of `parts`.
+;; - Returns `NoPackage` with `parts` minus its last segment (or `parts` if
+;;   length 1) when no root matches.
 (: (-> KeyMaker (List string) ModuleLookup))
 (defun (find-module maker parts)
   (def roots (record-ref maker roots))
@@ -217,9 +206,9 @@
                               (_ (Some r)))))
     => best))
 
-;; `full` spelled under the directory of a root that one of its parent
-;; directories is by device and inode but not by text. The deepest such
-;; parent wins (`Paths.respelled`).
+;; Rewrites `full` under a package root if any ancestor directory matches that
+;; root by filesystem identity (e.g. via a bind mount). The deepest matching
+;; ancestor wins.
 (: (-> KeyMaker string (Option string)))
 (defun (respelled maker full)
   (match (shared-map-try-ref (record-ref maker respelled) full)
@@ -246,8 +235,8 @@
      (shared-map-set! (record-ref maker respelled) full found)
      found)))
 
-;; The root of the package that holds the full path `full`, by text or by
-;; another spelling of a parent directory (`Paths.identityOf`).
+;; Returns the package root containing `full`, matching by path text or by
+;; filesystem identity via `respelled`.
 (: (-> KeyMaker string (Option Root)))
 (defun (package-root maker full)
   (def roots (record-ref maker roots))
@@ -263,16 +252,14 @@
 (defun (segments dir)
   {listing s (:for s (string-split dir "/")) (:when (not (= s "")))})
 
-;; Why the file `importer` may not import or include `target`, or `None`
-;; (`Paths.importRefusal`).
-;; - A directory whose name starts with `_` is private to its parent: only
-;;   the files under the parent may import what it holds.
-;; - A `_` directory directly inside the directory both files share is a
-;;   sibling of the importer, and is allowed. So is one above that directory.
-;; - For a package module, a `_` directory above the package root is ignored.
-;; - A project's `tests/` and `benches/` may import what its `src/` holds,
-;;   when the package is not of the standard library.
-;; - The innermost refused directory is reported.
+;; Returns an error message if `importer*` may not import or include `target*`
+;; due to `_`-prefixed private directories, or `None` if allowed.
+;; - A `_` directory is private to its parent directory.
+;; - A `_` directory at or above the common ancestor of both files is allowed.
+;; - For package modules, `_` directories above the package root are ignored.
+;; - For non-standard packages rooted at `src/`, sibling `tests/` and `benches/`
+;;   directories may import private modules.
+;; - Reports the innermost disallowed `_` directory.
 (: (-> KeyMaker string string (Option string)))
 (defun (import-refusal maker importer* target*)
   (if (compiling-repl-entry?) None (import-refusal* maker importer* target*)))
@@ -350,14 +337,13 @@
                       " A project's tests/ and benches/ may import it as well.")
                      (_ "")))))))))
 
-;; A directory name as a namespace segment (`identSegment`), with no `@`: a
-;; key is compared with the names reflection gives.
+;; Sanitizes a directory name into a CLR namespace segment with no `@`
+;; (keys are compared against reflection names).
 (: (-> string string))
 (defun (ident-segment s)
   (trim-at (sanitize (string-replace (string-replace s "." "_") "-" "_"))))
 
-;; The first 4 bytes of the SHA-256 of `text`, in lower-case hex
-;; (`shortHash`).
+;; Returns the first 4 bytes of the SHA-256 hash of `text` as lowercase hex.
 (: (-> string string))
 (defun (short-hash text)
   (def h (hash-string text))
@@ -366,16 +352,14 @@
             (:for i (range 0 4))}
    ""))
 
-;; The module name of the file at the full path `full`, as the package root
-;; that holds it names it (`Paths.identityOf`): `(std prelude)` for
-;; `.../lib/std/prelude.bjo`. `None` for a file no root holds.
+;; Returns the package-qualified module name for `full` (e.g. `(std prelude)`
+;; for `.../lib/std/prelude.bjo`), or `None` if outside all package roots.
 (: (-> KeyMaker string (Option (List string))))
 (defun (module-name-of-full maker full)
   (option-map #(match & ((Tuple name _ _) name)) (identity-of maker full)))
 
-;; The identity of the file at the full path `full` (`Paths.identityOf`):
-;; its module name, its path as the root that holds it spells it, and that
-;; root. `None` for a file no root holds.
+;; Returns `(Tuple module-name canonical-path root)` for `full`, or `None` if
+;; outside all package roots.
 (: (-> KeyMaker string (Option (Tuple (List string) string Root))))
 (defun (identity-of maker full)
   (def roots (record-ref maker roots))
@@ -405,10 +389,9 @@
 (defun (module-name-of-path maker path)
   (module-name-of-full maker (full-path path)))
 
-;; The root of the package that owns the module name of the file `full`,
-;; whose identity is `name` and `spelled`, when that is not the file itself
-;; (`Paths.shadowedBy`): a more specific package holds the name. The
-;; extensions are left out, so `core.dll` and `core.bjo` are one module.
+;; Returns the more specific package root that shadows `full` under `name`, or
+;; `None` if `full` (or `spelled`) is the canonical file for `name`.
+;; Extensions are stripped so `core.dll` and `core.bjo` match as one module.
 (: (-> KeyMaker (List string) string string (Option Root)))
 (defun (shadowed-by maker name spelled full)
   (defun (bare p) (change-extension (full-path p) ""))
@@ -419,9 +402,8 @@
          (Some owner)))
     (_ None)))
 
-;; The namespace of the module at the full path `full` (`moduleNamespace`).
-;; Raises when a more specific package owns the file's module name
-;; (`shadowed-by`).
+;; Returns the CLR namespace for the module at `full`.
+;; Raises if a more specific package shadows the module name (`shadowed-by`).
 (: (-> KeyMaker string string))
 (defun (module-namespace maker full)
   (match (identity-of maker full)
@@ -467,8 +449,8 @@
          (None dir)))
      (string-append/4 "BjoMod." leaf "_" (short-hash key)))))
 
-;; The module key of the file at `path` (`Naming.moduleKeyOfPath`): its
-;; namespace, then its file name without the extension, `.` and `-` as `_`.
+;; Returns the module key for `path`: `<namespace>.<sanitized-stem>` with `.`
+;; and `-` replaced by `_`. Results are cached in `maker`.
 (: (-> KeyMaker string string))
 (defun (module-key-of-path maker path)
   (def logical (source-of-artifact path))

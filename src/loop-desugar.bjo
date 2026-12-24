@@ -1,23 +1,11 @@
-;; (bjoc loop-desugar) — `(loop ...)`, `(seql ...)` and `{...}` as the tree of
-;; `(bjoc ast)`, as `LoopDesugar.fs` in the F# compiler.
+;; (bjoc loop-desugar) — desugars `(loop ...)`, `(seql ...)`, and `{...}`
+;; comprehensions into `(bjoc ast)` expressions.
 ;;
-;; - Every function makes the tree its F# counterpart makes, draws its fresh
-;;   names in the same order and with the same prefixes, and raises the same
-;;   message (through `fail`) where it rejects a form.
-;; - The order of side effects is the F# order, which is not always clause
-;;   order: `List.foldBack` parses from the last element, and a clause's
-;;   expression is often parsed after the clauses that follow it. Each such
-;;   place is kept as it is.
-;; - The parser is not imported. Its functions and its macro hooks arrive as a
-;;   `ParseFns`.
-;; - The `resolve` of each clause and collector macro expansion is applied
-;;   to the finished loop, as `clauseResolves` is (see `clause-resolves`).
-;; - Not ported:
-;;   - `Gensym.isWritten` in `guardName`. `(bjoc gensym)` does not track the
-;;     names the source wrote, so a guard name is always made from its
-;;     cursor's suffix.
-;;   - `isGuardCell`, `isYieldFlag` and `guardFreeSize`, which later passes
-;;     use.
+;; - Does not import the parser directly; parser functions and macro hooks
+;;   are passed in via `ParseFns`.
+;; - Each clause and collector macro expansion's `resolve` hook is recorded
+;;   in `clause-resolves-state` and applied to the finished loop expression.
+;; - Guard names are always derived from their cursor's suffix.
 
 (export
   clause-resolves-state new-clause-resolves ParseFns loop-form? desugar-loop desugar-seq-loop
@@ -41,14 +29,12 @@
   (key-at (: Bjolang.Runtime.Syntax.KeyAt (-> Keyword SrcRange SyntaxOrigin Syntax) #:no-raise))
   (list-at (: Bjolang.Runtime.Syntax.ListAt (-> (List Syntax) SrcRange SyntaxOrigin Syntax) #:no-raise)))
 
-;; What the desugarers read a clause's parts with, and how they reach macros.
-;; - `expr`, `pattern`, `body`: `parseExpr`, `parsePattern` and `parseBody`.
-;; - `expand-pattern`, `expand-clause`, `expand-acc`: `Hygiene`'s
-;;   `patternExpandHook`, `clauseExpandHook` and `accExpandHook`. Each returns
-;;   the expansion, or `None` when the form is no macro of that kind.
-;; - `clause-macro?`, `acc-macro?`, `macro?`: `Hygiene`'s `isClauseMacroName`,
-;;   `isAccMacroName` and `isMacroName`.
-;; - `warn`: `Diagnostics.warn`, for a deprecated clause spelling.
+;; Parser callbacks and macro hooks passed into the loop desugarers.
+;; - `expr`, `pattern`, `body`: parse an expression, a pattern, or a body.
+;; - `expand-pattern`, `expand-clause`, `expand-acc`: expand a pattern,
+;;   clause, or collector macro, returning `None` if not a macro of that kind.
+;; - `clause-macro?`, `acc-macro?`, `macro?`: macro-kind predicates.
+;; - `warn`: emits a diagnostic warning (e.g., for deprecated clause names).
 (type (: ParseFns (Record (: expr (-> Syntax Expr))
                           (: pattern (-> Syntax Pattern))
                           (: body (-> (List Syntax) SrcRange Expr))
@@ -60,13 +46,11 @@
                           (: macro? (-> Symbol bool))
                           (: warn (-> string void)))))
 
-;; The `resolve` of each clause and collector macro expansion read for the
-;; loop being desugared. Their clauses are parsed one by one, so each
-;; expansion's `resolve` is applied to the finished loop. `desugar-loop`
-;; saves the list and puts it back, as a clause's expression may hold another
-;; loop. `LoopDesugar.clauseResolves`.
-;; - Held per compilation: `clause-resolves-state` is unbound outside a
-;;   compilation on a thread of its own (`(bjoc compilation)`).
+;; Tracks the `resolve` hooks of clause and collector macro expansions for
+;; the loop currently being desugared. Because expanded clauses are parsed
+;; individually, each expansion's `resolve` is applied to the finished loop.
+;; `desugar-loop` saves and restores this list for nested loops.
+;; - Held per compilation in `clause-resolves-state` (see `(bjoc compilation)`).
 (: (-> (Box (List (-> (HashSet Symbol) Expr Expr)))))
 (defun (new-clause-resolves) (make-box '()))
 
@@ -83,14 +67,14 @@
 ;; Types
 ;; ---------------------------------------------------------------------------
 
-;; One clause of a `(loop ...)`, its parts still unparsed. As `LoopClause`:
-;; - `LWith`: the pattern, `start`, `update` and `end`.
-;; - `LTestDriver`: the test, and whether it is `:until`.
+;; One clause of a `(loop ...)`, with its subforms still unparsed:
+;; - `LWith`: pattern, `start`, `update`, and `end`.
+;; - `LTestDriver`: test expression and whether it is `:until`.
 ;; - `LRefutableLet`: `:when-let` (#f) or `:finish-let` (#t).
-;; - `LSubloop`: the bare `(:subloop)`. `LSubloopForm`: the clauses of a
-;;   `(:subloop clause ... [=> (name expr)])` and its export.
-;; - `LAcc`: the name if given, the collector form and the `#:when`.
-;; - `LAbandon`: the keyword as written, for the message at level 0.
+;; - `LSubloop`: bare `(:subloop)`. `LSubloopForm`: clauses of a
+;;   `(:subloop clause ... [=> (name expr)])` and its optional export.
+;; - `LAcc`: optional name, collector form, and optional `#:when` guard.
+;; - `LAbandon`: keyword as written, for diagnostics at level 0.
 (type (: LoopClause (Union (: LFor Syntax Syntax SrcRange)
                            (: LWith Syntax Syntax (Option Syntax) (Option Syntax) SrcRange)
                            (: LTestDriver Syntax bool SrcRange)
@@ -125,12 +109,12 @@
 ;; levels are made. Shared by every group of the loop.
 (type (: Guards (Record (: items (List Guard) #:mutable))))
 
-;; An accumulator's slot, as `AccSlot`.
-;; - `collector`: the prologue binding holding the collector value.
-;; - `name`: the author's name, or a fresh one for `:final` and an `:acc`
-;;   that gave none (`named` is #f then).
-;; - `hidden`: `:final`'s slot, which the finish block does not deliver.
-;; - `level`: the level whose body steps it.
+;; An accumulator's slot:
+;; - `collector`: prologue binding holding the collector value.
+;; - `name`: user-supplied name, or a generated name for `:final` or an
+;;   unnamed `:acc` (`named` is #f).
+;; - `hidden`: #t for `:final`'s internal slot (excluded from the finish block).
+;; - `level`: index of the level whose body steps this accumulator.
 (type (: AccSlot (Record (: collector Symbol)
                          (: name Symbol)
                          (: collector-expr Expr)
@@ -141,16 +125,16 @@
                          (: level int)
                          (: range SrcRange))))
 
-;; One driver of a level, in clause order, as `Driver`.
-;; - `DFor`, `DWith`: an index into the level's `:for`s or `:with`s.
-;; - `DTest`: the test, whether it is `:until`, how many `:for`s precede it.
-;; - `DAs`: the pattern, the value, how many `:for`s precede it.
+;; One driver of a level, in clause order:
+;; - `DFor`, `DWith`: index into the level's `:for`s or `:with`s.
+;; - `DTest`: test expression, whether it is `:until`, and count of preceding `:for`s.
+;; - `DAs`: pattern, value expression, and count of preceding `:for`s.
 (type (: Driver (Union (: DFor int)
                        (: DWith int)
                        (: DTest Syntax bool int SrcRange)
                        (: DAs Syntax Syntax int SrcRange))))
 
-;; One level of a group, as the anonymous record `buildGroup` makes.
+;; One nesting level of a loop group.
 (type (: Level (Record (: index int)
                        (: fors (List ForSpec))
                        (: withs (List WithSpec))
@@ -162,15 +146,15 @@
                        (: with-names (List Symbol))
                        (: member Symbol))))
 
-;; Where a group of loop members sits, as `GroupCtx`.
-;; - `carried`: the slots every member carries ahead of its own. A `nested`
-;;   form rejects these names but does not carry them.
-;; - `nested`: the form is a loop of its own in value position.
-;; - `outer-finish`: `:finish` without a value. `None` for a `(loop ...)`.
-;; - `abandon-subloop`: the next iteration of the level holding the form.
-;; - `resume`: the member running the clauses after the form.
+;; Context for building a group of loop members:
+;; - `carried`: slots every member carries ahead of its own. A `nested`
+;;   form rejects rebinding these names but does not carry them.
+;; - `nested`: #t when the form is compiled as a standalone loop in value position.
+;; - `outer-finish`: `:finish` without a value (`None` for a top-level `(loop ...)`).
+;; - `abandon-subloop`: jumps to the next iteration of the enclosing level.
+;; - `resume`: jumps to the member running the clauses after a `:subloop` form.
 ;; - `export`: the form's `=> (name expr)`.
-;; - `live`: the enclosing loop's live cursors, as (sequence, cursor).
+;; - `live`: the enclosing loop's live cursors, as `(sequence, cursor)` pairs.
 (type (: GroupCtx (Record (: carried (List Symbol))
                           (: nested bool)
                           (: outer-finish (Option (-> (Map Symbol Symbol) SrcRange Expr)))
@@ -194,8 +178,8 @@
 ;; Small helpers
 ;; ---------------------------------------------------------------------------
 
-;; A symbol node, a keyword node (`name` without `#:`) and a list node, as
-;; the F# `SAtom` and `SList` the desugarers make.
+;; Constructors for synthetic symbol, keyword (`name` without `#:`), and list
+;; syntax nodes with `CallSite` origin.
 (: (-> Symbol SrcRange Syntax))
 (defun (sym-node name r)
   (sym-at name r SyntaxOrigin.CallSite))
@@ -241,7 +225,7 @@
 (defun (arrow? s)
   (ident-sym? s '=>))
 
-;; Where `s` starts, as `Lexer.formatPos`.
+;; Returns the formatted source start position of `s`.
 (: (-> Syntax string))
 (defun (pos s)
   (format-pos (.-Range s)))
@@ -309,7 +293,7 @@
         (:acc seen (folding Nil (if (list-contains? seen x) seen (Cons x seen))))
     => (list-reverse seen)))
 
-;; `names` sorted by their text, as `Name.sortByText`.
+;; Returns `names` sorted lexicographically by symbol text.
 (: (-> (List Symbol) (List Symbol)))
 (defun (sort-by-text names)
   (loop (:for t (list-sort (loop (:for n names)
@@ -330,7 +314,7 @@
 ;; Expressions
 ;; ---------------------------------------------------------------------------
 
-;; The expressions held directly in `e`, as `Ast.exprChildren`.
+;; Returns the direct child expressions of `e`.
 (: (-> Expr (List Expr)))
 (defun (expr-children e)
   (: (-> (Option Expr) (List Expr)))
@@ -517,11 +501,10 @@
                    (_ #f)) #t)
     => #f))
 
-;; Whether a `:subloop` form must stay in the group of the level holding it,
-;; as `staysInGroup`. Returns #t for a form that:
+;; Returns #t if a `:subloop` form must stay in its enclosing level's group:
 ;; - ends the whole loop (`ends-loop?`);
 ;; - has its own `:abandon-subloop`;
-;; - yields, also in a form nested in it.
+;; - yields (including inside nested forms).
 (: (-> (List LoopClause) bool))
 (defun (stays-in-group? clauses)
   (or (ends-loop? clauses)
@@ -589,18 +572,16 @@
 (defun (opens-level? c)
   (or (driver-form? c) (bare-subloop? c)))
 
-;; Expands the clause macros of a clause list, and places what they return,
-;; as `placeClauses`.
-;; - A clause macro's drivers go where it stood. Its clauses from the first
-;;   non-driver on move to the end of the driver group it stands in.
-;; - A collector macro's clauses go where its `:acc` stood.
+;; Expands clause and collector macros in `forms` and places their results.
+;; - A clause macro's drivers stay in place; clauses from the first
+;;   non-driver onward move to the end of the current driver group.
+;; - A collector macro's clauses stay where its `:acc` stood.
 ;; - A group's `(:prologue pat expr)` clauses become `:let`s before its first
-;;   driver. Those of the first group, and in an expansion (`in-expansion`)
-;;   all of them, are returned instead, with the placed clauses.
-;; - Raises on a macro in the other kind's clause, a collector macro that
-;;   returns a driver, a `(:subloop)` or a prologue, a clause macro whose
-;;   moved clauses open a level, and a `(:prologue ...)` outside an
-;;   expansion.
+;;   driver. Those of the first group (and all of them when `in-expansion` is
+;;   #t) are returned separately alongside the placed clauses.
+;; - Raises on a macro used in the wrong clause kind, a collector macro
+;;   returning a driver/`:subloop`/prologue, a clause macro whose moved
+;;   clauses open a level, or a `(:prologue ...)` outside an expansion.
 (: (-> ParseFns bool (List Syntax) (Tuple (List Syntax) (List Syntax))))
 (defun (place-clauses fns in-expansion forms)
   (def/mutable out (: Nil (List Syntax)))
@@ -638,7 +619,7 @@
              (_ #:when (headed-by? form "acc")
                 (option-map AccClause ((record-ref fns expand-acc) form)))
              (_ None)))
-         ;; Each kind is asked in its own clause only.
+         ;; Expand each macro kind only in its corresponding clause.
          (when (none? expansion)
            (match form
              ((SList (List k _ (SList (Cons h _)))) #:when (and (key? k "for")
@@ -767,8 +748,8 @@
                             (format-pos r)
                             ". Expected: (:acc [name] (collector ...) [#:when cond])")))))
 
-;; A `(:subloop clause ... [=> (name expr)])` form's clauses, parsed.
-;; - Raises on a misplaced `=>`, a form with no clauses, and a `:final`.
+;; Parses a `(:subloop clause ... [=> (name expr)])` form.
+;; - Raises on a misplaced `=>`, an empty clause list, or a `:final` clause.
 (: (-> ParseFns (List Syntax) SrcRange LoopClause))
 (defun (parse-subloop-form fns forms r)
   (def (Tuple clause-forms export)
@@ -808,10 +789,9 @@
              form, or (:finish test) to end the whole loop.")))
     (_ (LSubloopForm clauses export r))))
 
-;; Reads one clause, as `parseLoopClause`. Nothing is desugared here.
-;; - Warns on the deprecated `:break-let`, `:end-subloop-if` and `:break`.
-;; - Raises on a clause of the wrong shape, an unknown keyword, and a form
-;;   that is not a keyword-headed list.
+;; Parses one loop clause without desugaring it.
+;; - Warns on deprecated `:break-let`, `:end-subloop-if`, and `:break`.
+;; - Raises on a malformed clause, an unknown keyword, or a non-keyword-headed form.
 (: (-> ParseFns Syntax LoopClause))
 (defun (parse-loop-clause fns s)
   (: (-> string void))
@@ -928,16 +908,15 @@
              (:finish (not (or (ident? p) (punct? p ","))) #f)
          => #t)))
 
-;; Binds a `:for`, `:let`, `:as` or `:with` pattern around `body`, as
-;; `bindLoopPattern`.
-;; - A pattern macro is expanded first.
-;; - `_` binds a fresh `unused` name. A name binds itself. `(Tuple a b ...)`
-;;   of names destructures.
-;; - Any other pattern is a `def` with no failure part around `body`, so the
-;;   checker refuses one that may fail, as it refuses such a `def`. Its value
-;;   is bound first to a `looppattern` local, which tells the checker that the
-;;   pattern is a loop clause's (`loop-pattern-value?`).
-;; - Raises on a tuple of names that binds a name twice.
+;; Binds a `:for`, `:let`, `:as`, or `:with` pattern around `body`.
+;; - Expands pattern macros first.
+;; - `_` binds a fresh `unused` name; a symbol binds itself; a `(Tuple ...)`
+;;   of names destructures via `ELetTuple`.
+;; - Any other pattern becomes an `EDefMatch` with no failure arm around
+;;   `body`, so the type checker rejects refutable patterns just as it does
+;;   for `def`. The scrutinee is bound first to a `looppattern` local
+;;   (recognized by `loop-pattern-value?`).
+;; - Raises on duplicate names in a tuple pattern.
 (: (-> ParseFns Syntax Expr Expr SrcRange Expr))
 (defun (bind-loop-pattern fns pat value body r)
   (match ((record-ref fns expand-pattern) pat)
@@ -977,10 +956,10 @@
 (defun (refutable-names fns pat)
   (pattern-binders ((record-ref fns pattern) pat)))
 
-;; The arguments of a collector form `(head args...)`, as `split` in
-;; `splitCollector`: the positional ones, and each keyword with its value.
-;; - Commas are skipped.
-;; - Raises on a keyword with no value after it.
+;; Splits the arguments of a collector form `(head args...)` into positional
+;; arguments and `(keyword, value)` pairs.
+;; - Skips commas.
+;; - Raises on a trailing keyword with no value.
 (: (-> (List Syntax) SrcRange (Tuple (List Syntax) (List (Tuple Syntax Syntax)))))
 (defun (collector-args args r)
   (: (-> (List Syntax) (List (Tuple Syntax Syntax)) (List Syntax)
@@ -995,13 +974,12 @@
       ((Cons x tl) (go (Cons x positional) keywords tl))))
   (go Nil Nil args))
 
-;; A collector form split into the collector value and the step form, as
-;; `splitCollector`.
-;; - The last positional argument is the step. The arguments before it and
-;;   every keyword argument construct the collector.
-;; - `#:into seed` makes the collector `(collector-into collector seed)`.
-;; - Raises on a form that is not `(head args...)`, a keyword with no value,
-;;   a second `#:into`, and a form with no step.
+;; Splits a collector form into its collector expression and step form.
+;; - The last positional argument is the step; preceding positional and
+;;   keyword arguments construct the collector.
+;; - `#:into seed` wraps the collector in `(collector-into collector seed)`.
+;; - Raises on a non-call form, a keyword with no value, duplicate `#:into`,
+;;   or a missing step expression.
 (: (-> ParseFns Syntax (Tuple Expr Syntax)))
 (defun (split-collector fns s)
   (def parse (record-ref fns expr))
@@ -1064,12 +1042,12 @@
                             (pos s)
                             ", as in (listing x) or (folding seed expr)")))))
 
-;; Rewrites `(:until-cancelled)` and `(:until-cancelled token)` into the
-;; clauses the loop already has, as `expandUntilCancelled`.
-;; - The bare form becomes `(:finish (cancelled? t))` where it stood, and
-;;   `(:with t (parameter-ref current-cancel))` at the front of the list.
+;; Rewrites `(:until-cancelled)` and `(:until-cancelled token)` into standard
+;; loop clauses.
+;; - The bare form becomes `(:finish (cancelled? t))` in place, plus
+;;   `(:with t (parameter-ref current-cancel))` prepended to the clause list.
 ;; - `(:until-cancelled token)` becomes `(:finish (cancelled? token))`.
-;; - Raises on more than one argument.
+;; - Raises if given more than one argument.
 (: (-> (List Syntax) (List Syntax)))
 (defun (expand-until-cancelled clause-forms)
   (def/mutable entry-bindings (: Nil (List Syntax)))
@@ -1127,19 +1105,18 @@
          (guard-name cursor "looplivseq")
          (guard-name cursor "looplivcur")))
 
-;; `name` without every `__N` suffix (`rootName`).
+;; Returns `name` with all `__N` gensym suffixes stripped.
 (: (-> string string))
 (defun (root-name name)
   (def stripped (base-name name))
   (if (= stripped name) name (root-name stripped)))
 
-;; Whether `n` is a guard cell that `guard-loop` binds (`isGuardCell`).
+;; Returns #t if `n` is a guard cell bound by `guard-loop`.
 (: (-> Symbol bool))
 (defun (guard-cell? n)
   (= (root-name (symbol->string n)) "looplive"))
 
-;; Whether `n` is the cell of a guard that says its loop is stopped at a
-;; yield (`isYieldFlag`).
+;; Returns #t if `n` is the yield-stop flag bound by `guard-loop`.
 (: (-> Symbol bool))
 (defun (yield-flag? n)
   (= (root-name (symbol->string n)) "loopatyield"))
@@ -1155,8 +1132,8 @@
 (defun (guard-binding? n)
   (or (guard-cell? n) (yield-flag? n)))
 
-;; The size of `expr` in nodes, without the nodes of loop guards
-;; (`guardFreeSize`). Inlining limits are measured with it.
+;; Returns the AST node count of `expr`, excluding loop-guard scaffolding.
+;; Used for inlining size limits.
 (: (-> Expr int))
 (defun (expr-guard-free-size expr)
   (match expr
@@ -1170,12 +1147,12 @@
            (:acc n (folding 1 (+ n (expr-guard-free-size c))))
        => n))))
 
-;; Wraps a loop in the guard of its cursors, as `guardLoop`.
-;; - A `try` whose `finally` calls `iterable-cleanup` on each cursor its cell
-;;   shows live, inner levels first. The cells are bound outside the `try`.
-;; - A loop that yields has a yield flag too, and its `finally` calls
-;;   `iterable-end` instead when `seq-stopped-at-yield?` holds.
-;; - No guards: the loop as it is.
+;; Wraps `loop-expr` in a `try`/`finally` guard for its live cursors.
+;; - Each guard cell is bound outside the `try`; `finally` calls
+;;   `iterable-cleanup` on every live cursor, innermost first.
+;; - If `loop-expr` yields, also binds a yield flag and calls `iterable-end`
+;;   instead of `iterable-cleanup` when `seq-stopped-at-yield?` holds.
+;; - Returns `loop-expr` unchanged when `guards` is empty.
 (: (-> (List Guard) Expr SrcRange Expr))
 (defun (guard-loop guards loop-expr r)
   (: (-> Symbol Guard Expr))
@@ -1218,11 +1195,11 @@
 ;; seql and comprehensions
 ;; ---------------------------------------------------------------------------
 
-;; `(seql clause... [=> e])`, as `desugarSeqLoop`: `(seq (loop clause'...))`,
-;; with `(yield e)` after the loop.
+;; Desugars `(seql clause... [=> e])` into `(seq (loop clause'...))`, followed
+;; by `(yield e)` if `=>` is present.
 ;; - `(:yield e)` becomes `(:do (yield e))`.
-;; - Raises on an `:acc` outside a `:subloop` form, on `(:finish test value)`,
-;;   on a misplaced `=>` and on a seql with no clauses.
+;; - Raises on `:acc` outside a `:subloop` form, `(:finish test value)`,
+;;   misplaced `=>`, or an empty clause list.
 (: (-> ParseFns (List Syntax) SrcRange Expr))
 (defun (desugar-seq-loop fns all-forms r)
   (def (Tuple clause-forms finish-form)
@@ -1307,16 +1284,16 @@
      (first-clause (+ i 2) rest))
     ((Cons f rest) (if (opens-clauses? f) (Some i) (first-clause (+ i 1) rest)))))
 
-;; `{collector expr [:when guard] clause...}`, which the reader hands over as
-;; `(comprehension ...)`, as `desugarComprehension`.
-;; - Everything before the first clause is the accumulator form, verbatim:
+;; Desugars `{collector expr [:when guard] clause...}` (read as
+;; `(comprehension ...)`).
+;; - Everything before the first clause is the collector form:
 ;;   `(loop clause... (:acc G (collector expr) [#:when guard]) => G)`.
-;; - A head that names a macro is a call of it with the head's arguments,
-;;   the clauses and the loose `:when` as a last `(:when ...)`.
-;; - `{seqing e clause...}` is a seql that yields `e`.
+;; - If the head names a macro, emits a call to that macro with the head's
+;;   arguments, clauses, and any loose `:when` as a trailing `(:when ...)`.
+;; - `{seqing e clause...}` desugars to a `seql` yielding `e`.
 ;; - Raises on a missing collector or expression, a `:when` with no
-;;   condition, a loose keyword among the clauses, an `(:acc ...)` or `=>`
-;;   among them, and a `seqing` with more than one expression.
+;;   condition, a loose keyword among the clauses, `:acc` or `=>` among the
+;;   clauses, or `seqing` with more than one expression.
 (: (-> ParseFns (List Syntax) SrcRange Expr))
 (defun (desugar-comprehension fns all-forms r)
   (def (Tuple acc-parts tail)
@@ -1388,13 +1365,12 @@
 ;; loop
 ;; ---------------------------------------------------------------------------
 
-;; `(loop [name] clause... [=> expr])`, as `desugarLoop`.
-;; - Clause macros are expanded first (`place-clauses`).
-;; - A prologue that the first group's macros return binds before the loop:
-;;   the result is the body `(def pat expr)... (loop ...)`, read again with
-;;   `body`.
-;; - Raises on a misplaced `=>` and a loop with no clauses, and as
-;;   `place-clauses`, `parse-loop-clause` and `build-group` raise.
+;; Desugars `(loop [name] clause... [=> expr])`.
+;; - Expands clause macros first via `place-clauses`.
+;; - If the first group's macros emit prologue bindings, wraps the loop in
+;;   `(def pat expr)... (loop ...)` and re-parses it via `body`.
+;; - Raises on a misplaced `=>`, an empty clause list, or errors from
+;;   `place-clauses`, `parse-loop-clause`, and `build-group`.
 (: (-> ParseFns (List Syntax) SrcRange Expr))
 (defun (desugar-loop fns all-forms r)
   (def (Tuple user-loop-name forms)
@@ -1447,9 +1423,8 @@
        (list-node (Cons (sym-node 'loop r) (list-append name-part placed finish-part)) r))
      (resolved ((record-ref fns body) (list-append defs (list loop-form)) r)))))
 
-;; The loop of `desugar-loop`, its clauses placed, as `desugarPlaced`: the
-;; group's members in a `letrec`, in the guard of its cursors, with the
-;; loop-invariant bindings around it.
+;; Desugars a loop whose clauses have already been placed: wraps the group's
+;; `letrec` in its cursor guard and hoists loop-invariant bindings outside.
 (: (-> ParseFns (Option Symbol) (Option Syntax) (List Syntax) SrcRange Expr))
 (defun (desugar-placed fns user-loop-name finish-form placed r)
   (def clauses
@@ -1694,8 +1669,8 @@
                ((LSubloopForm cs export cr) (check (subloop-exports cs export) cr #f))
                (_ unit)))))
 
-;; Whether no exit of a `(loop ...)` reaches its finish block and one leaves
-;; it with a value, as `finishUnreachable`.
+;; Returns #t if no exit of a `(loop ...)` reaches its finish block and at
+;; least one exit leaves with an explicit value.
 (: (-> bool (Option Syntax) (List (Tuple int LoopClause)) (List LoopClause) bool))
 (defun (finish-unreachable? sub finish-form pairs clauses)
   (: (-> (List LoopClause) bool))
@@ -1783,18 +1758,18 @@
      (loop (:for child (expr-children e))
            (:do (reject-loop-name name child))))))
 
-;; The members of one group, as `buildGroup`: a `(loop ...)`'s, or a
-;; `:subloop` form's, which its loop merges into its own.
-;; - One member per level, each a loop of its own, nested in the member of
-;;   the level around it. A level's slots are its sequences (not level 0's
-;;   in a loop), cursors and `:with` slots, then every accumulator.
-;; - A finish member, which every exit reaches.
-;; - For each `:subloop` form that stays in the group, its members and a
-;;   member resuming after it. Any other form is a loop in value position.
-;; - Raises on a group that does not start with a driver, a rebound carried
-;;   name, a misplaced `:finish-subloop`, `:abandon-subloop` or `:abandon`, a
-;;   `:with` variable read in the finish, a misused loop name and an unknown
-;;   `#:slot` of a named loop's jump.
+;; Builds the `letrec` members, entry expression, and hoisted bindings for
+;; a `(loop ...)` or `:subloop` group.
+;; - Emits one member per nesting level, carrying its sequences (except level
+;;   0 of a top-level loop), cursors, `:with` slots, and accumulators.
+;; - Emits a finish member reached by normal exits.
+;; - For each `:subloop` form that stays in the group, merges its members and
+;;   adds a resume member for the clauses after it; other `:subloop` forms
+;;   are compiled as standalone loops in value position.
+;; - Raises on a group not starting with a driver, rebinding a carried name,
+;;   misplaced `:finish-subloop`/`:abandon-subloop`/`:abandon`, a `:with`
+;;   variable read in the finish expression, a misused loop name, or an
+;;   unknown `#:slot` in a named loop jump.
 (: (-> ParseFns SrcRange (Option Symbol) (Option Syntax) GroupCtx (List LoopClause) GroupResult))
 (defun (build-group fns r user-loop-name finish-form ctx clauses)
   (def parse (record-ref fns expr))
@@ -1822,7 +1797,7 @@
   (: (-> int Level))
   (defun (lvl i)
     (list-ref levels i))
-  ;; The name each cursor's element is bound to when its step answers one.
+  ;; Fresh element variable name bound when each cursor's step returns a value.
   (def elem-names
     (list->map (loop (:for l levels)
                      (:subloop)
@@ -2559,8 +2534,8 @@
                 (:acc acc (folding headed (seq-let (ESet (cell-of cn) value r) acc r)))
             => acc))
         (def withs-bound (bind-withs i live))
-        ;; A member that yields gets a local `loopends` that ends its live
-        ;; cursors, for `SeqFusion`.
+        ;; A member that yields gets a local `loopends` binding to end its live
+        ;; cursors (used by sequence fusion).
         (def yields
           (loop (:for c (record-ref l others))
                 (:finish (match c

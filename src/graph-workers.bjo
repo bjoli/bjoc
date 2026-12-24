@@ -1,45 +1,28 @@
-;; (bjoc graph-workers) — workers that build modules of a graph at the same
-;; time: threads of this process, or bjoc processes.
+;; (bjoc graph-workers) — parallel worker pool for graph builds, backed by
+;; in-process threads (default) or `--graph-worker` child processes.
 ;;
-;; - Threads by default (`on-threads?`); `BJOC_GRAPH_THREADS=0` gives
-;;   processes. Either runs each command line as a new bjoc process would
-;;   run it.
-;; - A worker thread runs a command line in a compilation of its own and a
-;;   scope of its own (`set-thread-runner!`, `run-jobs`). The compilations
-;;   share the caches that are safe for threads, the load context of
-;;   `(bjoc references)`, which holds a lock, and the name table
-;;   (`share-names!`). They share one JIT: a self-build on threads takes
-;;   about 40% less CPU than on processes.
-;; - A worker process (`--graph-worker`, `graph-worker-main`) runs command
-;;   lines from its standard input, one per line, and writes `done` to its
-;;   standard output after each, and stays warm between them.
-;; - A worker reads assemblies as the graph's own process does: a module's
-;;   assembly is first read after it is built (`(bjoc driver)`,
-;;   `build-in-graph`).
-;; - bjoc's own module assemblies are loaded before the first job, by each
-;;   worker process before it reports that it is ready, and by this process
-;;   before it starts worker threads. A module assembly is found under
-;;   `BJOLANG_LIB` first (`(bjoc ir-entry)`, `Resolve`), so one loaded later
-;;   could be a library the graph build has just written, or is writing.
-;; - A worker process's standard output carries only its `ready` and `done`
-;;   lines, each after a `\u{1}`. `Console.Out` writes to standard error in
-;;   a worker process, and a process it starts has its output captured
-;;   (`graph-worker?`, `(bjoc driver)`, `exec`). Any other line is copied to
-;;   standard error.
-;; - A thread of this process feeds each worker process from the worker's
-;;   own queue; a worker thread takes its jobs from its queue itself. A job
-;;   goes to the idle worker that has been given the most jobs (`submit!`):
-;;   a worker process's first module takes about 1.3 s longer, and a job
-;;   given to the first worker free took a cold worker for each module of
-;;   the chain of imports the standard library starts with.
-;; - `submit!` and `next-done` are called from one thread.
-;; - The workers end with the graph build (`release-workers`), but in a
-;;   compile server: there they wait for its next graph build
-;;   (`acquire-workers`), which keeps their JIT-compiled code, and are
-;;   stopped when none comes within `kept-workers-idle`
-;;   (`stop-idle-workers!`). A kept worker process forgets every module
-;;   assembly it read, and returns the memory to the system, as soon as the
-;;   build ends (`reset-line`).
+;; - Execution mode: uses threads when a runner is registered via
+;;   `set-thread-runner!` unless `BJOC_GRAPH_THREADS=0` forces child processes.
+;; - Thread workers run each command line in its own compilation and scope,
+;;   sharing thread-safe caches, the locked reference load context
+;;   (`(bjoc references)`), the shared name table (`share-names!`), and one JIT.
+;; - Process workers (`--graph-worker`, `graph-worker-main`) read one command
+;;   line per stdin line, write `\u{1}done` to stdout after each job, and stay
+;;   warm between jobs. `Console.Out` is redirected to stderr so stdout carries
+;;   only `\u{1}ready` and `\u{1}done` protocol lines; any unexpected stdout line
+;;   is forwarded to stderr.
+;; - Startup preloading: bjoc's own `BjoMod.*` assemblies are loaded before the
+;;   first job (in each child process before signaling ready, or in the host
+;;   before starting threads) so later `BJOLANG_LIB` lookups cannot pick up
+;;   libraries being overwritten by the graph build.
+;; - Scheduling (`submit!`, `next-done`, called from one coordinator thread):
+;;   dispatches each job to the idle worker that has run the most jobs so far
+;;   to keep warm workers busy rather than cold-starting idle processes.
+;; - Pooling: standalone builds stop workers in `release-workers`. A compile
+;;   server keeps workers across builds with matching `pool-key`
+;;   (`acquire-workers`), sends `reset-line` immediately on release to drop
+;;   loaded module assemblies and reclaim memory, and stops idle workers after
+;;   `kept-workers-idle` ms (`stop-idle-workers!`).
 
 (export
   Workers
@@ -140,18 +123,16 @@
 ;; Whether this process is a worker (`graph-worker-main`).
 (def/mutable worker? #f)
 
-;; What a worker thread runs for each command line (`set-thread-runner!`):
-;; what a worker process runs, in a compilation of its own.
+;; Callback executed by worker threads for each command line (set once at startup).
 (def/mutable thread-runner (: None (Option (-> (List string) int))))
 
-;; Sets what a worker thread runs for each command line. Set once, at the
-;; start of the process.
+;; Registers the command-line runner used by worker threads (call once at startup).
 (: (-> (-> (List string) int) void))
 (defun (set-thread-runner! run)
   (set! thread-runner (Some run)))
 
-;; Whether the workers of a graph build are threads of this process rather
-;; than processes: once a runner is set, unless `BJOC_GRAPH_THREADS=0`.
+;; Returns #t if graph builds use in-process threads (requires `thread-runner`
+;; and `BJOC_GRAPH_THREADS` != `"0"`).
 (: (-> bool))
 (defun (on-threads?)
   (and (some? thread-runner) (not (= (get-environment-variable "BJOC_GRAPH_THREADS") (Some "0")))))
@@ -311,8 +292,8 @@
            (busy (mutablemap))
            (owners (mutablemap))))
 
-;; The key of the requests of the compile server this process runs: its
-;; working directory and environment (`set-pool-key!`). None outside one.
+;; Pool key for the current compile-server request (working directory and
+;; environment), or `None` outside a compile server.
 (def/mutable pool-key (: None (Option string)))
 
 ;; The workers the last graph build left, and the key it ran under.
@@ -321,15 +302,14 @@
 ;; When the workers of `kept` were kept, in `tick-ms`.
 (def/mutable kept-at 0L)
 
-;; Notes the key of the request a compile server runs: a graph build of a
-;; request with the same key may take the workers of an earlier one.
+;; Sets the compile-server pool key so subsequent graph builds with the same
+;; key can reuse warm workers.
 (: (-> string void))
 (defun (set-pool-key! key)
   (set! pool-key (Some key)))
 
-;; Asks the idle worker `p` to forget what it read (`reset-line`). It does
-;; so while it waits for the next build, and answers `done` (`reset?`).
-;; - A worker that has exited is left to `reset?`.
+;; Sends `reset-line` to idle worker `p` so it drops loaded module assemblies
+;; while waiting for the next build. Exit/broken-pipe errors are detected by `reset?`.
 (: (-> Process void) #:sync)
 (defun (send-reset! p)
   (ignore (try
@@ -339,16 +319,16 @@
               (writer-flush input))
             #:catch (System.Exception))))
 
-;; Whether the worker `p`, sent `reset-line` (`send-reset!`), answered
-;; `done`: it is alive, and was below `worker-memory-limit`.
+;; Waits for `done-line` from worker `p` after `send-reset!`.
+;; Returns #t if `p` is still alive and below `worker-memory-limit`.
 (: (-> Process bool) #:sync)
 (defun (reset? p)
   (match (try (await-line (process-output p) done-line) #:catch (System.Exception))
     ((Ok answered) answered)
     ((Err _) #f)))
 
-;; `ws`, the kept workers, ready for another build: each answered its reset
-;; (`reset?`), or is replaced by a new worker.
+;; Prepares pooled workers `ws` for a new build, replacing any process worker
+;; that failed or exited during reset.
 (: (-> Workers Workers))
 (defun (refreshed ws)
   (if (list-empty? (record-ref ws processes))
@@ -382,9 +362,8 @@
            (busy (mutablemap))
            (owners (mutablemap))))
 
-;; `n` workers for a graph build: those the last build of a request with
-;; this key left (`release-workers`), once reset, if there were `n`; else
-;; new ones (`start-workers`).
+;; Returns `n` workers for a graph build, reusing pooled workers if their pool
+;; key and count match, or starting fresh workers otherwise.
 (: (-> int Workers))
 (defun (acquire-workers n)
   (def found kept)
@@ -398,9 +377,8 @@
      (start-workers n))
     (_ (start-workers n))))
 
-;; Ends a graph build's use of `ws`: a compile server keeps them for its
-;; next graph build, and resets them now (`send-reset!`), so that they hold
-;; little memory while they wait; any other process stops them.
+;; Releases `ws` at the end of a graph build. In a compile server, resets and
+;; pools process workers for reuse; otherwise stops all workers immediately.
 (: (-> Workers void))
 (defun (release-workers ws)
   (match pool-key
@@ -411,9 +389,8 @@
      (set! kept-at tick-ms))
     (None (stop-workers ws))))
 
-;; Stops the kept workers when no graph build has taken them for
-;; `kept-workers-idle`. A compile server calls it while it waits for a
-;; compile, on the thread that runs them.
+;; Stops pooled workers if they have been idle for at least `kept-workers-idle` ms.
+;; Called on the compile-server thread while waiting for requests.
 (: (-> void))
 (defun (stop-idle-workers!)
   (match kept
@@ -456,9 +433,8 @@
 (: woken-id int)
 (def woken-id -2)
 
-;; Makes `next-done` return `woken-id` once, as if a job had finished:
-;; something other than a job changed what the scheduler may start. Safe
-;; from any thread.
+;; Enqueues `woken-id` so `next-done` returns immediately when external state
+;; changes what the scheduler can start. Thread-safe.
 (: (-> Workers void))
 (defun (wake! ws)
   (queue-add! (record-ref ws done) woken-id))
@@ -493,17 +469,12 @@
                  (_ unit)))))
   (visit (entry-assembly)))
 
-;; The main loop of a worker process: runs each command line on standard
-;; input with `run`, and writes `done` to standard output after it.
-;; - Writes `ready` first, once it has loaded bjoc's module assemblies
-;;   (`load-module-assemblies`).
-;; - On `reset-line`, calls `reset`, returns the memory it freed to the
-;;   system with a compacting collection, and writes `done`; above
-;;   `worker-memory-limit` it exits instead.
-;; - What a command line writes to standard output goes to standard error,
-;;   which the worker shares with the graph build.
-;; - Returns 0 at the end of the input. With `BJOC_GRAPH_TRACE` set, first
-;;   writes to standard error how many methods it compiled with the JIT.
+;; Main loop for a `--graph-worker` child process:
+;; - Redirects stdout to stderr, preloads bjoc's module assemblies, and writes `ready-line`.
+;; - Executes each stdin command line via `run` and writes `done-line` after each.
+;; - On `reset-line`: exits if memory exceeds `worker-memory-limit`; otherwise
+;;   calls `reset`, triggers a compacting GC, and writes `done-line`.
+;; - Returns 0 on EOF (logging JIT statistics to stderr if `BJOC_GRAPH_TRACE` is set).
 (: (-> (-> (List string) int) (-> void) int))
 (defun (graph-worker-main run reset)
   (def out (parameter-ref current-output-port))

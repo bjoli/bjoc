@@ -1,27 +1,17 @@
-;; (bjoc effect-lint) — what a body does with the thread it runs on
-;; (`EffectGraph.lint` and `EffectGraph.checkInitialisers`).
+;; (bjoc effect-lint) — static thread-blocking and module-initialiser deadlock checks.
 ;;
-;; - `parking-warnings`: each bjoroutine whose call can park its thread: a
-;;   blocking call reached through the module's definitions. A parked thread
-;;   runs no other fiber, so this is legal and warned about.
-;; - `initialiser-errors`: each module-level definition whose initialiser
-;;   waits for another thread while it gives code of the same module to one.
-;;   The initialiser runs in the module's static constructor, which .NET
-;;   holds every other thread that uses the module for: a deadlock.
-;; - `blocking-definitions`, `waiting-definitions`: the top-level functions
-;;   whose call can park a thread, or wait for another thread, as a library
-;;   publishes them for its importers.
+;; - `parking-warnings`: warns on each bjoroutine that can reach a blocking call
+;;   through module definitions (blocking parks the worker thread so no other
+;;   fiber can run on it).
+;; - `initialiser-errors`: errors on each module-level definition whose
+;;   initialiser both waits for another thread and passes code from the same
+;;   module to another thread (causing a .NET static constructor deadlock).
+;; - `blocking-definitions`, `waiting-definitions`: returns top-level functions
+;;   that can park or wait on another thread, for export to downstream modules.
 ;;
-;; A definition's call graph is over the module's top-level functions. A
-;; lambda and a body-local function belong to the definition they are
-;; written in; an impl's methods are not nodes, so a path through a
-;; dictionary stops there.
-;;
-;; Differs from F# in what it computes, not in what it returns:
-;; - The call graph of the lint is built only for a module that has a
-;;   bjoroutine to report.
-;; - The waits of the module's functions, and the functions that hand code
-;;   to another thread, are found only once an initialiser waits.
+;; Call graphs are built over top-level functions. Lambdas and local functions
+;; are attributed to their enclosing definition; trait impl methods are not
+;; graph nodes, so paths stop at dictionary-dispatched calls.
 
 (export parking-warnings initialiser-errors blocking-definitions waiting-definitions)
 
@@ -39,25 +29,22 @@
 ;; The call graph
 ;; ---------------------------------------------------------------------------
 
-;; What an ordinary lambda's colour had to do with the parking, which decides
-;; the fix.
-;; - `NoLambda`: no lambda in the way.
-;; - `InsideOne`: the leaf is called inside an ordinary lambda written as an
-;;   argument.
-;; - `HandedOne`: the leaf is the call an ordinary lambda was handed to.
+;; How a sync lambda contributed to a parking call (used to tailor the diagnostic):
+;; - `NoLambda`: no sync lambda involved.
+;; - `InsideOne`: the blocking call occurs inside a sync lambda passed as an argument.
+;; - `HandedOne`: the blocking call itself received a sync lambda argument.
 (type (: Culprit (Union NoLambda InsideOne HandedOne)))
 
-;; Why a definition parks or waits.
-;; - `leaf`: the call that does it.
-;; - `where`: where the call of the leaf is written.
-;; - `path`: from the definition down to the leaf, in written names.
+;; Witness explaining why a definition parks or waits:
+;; - `leaf`: the blocking or waiting call.
+;; - `where`: source location of the leaf call.
+;; - `path`: call chain from the definition to `leaf`, as display names.
 (type (: Witness (Record (: leaf Symbol)
                          (: where SrcRange)
                          (: path (List string))
                          (: culprit Culprit))))
 
-;; What one body does: the leaves it calls itself, and the definitions it
-;; calls that might reach one.
+;; Direct leaf calls and outgoing function calls collected from one body.
 (type (: Scan (Record (: leaves (List (Tuple Symbol SrcRange Culprit)))
                       (: calls (List (Tuple Symbol SrcRange))))))
 
@@ -65,7 +52,7 @@
                       (: effect Effect)
                       (: scan Scan))))
 
-;; `scans` as one, the leaves and calls of each in order.
+;; Concatenate the leaves and calls of `scans` in order.
 (: (-> (List Scan) Scan))
 (defun (joined scans)
   (Scan (leaves (loop (:for s scans)
@@ -79,9 +66,9 @@
                      (:acc out (listing x))
                  => out))))
 
-;; The fixpoint over `nodes` (`reach`): a node with a leaf is reached by its
-;; first leaf, and a node that calls a reached node by the first such callee
-;; reached so far, in sweeps over the nodes in order.
+;; Compute reachability fixpoint over `nodes`. Each node with a direct leaf
+;; records its first leaf; each subsequent sweep propagates the first reached
+;; callee to its callers in node order.
 (: (-> (List Node) (Map Symbol Witness)))
 (defun (reach nodes)
   (def start
@@ -141,8 +128,7 @@
     ((TLambda _ _) #t)
     (_ #f)))
 
-;; An ordinary lambda: one whose colour declined the suspending copy of what
-;; it calls.
+;; Return `#t` if `e` is a lambda whose effect is resolved to `ESync`.
 (: (-> Cells TypedExpr bool))
 (defun (sync-lambda? c e)
   (match (Tuple (typed-node e) (typed-type e))
@@ -152,8 +138,8 @@
        (_ #f)))
     (_ #f)))
 
-;; The name as source writes it: without the infix of a copy made for one
-;; instantiation, or else the suffix of a suspending copy (`sourceName`).
+;; Strip any `__at_*` specialisation infix or `__bjo` suspending-copy suffix
+;; from `name`.
 (: (-> Symbol Symbol))
 (defun (source-name name)
   (def written (symbol->string (written-name-of name)))
@@ -166,8 +152,8 @@
         (string->symbol (substring written (string-cursor-start written) at)))
        (_ (string->symbol written))))))
 
-;; The positions of the parameters of `name` that it runs on another thread,
-;; counted from the last positional parameter (`elsewhereParams`).
+;; Return the parameter positions of `name` annotated `#:elsewhere` (indexed from
+;; the last positional parameter).
 (: (-> Registry Symbol (List int)))
 (defun (elsewhere-params reg name)
   (def source (source-name name))
@@ -179,8 +165,8 @@
     ((Some ps) ps)
     (None '())))
 
-;; Whether an ordinary function `supplied` fills the suspending slot `wanted`
-;; (`TypeVisitor.liftsToSuspending`).
+;; Return `#t` if sync function type `supplied` is lifted into an async
+;; parameter slot `wanted`.
 (: (-> Cells HMType HMType bool))
 (defun (lifts-to-suspending? c wanted supplied)
   (match (Tuple wanted supplied)
@@ -193,9 +179,9 @@
             (_ #f))))
     (_ #f)))
 
-;; The blocking calls `body` makes on its own thread, and the names it calls
-;; (`scanBody`). `in-lambda`: the nearest enclosing lambda is an ordinary one
-;; written as a call argument.
+;; Collect direct blocking calls and outgoing function calls made by `body` on
+;; its own thread. `in-lambda` tracks whether traversal is inside a sync lambda
+;; passed as a call argument.
 (: (-> Registry Cells TypedExpr Scan))
 (defun (scan-body reg c body)
   (def leaves (listbuilder-empty))
@@ -232,8 +218,8 @@
               (listbuilder-add! leaves (Tuple name (typed-range e) culprit))
               (listbuilder-add! calls (Tuple name (typed-range e)))))
          (None unit))
-       ;; An ordinary function lifted into a suspending slot is an edge: the
-       ;; lifted body runs on the caller's fiber.
+       ;; A sync function lifted into a suspending parameter runs on the
+       ;; caller's fiber, so add an edge.
        (def param-types
          (match (typed-type target)
            ((TFun ps _ _ _) ps)
@@ -300,8 +286,8 @@
   (walk #f body)
   (Scan (leaves (listbuilder->list leaves)) (calls (listbuilder->list calls))))
 
-;; Every top-level function, of nested modules included, as a node of the
-;; parking graph (`collectNodes`). A `#:non-blocking` one has nothing in it.
+;; Collect all top-level functions (including nested modules) as parking-graph
+;; nodes. Functions marked `#:non-blocking` produce empty scans.
 (: (-> Registry Cells TDecl (List Node)))
 (defun (parking-nodes reg c d)
   (match d
@@ -322,8 +308,7 @@
        => out))
     (_ '())))
 
-;; Every top-level function in `decls` whose call can park a thread
-;; (`EffectGraph.blockingDefinitions`).
+;; Return all top-level functions in `decls` that can transitively park a thread.
 (: (-> Registry Cells (List TDecl) (List Symbol)))
 (defun (blocking-definitions reg c decls)
   (def nodes
@@ -334,8 +319,8 @@
       => out))
   (->list (map-keys (reach nodes))))
 
-;; Every top-level function in `decls` whose call can wait for another
-;; thread or fiber (`EffectGraph.waitingDefinitions`).
+;; Return all top-level functions in `decls` that can transitively wait for
+;; another thread or fiber.
 (: (-> Registry (List TDecl) (List Symbol)))
 (defun (waiting-definitions reg decls)
   (def nodes
@@ -346,7 +331,7 @@
       => out))
   (->list (map-keys (reach nodes))))
 
-;; Whether `decls` define a bjoroutine, of nested modules included.
+;; Return `#t` if `decls` (including nested modules) defines any bjoroutine.
 (: (-> (List TDecl) bool))
 (defun (defines-bjoroutine? decls)
   (loop (:for d decls)
@@ -356,7 +341,8 @@
                    (_ #f)) #t)
     => #f))
 
-;; A warning for each bjoroutine whose call can park its thread (`lint`).
+;; Return a warning message for each bjoroutine in `decls` that can
+;; transitively park its thread.
 (: (-> Registry Cells (List TDecl) (List string)))
 (defun (parking-warnings reg c decls)
   (if (not (defines-bjoroutine? decls))
@@ -432,9 +418,8 @@
 ;; Module initialisers
 ;; ---------------------------------------------------------------------------
 
-;; The waits for another thread that `e` does itself when it runs, and the
-;; names it calls (`scanWaits`). Not inside a lambda, which can be kept and
-;; run later, nor in the part of a `(bjo ...)` that runs in the fiber.
+;; Collect direct wait calls and outgoing function calls executed synchronously
+;; by `expr`. Skips lambda bodies (deferred) and the spawned callee of `(bjo ...)`.
 (: (-> Registry TypedExpr Scan))
 (defun (scan-waits reg expr)
   (def leaves (listbuilder-empty))
@@ -469,8 +454,7 @@
   (walk expr)
   (Scan (leaves (listbuilder->list leaves)) (calls (listbuilder->list calls))))
 
-;; Every top-level function, of nested modules included, as a node whose
-;; leaves are the waits its call does (`waitNodes`).
+;; Collect all top-level functions (including nested modules) as wait-graph nodes.
 (: (-> Registry TDecl (List Node)))
 (defun (wait-nodes reg d)
   (match d
@@ -489,17 +473,16 @@
        => out))
     (_ '())))
 
-;; Where code of a module can go to another thread: the first name of the
-;; module found inside a lambda or a `(bjo ...)`, or a function of the module
-;; given as a value, and the path of the module's functions to it.
+;; Witness of module code handed off to another thread: the first module-owned
+;; identifier captured in a lambda/`(bjo ...)` or passed as a function value,
+;; along with the call path to it.
 (type (: Handoff (Record (: name Symbol)
                          (: where SrcRange)
                          (: path (List string)))))
 
-;; The first handoff in `expr` itself, and the functions of the module that
-;; `expr` calls outside of a lambda, up to that handoff (`scanHandoff`). The
-;; arguments of `(bjo (f x))` are evaluated by the caller; only `f` is code
-;; given to the fiber.
+;; Find the first module-code handoff in `expr` and collect module-local
+;; functions called outside closures up to that point. In `(bjo (f x))`,
+;; arguments evaluate in the caller; only `f` is handed to the fiber.
 (: (-> NameSet NameSet TypedExpr (Tuple (Option (Tuple Symbol SrcRange)) (List Symbol))))
 (defun (scan-handoff own own-funs expr)
   (def found (make-box None))
@@ -539,8 +522,8 @@
   (walk #f expr)
   (Tuple (box-ref found) (listbuilder->list calls)))
 
-;; The module's functions that hand code to another thread, directly or
-;; through the functions they call.
+;; Compute the map of module-local functions that directly or transitively hand
+;; module code to another thread.
 (: (-> NameSet NameSet (List TDecl) (Map Symbol Handoff)))
 (defun (handing-functions own own-funs inner)
   (def scans
@@ -594,13 +577,12 @@
         => state))
     (if changed (sweep next) next)))
 
-;; An error for each module-level definition whose initialiser waits for
-;; another thread and gives that thread code of the module
-;; (`checkInitialisers`).
+;; Return an error for each module-level initialiser that both waits for
+;; another thread and hands module code to another thread.
 (: (-> Registry (List TDecl) (List string)))
 (defun (initialiser-errors reg decls)
   (def waiting-memo (make-box None))
-  ;; The functions of the program whose call waits, found at the first need.
+  ;; Lazily compute the map of functions that can wait for another thread.
   (: (-> (Map Symbol Witness)))
   (defun (waiting)
     (match (box-ref waiting-memo)

@@ -1,31 +1,29 @@
-;; (bjoc seq-fusion) — a loop over a `seq` literal fused into the literal's
-;; body (`SeqFusion`).
+;; (bjoc seq-fusion) — fuses a loop over a `seq` literal into the literal's body.
 ;;
-;; - A `(loop (:for e S) ...)` whose `S` is a `(seq ...)` literal, written
-;;   there or spliced there by trait inlining, runs the literal's body with
-;;   each `(yield x)` replaced by the loop's body for `x`. No enumerator is
-;;   made.
-;; - Runs after trait inlining, which exposes the literals, and before
-;;   dictionary and loop lowering. Only when optimizing.
-;; - The consumer's slots (`:with`s and accumulators) become cells. Each jump
-;;   of the consumer stores the cells and continues the producer. The
-;;   producer's exits call the consumer's finish on the cells.
-;; - Effects run in the same order fused or not: the consumer pulls the
-;;   producer once and in order.
-;; - A consumer that stops early ends the producer's cursors through the
+;; - When `(loop (:for e S) ...)` iterates over a `(seq ...)` literal (written
+;;   directly or exposed by trait inlining), each `(yield x)` is replaced by
+;;   the loop's body for `x`, avoiding enumerator allocation.
+;; - Runs after trait inlining and before dictionary and loop lowering, when
+;;   optimizations are enabled.
+;; - Consumer slots (`:with` bindings and accumulators) become mutable cells.
+;;   Each consumer jump updates the cells and continues the producer; each
+;;   producer exit calls the consumer's finish on the accumulator cells.
+;; - Side effects run in the same order as unfused code because the consumer
+;;   pulls the producer once, in order.
+;; - Early exit from the consumer closes the producer's cursors via the
 ;;   `loopends` function around the yield. A yield without one does not fuse.
-;; - Bottom-up: a fused loop is a `seq` literal to the loop around it.
-;; - Then removes every `loopends`, its body put where it is called.
-;; - `BJOLANG_NO_FUSION` skips the fusion. The `loopends` are still removed.
+;; - Runs bottom-up so a fused loop can act as a `seq` literal for an enclosing
+;;   loop.
+;; - Inlines and removes every `loopends` binding afterward.
+;; - `BJOLANG_NO_FUSION` skips fusion while still removing `loopends` bindings.
 ;;
-;; A loop is left as it is when:
-;; - the consumer has more than one level, or more than one `:for`;
-;; - the producer is not a `seql` loop: a yield that is not a `:do` in tail
-;;   position of its member, or a `yield-from`;
+;; A loop is left unfused when:
+;; - the consumer has more than one level or more than one `:for`;
+;; - the producer is not a `seql` loop (a yield is not a `:do` in tail position
+;;   of its member, or the producer uses `yield-from`);
 ;; - the producer has more than `max-yield-sites` yields;
-;; - copying the producer's continuation into each of the consumer's jumps
-;;   would compound: several yields, or a continuation over `rest-budget`
-;;   nodes, under several jumps.
+;; - copying the producer's continuation into multiple consumer jumps would
+;;   exceed `rest-budget` nodes or duplicate multiple yields.
 
 (export seq-fusion)
 
@@ -46,12 +44,11 @@
 ;; Helpers
 ;; ---------------------------------------------------------------------------
 
-;; The most yields a producer may have.
+;; Maximum number of yield sites allowed in a fused producer.
 (: max-yield-sites int)
 (def max-yield-sites 4)
 
-;; The largest producer continuation, in nodes, copied into more than one
-;; jump.
+;; Maximum node count for a producer continuation copied into multiple jumps.
 (: rest-budget int)
 (def rest-budget 400)
 
@@ -73,14 +70,15 @@
     ((Cons _ t) #:when (> n 0) (drop-n t (- n 1)))
     (_ xs)))
 
-;; `name` without every `__N` suffix (`rootName`). A body spliced by trait
-;; inlining is freshened again, so `loopseq__1` arrives as `loopseq__1__8`.
+;; Returns `name` with all `__N` gensym suffixes stripped. Bodies spliced by
+;; trait inlining are freshened again, so `loopseq__1` may arrive as
+;; `loopseq__1__8`.
 (: (-> string string))
 (defun (root-name name)
   (def stripped (base-name name))
   (if (= stripped name) name (root-name stripped)))
 
-;; Whether `n` is `prefix` with only `__N` suffixes (`baseIs`).
+;; Returns #t if `n` equals `prefix` followed only by `__N` suffixes.
 (: (-> string Symbol bool))
 (defun (base-is? prefix n)
   (def text (symbol->string n))
@@ -110,7 +108,7 @@
     ((TRecordSet n _) (= n name))
     (_ #f)))
 
-;; How many times `name` is referenced (`occurrences`).
+;; Counts references to `name` in `e`.
 (: (-> Symbol TypedExpr int))
 (defun (occurrences name e)
   (def/mutable n 0)
@@ -127,9 +125,8 @@
 (defun (mentions? name e)
   (exists-expr #(refers? name &) e))
 
-;; `e` with every reference to `name` replaced by `replacement`. The caller
-;; freshens `e` first, so that no binder in it captures a free name of
-;; `replacement`.
+;; Replaces every reference to `name` in `e` with `replacement`. The caller
+;; must freshen `e` first so no binder captures a free name in `replacement`.
 (: (-> Symbol TypedExpr TypedExpr TypedExpr))
 (defun (substitute name replacement e)
   (: (-> TypedExpr TypedExpr))
@@ -137,8 +134,8 @@
     (if (ident? name x) replacement (map-children go x)))
   (go e))
 
-;; Whether `e` is `(seq-enumerator-end! cursor)`: how a consumer ends its
-;; cursor once the Seq impl's `iterable-end` is spliced.
+;; Returns #t if `e` is `(seq-enumerator-end! cursor)`, emitted when the Seq
+;; impl's `iterable-end` is spliced.
 (: (-> Symbol TypedExpr bool))
 (defun (end-of? cursor e)
   (match (typed-node e)
@@ -149,8 +146,8 @@
           (ident? cursor arg)))
     (_ #f)))
 
-;; A `(set! cell value)` statement into a loop guard cell: the cell and the
-;; statement's rest.
+;; Matches a `(set! cell value)` statement writing to a loop guard cell,
+;; returning `(Some (Tuple cell rest))`.
 (: (-> TypedExpr (Option (Tuple Symbol TypedExpr))))
 (defun (guard-store e)
   (match (typed-node e)
@@ -168,7 +165,7 @@
         (_ #f))
       (exists-child reads-guard-cell? e)))
 
-;; `e` without the stores into `cell`.
+;; Removes all guard-cell stores to `cell` from `e`.
 (: (-> Symbol TypedExpr TypedExpr))
 (defun (without-stores cell e)
   (: (-> TypedExpr TypedExpr))
@@ -186,8 +183,8 @@
                       (: body TypedExpr)
                       (: rebuild (-> TypedExpr TypedExpr)))))
 
-;; `e` as a `loopends` binding: a `let` of a function, or the one-binding
-;; `letrec` that letrecification makes of it.
+;; Recognizes a `loopends` binding: either a function `let` or a single-binding
+;; `letrec` produced by letrecification.
 (: (-> TypedExpr (Option Ends)))
 (defun (ends-marker e)
   (match (typed-node e)
@@ -208,8 +205,8 @@
        (_ None)))
     (_ None)))
 
-;; How many yields belong to a seq body: not those of a nested `seq`, a
-;; `hoist` or a `bjo`.
+;; Counts yields belonging directly to a `seq` body, excluding nested `seq`,
+;; `hoist`, and `bjo` forms.
 (: (-> TypedExpr int))
 (defun (own-yield-count e)
   (def/mutable n 0)
@@ -233,9 +230,9 @@
        (_ #f)))
     (_ #f)))
 
-;; `e` and every node in tail position under it: through a binding form's
-;; body, a conditional's branches, a match's arms and a `when`'s body. The
-;; edges loop lowering follows to find jumps.
+;; Returns `e` and every node in tail position under it (binding bodies,
+;; `if` branches, `match` arms, and `when` bodies). Matches the tail edges
+;; followed by loop lowering.
 (: (-> TypedExpr (List TypedExpr)))
 (defun (tail-spine e)
   (Cons e
@@ -250,10 +247,8 @@
           ((TWhen _ body _) (tail-spine body))
           (_ '()))))
 
-;; `e` with the type of every binding form and conditional taken from its
-;; body, bottom-up (`retype`).
-;; - Needed once the tails of a body changed type.
-;; - Returns a node whose type is unchanged as it is.
+;; Bottom-up pass that updates the type of every binding form and conditional
+;; from its body after tail types change. Leaves unchanged nodes intact.
 (: (-> TypedExpr TypedExpr))
 (defun (retype e)
   (def e* (map-children retype e))
@@ -333,8 +328,8 @@
                                            (TIf t (typed bool-type (typed-range t) (TBool #t)) out))))
              => out)))))
 
-;; The consumer the `loopexit` binding and its one-member group make, or
-;; `None` when it is not one this pass fuses (`recognize`).
+;; Recognizes a fusible consumer from a `loopexit` binding and its single-member
+;; `letrec` group, or returns `None`.
 (: (-> Symbol Symbol LocalFun (Tuple Symbol bool LocalFun TypedExpr) TypedExpr TypedExpr
        (Option Consumer)))
 (defun (recognize seq-name exit-name exit-fn lvl entry group)
@@ -506,9 +501,9 @@
        (_ #f)))
     (_ #f)))
 
-;; `body` as a producer, or `None` (`recognizeProducer`).
-;; - The finish is a `let` in front of the group in a body compiled here, and
-;;   a binding of the group in one read from a module's inline template.
+;; Recognizes a `seql` producer from `body`, or returns `None`.
+;; - The finish binding precedes the `letrec` for locally compiled bodies, or
+;;   appears inside the `letrec` for bodies loaded from module inline templates.
 (: (-> TypedExpr (Option Producer)))
 (defun (recognize-producer body)
   (: (-> TypedExpr (Option Symbol) (-> TypedExpr TypedExpr TypedExpr) (Option Producer)))
@@ -583,8 +578,8 @@
 ;; The rewrite
 ;; ---------------------------------------------------------------------------
 
-;; The consumer `c` fused into the producer `producer-body`, or `None` when
-;; it is left as it is (`fuse`).
+;; Fuses consumer `c` into `producer-body`, or returns `None` if fusion is not
+;; applicable.
 (: (-> Consumer TypedExpr (Option TypedExpr)))
 (defun (fuse c producer-body)
   ;; The producer's binders freshened: the consumer's body goes inside them.
@@ -846,13 +841,12 @@
 ;; Finding the shape
 ;; ---------------------------------------------------------------------------
 
-;; `e` fused, when it is the prologue of a loop over a seq literal and the
-;; loop fuses (`tryFuse`).
-;; - The prologue, outermost first: the `loopseq` binding, the `loopcol`
-;;   bindings, the guard's cell and `try`, the `loopexit` binding and the
-;;   one-member `letrec`.
-;; - The literal may be under `let`s that bind spliced arguments. They are
-;;   kept around the fused loop.
+;; Fuses `e` if it is the prologue of a fusible loop over a `seq` literal, or
+;; returns `None`.
+;; - Prologue order (outermost first): `loopseq`, `loopcol` bindings, guard
+;;   cell and `try`, `loopexit`, and the single-member `letrec`.
+;; - Any `let` bindings wrapping the `seq` literal (from spliced arguments) are
+;;   preserved around the fused loop.
 (: (-> TypedExpr (Option TypedExpr)))
 (defun (try-fuse e)
   (match (typed-node e)
@@ -889,12 +883,10 @@
        (None None)))
     (_ None)))
 
-;; A seq literal bound once moved to where it is used (`propagate`).
-;; - Building a literal has no effect, and its body reads its free names
-;;   when it is iterated, so a single use may take it.
-;; - The body is freshened first, so that no binder captures a free name of
-;;   the literal.
-;; - Bottom-up: a value becomes a literal once its own bindings are moved.
+;; Moves a single-use `seq` literal binding to its use site, bottom-up.
+;; - Constructing a `seq` literal has no side effects and its free names are read
+;;   only during iteration, so inlining a single use preserves evaluation order.
+;; - The body is freshened first so no binder captures a free name of the literal.
 (: (-> TypedExpr TypedExpr))
 (defun (propagate e)
   (def e* (map-children propagate e))
@@ -915,7 +907,7 @@
        (None e*)))
     (_ e*)))
 
-;; Every loop over a seq literal in `e` fused, bottom-up.
+;; Fuses every loop over a `seq` literal in `e`, bottom-up.
 (: (-> TypedExpr TypedExpr))
 (defun (fuse-expr e)
   (def e* (map-children fuse-expr e))
@@ -923,8 +915,7 @@
     ((Some fused) fused)
     (None e*)))
 
-;; `e` without its `loopends` bindings, each body put where it is called
-;; (`inlineEnds`).
+;; Removes all `loopends` bindings in `e`, inlining each body at its call sites.
 (: (-> TypedExpr TypedExpr))
 (defun (inline-ends e)
   (def e* (map-children inline-ends e))
@@ -945,7 +936,7 @@
 ;; The pass
 ;; ---------------------------------------------------------------------------
 
-;; Every loop over a seq literal in the program fused (`SeqFusion.run`).
+;; Fuses loops over `seq` literals across `decls` and removes `loopends` bindings.
 (: (-> (List TDecl) (List TDecl)))
 (defun (seq-fusion decls)
   (match (get-environment-variable "BJOLANG_NO_FUSION")

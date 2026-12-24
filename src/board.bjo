@@ -1,26 +1,18 @@
-;; (bjoc board) — the interfaces of the modules a graph build is building,
-;; handed to their importers in memory.
+;; (bjoc board) — In-memory registry of module interfaces produced during a graph build.
 ;;
-;; - A module built on a worker thread of a graph build posts its interface
-;;   here once it is serialized (`post-interface!`), before its assembly is
-;;   written. `with-posting` turns posting on for one build of a module.
-;; - While a path has an entry, the front end reads that module from the
-;;   entry, never from its files: in an incremental build the old `.dll` and
-;;   `.bjoi` are still on disk, and in a clean build there are none. The
-;;   readers are `read-metadata`, `assembly-key`, `module-stamp` and
-;;   `module-there?`.
-;; - Each entry has a stamp, unique in the process and below zero, so that a
-;;   cache keyed by a file's write time (which is above zero) never takes an
-;;   entry for a file, or a file for an entry.
-;; - An entry is running until the graph build records the module's outcome
-;;   (`finish-posted!`): built, once its files are written, or failed.
-;;   `await-built` waits for that, before a module's back end reads the
-;;   assemblies of the modules it imports.
-;; - A graph build that schedules modules on their imports' interfaces
-;;   asks to be woken when one of its modules posts (`watch-posts!`).
-;; - The graph build removes its modules' entries when it ends
-;;   (`remove-posted!`): their files are written by then. A removed entry
-;;   still running counts as failed.
+;; - A graph-build worker posts a module's serialized interface via `post-interface!`
+;;   before writing its `.dll`; `with-posting` enables posting for the current build.
+;; - While a path is on the board, front-end readers (`read-metadata`, `assembly-key`,
+;;   `module-stamp`, `module-there?`) read from the board instead of disk (avoiding
+;;   stale artifacts in incremental builds or missing files in clean builds).
+;; - Each entry gets a unique negative stamp so caches keyed by file mtimes (> 0)
+;;   never confuse an in-memory entry with an on-disk file.
+;; - Entries start in `running` and transition to `built` or `failed` via
+;;   `finish-posted!`. Back ends call `await-built` (or `gate!`) before reading
+;;   imported assemblies from disk.
+;; - `watch-posts!` registers callbacks fired when a module posts its interface.
+;; - `remove-posted!` cleans up entries when a graph build ends, marking any still-running
+;;   entry as failed so waiters never deadlock.
 
 (export
   BoardEntry
@@ -56,15 +48,14 @@
   (file-exists? (: System.IO.File.Exists (-> string bool)))
   (now-ms (: System.Environment.TickCount64 (-> long) #:get)))
 
-;; The interface of a module being built:
-;; - `key`: its module key, the name its assembly gets.
-;; - `metadata`: its metadata section, as the `.bjoi` file holds it.
-;; - `runs-code`: whether an importer's compile runs code of the module.
-;; - `stamp`: unique in the process, below zero.
-;; - `state`: `running`, `built` or `failed`.
-;; - `finished`: set once `state` is no longer `running`.
-;; - `gate-ms`: how long the module waited at the gate for its imports
-;;   (`gate!`), or -1 before it got there.
+;; In-memory interface for a module currently being built:
+;; - `key`: module key (assembly name).
+;; - `metadata`: serialized metadata bytes (same payload as `.bjoi`).
+;; - `runs-code`: whether compiling an importer executes code from this module.
+;; - `stamp`: process-unique negative stamp.
+;; - `state`: `running`, `built`, or `failed`.
+;; - `finished`: signaled once `state` leaves `running`.
+;; - `gate-ms`: time spent waiting at `gate!` in milliseconds, or -1 before reaching the gate.
 (type (: BoardEntry (Record (: key string)
                             (: metadata (Array byte))
                             (: runs-code bool)
@@ -80,7 +71,7 @@
 (: int)
 (def failed 2)
 
-;; The entries, by the full path of the module's `.dll`.
+;; Active board entries, keyed by the full path of the module's `.dll`.
 (: (SharedMap string BoardEntry))
 (def board (shared-map))
 
@@ -97,38 +88,36 @@
 (defun (forget-all-module-stamps!)
   (shared-map-clear! stamp-cache))
 
-;; What to call with the `.dll` of a module that posts, by the full path of
-;; that `.dll`.
+;; Post callbacks keyed by full `.dll` path; invoked with the `.dll` path on post.
 (: (SharedMap string (-> string void)))
 (def watchers (shared-map))
 
 (: (Atomic long))
 (def last-stamp (make-atomic 0L))
 
-;; How many entries are running.
+;; Number of entries currently in the `running` state.
 (: (Atomic int))
 (def running-count (make-atomic 0))
 
 (: (Param bool))
 (def posting-param (make-parameter #f))
 
-;; Runs `f` with posting turned on, and returns what it returns.
+;; Runs `f` with interface posting enabled and returns its result.
 (: (-> (-> %a) %a))
 (defun (with-posting f)
   (parameterize ((posting-param #t))
     (f)))
 
-;; Whether the running build of a module posts its interface.
+;; Returns true if the current build is posting interfaces to the board.
 (: (-> bool))
 (defun (posting?)
   (parameter-ref posting-param))
 
-;; Posts the interface of the module whose `.dll` is `dll`.
+;; Posts the interface for the module at `dll` and notifies any registered watcher.
 (: (-> string string (Array byte) bool void))
 (defun (post-interface! dll key metadata runs-code)
   (def stamp (- 0L (atomic-increment! last-stamp)))
-  ;; An entry this one replaces counts as failed, so that it leaves the
-  ;; count of running entries.
+  ;; Mark any replaced entry as failed so `running-count` stays accurate.
   (match (board-entry dll)
     ((Some old) (finish! old failed))
     (None unit))
@@ -148,21 +137,20 @@
     ((Some wake) (wake dll))
     (None unit)))
 
-;; Calls `wake` with the `.dll` of each module among `dlls` that posts its
-;; interface, until `remove-posted!` removes it. It is called on the thread
-;; that posts.
+;; Registers `wake` to be called (on the posting thread) when any module in `dlls`
+;; posts its interface, until removed by `remove-posted!`.
 (: (-> (List string) (-> string void) void))
 (defun (watch-posts! dlls wake)
   (loop (:for dll dlls)
         (:do (shared-map-set! watchers (full-path dll) wake))))
 
-;; The entry of the module whose `.dll` is `dll`, if it has one.
+;; Returns the board entry for `dll`, if present.
 (: (-> string (Option BoardEntry)))
 (defun (board-entry dll)
   (shared-map-try-ref board (full-path dll)))
 
-;; Records the outcome of the module whose `.dll` is `dll`, if it posted
-;; its interface: whether it was built. Wakes what waits for it.
+;; Records the final outcome (`built` or `failed`) for `dll` if it is on the board
+;; and wakes any waiters.
 (: (-> string bool void))
 (defun (finish-posted! dll ok?)
   (ignore (shared-map-remove! stamp-cache (full-path dll)))
@@ -172,22 +160,20 @@
 
 (: (-> BoardEntry int void))
 (defun (finish! e state)
-  ;; The swap returns the state it found: only the first outcome counts.
+  ;; Only the first transition out of `running` takes effect.
   (when (= (atomic-compare-and-swap! (record-ref e state) running state) running)
     (ignore (atomic-decrement! running-count))
     (event-set! (record-ref e finished))))
 
-;; Whether a cache may keep that it found nothing for `name`, a type or
-;; assembly name. A name of a Bjolang module (`BjoMod.`) may not while an
-;; entry is running: that module's assembly may be loaded later in the
-;; build, and the miss would then be stale.
+;; Returns true if a negative lookup for type/assembly `name` may be cached.
+;; Misses for `BjoMod.` names are not cacheable while any board entry is running,
+;; because the module's assembly may be loaded later in the build.
 (: (-> string bool))
 (defun (misses-cacheable? name)
   (or (= (atomic-ref running-count) 0) (not (string-contains? name "BjoMod."))))
 
-;; Waits until each module of `dlls` that is on the board has an outcome.
-;; Returns the first of them that failed, if one did. A module that is not
-;; on the board has its files written already.
+;; Blocks until every module in `dlls` that is on the board has finished.
+;; Returns the first failed `.dll` path, or `None` if all succeeded (or were already on disk).
 (: (-> (List string) (Option string)))
 (defun (await-built dlls)
   (loop (:for dll dlls)
@@ -196,9 +182,8 @@
         (:finish (= (atomic-ref (record-ref e state)) failed) (Some dll))
     => None))
 
-;; `await-built` for the module at `dll`, before its back end reads the
-;; assemblies `dlls` of the modules it imports. Records on the module's
-;; entry how long it waited, if it has one.
+;; Calls `await-built` for `dlls` before `dll`'s back end reads imported assemblies,
+;; recording the wait duration on `dll`'s board entry if present.
 (: (-> string (List string) (Option string)))
 (defun (gate! dll dlls)
   (def t0 now-ms)
@@ -208,8 +193,7 @@
     (None unit))
   r)
 
-;; How long the module at `dll` waited at the gate (`gate!`), if it got
-;; there while it had an entry.
+;; Returns the time `dll` spent waiting in `gate!`, or `None` if it has not reached the gate.
 (: (-> string (Option long)))
 (defun (gate-wait-ms dll)
   (match (board-entry dll)
@@ -217,9 +201,8 @@
      (Some (atomic-ref (record-ref e gate-ms))))
     (_ None)))
 
-;; Removes the entries of the modules whose `.dll` files are `dlls`, and
-;; what watches them. One still running counts as failed, so that nothing
-;; waits for it forever.
+;; Removes board entries, stamp cache entries, and watchers for `dlls`.
+;; Any entry still in `running` is marked failed so waiters are woken.
 (: (-> (List string) void))
 (defun (remove-posted! dlls)
   (loop (:for dll dlls)
@@ -232,8 +215,8 @@
                 (ignore (shared-map-remove! board full)))
                (None unit)))))
 
-;; A number that changes when the module at `dll` is built again: its
-;; entry's stamp, or the write time of its `.dll` in ticks.
+;; Returns a version stamp for `dll`: its negative board stamp if posted, or its
+;; cached on-disk last-write time in ticks.
 (: (-> string long))
 (defun (module-stamp dll)
   (def full (full-path dll))
@@ -247,15 +230,13 @@
         (shared-map-set! stamp-cache full t)
         t)))))
 
-;; Whether the module at `dll` is there: it has an entry, or its `.dll` is
-;; on disk.
+;; Returns true if `dll` is either on the board or exists on disk.
 (: (-> string bool))
 (defun (module-there? dll)
   (or (some? (board-entry dll)) (file-exists? dll)))
 
-;; Whether the assembly of the module at `dll` is written: it has no entry,
-;; or its entry's module is built. One still building, or failed, may have
-;; no assembly yet, or an old one.
+;; Returns true if `dll`'s assembly is ready on disk (either not on the board,
+;; or its board entry is `built`).
 (: (-> string bool))
 (defun (assembly-written? dll)
   (match (board-entry dll)

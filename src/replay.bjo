@@ -1,28 +1,21 @@
-;; (bjoc replay) — the F# compiler's macro expansions, made again with
-;; `(bjoc expander)`, for checking it against `Macro.fs`.
+;; (bjoc replay) — replays a recorded macro expansion log through
+;; `(bjoc expander)` and checks that each expansion matches the reference log.
 ;;
-;; - `replay-expansions` reads what `LexBench expansions` writes: for each
-;;   file, every expansion the F# compiler made while parsing it, in order.
-;; - For each expansion, it finds the form expanded among the forms of the
-;;   file and the expansions made so far, by comparing their dumps. It
-;;   expands that form with the same transformer, and compares the result
-;;   with the F# compiler's.
-;; - Fresh names are compared by a correspondence between this expander's
-;;   and the F# compiler's, one to one across a file, learnt as the dumps are
-;;   compared. Two expansions are the same when their dumps are the same text
-;;   under it.
-;; - It writes the log again, in the same format, with its own expansions
-;;   and its fresh names written as the F# compiler's they correspond to. The
-;;   two logs are the same text where the expanders agree.
-;; - An expansion whose form it cannot find is written `NOT FOUND`, one whose
-;;   transformer raises `FAILED`. A form the F# parser rewrote before it
-;;   expanded it is not found.
-;; - When marking, the expander marks identifiers instead of renaming them.
-;;   A marked identifier is dumped as a fresh name for its symbol and its
-;;   mark, so the correspondence checks that marks and the F# compiler's
-;;   fresh names name the same identifiers.
-;; - Writes, last, the counts and how long the expansions took, and returns
-;;   the expansions it made, for timing them again.
+;; - `replay-expansions` reads an expansion log listing, for each source file,
+;;   every macro expansion in order.
+;; - For each entry, it locates the input form among the file's forms and prior
+;;   expansions by comparing dumps, expands it with the same transformer, and
+;;   compares the output with the reference log.
+;; - Generated names are matched via a 1-to-1 bijection learned per file as
+;;   dumps are compared; two expansions agree when their dumps match under it.
+;; - When `write` is true, emits a new log with local generated names translated
+;;   to the reference log's names so matching expansions produce identical text.
+;; - Logs `NOT FOUND` if the input form cannot be located (e.g., if it was
+;;   rewritten before expansion) and `FAILED` if the transformer raises.
+;; - In marking mode, marked identifiers are dumped as generated names keyed by
+;;   `(symbol, mark)` so mark equivalence is checked the same way.
+;; - Prints summary counts and total expansion time, and returns the list of
+;;   `(Binding, Syntax)` pairs that were expanded.
 
 (export replay-expansions)
 
@@ -43,15 +36,13 @@
   (from-clr (: BjolangRuntime.StringFromClr (-> ClrString string) #:no-raise))
   (full-path (: System.IO.Path.GetFullPath (-> string string))))
 
-;; One file of the log.
-;; - `expander`: a new one for each file, as each file is a compilation.
-;; - `normal`: each fresh name dumped so far, and what it is written as here.
-;; - `ours`: the names `normal` writes.
-;; - `theirs`, `taken`: the correspondence, from a name `normal` writes to the
-;;   F# log's, and back.
-;; - `pool`: the forms an expansion can be of, by their first line's range
-;;   and module, newest first.
-;; - `started`: whether the file has been read into `pool`.
+;; Per-file replay state.
+;; - `expander`: fresh expander instance for the file.
+;; - `normal`: maps each local generated name to its normalized `base__gK` form.
+;; - `ours`: set of normalized local names emitted by `normal`.
+;; - `theirs`, `taken`: bijection between normalized local names and reference log names.
+;; - `pool`: candidate forms indexed by their first line's range and module, newest first.
+;; - `started`: whether the source file has been loaded into `pool`.
 (type (: FileState (Record (: path string)
                            (: expander Expander)
                            (: normal (MutableMap string string))
@@ -61,11 +52,12 @@
                            (: pool (MutableMap string (List Syntax)))
                            (: started bool #:mutable))))
 
-;; - `transformers`: each transformer loaded, by assembly, class and method.
-;; - `write`: whether to write the log.
-;; - `made`: each expansion made, as its macro and its form, last first.
-;; - `same`, `different`, `missing`, `failed`: the counts of expansions.
-;; - `clock`: the time spent in `expand-once`.
+;; Session-wide replay state.
+;; - `transformers`: loaded transformers cached by `(assembly, class, method)`.
+;; - `write`: whether to print the replayed log to stdout.
+;; - `made`: expanded `(Binding, Syntax)` pairs, in reverse order.
+;; - `same`, `different`, `missing`, `failed`: outcome counters.
+;; - `clock`: cumulative time spent in `expand-once`.
 (type (: Replay (Record (: transformers (MutableMap string Transformer))
                         (: write bool)
                         (: made (List (Tuple Binding Syntax)) #:mutable)
@@ -79,7 +71,7 @@
 ;; Dumping
 ;; ---------------------------------------------------------------------------
 
-;; Where the last `__` in `text` starts, or -1.
+;; Returns the start index of the last `__` in `text`, or -1.
 (: (-> string int))
 (defun (last-mark text)
   (def b (string->bytes text))
@@ -87,14 +79,13 @@
         (:finish (and (= (array-ref b i) (cast byte 95)) (= (array-ref b (+ i 1)) (cast byte 95))) i)
     => -1))
 
-;; Whether hygiene or the reader made the name `text`.
+;; Returns `#t` if `text` is a reader- or hygiene-generated name.
 (: (-> FileState string bool))
 (defun (fresh? st text)
   (def s (string->symbol text))
   (or (reader-fresh? text) (not (eq? (head-name (record-ref st expander) s) s))))
 
-;; What the fresh name `key` is written as: `base__gK`, K by the order the
-;; fresh names of the file are first dumped in.
+;; Returns the normalized name `base__gK` for `key`, assigning K in first-seen order.
 (: (-> FileState string string string))
 (defun (normalized st key base)
   (def normal (record-ref st normal))
@@ -106,22 +97,22 @@
      (mutablemap-set! (record-ref st ours) to #t)
      to)))
 
-;; What `text` is written as: itself, or the fresh name it is.
+;; Normalizes `text` if it is a generated name; otherwise returns it unchanged.
 (: (-> FileState string string))
 (defun (normal-name st text)
   (if (fresh? st text)
       (normalized st text (bytes->string/lossy (string->bytes text) #:start 0 #:end (last-mark text)))
       text))
 
-;; What the identifier `text` with the mark `mark` is written as: `text`
-;; for mark 0, else a fresh name for the two.
+;; Normalizes identifier `text` with hygiene `mark` (0 uses `normal-name`,
+;; non-zero keys by `text@mark`).
 (: (-> FileState string int string))
 (defun (marked-name st text mark)
   (if (= mark 0)
       (normal-name st text)
       (normalized st (string-append/3 text "@" (int->string mark)) text)))
 
-;; The first line of a node: its range, and its module in brackets.
+;; Formats a syntax node's source range and module header: `start-end [module]`.
 (: (-> Syntax string))
 (defun (range-key s)
   (def r (.-Range s))
@@ -130,7 +121,7 @@
                    (from-clr (.-Module r))
                    "]"))
 
-;; The lines of `s` at `depth`, added to `acc` last first.
+;; Prepends the formatted dump lines of `s` at `depth` onto `acc` (in reverse order).
 (: (-> FileState Syntax int (List string) (List string)))
 (defun (dump-lines st s depth acc)
   (def text
@@ -158,7 +149,7 @@
        => out))
     (_ (Cons line acc))))
 
-;; The lines of `s` at depth 1, first first.
+;; Returns the formatted dump lines of `s` at depth 1, in top-down order.
 (: (-> FileState Syntax (List string)))
 (defun (lines-of st s)
   (list-reverse (dump-lines st s 1 Nil)))
@@ -167,7 +158,7 @@
 ;; The correspondence of fresh names
 ;; ---------------------------------------------------------------------------
 
-;; Where the text of a dump line starts: past its range and module.
+;; Returns the byte offset where a dump line's payload starts (past `[module] `).
 (: (-> string int))
 (defun (text-start line)
   (def b (string->bytes line))
@@ -175,8 +166,8 @@
         (:finish (= (array-ref b i) (cast byte 93)) (+ i 2))
     => (array-length b)))
 
-;; A line's name, if it is a `Symbol` line: what comes before the name, and
-;; the name.
+;; If `line` is a `Symbol` dump line, returns `(Some (Tuple prefix symbol-name))`.
+;; Otherwise returns `None`.
 (: (-> string (Option (Tuple string string))))
 (defun (symbol-line line)
   (def b (string->bytes line))
@@ -187,8 +178,8 @@
                    (bytes->string/lossy b #:start at #:end (array-length b))))
       None))
 
-;; Whether `mine` written here corresponds to `other` in the F# log, given
-;; the pairs `added` so far. Returns the pairs with this one, or None.
+;; Checks whether local name `mine` can pair with reference name `other` given
+;; tentative pairs `added`. Returns updated pairs on match, or `None`.
 (: (-> FileState string string (List (Tuple string string)) (Option (List (Tuple string string)))))
 (defun (pair st mine other added)
   (if (not (mutablemap-contains? (record-ref st ours) mine))
@@ -209,8 +200,8 @@
                None
                (Some (Cons (Tuple mine other) added))))))))
 
-;; Whether the lines `mine` are the lines `others` under the correspondence.
-;; Returns the pairs it adds to it, or None.
+;; Checks whether `mine` and `others` match under the current name bijection.
+;; Returns any newly learned pairs on match, or `None`.
 (: (-> FileState (List string) (List string) (Option (List (Tuple string string)))))
 (defun (match-lines st mine others)
   (defun (go ms os added)
@@ -228,19 +219,19 @@
       (_ None)))
   (go mine others Nil))
 
-;; Adds `pairs` to the correspondence.
+;; Commits `pairs` to the file's name bijection.
 (: (-> FileState (List (Tuple string string)) void))
 (defun (learn! st pairs)
   (loop (:for (Tuple m t) pairs)
         (:do (mutablemap-set! (record-ref st theirs) m t)
              (mutablemap-set! (record-ref st taken) t m))))
 
-;; `name` as the F# log writes it, if the correspondence has it.
+;; Translates `name` to its reference-log equivalent if known.
 (: (-> FileState string string))
 (defun (as-theirs st name)
   (mutablemap-ref-or (record-ref st theirs) name name))
 
-;; `line` with its name written as the F# log writes it.
+;; Translates the symbol name in a `Symbol` dump line to its reference-log equivalent.
 (: (-> FileState string string))
 (defun (translated st line)
   (match (symbol-line line)
@@ -251,8 +242,8 @@
 ;; The pool of forms
 ;; ---------------------------------------------------------------------------
 
-;; Adds `s` and the lists and capitalized names under it to the pool. A
-;; capitalized name alone can be a pattern macro's call.
+;; Adds `s` and all nested lists and capitalized symbols (potential pattern
+;; macro calls) to the file's candidate pool.
 (: (-> FileState Syntax void))
 (defun (add-to-pool! st s)
   (def pool (record-ref st pool))
@@ -275,7 +266,7 @@
     ((Cons c _) (char-upper-case? c))
     (Nil #f)))
 
-;; The range and module of a dump line, without its indentation and text.
+;; Extracts the range and module key from a dump line (stripping indentation and payload).
 (: (-> string string))
 (defun (key-of-line line)
   (def b (string->bytes line))
@@ -285,8 +276,8 @@
       => 0))
   (bytes->string/lossy b #:start start #:end (- (text-start line) 1)))
 
-;; The pool's form whose dump is `lines` under the correspondence, which
-;; learns the pairs the match needs.
+;; Finds a form in the pool whose dump matches `lines`, committing any newly
+;; learned name pairs.
 (: (-> FileState (List string) (Option Syntax)))
 (defun (find-form st lines)
   (def (Cons first _) lines
@@ -298,16 +289,15 @@
                       (Some candidate)))
     => None))
 
-;; The path of `file`, included by the file at `path`.
+;; Resolves `file` relative to the directory containing `path`.
 (: (-> string string string))
 (defun (included-path path file)
   (match (path-parent path)
     ((Some dir) (path->string/lossy (path-join dir file)))
     (None file)))
 
-;; Adds the forms of the file at `path` to the pool, and those of each file
-;; it includes with a top-level `(include "file")`, as the F# compiler splices
-;; them in: from the including file's directory, in its module.
+;; Parses `path` and any top-level `(include "file")` files into the candidate
+;; pool under `module`.
 (: (-> FileState string string void))
 (defun (add-file! st path module)
   (def (Tuple b start) (source-bytes path))
@@ -323,9 +313,8 @@
                   (add-file! st (included-path path file) module)))
                (_ unit)))))
 
-;; Reads the file of `st` into its pool, in `module`, if it has not been.
-;; By its full path, which is the file of the F# compiler's ranges, and which
-;; a macro such as `check` writes into its expansion.
+;; Loads `st`'s source file into its pool once, using its full path so source
+;; ranges match those recorded in the log.
 (: (-> FileState string void))
 (defun (start! st module)
   (unless (record-ref st started)
@@ -336,7 +325,7 @@
 ;; The log
 ;; ---------------------------------------------------------------------------
 
-;; The fields of `text`, split at spaces.
+;; Splits `text` on spaces.
 (: (-> string (List string)))
 (defun (fields text)
   (->list (string-split text " ")))
@@ -350,7 +339,7 @@
     ("acc" AccKind)
     (else MacroKind)))
 
-;; The transformer `method` of `class` in `assembly`, loaded once.
+;; Loads and caches transformer `method` on `class` in `assembly`.
 (: (-> Replay string string string Transformer))
 (defun (transformer-of rp assembly class method)
   (def key (str assembly " " class " " method))
@@ -362,7 +351,7 @@
      (mutablemap-set! cache key t)
      t)))
 
-;; The module of a dump line, between its brackets.
+;; Extracts the module name from between `[...]` in a dump line.
 (: (-> string string))
 (defun (module-of-line line)
   (def key (key-of-line line))
@@ -373,7 +362,7 @@
       => 0))
   (bytes->string/lossy b #:start open #:end (max open (- (array-length b) 1))))
 
-;; The `renamed` line of an expansion, written as the F# log writes it.
+;; Formats an expansion's `renamed` summary line using reference-log names.
 (: (-> FileState Expansion string))
 (defun (renamed-line st e)
   (def pairs
@@ -390,15 +379,15 @@
                                 => out)
                               " ")))
 
-;; Writes `line` to the log, if it is written.
+;; Prints `line` when log output is enabled.
 (: (-> Replay string void))
 (defun (say rp line)
   (when (record-ref rp write)
     (println line)))
 
-;; Makes the expansion of one entry again, compares it and writes it.
+;; Replays one log entry, compares the result against the reference log, and emits output.
 ;; - `header`: `expand KIND NAME MODULE CLASS METHOD ASSEMBLY`.
-;; - `input`, `output`, `renamed`: the F# compiler's, as the log has them.
+;; - `input`, `output`, `renamed`: expected input lines, output lines, and rename summary.
 (: (-> Replay FileState string (List string) (List string) string void))
 (defun (replay-entry! rp st header input output renamed)
   (say rp header)
@@ -456,9 +445,9 @@
   (say rp mine)
   (add-to-pool! st (record-ref e form)))
 
-;; Replays the log at `path`. See the top of the file.
-;; - `write`: whether to write the log.
-;; - `marking`: whether the expander marks identifiers instead of renaming.
+;; Replays the expansion log at `path` and prints a summary.
+;; - `write`: whether to emit the replayed log.
+;; - `marking`: whether the expander uses marks instead of renaming.
 (: (-> string bool bool (List (Tuple Binding Syntax))))
 (defun (replay-expansions path write marking)
   (def (Ok lines) (file-read-lines/vec path)
@@ -484,8 +473,7 @@
                (taken (mutablemap))
                (pool (mutablemap))
                (started #f)))
-  ;; The lines from `i` up to the first that `stop?` holds of, and where
-  ;; that one is.
+  ;; Collects lines starting at `i` until `stop?` holds; returns `(Tuple lines stop-index)`.
   (defun (block i stop?)
     (def end
       (loop (:for j (range i n))

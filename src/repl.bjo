@@ -1,22 +1,19 @@
-;; (bjoc repl) — the terminal REPL, `--repl` (`Repl.fs`).
+;; (bjoc repl) — interactive terminal REPL (`--repl`).
 ;;
-;; - Each entry is a module of its own, `Bjo_Repl_N.bjo` in the session
-;;   directory, compiled in this process to `Bjo_Repl_N.dll`
-;;   (`(bjoc repl-entry)`).
-;; - An entry imports the earlier entries that provide a name it mentions,
-;;   and every earlier entry that declares an impl or a trait
-;;   (`needed-entries`). Each entry exports what it defines.
-;; - An expression entry is compiled as `(def __bjo_value TEXT)` and
-;;   `(def __bjo_show (written __bjo_value))`. Reading the field runs the
-;;   entry; its text is printed unless the value is `void` or `Unit`.
-;; - The entries run in one load context of their own. The standard library
-;;   and the runtime resolve through the default context, which is the
-;;   compiler's own: a session shares its ports and scopes with the REPL.
-;; - A signature typed as an entry of its own waits for the entry that
-;;   defines its name, and is compiled into that entry.
-;; - `BJOLANG_REPL_DIR` names the session directory, which is then kept.
-;;   Otherwise the session directory is a new one under the temporary
-;;   directory, deleted when the session ends.
+;; - Each entry is compiled in-process as its own module `Bjo_Repl_N.bjo` ->
+;;   `Bjo_Repl_N.dll` inside the session directory (see `(bjoc repl-entry)`).
+;; - Each entry exports its definitions and imports every earlier entry that
+;;   provides a referenced symbol or declares a trait/impl (`needed-entries`).
+;; - Expression entries are wrapped as `(def __bjo_value TEXT)` and
+;;   `(def __bjo_show (written __bjo_value))`; reading the field evaluates the
+;;   entry and prints its result unless the type is `void` or `Unit`.
+;; - Entries execute in a dedicated `AssemblyLoadContext`, while the standard
+;;   library and runtime resolve through the default context so the session
+;;   shares ports and scopes with the REPL process.
+;; - Standalone type signatures are held in `pending` / `unnamed` until the
+;;   entry that defines their target arrives.
+;; - If `BJOLANG_REPL_DIR` is set, that directory is used and preserved on exit;
+;;   otherwise a temporary directory is created and deleted when the session ends.
 
 (export repl-main Visible)
 
@@ -84,12 +81,11 @@
 ;; The session
 ;; ---------------------------------------------------------------------------
 
-;; One entry that was compiled and loaded.
-;; - `provides`: each name a later entry may write that this entry defines
-;;   (`provided-names`).
-;; - `sticky`: every later entry imports it (`sticky?`).
-;; - `text`: what was typed, its import paths made absolute.
-;; - `replayed`: a group of definitions rather than an expression.
+;; A compiled and loaded REPL entry.
+;; - `provides`: names defined by this entry that later entries can reference.
+;; - `sticky`: if `#t`, every later entry imports this entry unconditionally.
+;; - `text`: entry source text with relative import paths absolutized.
+;; - `replayed`: `#t` for definition entries (recompiled on reload), `#f` for expressions.
 (type (: Entry (Record (: index int)
                        (: provides (List string))
                        (: sticky bool)
@@ -151,7 +147,7 @@
 ;; Reading
 ;; ---------------------------------------------------------------------------
 
-;; The tokens of `text`, or `None` when it does not lex.
+;; Tokenizes `text`, returning `None` on lex error.
 (: (-> string (Option (Array Token))))
 (defun (tokens-of text)
   (def b (string->bytes text))
@@ -159,7 +155,7 @@
     ((Ok toks) (Some toks))
     ((Err _) None)))
 
-;; How much a token opens (1) or closes (-1) a bracket.
+;; Returns +1 for an opening bracket, -1 for a closing bracket, and 0 otherwise.
 (: (-> Token int))
 (defun (depth-change t)
   (match (record-ref t tok)
@@ -167,8 +163,7 @@
     ((or TRParen TRBracket TRBrace) -1)
     (_ 0)))
 
-;; Whether `text` has a bracket open, or does not lex, as a string that is
-;; not closed: the entry continues on the next line.
+;; Returns `#t` if `text` has unclosed brackets or fails to lex (e.g., an unclosed string).
 (: (-> string bool))
 (defun (incomplete? text)
   (match (tokens-of text)
@@ -178,9 +173,8 @@
         0))
     (None #t)))
 
-;; Reads one entry from standard input, a line at a time while a bracket is
-;; open. A line that starts with `:` is a command, and an entry of its own.
-;; - Returns `None` at the end of the input.
+;; Reads one REPL entry from stdin, continuing across lines while brackets are open.
+;; Lines starting with `:` are returned immediately as commands; returns `None` at EOF.
 (: (-> (Option string)))
 (defun (read-entry)
   (def out (parameter-ref current-output-port))
@@ -198,8 +192,7 @@
        (if (incomplete? text) (go text) (Some text)))))
   (go ""))
 
-;; The forms of the entry `text`, read in the module of the next entry, or
-;; the message of the reader's error.
+;; Lexes and parses `text` under the next entry's module name.
 (: (-> string (Result string (List Syntax))))
 (defun (read-text text)
   (def b (string->bytes text))
@@ -207,12 +200,12 @@
     ((Err message) (Err message))
     ((Ok toks) (read-syntax "<repl>" (entry-name next-index) toks))))
 
-;; The module name of entry `n`: `Bjo_Repl_N`.
+;; Returns the module name for entry `n` (`Bjo_Repl_N`).
 (: (-> int string))
 (defun (entry-name n)
   (string-append repl-entry-prefix (int->string n)))
 
-;; The symbols `text` mentions.
+;; Returns all symbol names appearing in `text`.
 (: (-> string (List string)))
 (defun (symbols-in text)
   (match (tokens-of text)
@@ -223,15 +216,15 @@
        => out))
     (None '())))
 
-;; The cursor `col` code points into `line`.
+;; Returns the `StringCursor` positioned `col` code points into `line`.
 (: (-> string int StringCursor))
 (defun (column-cursor line col)
   (loop (:for _ (range 0 col))
         (:acc c (folding (string-cursor-start line) (string-cursor-next line c)))
     => c))
 
-;; The text of `text` from line `sl`, column `sc` to line `el`, column `ec`.
-;; Lines count from 1 and columns count code points from 0.
+;; Extracts the substring of `text` from `(sl, sc)` to `(el, ec)`
+;; (1-based lines, 0-based code-point columns).
 (: (-> string int int int int string))
 (defun (slice-text text sl sc el ec)
   (def lines (string-split text "\n"))
@@ -245,15 +238,14 @@
                     (list (substring last (string-cursor-start last) (column-cursor last ec))))
        "\n")))
 
-;; The index of the token that closes the bracket the token at `i` opens;
-;; `i` itself for a token that opens none.
+;; Returns the index of the token closing the bracket at `i`, or `i` if `toks[i]` is not an opener.
 (: (-> (Array Token) int int))
 (defun (closing toks i)
   (let go ((j i) (depth 0))
     (def d (+ depth (depth-change (array-ref toks j))))
     (if (or (<= d 0) (= j (- (array-length toks) 1))) j (go (+ j 1) d))))
 
-;; The text of `form` as it was written in `text`, the form alone.
+;; Extracts the exact source substring of `form` from `text`.
 (: (-> string Syntax string))
 (defun (text-of text form)
   (def (Some toks) (tokens-of text) :panic)
@@ -281,10 +273,9 @@
     ((SList (Cons head _)) (ident-sym? head 'import))
     (_ #f)))
 
-;; `text` with each relative path an `(import "...")` names made absolute,
-;; against the working directory. Only string paths: a module path is the
-;; installation's. Of a modifier, such as `(prefix "a.bjo" "a/")`, the first
-;; argument is the path.
+;; Rewrites relative string paths in `(import ...)` forms to absolute paths
+;; relative to the current working directory. Leaves module paths unchanged;
+;; for import modifiers like `(prefix "a.bjo" "a/")`, resolves the inner path.
 (: (-> string (List Syntax) string))
 (defun (absolutize-imports text forms)
   (: (-> Syntax (List Syntax)))
@@ -311,8 +302,7 @@
       (let ()
         (def (Some toks) (tokens-of text) :panic)
         (def lines (iarray->array (string-split text "\n")))
-        ;; The last first, so that each replacement leaves the columns of
-        ;; the ones before it on its line as they were.
+        ;; Replace back-to-front so earlier column offsets on the same line stay valid.
         (: (-> (Tuple SrcRange string) int))
         (defun (place x)
           (match x ((Tuple r _) (+ (* (.-StartLine r) 100000) (.-StartColumn r)))))
@@ -335,7 +325,7 @@
                  (substring line (column-cursor line (record-ref t ec)) (string-cursor-end line))))))
         (string-join (array->vec lines) "\n"))))
 
-;; `s` as a string literal.
+;; Formats `s` as a quoted string literal.
 (: (-> string string))
 (defun (quoted s)
   (string-append/3 "\"" (string-replace (string-replace s "\\" "\\\\") "\"" "\\\"") "\""))
@@ -344,17 +334,15 @@
 ;; What an entry is
 ;; ---------------------------------------------------------------------------
 
-;; What an entry is.
-;; - `Definitions`: every form is a declaration. The names it defines, the
-;;   names it provides (`provided-names`), its signatures with the form of
-;;   each, and whether it is sticky (`sticky?`).
-;; - `Expression`: one form, and it is an expression.
-;; - `Malformed`: neither, and why.
+;; Classification of a REPL entry.
+;; - `Definitions`: `(defined-names, provided-names, signatures, sticky?)`.
+;; - `Expression`: a single expression form.
+;; - `Malformed`: invalid entry with diagnostic message.
 (type (: Shape (Union (: Definitions (List string) (List string) (List (Tuple string Syntax)) bool)
                       Expression
                       (: Malformed string))))
 
-;; The top-level names `decl` defines.
+;; Returns top-level names defined by `decl`.
 (: (-> Decl (List string)))
 (defun (defined-names decl)
   (def names
@@ -371,8 +359,8 @@
       (_ '())))
   {listing (symbol->string n) (:for n names)})
 
-;; Each name a later entry may write that `decl` provides: what it defines,
-;; a union's cases, and a trait's methods.
+;; Returns all names `decl` brings into scope for later entries
+;; (definitions, union cases, and trait methods).
 (: (-> Decl (List string)))
 (defun (provided-names decl)
   (: (-> TypeDef (List string)))
@@ -402,8 +390,7 @@
      (Cons (symbol->string n) {listing (symbol->string m) (:for (Tuple m _ _) signatures)}))
     (_ (defined-names decl))))
 
-;; Whether every later entry imports the entry that declares `decl`: an
-;; impl, which no name of a later entry mentions, or a trait.
+;; Returns `#t` if `decl` is a trait or impl (imported unconditionally by all later entries).
 (: (-> Decl bool))
 (defun (sticky? decl)
   (match decl
@@ -415,10 +402,9 @@
      #t)
     (_ #f)))
 
-;; The declarations of `form`, each with the form; `None` when it is an
-;; expression.
-;; - A doc declares nothing.
-;; - A declaration that does not parse is one: compiling it reports why.
+;; Parses `form` as top-level declarations, returning `None` if it is an expression.
+;; - `(:doc ...)` forms produce an empty declaration list.
+;; - Malformed declarations return a placeholder so compilation reports the error.
 (: (-> Syntax (Option (List (Tuple Decl Syntax)))))
 (defun (as-decls form)
   (if (doc-form? form)
@@ -428,7 +414,7 @@
         ((Ok None) None)
         ((Err _) (Some (list (Tuple (DExport '() (.-Range form)) form)))))))
 
-;; The forms of `form` at the top level: a `begin`'s forms, or `form`.
+;; Flattens top-level `(begin ...)` forms into a list of inner forms.
 (: (-> Syntax (List Syntax)))
 (defun (spliced form)
   (match form
@@ -440,7 +426,7 @@
        => out))
     (_ (list form))))
 
-;; What the entry of `forms` is (`shapeOf`).
+;; Classifies `forms` as `Definitions`, `Expression`, or `Malformed`.
 (: (-> (List Syntax) Shape))
 (defun (shape-of forms*)
   (def forms (name-signatures forms*))
@@ -491,10 +477,9 @@
 ;; An entry's source
 ;; ---------------------------------------------------------------------------
 
-;; The earlier entries an entry imports: for each symbol of `sources` that
-;; is not in `defined`, the newest entry providing it, and each sticky
-;; entry; oldest first, so that of two entries providing a name the later
-;; one's import binds it.
+;; Selects earlier entries to import for an entry defining `defined` with source
+;; texts `sources`: the newest provider of each referenced symbol not in `defined`,
+;; plus all sticky entries, ordered oldest-first so newer bindings shadow older ones.
 (: (-> (List string) (List string) (List Entry)))
 (defun (needed-entries defined sources)
   (def mentioned (mutablemap))
@@ -521,13 +506,11 @@
         (:finish (list-contains? (record-ref e provides) name) (Some e))
     => None))
 
-;; The `.bjo` an entry is compiled from: what was typed, then the imports
-;; typed before it, the signatures it consumes, the imports of `linked`, and
-;; the `(export ...)` of what it defines.
-;; - An expression is `(def __bjo_value TEXT)` and its rendering, the
-;;   closing bracket on a line of its own after a comment.
-;; - An entry that defines nothing but declares an impl exports
-;;   `__bjo_anchor`, so that its metadata is written.
+;; Generates the `.bjo` source for an entry: its body, accumulated imports,
+;; consumed pending signatures, imports of `linked` entries, and exports.
+;; - Expressions are wrapped in `__bjo_value` / `__bjo_show` (closing paren on
+;;   its own line in case `text` ends with a line comment).
+;; - Sticky entries with no definitions export `__bjo_anchor` so metadata is emitted.
 (: (-> (List Entry) Shape (List string) string string))
 (defun (entry-source linked shape replayed text)
   (def preamble
@@ -566,11 +549,9 @@
      (set! context (Some c))
      c)))
 
-;; The context's `Resolving` handler: an entry or a module assembly an entry
-;; was compiled against; null for any other.
-;; - A module is loaded from its bytes, not its path: the runtime keeps the
-;;   image it mapped for a path, and rejects a module rebuilt at the same
-;;   path as a corrupt copy of it.
+;; `AssemblyLoadContext.Resolving` handler for session entries and imported modules.
+;; Non-session modules are loaded from byte streams so rebuilding a DLL at the
+;; same path does not collide with a cached file-backed image.
 (: (-> LoadContext AssemblyName Assembly))
 (defun (on-resolving c name)
   (match (mutablemap-try-ref module-dlls (.-Name name))
@@ -876,13 +857,11 @@
 ;; entry is evaluated.
 (def/mutable visible-cache (: None (Option (Tuple int (List Visible)))))
 
-;; Every name the next entry could write, and where it is defined
-;; (`visibleNames`).
-;; - Compiles an entry that holds only the session's imports, and reads the
-;;   scope off what the compiler built.
-;; - The earlier entries' names come first and the builtins last, so that a
-;;   name an entry defined shadows an import, and an import a builtin.
-;; - Leaves out the names with `__` or `::`, which the compiler made.
+;; Returns every name visible to the next entry along with its defining module.
+;; - Compiles a probe entry containing the session's imports to inspect scope.
+;; - Orders earlier entry definitions before imports and builtins so shadowing
+;;   matches evaluation order.
+;; - Filters out compiler-generated internal names containing `__` or `::`.
 (: (-> Probe (List Visible)))
 (defun (visible-names probe)
   (match visible-cache
@@ -1031,8 +1010,7 @@
 (defun (pad-right s width)
   (string-append s (spaces (- width (string-length s)))))
 
-;; Prints the doc `form` of `v`: what the name is and where it is from, how
-;; it is called, then its clauses in the order written (`showDoc`).
+;; Prints the formatted documentation `form` for visible binding `v`.
 (: (-> Visible Syntax void))
 (defun (show-doc v form)
   (def clauses (clauses-of form))
@@ -1170,8 +1148,7 @@
 ;; The REPL's own commands.
 (def commands (list ":complete" ":help" ":quit" ":show"))
 
-;; The heads the parsers read themselves, which are in no scope the probe
-;; can read (`specialForms`).
+;; Special form heads handled directly by the parser (not present in probe scope).
 (def special-forms
   (list "->"
         "and"
@@ -1264,7 +1241,7 @@
                         (: Code (List string))
                         Silent)))
 
-;; Whether `c` can be part of a symbol (`isSymbolChar`).
+;; Returns `#t` if `c` is a valid symbol character.
 (: (-> char bool))
 (defun (symbol-char? c)
   (not (or (char-whitespace? c) (string-contains? "()[]{},:\";'" (char->string c)))))
@@ -1287,7 +1264,7 @@
       (- start 1)
       start))
 
-;; The context of the word that starts at `start` in `cs` (`contextAt`).
+;; Determines the completion `Context` for the word starting at `start` in `cs`.
 (: (-> (Vec char) int Context))
 (defun (context-at cs start)
   (def before (chars-text cs 0 start))

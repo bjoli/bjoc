@@ -1,16 +1,17 @@
-;; (bjoc exhaustiveness) — every `match` covers the values it can meet, and
-;; no clause is dead (`Exhaustiveness`).
+;; (bjoc exhaustiveness) — checks that every `match` is exhaustive and has no
+;; unreachable clauses.
 ;;
-;; - Maranget's usefulness algorithm over the typed patterns: `useful` is his
-;;   `U`, `missing` is his `I`, which returns a value no clause matches.
-;; - A `(:view ...)`, an `(:is ...)` and a `#:when` guard decide by running
-;;   code, so they cover nothing.
-;; - A shape the algorithm does not model, such as a sequence whose rest is
-;;   refutable, raises `Undecidable` and leaves the match unchecked.
-;; - Also checks a `def` with a pattern, a top-level destructuring `def`, and
-;;   warns of an `(:is ...)` clause an earlier one covers.
-;; - A match that does not cover every value is reported to the fix observer
-;;   (`(bjoc fix-observer)`), with the clauses it lacks, when one is set.
+;; - Implements Maranget's usefulness algorithm over typed patterns: `useful`
+;;   corresponds to `U`, and `missing` corresponds to `I` (returning a witness
+;;   matched by no clause).
+;; - `(:view ...)`, `(:is ...)`, and `#:when` guards execute arbitrary code, so
+;;   they contribute no coverage.
+;; - Unmodelled pattern shapes (such as a sequence with a refutable rest
+;;   pattern) raise `Undecidable` and skip checking for that match.
+;; - Also checks pattern-binding `def`s, top-level destructuring `def`s, and
+;;   warns when an `(:is ...)` clause is subsumed by an earlier one.
+;; - Reports missing clauses for non-exhaustive matches to `(bjoc fix-observer)`
+;;   when an observer is registered.
 
 (export check-exhaustiveness)
 
@@ -101,12 +102,10 @@
                         (: WSeq SeqKind (List Witness) bool)
                         (: WValue string))))
 
-;; What the check reads: the checker, and the registry as the code being
-;; checked sees it.
-;; What checking one module's matches reads: the checker, the registry, the
-;; signatures of the declared types with no type parameters made so far, by
-;; name (`signature-of`), which depend on nothing else, and the registry as
-;; each module sees it, by module name (`seen-from`).
+;; Context for checking a module's matches:
+;; - `ch`, `reg`: type checker and active registry.
+;; - `signatures`: per-module cache of monomorphic type signatures (`signature-of`).
+;; - `views`: per-module cache of registry views with opaque types hidden (`seen-from`).
 (type (: Ex (Record (: ch Checker)
                     (: reg Registry)
                     (: signatures (MutableMap Symbol Signature))
@@ -207,25 +206,23 @@
 (defun (wildcard t)
   (TypedPattern (type t) (range nowhere) (node TPWildcard)))
 
-;; The column type with its metavariables followed. A type that cannot be
-;; pruned leaves the match unchecked.
+;; Prunes metavariables from `t`; raises `Undecidable` if pruning fails.
 (: (-> Ex HMType HMType))
 (defun (settle x t)
   (match (try (prune (record-ref x ch) (record-ref x reg) t) #:catch (System.Exception))
     ((Ok t) t)
     ((Err _) (undecidable))))
 
-;; A declared payload with the type's arguments put in.
+;; Substitutes `args` for `params` in `t`.
 (: (-> (List Symbol) (List HMType) HMType HMType))
 (defun (substitute params args t)
   (if (and (not (list-empty? params)) (= (list-length params) (list-length args)))
       (subst-type-vars {listing (Tuple p a) (:for p params) (:for a args)} t)
       t))
 
-;; What a column of type `t` is made of. A declared union wins over a
-;; builtin of the same name.
-;; - The signature of a type with no type parameters is made once per module
-;;   and kept in `x`.
+;; Returns the `Signature` for column type `t`. Declared types take precedence
+;; over built-ins of the same name.
+;; - Monomorphic type signatures are cached per module in `x`.
 (: (-> Ex HMType Signature))
 (defun (signature-of x t)
   (match (settle x t)
@@ -262,8 +259,8 @@
 (: Signature)
 (def char-sig (SRanged zero char-max #t))
 
-;; The signature of the type `name` applied to `args`: a declared record,
-;; newtype or union, else a builtin.
+;; Returns the signature of `name` applied to `args`: declared record, newtype,
+;; or union, falling back to a built-in.
 (: (-> Ex Symbol (List HMType) HMType Signature))
 (defun (declared-signature x name args settled)
   (def reg (record-ref x reg))
@@ -318,8 +315,7 @@
 ;; Patterns as rows
 ;; ---------------------------------------------------------------------------
 
-;; A list pattern written as its `Cons`/`Nil` chain, and an `as` as its
-;; pattern.
+;; Desugars list patterns into `Cons`/`Nil` chains and unwraps `as` patterns.
 (: (-> TypedPattern TypedPattern))
 (defun (normalize pat)
   (match (record-ref pat node)
@@ -335,8 +331,8 @@
     ((TPAs inner _) (normalize inner))
     (_ (map-pattern-children-with (fun (e) e) normalize pat))))
 
-;; The range of an integer or char column a literal or a comparison matches;
-;; `None` for a column of any other type.
+;; Returns the integer or char range matched by a literal or comparison pattern,
+;; or `None` for other types.
 (: (-> Cells TypedPattern (Option IntRange)))
 (defun (range-of c pat)
   (def domain
@@ -385,8 +381,9 @@
           (None None)))
        (_ None)))))
 
-;; The constant a number literal of a type with no modelled range stands for.
-;; A real is keyed by its value: `1.0` and `1.00` are one label in C#.
+;; Returns the canonical constant key for a numeric literal without a modelled
+;; range. Floating-point and decimal literals are keyed by value so `1.0` and
+;; `1.00` match.
 (: (-> Cells TypedPattern string string))
 (defun (number-const c pat text)
   (def digits (string-replace (literal-digits text) "_" ""))
@@ -402,12 +399,12 @@
          (None text)))
     (_ text)))
 
-;; Both patterns at once, in the place of the first.
+;; Combines `a` and `b` into an `and` pattern at `a`'s source range.
 (: (-> TypedPattern TypedPattern TypedPattern))
 (defun (both a b)
   (pattern-with a (TPAnd (list a b))))
 
-;; The head of the values two heads both match. Neither is `HWild` or `HOr`.
+;; Intersects two pattern heads (neither `HWild` nor `HOr`).
 (: (-> Head Head Head))
 (defun (meet h1 h2)
   (match (Tuple h1 h2)
@@ -479,18 +476,18 @@
     ((TPList _ _) (undecidable))
     ((TPAs _ _) (undecidable))))
 
-;; A sequence pattern's head. A rest that is itself refutable constrains
-;; lengths this does not model.
+;; Builds the head for a sequence pattern; raises `Undecidable` if the rest
+;; pattern is refutable.
 (: (-> Ex (List TypedPattern) (Option TypedPattern) Head))
 (defun (seq-head x items tail)
   (match tail
     ((Some t) (if (wild? (head-of x t)) (HSeq items tail) (undecidable)))
     (None (HSeq items None))))
 
-;; The head of an `and`: what its refutable parts match together.
-;; - An `or` among the parts is distributed over the others.
-;; - Parts that are all modelled are met into one head; with a view or a
-;;   type test beside them, only an empty intersection is kept.
+;; Computes the head of an `and` pattern from its refutable sub-patterns.
+;; - Distributes any `or` sub-pattern over the remaining parts.
+;; - Intersects modelled heads; if unmodelled parts (`HNever`) are present,
+;;   only an empty intersection (`HEmpty`) is preserved, otherwise returns `HNever`.
 (: (-> Ex TypedPattern (List TypedPattern) Head))
 (defun (and-head x pat alts)
   (: (-> TypedPattern (List TypedPattern)))
@@ -559,8 +556,8 @@
                (Nil unit))))
   (list-reverse kept))
 
-;; The lengths written in the first column of a sequence: the exact ones,
-;; and the prefixes of the rest patterns.
+;; Collects exact lengths and rest-pattern prefix lengths from the first column
+;; of `matrix`.
 (: (-> Ex (List (List TypedPattern)) (Tuple (List int) (List int))))
 (defun (column-lengths x matrix)
   (def fixed (listbuilder-empty))
@@ -580,9 +577,8 @@
                ((Cons head _) (visit head)))))
   (Tuple (listbuilder->list fixed) (listbuilder->list rests)))
 
-;; The length classes a sequence column splits into, or `None` when it has no
-;; rest pattern: `[]`, `[_]`, ... up to the longest fixed length written, then
-;; one class from the longest rest prefix on.
+;; Partitions a sequence column into length classes (`CLen 0..bound-1` and
+;; `CLenGe bound`), or returns `None` if no rest pattern appears in the column.
 (: (-> Ex (List (List TypedPattern)) (Option (List Ctor))))
 (defun (length-classes x matrix)
   (def (Tuple fixed rests) (column-lengths x matrix))
@@ -592,9 +588,8 @@
         (def bound (if (list-empty? fixed) longest (max longest (+ (int-max fixed) 1))))
         (Some (list-append {listing (CLen n) (:for n (range 0 bound))} (list (CLenGe bound)))))))
 
-;; The intervals an integer or char column splits into, or `None` when no
-;; range is written in it. Each class is inside a written range or outside
-;; it; the classes worth printing come first.
+;; Partitions an integer or char column into disjoint `CRange` classes based on
+;; written ranges, or returns `None` if none appear. Printable classes come first.
 (: (-> Ex bigint bigint bool (List (List TypedPattern)) (Option (List Ctor))))
 (defun (range-classes x lo hi is-char matrix)
   (def written
@@ -643,8 +638,8 @@
           (<= (record-ref r hi) (record-ref w hi))))
     (_ (ctor=? written c))))
 
-;; The constructors to recurse on when what is written in the column covers
-;; it completely, or `None`.
+;; Returns the full set of constructors for the column if the written patterns
+;; cover its signature, or `None`.
 (: (-> Ex HMType (List (List TypedPattern)) (Option (List Ctor))))
 (defun (complete-signature x t matrix)
   (match (signature-of x t)
@@ -664,8 +659,8 @@
 ;; Matrix operations
 ;; ---------------------------------------------------------------------------
 
-;; `S(c, row)`: what is left of a row once the value is known to be `c`. As
-;; a query, a view or a type test is read as a binder.
+;; Specializes `row` for constructor `c` (`S(c, row)`). When `as-query` is true,
+;; `HNever` (views and type tests) is treated as a wildcard.
 (: (-> Ex bool Ctor (List HMType) (List TypedPattern) (List (List TypedPattern))))
 (defun (specialize-row x as-query c fields row)
   (match row
@@ -707,8 +702,8 @@
 (defun (specialize x as-query c fields matrix)
   {listing r (:for row matrix) (:subloop) (:for r (specialize-row x as-query c fields row))})
 
-;; `D(row)`: what is left of a row for the values whose constructor is
-;; written nowhere in the column.
+;; Computes the default row `D(row)` for values whose constructor does not
+;; appear in the column.
 (: (-> Ex (List TypedPattern) (List (List TypedPattern))))
 (defun (default-row x row)
   (match row
@@ -772,7 +767,7 @@
 ;; Counterexamples
 ;; ---------------------------------------------------------------------------
 
-;; A constructor as source writes it: a declared one without its module key.
+;; Returns a constructor name as written in source, stripping any module qualifier.
 (: (-> Symbol string))
 (defun (written-case name)
   (match (type-key-parts (symbol->string name))
@@ -816,8 +811,8 @@
                       (spaced (if open-ended (list-append shown (list "...")) shown))
                       "]"))))
 
-;; `c` applied to the witnesses of its fields. `kind` is read only for a
-;; sequence class.
+;; Constructs a `Witness` for `c` applied to field witnesses `args` (`kind` is
+;; used only for sequence constructors).
 (: (-> SeqKind Ctor (List Witness) Witness))
 (defun (apply-ctor kind c args)
   (match c
@@ -842,8 +837,8 @@
     ((SSequence kind _) kind)
     (_ VecSeq)))
 
-;; A value of column type `t` whose constructor is written nowhere in the
-;; column. A column that names no constructor is `_`.
+;; Returns a witness of type `t` whose constructor is absent from the first
+;; column of `matrix`, or `WAny` if no constructor is named.
 (: (-> Ex HMType (List (List TypedPattern)) Witness))
 (defun (missing-ctor x t matrix)
   (match (signature-of x t)
@@ -894,9 +889,9 @@
 ;; The clauses a match lacks
 ;; ---------------------------------------------------------------------------
 
-;; A missing value as a clause matches it. A value of an integer or a char
-;; column, or a sequence of one length, is widened to all of them, so that
-;; the clauses added are few and the last of them is reached.
+;; Widens a counterexample witness for fix generation: scalar literals become
+;; wildcards and fixed-length sequences become open-ended so generated clauses
+;; are concise and non-redundant.
 (: (-> Witness Witness))
 (defun (widened w)
   (match w
@@ -909,7 +904,7 @@
     ((WSeq kind items #t) (WSeq kind {listing (widened i) (:for i items)} #t))
     (other other)))
 
-;; The pattern a widened witness is, as a row of the matrix.
+;; Converts a widened witness back into a `TypedPattern` for matrix insertion.
 (: (-> Ex HMType Witness TypedPattern))
 (defun (pattern-of x t w)
   (: (-> TPatternNode TypedPattern))
@@ -939,13 +934,10 @@
        (VecSeq (at (TPVec shown-patterns rest)))
        (ArraySeq (at (TPArray shown-patterns rest)))))))
 
-;; The clauses to add to a match whose clauses are `covered`, found one
-;; missing value at a time, each added as a row before the next is searched
-;; for. Past `limit` of them a `_` takes the rest.
-;; - A missing value that is `_` for a type of several constructors, which
-;;   is what a match with no clauses yet lacks, or one whose clauses all have
-;;   a guard, is every constructor no clause covers, each with `_` for what
-;;   it takes: a clause each is what such a match is written with.
+;; Computes missing clause patterns for `covered` by iteratively finding and
+;; adding witnesses up to `limit` (falling back to `_` past the limit).
+;; - When a witness widens to `_` for a multi-constructor closed type, expands
+;;   it into each uncovered constructor with wildcard arguments.
 (: (-> Ex HMType (List (List TypedPattern)) (List string)))
 (defun (missing-clauses x t covered)
   (def limit 20)
@@ -1016,7 +1008,8 @@
            (:finish (runs-code? p) #t)
        => #f))))
 
-;; The sentences that explain a counterexample nobody expected.
+;; Returns explanatory notes for non-exhaustive matches involving guards, views,
+;; type tests, or floating-point/decimal comparisons.
 (: (-> Cells (List TMatchClause) string))
 (defun (coverage-note c clauses)
   (: (-> TypedPattern bool))
@@ -1051,7 +1044,7 @@
 (def alternative-dead "this alternative can never run — the clauses above and the alternatives \
                        before it already match everything it does.")
 
-;; Raises unless `row` is reachable at all, and past `above`.
+;; Raises a pattern error if `row` matches no value or is already covered by `above`.
 (: (-> Ex HMType (List (List TypedPattern)) (List TypedPattern) SrcRange void))
 (defun (check-alternative x t above row r)
   (unless (useful x (list t) '() row)
@@ -1059,8 +1052,8 @@
   (unless (useful x (list t) above row)
     (fail! (string-append/4 "Pattern Error at " (format-pos r) ": " alternative-dead))))
 
-;; Raises unless every alternative of a clause's top-level `or` is reachable
-;; past the clauses above and the alternatives before it.
+;; Checks that every alternative of a top-level `or` pattern is reachable past
+;; `covered` and earlier alternatives.
 (: (-> Ex HMType (List (List TypedPattern)) TypedPattern void))
 (defun (check-alternatives x t covered pat)
   (: (-> TypedPattern (List TypedPattern)))
@@ -1078,15 +1071,13 @@
                => above)))
     (_ unit)))
 
-;; Puts a pattern in place of the `or` it was found for, below `pat`'s `i`th
-;; child.
+;; Returns a function that substitutes a pattern into `pat`'s `i`th child via `plug`.
 (: (-> TypedPattern int (-> TypedPattern TypedPattern) (-> TypedPattern TypedPattern)))
 (defun (plugged pat i plug)
   (fun (p) (with-child pat i (plug p))))
 
-;; Each `or` inside `pat`, with a function that puts a pattern in its place
-;; and keeps, of each `or` it is nested in, only the alternative that holds
-;; it. Not under an `and`.
+;; Collects each `or` pattern inside `pat` (excluding those under `and`), paired
+;; with a context function that substitutes a replacement at that position.
 (: (-> TypedPattern (List (Tuple TypedPattern (-> TypedPattern TypedPattern)))))
 (defun (ors-in pat)
   (match (record-ref pat node)
@@ -1101,9 +1092,8 @@
               (:subloop)
               (:for (Tuple or-pat plug) (ors-in child))})))
 
-;; Raises unless every alternative of an `or` below a clause's top level is
-;; reachable past the clauses above and the alternatives before it, with the
-;; rest of the clause as it is.
+;; Checks that every alternative of a nested `or` pattern is reachable past
+;; `covered` and earlier alternatives.
 (: (-> Ex HMType (List (List TypedPattern)) TypedPattern void))
 (defun (check-nested-alternatives x t covered pat)
   (def nested
@@ -1142,8 +1132,8 @@
            (:finish (has-type-test? p) #t)
        => #f))))
 
-;; Whether every value `q` matches is one `p` matches, as far as type tests
-;; and the shapes around them say; #f when unsure.
+;; Conservatively checks whether `p` matches every value that `q` matches,
+;; including CLR type-test assignability; returns `#f` when uncertain.
 (: (-> TypedPattern TypedPattern bool))
 (defun (subsumes? p q)
   (: (-> (List TypedPattern) (List TypedPattern) bool))
@@ -1194,8 +1184,8 @@
     ((Tuple (TPBool a) (TPBool b)) (= a b))
     (_ #f)))
 
-;; Warns of a clause with an `(:is ...)` that an earlier unguarded clause
-;; with one covers.
+;; Emits a warning if an `(:is ...)` clause is subsumed by an earlier unguarded
+;; `(:is ...)` clause.
 (: (-> Diags (List TMatchClause) void))
 (defun (check-type-tests diags clauses)
   (ignore
@@ -1219,15 +1209,15 @@
                         (if (none? (record-ref clause guard)) (list-append above (list pat)) above))))
      => above)))
 
-;; Runs `f`, and returns as it does when it raises `Undecidable`.
+;; Runs `f`, silently ignoring `Undecidable` (`System.NotSupportedException`).
 (: (-> (-> void) void))
 (defun (unless-undecidable f)
   (match (try (f) #:catch (System.NotSupportedException))
     ((Ok _) unit)
     ((Err _) unit)))
 
-;; Raises at a clause no value reaches past the clauses above, and at a match
-;; that does not cover every value. A guarded clause covers nothing.
+;; Checks a `match` expression for unreachable clauses and non-exhaustiveness.
+;; Guarded clauses contribute no coverage.
 (: (-> Ex Diags SrcRange HMType (List TMatchClause) void))
 (defun (check-match x diags r t clauses)
   (check-type-tests diags clauses)
@@ -1266,10 +1256,10 @@
                     (coverage-note (record-ref (record-ref x ch) cells) clauses))))
        (_ unit)))))
 
-;; A `def` with a pattern: a failure part needs a pattern that can fail,
-;; each arm has to be reachable, and every value has to be covered.
-;; - `site` is what the def was written as: "parameter" for a parameter
-;;   written as a pattern, "loop" for a loop clause's pattern, else "def".
+;; Checks a pattern-binding `def`:
+;; - Rejects failure arms when the binding pattern is irrefutable.
+;; - Rejects unreachable failure arms and non-exhaustive combinations.
+;; - `site` identifies the origin ("parameter", "loop", or "def") for diagnostics.
 (: (-> Ex SrcRange HMType TypedPattern (List TDefMatchArm) string void))
 (defun (check-def-match x r t binder arms site)
   (unless-undecidable
@@ -1429,10 +1419,11 @@
   (loop (:for e (decl-exprs d))
         (:do (check-expr x diags e))))
 
-;; Raises at each declaration of `decls` with a match that does not cover its
-;; type or has a clause that can never run (`Exhaustiveness.run`).
-;; - Each declaration of each module is checked on its own: a failure is
-;;   recorded under `exhaustiveness` and costs the rest of that declaration.
+;; Checks all declarations in `decls` for non-exhaustive matches and unreachable
+;; clauses.
+;; - Each declaration is checked independently via `recover-with` under
+;;   `"exhaustiveness"`, so an error stops checking only the remainder of that
+;;   declaration.
 (: (-> Checker Registry Diags (List TDecl) void))
 (defun (check-exhaustiveness ch reg diags decls)
   (def x (Ex (ch ch) (reg reg) (signatures (mutablemap)) (views (mutablemap))))

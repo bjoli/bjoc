@@ -1,16 +1,14 @@
-;; (bjoc ir-tidy) — takes out the stores and the temporaries that a method's
-;; IR does not need, as Roslyn's release build does, before its locals get
-;; slots (`(bjoc ir-slots)`).
+;; (bjoc ir-tidy) — removes dead stores and forwards single-use temporary locals
+;; before slot coalescing (`(bjoc ir-slots)`).
 ;;
-;; - A store to a local that nothing reads is dropped when the value stored
-;;   has no effect (`effect-free?`): the object of a union case that a
-;;   clause names but whose fields it does not read, for one.
-;; - A temporary, a local a debugger hides, that is written once and read
-;;   once, is not stored at all when its one read is the next thing the
-;;   code evaluates after the store (`forward`): the value stays on the
-;;   stack. A pattern's part copied into the name it binds is one.
-;; - A local whose address is taken, or that a `catch` stores the exception
-;;   in, is left alone.
+;; Optimizations:
+;; - Dead store elimination: drops `ISetLocal` to an unread, unpinned local when
+;;   the RHS is side-effect-free (`effect-free?`).
+;; - Temporary forwarding: eliminates a hidden local written once and read once
+;;   when its read is the first effectful operand evaluated by the immediately
+;;   following statement (`forward`), keeping the value on the stack.
+;; - Locals whose address is taken or that bind a `catch` exception are pinned
+;;   and left untouched.
 
 (export tidy)
 
@@ -20,8 +18,7 @@
 (import (bjoc iarray-util))
 (import (only (bjoc ast-util) source-name))
 
-;; How each local is used, by its number: reads, writes, and whether its
-;; address is taken or a `catch` writes it.
+;; Per-local usage counts and pinned flags (address taken or `catch` exception).
 (type (: Uses (Record (: reads (Array int))
                       (: writes (Array int))
                       (: pinned (Array bool)))))
@@ -30,7 +27,7 @@
 (defun (bump! counts n)
   (array-set! counts n (+ 1 (array-ref counts n))))
 
-;; How `body`, of a method with `n` locals, uses them.
+;; Counts reads, writes, and pinned status for all `n` locals in `body`.
 (: (-> int IrExpr Uses))
 (defun (uses-of n body)
   (def u
@@ -51,10 +48,10 @@
   (count! body)
   u)
 
-;; Whether evaluating `e` has no effect but its value, so that it need not
-;; be evaluated when the value is not wanted: a constant, a local, an
-;; argument, `this`, `Unsafe.As` of one, or a field of an object read from
-;; one. A static field is not: reading it may run its class's initializer.
+;; Returns whether `e` has no observable side effects and can be dropped when
+;; its value is unused: literals, defaults, locals, args, `this`, `Unsafe.As`,
+;; and instance field reads of effect-free expressions. Static fields are
+;; excluded because reading one may trigger a `.cctor`.
 (: (-> IrExpr bool))
 (defun (effect-free? e)
   (match (record-ref e node)
@@ -72,9 +69,9 @@
      (effect-free? (iarray-ref xs 0)))
     (_ #f)))
 
-;; Whether `e` can be evaluated where a value it is forwarded into stands:
-;; it has no control flow of its own (a join, a jump, a `try`), and changes
-;; no local or argument.
+;; Returns whether `e` can be forwarded into a subsequent expression: contains
+;; no control flow (`if`, join, jump, `try`, `return`, `throw`, `yield`) and
+;; performs no local/arg writes or address-taking.
 (: (-> IrExpr bool))
 (defun (movable? e)
   (and (match (record-ref e node)
@@ -96,11 +93,11 @@
          (_ #t))
        (all? movable? (ir-children e))))
 
-;; `e` with the read of the local `t` that it evaluates first replaced by
-;; `v`, or none when something with an effect is evaluated before that read.
-;; - It looks through the first operand of each node that evaluates its
-;;   operands in order, and past operands that are constants, locals or
-;;   arguments; not into the branches of an `if` or a `try`.
+;; Replaces the first read of local `t` in `e` with `v`, returning `None` if an
+;; effectful operand is evaluated before that read.
+;; - Descends into operands evaluated in order, skipping pure leaf operands
+;;   (literals, defaults, args, `this`, other locals).
+;; - Does not enter `if` branches, joins, or `try` blocks.
 (: (-> IrExpr int IrExpr (Option IrExpr)))
 (defun (forward e t v)
   (match (record-ref e node)
@@ -134,13 +131,13 @@
                  None))))))
      (go '() xs))))
 
-;; Whether the store of `v` in the local `n` may be forwarded to its read:
-;; `n` is a temporary written and read once, `v` can move (`movable?`), and
-;; `v` has the local's type, which the store would convert it to.
+;; Returns whether storing `v` into local `n` can be forwarded: `n` is an
+;; unpinned hidden temporary read once and written once, `v` is `movable?`, and
+;; `v` already has `n`'s exact type (no implicit conversion on store).
 (: (-> Uses (Array IrLocal) int IrExpr bool))
 (defun (forwardable? u locals n v)
   (def l (array-ref locals n))
-  ;; The counts first: the name costs more.
+  ;; Check counts first (cheaper than inspecting the local name).
   (and (= (array-ref (record-ref u reads) n) 1)
        (= (array-ref (record-ref u writes) n) 1)
        (not (array-ref (record-ref u pinned) n))
@@ -148,9 +145,8 @@
        (movable? v)
        (same-ir-type? (record-ref v type) (record-ref l type))))
 
-;; Whether tidying a body that uses its locals as `u` can change it: some
-;; local that is not pinned is written and never read, or is a temporary
-;; written once and read once.
+;; Fast pre-check: returns whether any unpinned local is dead-written or is a
+;; single-read, single-write hidden temporary.
 (: (-> Uses (Array IrLocal) bool))
 (defun (may-change? u locals)
   (def reads (record-ref u reads))
@@ -165,16 +161,16 @@
                  #t)
     => #f))
 
-;; Whether the store of `v` in the local `n` is dead: nothing reads `n`,
-;; its address is not taken, and `v` has no effect.
+;; Returns whether storing `v` into local `n` is a dead store (unread, unpinned,
+;; and `effect-free?`).
 (: (-> Uses int IrExpr bool))
 (defun (dead-store? u n v)
   (and (= (array-ref (record-ref u reads) n) 0)
        (not (array-ref (record-ref u pinned) n))
        (effect-free? v)))
 
-;; `xs`, the elements of a sequence, with each temporary the next element
-;; reads first forwarded into it (`forward`). Returns `None` when unchanged.
+;; Forwards single-use temporaries across adjacent elements of sequence `xs`.
+;; Returns `None` if no forwarding occurred.
 (: (-> Uses (Array IrLocal) (IArray IrExpr) (Option (IArray IrExpr))))
 (defun (forwarded u locals xs)
   (def n (iarray-length xs))
@@ -210,10 +206,8 @@
                             (build nxt (+ j 1)))))))
                  (Some (mutablevec->iarray out)))))))))
 
-;; The function that tidies an expression of the body whose uses are `u`:
-;; drops its dead stores and forwards its temporaries.
-;; - Makes the function once, so that `map-children` is given the same one
-;;   at every node.
+;; Returns a reusable rewriter that drops dead stores and forwards temporaries
+;; using `u`. Constructed once so `map-children` reuses the same closure.
 (: (-> Uses (Array IrLocal) (-> IrExpr IrExpr)))
 (defun (tidier u locals)
   (def/mutable self (: (fun (x) x) (-> IrExpr IrExpr)))
@@ -232,13 +226,10 @@
   (set! self tidied)
   self)
 
-;; `f` with the stores and temporaries it does not need taken out (see the
-;; module's header).
-;; - Runs twice: a store dropped can leave another dead.
-;; - Skips the second run when the first changed nothing: it would count
-;;   the same uses and change nothing either.
-;; - Returns `f` itself when no local is one tidying could take out
-;;   (`may-change?`).
+;; Eliminates dead stores and forwards single-use temporaries in `f`.
+;; - Runs up to two passes so stores made dead by the first pass are removed.
+;; - Returns `f` unchanged if `may-change?` is false or the first pass makes no
+;;   edits.
 (: (-> IrFunction IrFunction))
 (defun (tidy f)
   (def locals-list (record-ref f locals))

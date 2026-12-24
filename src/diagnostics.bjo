@@ -1,13 +1,9 @@
-;; (bjoc diagnostics) — what a check collects and reports: the F# compiler's
-;; `Diagnostics`, as a value the checker carries rather than per-compilation
-;; state, so that two checks never share one.
+;; (bjoc diagnostics) — diagnostic collection, suppression, and reporting.
 ;;
-;; A diagnostic is raised as a `System.Exception` (`fail`) and caught where a
-;; unit of work can recover from it (`recover-with`); anything else raised is a
-;; fault in the compiler and goes on up.
-;;
-;; Not here yet: showing a trait's key as its name in a message
-;; (`showTraitKeys`), which needs the table of the keys `Naming` makes.
+;; Diagnostics are stored in a `Diags` value passed through the checker so
+;; concurrent checks do not share state. User-facing errors are raised as
+;; plain `System.Exception` (via `fail`) and caught at recovery boundaries
+;; (`recover-with`); subclasses of `System.Exception` propagate as compiler bugs.
 
 (export
   trait-keys-state new-trait-keys Severity
@@ -54,17 +50,16 @@
 
 (type (: Severity (Union Error Warning)))
 
-;; - `where`: the range it is at, when its message does not say.
-;; - `phase`: the pass that found it, `type check`, `warn`.
+;; - `where`: source range if not already embedded in `message`.
+;; - `phase`: compiler pass name (e.g. `"type check"`, `"warn"`).
 (type (: Diagnostic (Record (: severity Severity)
                             (: message string)
                             (: where (Option SrcRange))
                             (: phase string))))
 
-;; - `collected`: the latest first, and `count` of them.
-;; - `poisoned`: each name of a declaration that failed to check, with how
-;;   many diagnostics were collected when it did. An error after that which
-;;   mentions the name is the first failure told again, and is not reported.
+;; - `collected`: recorded diagnostics in reverse order (newest first), with length `count`.
+;; - `poisoned`: maps each failed declaration name to the diagnostic count at the time
+;;   it failed; subsequent errors mentioning that name are suppressed as cascading noise.
 (type (: Diags (Record (: collected (List Diagnostic) #:mutable)
                        (: count int #:mutable)
                        (: poisoned (MutableMap string int)))))
@@ -73,7 +68,7 @@
 (defun (make-diags)
   (Diags (collected '()) (count 0) (poisoned (mutablemap))))
 
-;; Adds what `from` collected to `to`, after `to`'s own.
+;; Appends diagnostics and poison entries from `from` into `to`.
 (: (-> Diags Diags void))
 (defun (append-diags! from to)
   (record-set! to (collected (list-append (record-ref from collected) (record-ref to collected))))
@@ -83,7 +78,7 @@
                               k
                               (+ v (mutablemap-ref-or (record-ref to poisoned) k 0))))))
 
-;; What was collected, in the order it was found.
+;; Returns collected diagnostics in recording order.
 (: (-> Diags (List Diagnostic)))
 (defun (in-order d)
   (list-reverse (record-ref d collected)))
@@ -104,15 +99,15 @@
 ;; Messages
 ;; ---------------------------------------------------------------------------
 
-;; BjoRx has no lookaround and no `\b`, so the patterns of the F#
-;; compiler's messages are scanned for by hand.
+;; Manual character scanners for message normalization and location detection
+;; (BjoRx lacks lookaround and `\b`).
 
 (: (-> char bool))
 (defun (ascii-alnum? c)
   (def i (char->int c))
   (or (and (>= i 48) (<= i 57)) (and (>= i 65) (<= i 90)) (and (>= i 97) (<= i 122))))
 
-;; `\w`, as far as a message needs it.
+;; Word character (`\w`) check for boundary detection.
 (: (-> char bool))
 (defun (word-char? c)
   (or (char-alphabetic? c) (char-numeric? c) (= c #\_)))
@@ -140,8 +135,8 @@
 (defun (run-end v i pred)
   (if (and (< i (vec-length v)) (pred (vec-ref v i))) (run-end v (+ i 1) pred) i))
 
-;; `message` without each match `at` finds: `(at v i)` is the end of the
-;; match at `i`, or `None`.
+;; Strips every span matched by `at` from `message`, where `(at v i)` returns
+;; the end index of a match starting at `i` or `None`.
 (: (-> string (-> (Vec char) int (Option int)) string))
 (defun (remove-matches message at)
   (def v (string->vec message))
@@ -164,7 +159,7 @@
 (defun (boundary-at? v i)
   (or (>= i (vec-length v)) (not (word-char? (vec-ref v i)))))
 
-;; A made name's number, `x__12`.
+;; Matches a gensymmed suffix (`__12` in `x__12`).
 (: (-> (Vec char) int (Option int)))
 (defun (invented v i)
   (if (and (after-name? v i) (at-text? v i "__"))
@@ -172,12 +167,12 @@
         (if (and (> e (+ i 2)) (boundary-at? v e)) (Some e) None))
       None))
 
-;; A suspending copy's mark, `f__bjo`.
+;; Matches a suspending copy suffix (`__bjo` in `f__bjo`).
 (: (-> (Vec char) int (Option int)))
 (defun (generated-copy v i)
   (if (and (after-name? v i) (at-text? v i "__bjo") (boundary-at? v (+ i 5))) (Some (+ i 5)) None))
 
-;; A specialised copy's mark, `f__at_int`.
+;; Matches a specialized copy suffix (`__at_int` in `f__at_int`).
 (: (-> (Vec char) int (Option int)))
 (defun (specialized-copy v i)
   (if (and (after-name? v i) (at-text? v i "__at_"))
@@ -185,7 +180,7 @@
         (if (> e (+ i 5)) (Some e) None))
       None))
 
-;; The class a module's member is reached through, `BjoMod.m_Module::`.
+;; Matches a module landing-pad prefix (`BjoMod.m_Module::`).
 (: (-> (Vec char) int (Option int)))
 (defun (landing-pad v i)
   (def e (run-end v i #(or (ascii-alnum? &) (= & #\_) (= & #\.))))
@@ -193,10 +188,7 @@
       (Some (+ e 2))
       None))
 
-;; The trait and method keys the compiler made or read, which a message
-;; shows by the names source wrote (`Naming.traitKeys`).
-;; - Held per compilation: `trait-keys-state` is unbound outside a compilation
-;;   on a thread of its own (`(bjoc compilation)`).
+;; Per-compilation list of internal trait/method keys to rewrite back to source names.
 (: (-> (Box (List string))))
 (defun (new-trait-keys) (make-box '()))
 
@@ -214,8 +206,7 @@
   (unless (list-contains? (trait-keys) key)
     (set-trait-keys! (Cons key (trait-keys)))))
 
-;; `key` as source wrote it: without its module's prefix
-;; (`Naming.bareTraitName`).
+;; Strips the module prefix from an internal trait/method key.
 (: (-> string string))
 (defun (shown-trait-key key)
   (def stem (if (string-ends-with? key "__bjo") (string-take key (- (string-length key) 5)) key))
@@ -252,7 +243,7 @@
             (go (+ i 1))))))
   (stringbuilder->string out))
 
-;; The trait keys in `message` shown as source wrote them (`showTraitKeys`).
+;; Rewrites internal trait/method keys in `message` back to their source names.
 (: (-> string string))
 (defun (show-trait-keys message)
   (if (or (list-empty? (trait-keys)) (not (string-contains? message "__")))
@@ -265,8 +256,8 @@
             (:acc text (folding message (replace-whole text key (shown-trait-key key))))
         => text)))
 
-;; A message without what the compiler made up: a made name's number, a
-;; copy's mark, the class a module's member is reached through.
+;; Strips compiler-internal naming artifacts (gensym suffixes, copy markers,
+;; landing-pad prefixes, and trait key prefixes) from `message`.
 (: (-> string string))
 (defun (humanize message)
   (if (string-ends-with? message "is an illegal name.")
@@ -313,10 +304,8 @@
 (: string)
 (def range-key "bjoc.where")
 
-;; `e` told again with `where` at its end.
-;; - The new exception's `Data` holds `where`, so that whoever records it as
-;;   a diagnostic has the whole range, not only where it starts
-;;   (`exception-where`).
+;; Returns a new exception with `where` appended to its message and stored
+;; in its `Data` dictionary so `of-exception` can recover the full `SrcRange`.
 (: (-> SrcRange Exception Exception))
 (defun (with-location where e)
   (def located (Exception. (string-append (.-Message e) (location-suffix where))))
@@ -391,10 +380,10 @@
               (where (if (located? message) None where))
               (phase phase)))
 
-;; The diagnostic the diagnostic exception `e` is.
-;; - At the range `with-location` gave it, without the location that added
-;;   to its message, which `render` writes back the same.
-;; - Else as `of-message` makes it of the message.
+;; Converts a diagnostic exception `e` into a `Diagnostic`.
+;; - If `with-location` attached a `SrcRange`, strips the appended location
+;;   suffix from the message and stores the range in `where`.
+;; - Otherwise delegates to `of-message`.
 (: (-> string (Option SrcRange) Exception Diagnostic))
 (defun (of-exception phase where e)
   (def message (.-Message e))
@@ -406,8 +395,7 @@
                  (phase phase)))
     (_ (of-message phase where message))))
 
-;; Records every message but the first under `phase`, and raises the first
-;; (`failWithAll`).
+;; Records all messages after the first under `phase`, then raises the first.
 (: (-> Diags string (List string) void))
 (defun (fail-with-all d phase messages)
   (match messages
@@ -417,8 +405,8 @@
            (:do (record! d (of-message phase None m))))
      (fail! first))))
 
-;; Runs `f`, and answers `(fallback)` if it raised a diagnostic, which is
-;; collected. Anything else raised goes on up.
+;; Runs `f`. If it raises a diagnostic exception, records it and returns
+;; `(fallback)`; other exceptions propagate.
 (: (-> Diags string (Option SrcRange) (-> %a) (-> %a) %a))
 (defun (recover-with d phase where fallback f)
   (match (try (f) #:catch (System.Exception))
@@ -430,7 +418,7 @@
         (fallback))
        (else (raise e))))))
 
-;; Takes out what was collected and poisoned since `(rollback-from d)`.
+;; Returns a thunk that reverts diagnostics and poison entries added to `d` after this call.
 (: (-> Diags (-> void)))
 (defun (rollback-from d)
   (def before (record-ref d count))
@@ -457,8 +445,8 @@
      (rollback)
      None)))
 
-;; Runs `f` as an attempt its caller may abandon: an error it collected, or a
-;; name it poisoned, is taken back out, and the first error is raised.
+;; Runs `f` speculatively: if `f` records an error or poisons a name, rolls back
+;; all changes to `d` and raises the first error.
 (: (-> Diags (-> %a) %a))
 (defun (speculate d f)
   (def before (record-ref d count))
@@ -487,7 +475,7 @@
         (fail "a generated declaration failed to check"))
        (else result)))))
 
-;; A diagnostic as it is printed, where it is included.
+;; Formats a diagnostic with its source location (if present).
 (: (-> Diagnostic string))
 (defun (render diagnostic)
   (match (record-ref diagnostic where)
@@ -584,13 +572,12 @@
        ((not (= l1 l2)) (compare l1 l2))
        (else (compare c1 c2))))))
 
-;; Everything collected, in the order it was.
+;; Returns all collected diagnostics in recording order.
 (: (-> Diags (List Diagnostic)))
 (defun (collected d)
   (in-order d))
 
-;; What is reported: the diagnostics not suppressed, by where they are, each
-;; once.
+;; Returns unsuppressed diagnostics, sorted by source location and deduplicated.
 (: (-> Diags (List Diagnostic)))
 (defun (snapshot d)
   (def kept

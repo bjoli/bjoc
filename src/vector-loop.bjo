@@ -1,13 +1,13 @@
-;; (bjoc vector-loop) — the loops that get a vector part, found before the
-;; IR is written (`vectorLoopOf` and `findVectorLoops` in Codegen.fs).
+;; (bjoc vector-loop) — identifies flat loops eligible for SIMD vectorization
+;; before IR generation.
 ;;
-;; - `find-vector-loops`: each flat loop of a module that a vector part can
-;;   run, by its loop name. `(bjoc to-ir)` writes the vector part before the
-;;   scalar loop (`emitVectorLoop`).
-;; - A vector part does whole vectors while a full vector of elements
-;;   remains, and the scalar loop then does the rest. It runs only where the
-;;   hardware accelerates `Vector256`, so the results are the scalar loop's.
-;; - BJOLANG_NO_VECTORS set finds no loops, as it does in the F# compiler.
+;; - `find-vector-loops` maps eligible loop names to `VectorLoop` descriptors
+;;   consumed by `(bjoc to-ir)`.
+;; - The vectorized prologue processes full `Vector256` chunks while hardware
+;;   acceleration is available, then falls through to the scalar loop for the
+;;   remaining elements.
+;; - Setting `BJOLANG_NO_VECTORS` disables vectorization and returns an empty
+;;   map.
 
 (export
   VectorExpr
@@ -368,7 +368,7 @@
 ;; Lanes and masks
 ;; ---------------------------------------------------------------------------
 
-;; The lane `e` is, where it is one.
+;; Analyzes `e` as a vectorized lane value, if supported.
 (: (-> Vx (Map Symbol Lane) TypedExpr (Option Lane)))
 (defun (lane vx env e)
   (def t (settle vx (record-ref e type)))
@@ -378,8 +378,7 @@
        ((Some (Index cur)) (Some (Plain (VIndex cur) int-type)))
        ((Some l) (Some l))
        (None None)))
-    ;; The cursor itself, read where `Simplify` has removed the local that
-    ;; was a copy of it: the same lane as that local.
+    ;; Direct cursor read after simplification removes its local alias.
     ((TIdent n Nil) #:when (cursor? vx n) (Some (Plain (VIndex n) int-type)))
     ((TIdent n _) #:when (= (symbol->string n) "None")
      (match (option-value vx t)
@@ -586,10 +585,9 @@
      (Some a))
     (_ None)))
 
-;; Whether the body `e`, from where `env` binds the lanes, `guard` holds the
-;; lanes kept and `updated` maps each accumulator given a new value to that
-;; value's name, is one a vector part can run. Records the drivers, arrays,
-;; reductions and sink it finds.
+;; Traverses loop body `e` under lane bindings `env`, active lane mask `guard`,
+;; and updated accumulator map `updated`. Records drivers, arrays, reductions,
+;; and sink into `vx`, returning `#t` if the body is vectorizable.
 (: (-> Vx (Map Symbol Lane) VectorMask (Map Symbol Symbol) TypedExpr bool))
 (defun (walk vx env guard updated e)
   (match (record-ref e node)
@@ -663,7 +661,7 @@
   (scan e)
   (and ok marked))
 
-;; `walk` of `e`, a `let` of `n` to `v`, then `rest`.
+;; Handles a `let` binding `n = v` followed by `rest` during loop body analysis.
 (: (-> Vx (Map Symbol Lane) VectorMask (Map Symbol Symbol) TypedExpr bool))
 (defun (walk-let vx env guard updated e)
   (def (TLet n _ _ v rest) (record-ref e node) :panic)
@@ -901,32 +899,23 @@
     ((TIdent n _) (Some n))
     (_ None)))
 
-;; The vector loop the flat loop member `m` is, if it is one.
+;; Analyzes flat loop member `m` and returns its `VectorLoop` descriptor if
+;; it can be vectorized.
 ;;
-;; The member must be the lowered form of a loop whose drivers step an int
-;; cursor by 1: a `range`, an `Array`, or a type implementing `Contiguous`.
-;; Its tests are `cursor >= limit`, joined by `or`, one test for each driver
-;; in clause order, with the bindings of the drivers before it between them.
-;; Its body
-;; binds names with `let`, and puts the values in one `(array-set! out i
-;; x)`, with `i` a cursor, or in one step of a `BlockCollector`, or in
-;; accumulators that count or sum integers. Then it jumps back with each
-;; cursor plus 1.
-;; - Before the accumulators, a `:when` and a `:when-let` leave out
-;;   elements: a match on Options, or an `if`, whose other arm jumps back
-;;   with the accumulators as they were. They make a mask of the lanes the
-;;   accumulators take. A test is a comparison of lanes, joined by `and`,
-;;   `or` and `not`.
-;; - The values may read arrays at a cursor, use names and literals the loop
-;;   does not change, and apply `+`, `-`, `*`, and `/` on floating types. A
-;;   cast from `long` to `double` or from `int` to `float` is permitted.
-;;   Integer division is not, because it can throw. A value may be an
-;;   Option: `Some`, `None`, and a `match` whose arm for Some values gives
-;;   an Option and whose other arm gives None. The lanes that are None are
-;;   then a mask.
-;; - Each element is written from elements at the same position only, so
-;;   the vector part gives the scalar loop's result, also when `out` is one
-;;   of the arrays read.
+;; Requirements:
+;; - Drivers: step an `int` cursor by 1 (`range`, `Array`, or `Contiguous`),
+;;   with exit tests `cursor >= limit` joined by `or` in clause order.
+;; - Body: `let` bindings feeding one `(array-set! out i x)` (indexed by a
+;;   cursor), one `BlockCollector` step, and/or integer count/sum reductions,
+;;   ending with a tail jump incrementing each cursor by 1.
+;; - Filtering: `:when` and `:when-let` before accumulator updates compile to
+;;   lane masks built from lane comparisons and `and`/`or`/`not`.
+;; - Operations: array loads at a cursor, loop-invariant scalars, `+`, `-`, `*`,
+;;   floating-point `/` (no integer division, which can throw), `long -> double`
+;;   and `int -> single` casts, and `Option` matching lowered to value + mask.
+;; - Independence: each output element depends only on elements at the same
+;;   index, matching scalar semantics even when `out` aliases a read array at
+;;   the same cursor.
 (: (-> Cells Checker Registry (-> Symbol (Option Symbol)) (-> string TypedExpr (Option TypedExpr))
        TLoopMember
        (Option VectorLoop)))
@@ -955,8 +944,8 @@
       (finish-vector-loop vx ends cursor-set)
       None))
 
-;; The checks after the body was walked: each cursor's limit, the type of a
-;; lane, and the arrays that must not alias the one written.
+;; Finalizes validation after body traversal: resolves cursor limits, checks
+;; uniform lane widths, and computes array aliasing guards.
 (: (-> Vx (List (Tuple Symbol TypedExpr)) (List Symbol) (Option VectorLoop)))
 (defun (finish-vector-loop vx ends cursor-set)
   (def drivers (record-ref vx drivers))
@@ -1131,13 +1120,11 @@
         (:acc out (folding '() (if (list-contains? out x) out (Cons x out))))
     => (list-reverse out)))
 
-;; The loops of `decls` that get a vector part, by loop name
-;; (`findVectorLoops`).
-;; - `builtin`: the runtime builtin a name calls, or None.
-;; - `evidence`: the dictionary of a trait at the type of an expression, or
-;;   None where none can be built.
-;; - BJOLANG_NO_VECTORS set finds none, which is the baseline a benchmark of
-;;   the vector parts needs.
+;; Finds all vectorizable flat loops in `decls`, keyed by loop name.
+;; - `builtin`: maps an identifier to its runtime builtin name, or `None`.
+;; - `evidence`: builds the trait dictionary for a trait at an expression's
+;;   type, or `None`.
+;; - Returns an empty map when `BJOLANG_NO_VECTORS` is set (for benchmarking).
 (: (-> Cells Checker Registry (-> Symbol (Option Symbol)) (-> string TypedExpr (Option TypedExpr))
        (List TDecl)
        (Map Symbol VectorLoop)))

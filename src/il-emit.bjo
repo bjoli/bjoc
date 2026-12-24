@@ -1,18 +1,15 @@
-;; (bjoc il-emit) — a module's IR (`(bjoc ir)`) written as a .NET assembly
-;; with System.Reflection.Metadata.
+;; (bjoc il-emit) — emits a module's IR (`(bjoc ir)`) as a .NET assembly
+;; using System.Reflection.Metadata.
 ;;
-;; - The assembly holds the module's class, its closures' classes nested in
-;;   it, and `__Literals`, whose static fields hold the module's string,
-;;   keyword and symbol constants.
-;; - Each table's rows are numbered as they are added, so a handle is kept
-;;   as its token: the table's number shifted left by 24, or'ed with the row.
-;; - A .NET framework type is referenced in the reference-pack assembly that
-;;   declares it, of the core framework or of the shared framework it was
-;;   found in; any other type in the assembly it was loaded from.
-;; - Raises (`fail`) on what it does not write yet: another module's types,
-;;   local functions, holes, an `isinst` of a value type.
-;; - Not here yet: an entry point, debug information, exact UTF-8 bytes for
-;;   string literals.
+;; - Assembly layout: the module class, nested closure classes, declared
+;;   classes, and `__Literals` (static fields for string, keyword, symbol,
+;;   shared, and RVA data constants).
+;; - Metadata handles are tracked as raw tokens: `(table << 24) | row`.
+;; - .NET framework types are referenced from the matching core or shared
+;;   framework reference pack; other types are referenced from the assembly
+;;   they were loaded from.
+;; - Emits a Portable PDB alongside the assembly, plus an entry-point class
+;;   and `.runtimeconfig.json` for executable modules.
 
 (export
   emit-module
@@ -265,9 +262,8 @@
 ;; The emitter's state
 ;; ---------------------------------------------------------------------------
 
-;; A signature blob, and its bytes as text to key a cache with.
-;; A signature blob and its heap offset. The builder adds a blob once, so
-;; two signatures are equal exactly when their offsets are.
+;; A signature blob and its heap offset. The builder deduplicates blobs, so
+;; two signatures are equal iff their offsets are equal.
 (type (: Sig (Struct (: s-handle BlobHandle)
                      (: s-key int))))
 
@@ -327,15 +323,12 @@
                             (: d-name string)
                             (: d-sig Sig))))
 
-;; How a parameter is declared beyond its name and type, as the C#
-;; compiler declares a module function's (`Codegen.generateParameterList`):
-;; - `PlainParam`: a mandatory parameter;
-;; - `ConstParam`: a keyword parameter with a constant default, `T x = c`;
-;; - `NullParam`: a keyword parameter of type `Option`, `Option<T> x =
-;;   default`, which a call that leaves it out passes as `None`;
-;; - `RestParam`: the rest array, `params T[] x`;
-;; - `OutParam`: a by-ref parameter, `out T x`. bjoc writes by-ref
-;;   parameters only for `Deconstruct`.
+;; Parameter metadata modifiers beyond name and type:
+;; - `PlainParam`: a mandatory parameter.
+;; - `ConstParam`: a keyword parameter with a constant default (`Optional | HasDefault`).
+;; - `NullParam`: an optional `Option<T>` keyword parameter defaulting to `null`/`None`.
+;; - `RestParam`: a rest array parameter (`ParamArrayAttribute`).
+;; - `OutParam`: an `out` by-ref parameter (used for `Deconstruct`).
 (type (: ParamKind (Union PlainParam (: ConstParam IrConst) NullParam RestParam OutParam)))
 
 ;; What an `FLocal` does with its local.
@@ -1352,15 +1345,15 @@
 ;; Members
 ;; ---------------------------------------------------------------------------
 
-;; The answer remembered for the .NET type or member `obj` in `table`, by
-;; `obj`'s metadata token and `name`.
-;; - Each entry holds the object itself, since objects of different
-;;   assemblies can share a token.
-;; - Not by the object's hash code: that is an identity hash, and asking for
-;;   one changes the identity hashes later objects get, `Symbol`'s among
-;;   them, and with them the order of each map with keys of `Symbol`.
-;; - A caller computes a missing answer itself and stores it with
-;;   `remember!`, and so makes no function to compute it.
+;; Looks up a cached value for the .NET type or member `obj` in `table`,
+;; keyed by `obj`'s metadata token and `name`.
+;; - Each bucket stores the object reference itself, since objects from
+;;   different assemblies can share a metadata token.
+;; - Does not key by `GetHashCode()`: requesting an identity hash mutates the
+;;   runtime's identity-hash sequence for later objects (including `Symbol`),
+;;   which would perturb `Symbol`-keyed map iteration order.
+;; - Callers compute missing entries directly and insert via `remember!` to
+;;   avoid closure allocation.
 (: (-> (SharedMap (Tuple int string) (List (Tuple ClrObject %a))) ClrObject int string (Option %a)))
 (defun (remembered-ref table obj token name)
   (match (shared-map-try-ref table (Tuple token name))
@@ -1407,8 +1400,7 @@
 (: (SharedMap (Tuple int string) (List (Tuple ClrObject (List string)))))
 (def type-param-names-of (shared-map))
 
-;; The names of the generic arguments of `t`.
-;; - Remembers each answer (`type-param-names-of`).
+;; Returns the names of the generic arguments of `t` (cached in `type-param-names-of`).
 (: (-> ClrType (List string)))
 (defun (type-param-names t)
   (def o (cast ClrObject t))
@@ -1672,9 +1664,7 @@
          => out))
      (remember! field-recipes o k "" (list-reverse (clr-items (.-FieldType f) mods))))))
 
-;; The signature of the definition `m`.
-;; - Remembers each answer in the emitter (`method-sigs`): a signature is a
-;;   blob of one assembly.
+;; Encodes the signature of `m` (cached per emitter in `method-sigs`).
 (: (-> Em MethodBase Sig))
 (defun (method-sig em m)
   (def table (record-ref em method-sigs))
@@ -1837,9 +1827,7 @@
 (: (SharedMap (Tuple int string) (List (Tuple ClrObject MethodBase))))
 (def string-methods (shared-map))
 
-;; A public static method of `t` named `name` whose one parameter is a .NET
-;; string.
-;; - Remembers each answer (`string-methods`).
+;; Returns the public static method `name(string)` on `t` (cached in `string-methods`).
 (: (-> ClrType string MethodBase))
 (defun (string-method t name)
   (def o (cast ClrObject t))
@@ -1981,9 +1969,8 @@
 (def bjo-suffix (to-clr ".bjo"))
 (def protobjo-suffix (to-clr ".protobjo"))
 
-;; Whether `r` can be a sequence point: in a Bjolang source file, with a
-;; span that starts on line 1 or later and does not end before it starts
-;; (`Codegen.isBjoSource`, `hasUsableSpan`).
+;; Whether `r` is a valid sequence point: in a Bjolang source file, starting
+;; at line 1 or later, with end >= start.
 (: (-> SrcRange bool))
 (defun (usable-span? r)
   (def file (range-file r))
@@ -1994,11 +1981,11 @@
        (>= (.-EndLine r) (.-StartLine r))
        (or (> (.-EndLine r) (.-StartLine r)) (>= (.-EndColumn r) (.-StartColumn r)))))
 
-;; Marks a sequence point for `r` at the next instruction, where F#'s Codegen
-;; writes a `#line` directive: a statement, a branch, a block.
-;; - Only where the stack is empty, as Roslyn places them.
-;; - A second point at the same offset replaces the first: the inner
-;;   statement is the more precise.
+;; Records a sequence point for `r` at the current IL offset (statements,
+;; branches, and blocks).
+;; - Only emitted when the evaluation stack is empty and code is reachable.
+;; - A second point at the same offset replaces the first so the inner
+;;   statement wins.
 (: (-> Bx SrcRange Unit))
 (defun (point! bx r)
   (when (and (record-ref bx b-live) (= (record-ref bx b-depth) 0) (usable-span? r))
@@ -2106,10 +2093,9 @@
          (op bx ILOpCode.Ldelem_ref)
          (op-token bx ILOpCode.Ldelem (type-token em t))))))
 
-;; The name of the array helper of `BjolangRuntime` that `m` is, whose
-;; body the emitter writes in place of a call, as F#'s Codegen writes
-;; `a[i]` and `a.Length`: `arraysubref`, `arraysublength` or
-;; `arraysubset_BANG`. None for another method.
+;; Returns the name of `m` if it is a `BjolangRuntime` array helper
+;; (`arraysubref`, `arraysublength`, or `arraysubset_BANG`) that is emitted
+;; inline as array IL instructions instead of a call; otherwise `None`.
 (: (-> MethodBase (Option string)))
 (defun (array-helper m)
   (if (runtime-static? m)
@@ -2129,8 +2115,7 @@
 (defun (runtime-static? m)
   (and (.-IsStatic m) (clr-string=? (clr-type-name (.-DeclaringType m)) runtime-class-name)))
 
-;; How a call of a runtime wrapper is written as the member it forwards to
-;; (`Codegen.inlineBuiltins`):
+;; Inline lowering for `BjolangRuntime` wrapper methods:
 ;; - `InstanceMember NAME ARGS`: the method `NAME`, with `ARGS` parameters,
 ;;   of the class of the wrapper's first parameter, called on that argument.
 ;;   `#t` after it: compared with 0 (`vec-empty?`).
@@ -2261,14 +2246,12 @@
          (set-depth! bx base))))
     (_ (fail! "an array store that is not a call of arraysubset_BANG"))))
 
-;; Pushes the 64-bit or native-sized constant `v` (in the range of a
-;; `long`) as Roslyn does: as an `int` widened by `widen` when it is in the
-;; range of one, three bytes or fewer in place of nine.
-;; - `widen` sign-extends (`conv.i8`, `conv.i`) or zero-extends
-;;   (`conv.u`); `conv.i8` is right for a `ulong` too, as `v` is its value
-;;   wrapped to a `long`.
-;; - A constant out of that range is an `ldc.i8`, widened to native size
-;;   when `widen` is not `conv.i8`.
+;; Pushes the 64-bit or native-sized constant `v` (in `long` range).
+;; - Values in `int` range are emitted as `ldc.i4` + `widen` (<= 3 bytes
+;;   instead of 9). `conv.i8` is also valid for `ulong` because `v` is
+;;   already wrapped to signed 64-bit.
+;; - Out-of-range values use `ldc.i8`, followed by `widen` when targeting
+;;   native integer size.
 (: (-> Bx bigint ILOpCode Unit))
 (defun (load-wide! bx v widen)
   (def il (record-ref bx b-il))
@@ -2781,14 +2764,10 @@
            (:finish (holds-label? x) #t)
        => #f))))
 
-;; Writes `e` as a value of `t`: dropped for `Void`, converted otherwise.
-;; A value dropped that has no effect (`pure-leaf?`) is not written at all.
-;; Whether a body loses the stores and temporaries it does not need
-;; (`tidy`), its temporaries share local slots (`share-slots`), and an
-;; `if` or a join whose value is not wanted makes none (`emit-as`): in all
-;; but a debug build, as in Roslyn's. Set by `emit-module`.
-;; - Held per compilation: `optimizing-state` is unbound outside a compilation
-;;   on a thread of its own (`(bjoc compilation)`).
+;; Whether IL optimizations (`tidy`, `share-slots`, void-context branching,
+;; and redundant store/load elimination) are enabled. True in non-debug
+;; builds; set by `emit-module`.
+;; - Held per compilation (`(bjoc compilation)`).
 (: (-> (Box bool)))
 (defun (new-optimizing) (make-box #t))
 
@@ -3360,9 +3339,9 @@
        (_ None)))
     (_ None)))
 
-;; A value cached in the static field `t` (`cached-value`), as Roslyn
-;; writes a cached lambda: `ldsfld; dup; brtrue L; pop; v; dup; stsfld;
-;; L:`. One read of the field, and no join of two branches' values.
+;; Emits a value cached in static field `t` (`cached-value`):
+;; `ldsfld; dup; brtrue L; pop; <v>; dup; stsfld; L:`.
+;; Performs a single field read and avoids a branch-value join.
 (: (-> Em Bx (Tuple int IrExpr) Unit))
 (defun (emit-cached em bx cached)
   (match cached
@@ -3530,9 +3509,8 @@
   (loop (:for (Tuple n l) labels)
         (:do (mutablemap-set! (record-ref bx b-labels) n l)))
   (def end (new-label bx))
-  ;; An entry that ends going to the first block falls into it, as Roslyn
-  ;; writes a loop: then a loop that is a method's whole body starts at its
-  ;; first instruction.
+  ;; If the entry ends by jumping to the first block, let it fall through so
+  ;; a loop spanning the whole method starts at offset 0.
   (def first
     (match blocks
       ((Cons (Tuple n _) _) (Some n))
@@ -3599,8 +3577,8 @@
        (emit-as em bx b t)
        (mark! bx end)))))
 
-;; Writes the condition `c`, which jumps to `target` when its value is
-;; `sense` and goes on to what follows otherwise, as Roslyn writes one:
+;; Emits condition `c`, branching to `target` when its value equals `sense`
+;; and falling through otherwise:
 ;; - A constant jumps, or does nothing.
 ;; - `not` turns `sense` round; `and` and `or` (an `if` with a constant
 ;;   branch) jump on each operand.
@@ -3713,11 +3691,10 @@
     ((Tuple "op_GreaterThanOrEqual" #f) (Some (if un ILOpCode.Blt_un ILOpCode.Blt)))
     (_ None)))
 
-;; A new closure of class `t`, as Roslyn makes one: `newobj` of its
-;; constructor, which takes nothing, then a `stfld` of each value. A
-;; constructor that took the values would be one more frame and its
-;; arguments at each closure made, which a deep recursion through lambdas
-;; (329) pays for at tier 0.
+;; Emits closure construction for `t`: `newobj` on the parameterless
+;; constructor followed by `stfld` for each captured field. Avoiding a
+;; parameterized constructor saves a call frame per allocation during deep
+;; tier-0 recursion.
 (: (-> Em Bx IrExpr IrType (IArray IrExpr) Unit))
 (defun (emit-new-closure em bx e t values)
   (match t
@@ -4847,9 +4824,8 @@
         (:do (encode-ir em b p)))
   (sig-and-return! em b))
 
-;; Notes a field of the module, its definition and its ID.
-;; The signature of an `init` setter taking `ps`: an instance method whose
-;; result is `void modreq(IsExternalInit)`, as the C# compiler writes it.
+;; Signature of an `init` setter taking `ps`: an instance method returning
+;; `void modreq(IsExternalInit)`.
 (: (-> Em (List IrType) Sig))
 (defun (init-setter-sig em ps)
   (def b (rent-blob em))
@@ -5262,12 +5238,10 @@
                              (entity-handle (declaration-token em (record-ref a ctor)))
                              (attribute-value em (record-ref a args)))))))))
 
-;; Raises when two of `m`'s definitions have one identity in IL: two
-;; classes, or two members of one class (the module's class among them)
-;; with the same kind, name and signature.
-;; - Two Bjolang names can mangle alike, such as `a-b` and `asubb`. The F#
-;;   compiler rejects them (`Codegen.fs`, "are both"); here they would be
-;;   one definition, and every use would reach one of them.
+;; Raises when two definitions in `m` collide in IL: two classes, or two
+;; members of the same class with the same kind, name, and signature.
+;; - Distinct Bjolang names can mangle identically (e.g. `a-b` and `asubb`);
+;;   emitting both would create duplicate definitions.
 (: (-> IrModule Unit))
 (defun (check-unique-names m)
   (def seen (: (mutablemap) (MutableMap string bool)))
@@ -5299,10 +5273,9 @@
              (loop (:for p (record-ref k properties))
                    (:do (once (string-append/3 path " property " (record-ref p name))))))))
 
-;; The constant defaults of keyword parameters the last `emit-module`
-;; wrote, as `ROW:POSITION=VALUE`, in the order written. An importer's call
-;; site copies them (`Codegen.emittedConstantDefaults`), so they are part of
-;; a library's interface digest.
+;; Constant defaults of keyword parameters emitted by the last `emit-module`,
+;; formatted as `ROW:POSITION=VALUE` in emission order. Importers copy these
+;; at call sites, so they are included in a library's interface digest.
 ;; - Held per compilation: `constant-defaults-state` is unbound outside a
 ;;   compilation on a thread of its own (`(bjoc compilation)`).
 (: (-> (Box (List string))))
@@ -5326,9 +5299,8 @@
 ;;   entry point class (`(bjoc ir-entry)`) and a `.runtimeconfig.json`
 ;;   beside it.
 ;; - Raises when two definitions have one name (`check-unique-names`).
-;; - `interface?`: the module has an interface file, which the assembly says
-;;   with `[assembly: AssemblyMetadata("BjolangInterface", "bjoi")]`
-;;   (`Codegen.fs`).
+;; - `interface?`: records `[assembly: AssemblyMetadata("BjolangInterface", "bjoi")]`
+;;   to mark that the module has an interface file.
 ;; - `debug?`: the assembly is marked as a debug build (`emit-assembly`).
 (: (-> IrModule string string bool bool bool Unit))
 (defun (emit-module m asm-name path interface? library? debug?)
@@ -5533,21 +5505,16 @@
      (shared-map-set! references-by-path path r)
      r)))
 
-;; The entry point's `Resolve`, its table the module assemblies `em` has
-;; referenced but `asm-name`, and the NuGet packages' runtime assemblies
-;; (`package-runtime-by-name`), and the directories of the former.
-;; - A package assembly is in a directory of its own in the NuGet cache, so
-;;   it is found by name, not by a probe.
-;; - The directories of the runtime's assemblies come first, then the
-;;   modules' (`Build.fs`, `linkedAssemblies`): what the runtime loads
-;;   that the table does not name, such as `FSharp.Core`, is found by the
+;; Builds the entry point's `Resolve` method from the module assemblies `em`
+;; references (excluding `asm-name`), NuGet package runtime assemblies
+;; (`package-runtime-by-name`), and probe directories for non-package assemblies.
+;; - Package assemblies live in per-package NuGet cache directories and are
+;;   resolved by name rather than directory probing.
+;; - Runtime assembly directories are ordered before module directories so
+;;   transitive runtime dependencies not listed in the table are found on the
 ;;   first probe.
-;; - A directory is probed once, however many spellings of it the paths
-;;   have (`/home` and `/var/home`).
-;; Each probe that misses is a call of `File.Exists`; with 40 of them at
-;; start-up, `File.Exists` was compiled at Tier1 ahead of the program's
-;; own methods, and 329's recursion overflowed the stack before its
-;; lambdas were.
+;; - Probe directories are deduplicated by file identity (e.g. `/home` vs
+;;   `/var/home`) to minimize `File.Exists` misses at startup.
 (: (-> Em string SrcRange IrFunction))
 (defun (linked-resolver em asm-name r)
   (def raw-linked (mutablemap->list (record-ref em linked)))
@@ -5648,9 +5615,8 @@
              (set! column start-column)))
   b)
 
-;; The ID of the content `blobs` make up: their SHA-256, from which a
-;; deterministic build takes an assembly's MVID and time stamp, as Roslyn's
-;; `-deterministic` does.
+;; Computes the SHA-256 `BlobContentId` of `blobs` for deterministic MVID
+;; and timestamp generation.
 (: (-> (Seq Blob) BlobContentId))
 (defun (content-hash blobs)
   (def h (make-hasher sha256-name))
@@ -5662,8 +5628,8 @@
 ;; Writes the Portable PDB of the assembly at `path` beside it, and returns
 ;; the assembly's debug directory: a CodeView entry naming the PDB and its
 ;; ID, and a PDB checksum entry.
-;; - Documents: each source file a sequence point is in, with its SHA-256,
-;;   as C# (the language Roslyn's PDBs of Bjolang name).
+;; - Documents: each source file referenced by a sequence point, with its
+;;   SHA-256 hash and the C# language GUID.
 ;; - A row of `MethodDebugInformation` per method, in method order.
 ;; - A local scope over each body that has locals, with every IR local:
 ;;   the program's under the name written, the compiler's hidden.
@@ -5751,14 +5717,11 @@
   (.AddPdbChecksumEntry dd "SHA256" (immutable-bytes checksum))
   dd)
 
-;; Writes the `.runtimeconfig.json` of the program at `path` (`Build.fs`,
-;; `writeHostFiles`): the running .NET's major version, and `properties`,
-;; each a `configProperties` key and its value as JSON writes it
-;; (`runtimeProperties`), and the shared frameworks besides the core one
-;; that the program uses. `emit-module` gives the default: no delay before
-;; calls are counted.
-;; - With no other framework, the core one is written as `framework`, else
-;;   all as `frameworks`, the core one first.
+;; Writes `.runtimeconfig.json` alongside `path` using the running .NET major
+;; version, `configProperties` (`properties`), and any additional shared
+;; `frameworks` beyond the core framework.
+;; - With no extra frameworks, writes a single `framework` object; otherwise
+;;   writes a `frameworks` array with the core framework first.
 (: (-> string (List (Tuple string string)) (List string) Unit))
 (defun (write-runtime-config path properties frameworks)
   (ensure-parent-dir! path)
@@ -5801,14 +5764,12 @@
         (:do (mutablemap-set! (declared-classes) (class-path k) (value-class? k))))
   (module-bounds m resolved foreign-member))
 
-;; Writes `m` to `path` as an assembly named `asm-name`.
-;; - Deterministic, as Roslyn's `-deterministic` build is: the MVID and the
-;;   time stamp come from the hash of the content (`content-hash`), so the
-;;   same module compiled to the same path gives the same bytes.
-;; - `debug?`: the assembly gets the `DebuggableAttribute` of Roslyn's
-;;   debug build (`-optimize-`): `Default | DisableOptimizations |
-;;   IgnoreSymbolStoreSequencePoints | EnableEditAndContinue`, which keeps
-;;   the JIT from optimizing its methods.
+;; Writes `m` to `path` as a deterministic .NET assembly named `asm-name`.
+;; - The MVID and timestamp are derived from the content hash (`content-hash`),
+;;   so compiling the same module to the same path produces identical bytes.
+;; - When `debug?` is true, emits `DebuggableAttribute` with
+;;   `Default | DisableOptimizations | IgnoreSymbolStoreSequencePoints | EnableEditAndContinue`
+;;   to disable JIT optimizations.
 (: (-> IrModule string string bool bool Unit))
 (defun (emit-assembly m asm-name path interface? debug?)
   (ensure-parent-dir! path)
@@ -6418,9 +6379,7 @@
                       (.-Handle mvid)
                       (: (clr-default) GuidHandle)
                       (: (clr-default) GuidHandle)))
-  ;; Version 0.0.0.0, Roslyn's for an assembly with no `AssemblyVersion`, so
-  ;; a reference to a module records the same version whichever compiler
-  ;; built it.
+  ;; Default assembly version 0.0.0.0 (no explicit `AssemblyVersion`).
   (ignore (.AddAssembly mb
                         (name-handle em asm-name)
                         (Version. 0 0 0 0)
@@ -6463,8 +6422,7 @@
   (.WriteGuid mvid-writer (.-Guid id))
   (write-replacing path out))
 
-;; Writes `out` to `path` through a new file, which then replaces the one
-;; at `path` (`AtomicFile.move`).
+;; Writes `out` to a temporary file and atomically moves it into place at `path`.
 ;; - A process that has the old file loaded keeps its image: the old file
 ;;   is never rewritten in place.
 ;; - In a compile server, marks the request stale when an earlier request

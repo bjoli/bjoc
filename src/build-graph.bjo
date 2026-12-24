@@ -1,19 +1,13 @@
-;; (bjoc build-graph) — the graph of modules a build reaches, and whether a
-;; module's `.dll` is current, as the F# compiler's `BuildGraph` and
-;; `Pipeline.isCurrent` judge them.
+;; (bjoc build-graph) — Module dependency graph construction and staleness checks.
 ;;
-;; - `read-graph`: the given sources and everything they import, in an order
-;;   where each module comes after what it imports.
-;; - `module-current?`: whether a module's `.dll` is current against the
-;;   `.dll`s of its imports as they are on disk now (`upToDateAgainst`).
-;; - `affected-modules`: the modules that are behind, and the ones that may
-;;   have to be built because something they import may be.
-;; - Reads build records (`BuildRecord`): `record-lines`, `value-of`,
-;;   `resolve-in`, `library-record`.
-;; - A module's imports come from its record's `fact-import` lines when the
-;;   record can be trusted for them (`recorded-import-texts`), as
-;;   `Pipeline.recordedFacts` takes them for the staleness check. The F#
-;;   compiler's graph reads them from the source.
+;; - `read-graph`: discovers reachable imports and returns modules in topological order.
+;; - `module-current?`: checks whether a module's `.dll` is up to date against its
+;;   sources, compiler, runtime, and on-disk import assemblies (with early cutoff).
+;; - `affected-modules`: partitions the graph into directly stale modules and all
+;;   modules that may need rebuilding.
+;; - Build record readers: `record-lines`, `value-of`, `resolve-in`, `library-record`.
+;; - Uses cached `fact-import` lines from `.bjobuild` records when valid to avoid
+;;   re-reading unchanged source files.
 
 (export
   Graph
@@ -86,28 +80,23 @@
 ;; Build records
 ;; ---------------------------------------------------------------------------
 
-;; A file's last write, in ticks; 0 when it does not exist.
-;; - Reads the file's status once, through one `FileInfo`.
+;; Returns a file's last-write time in UTC ticks, or 0 if it does not exist.
 (: (-> string long))
 (defun (mtime path)
   (def info (FileInfo. path))
   (if (info-exists? info) (clr-ticks (info-mtime info)) 0L))
 
-;; Whether a file is at `path`: false for a directory, as `file-exists?`.
-;; - Reads the file's status once; `file-exists?` reads more than the
-;;   staleness checks need.
+;; Returns true if `path` exists as a regular file (single `FileInfo` stat).
 (: (-> string bool))
 (defun (file-there? path)
   (info-exists? (FileInfo. path)))
 
-;; The lines of each record read, by the record's full path, with the
-;; record's last write and length when it was read.
+;; Cached `.bjobuild` lines keyed by full path, validated by `(mtime, length)`.
 (: (SharedMap string (Tuple (Tuple long long) (List string))))
 (def records-read (shared-map))
 
-;; The lines of the record beside `path`, or none.
-;; - A record is read again only when its last write or its length changed
-;;   since it was last read (`records-read`).
+;; Reads lines from the `.bjobuild` file adjacent to `path` (or `'()` if absent),
+;; caching by `(mtime, length)`.
 (: (-> string (List string)))
 (defun (record-lines path)
   (def file (full-path (artifact-path path ".bjobuild")))
@@ -126,14 +115,14 @@
            lines)))
       '()))
 
-;; A path read from a record in `dir` (`BuildRecord.resolveIn`).
+;; Resolves `path` from a build record relative to `dir` unless already absolute.
 (: (-> string string string))
 (defun (resolve-in dir path)
   (if (or (string-starts-with? path "/") (path-rooted? path))
       path
       (full-path (path-combine dir path))))
 
-;; The value of `line` when its key is `key`.
+;; Returns the value after `"<key> "` if `line` starts with it, or `None`.
 (: (-> string string (Option string)))
 (defun (value-of key line)
   (def klen (string-length key))
@@ -143,15 +132,14 @@
       (Some (string-drop line (+ (string-count key) 1)))
       None))
 
-;; What the staleness check reads from a library's record
-;; (`BuildRecord.Record`). Paths are full.
-;; - `compiler`: the compiler that built it.
-;; - `deps`: every assembly the build linked.
-;; - `interface`: its interface digest, when it has one.
-;; - `interface-of`: the digest of each linked module as the build saw it.
-;; - `fact-sources`: the files the module is made of, when the record says.
-;; - `fact-imports`: its import forms, one per line, when the record says.
-;; - `sources`: every `source` line.
+;; Parsed `.bjobuild` record fields used for staleness checks (all paths are absolute):
+;; - `compiler`: path to the compiler binary that built the artifact.
+;; - `deps`: linked assembly paths.
+;; - `interface`: this module's interface digest, if present.
+;; - `interface-of`: `(dep-path, digest)` pairs recorded when this module was built.
+;; - `fact-sources`: source files comprising the module, if recorded.
+;; - `fact-imports`: raw import forms, one per line, if recorded.
+;; - `sources`: `source` entries from the record.
 (type (: LibraryRecord (Record (: compiler (Option string))
                                (: deps (List string))
                                (: interface (Option string))
@@ -160,23 +148,19 @@
                                (: fact-imports (Option (List string)))
                                (: sources (List string)))))
 
-;; A build record's lines as `library-record` parses them, before it checks
-;; the files they name.
-;; - `outputs`: the `output` paths; `written`: the `written` values.
-;; - `interface-file?`: whether the record has an `interface-file` line.
+;; Parsed build record prior to validating on-disk outputs.
+;; - `outputs`: recorded `output` paths; `written`: recorded `written` timestamps.
+;; - `interface-file?`: true if the record declares an `interface-file`.
 (type (: ParsedRecord (Record (: outputs (List string))
                               (: written (List string))
                               (: interface-file? bool)
                               (: library LibraryRecord))))
 
-;; The record `parsed-record` parsed for each `.dll`, by its full path, with
-;; the lines it parsed.
+;; Cache of parsed build records keyed by full `.dll` path and source `lines` identity.
 (: (SharedMap string (Tuple (List string) ParsedRecord)))
 (def records-parsed (shared-map))
 
-;; The record of `dll`, parsed from `lines`, its record's lines.
-;; - Parses each record once: `record-lines` returns the same list until
-;;   the record changes, and a record parsed from that list is reused.
+;; Parses `lines` for `dll`, reusing the cached `ParsedRecord` while `lines` is unchanged.
 (: (-> string (List string) ParsedRecord))
 (defun (parsed-record dll lines)
   (match (shared-map-try-ref records-parsed dll)
@@ -208,9 +192,8 @@
      (shared-map-set! records-parsed dll (Tuple lines parsed))
      parsed)))
 
-;; The record of the build that wrote `dll`, if that is what is on disk now
-;; (`BuildRecord.ofArtefact`): its `output` is `dll`, its `written` is the
-;; `.dll`'s last write, and the interface file it names exists.
+;; Returns the `LibraryRecord` for `dll*` if the `.dll` exists, matches the
+;; record's `output` and `written` timestamp, and has its `.bjoi` file if declared.
 (: (-> string (Option LibraryRecord)))
 (defun (library-record dll*)
   (def dll (full-path dll*))
@@ -225,23 +208,20 @@
         None)
        (else (Some (record-ref parsed library)))))))
 
-;; The files the module at `dll`, a full path, is made of, as the record
-;; beside it says; none when it does not say.
+;; Returns the recorded `fact-sources` for `dll` (full path), or `'()` if absent.
 (: (-> string (List string)))
 (defun (recorded-fact-sources dll)
   (option-ref-or (record-ref (record-ref (parsed-record dll (record-lines dll)) library) fact-sources)
                  '()))
 
-;; The interface digest of a built library, if its record vouches for one
-;; (`BuildRecord.interfaceOf`).
+;; Returns the interface digest for `dll` from its valid build record, or `None`.
 (: (-> string (Option string)))
 (defun (interface-digest dll)
   (match (library-record dll)
     ((Some r) (record-ref r interface))
     (None None)))
 
-;; The runtime's assemblies, as an installed compiler links them
-;; (`Paths.runtimeAssemblies`).
+;; Returns the existing runtime assembly paths under `home/runtime/`.
 (: (-> string (List string)))
 (defun (runtime-assemblies home)
   {listing p
@@ -253,30 +233,24 @@
 ;; Imports
 ;; ---------------------------------------------------------------------------
 
-;; Sets the package roots of `roots`, a `--roots` file, for resolving
-;; imports.
+;; Loads and configures package roots from an optional `--roots` file.
 (: (-> string (Option string) void))
 (defun (configure-build-roots! home roots)
   (match roots
     ((Some file) (configure-roots! (load-roots file (standard-roots home))))
     (None unit)))
 
-;; The imports of each source read so far, by full path, or why they could
-;; not be read.
+;; Cached per-file import parse results, keyed by source path.
 (def imports-read
   (: (shared-map) (SharedMap string (Result string (List (Tuple ImportSpec SrcRange))))))
 
-;; Forgets the imports read, for a compile server's next request: a source
-;; may have changed since.
+;; Clears the cached import lists (called between compile-server requests).
 (: (-> void))
 (defun (forget-imports-read!)
   (shared-map-clear! imports-read))
 
-;; The import forms the record of `path`'s `.dll` keeps, when it can be
-;; trusted for them (`Pipeline.recordedFacts`): it is the record of the
-;; `.dll` on disk, it lists the files the module is made of, and each of them
-;; exists and was written no later than the `.dll`. A file of the module only
-;; changes by being written, so its import forms are those it was built from.
+;; Returns recorded `fact-import` lines from `path`'s `.bjobuild` record if the
+;; record is valid and every recorded source file exists and is no newer than the `.dll`.
 (: (-> string (Option (List string))))
 (defun (recorded-import-texts path)
   (def dll (artifact-path (full-path path) ".dll"))
@@ -292,10 +266,8 @@
        (_ None)))
     (None None)))
 
-;; The imports of the module at `path`, the implicit prelude's first.
-;; - From its record's import forms when `recorded-import-texts` trusts them,
-;;   without reading the source.
-;; - Otherwise read from the source.
+;; Returns the import specs for `path` (with the implicit prelude first), using
+;; valid recorded import lines when available and falling back to reading the source.
 (: (-> string string (Result string (List ImportSpec))))
 (defun (imports-of home path)
   (def found
@@ -317,27 +289,21 @@
     ((Ok pairs) (Ok {listing spec (:for (Tuple spec _) pairs)}))
     ((Err m) (Err m))))
 
-;; A file's last write and length, as the caches of this module compare
-;; them; (0, -1) when it does not exist.
+;; Returns `(Tuple mtime length)` for `path`, or `(Tuple 0L -1L)` if absent.
 (: (-> string (Tuple long long)))
 (defun (file-stamp path)
   (def info (FileInfo. path))
   (if (info-exists? info) (Tuple (clr-ticks (info-mtime info)) (info-length info)) (Tuple 0L -1L)))
 
-;; The facts each module had when they were read, by installation, module
-;; key and full path, with the stamp of each file the module is made of.
+;; Cached `source-facts` results keyed by `(home, module-key, full-path)` and source stamps.
 (: (SharedMap string
               (Tuple (List (Tuple string (Tuple long long)))
                      (Tuple (List string) (List (Option string))))))
 (def facts-read (shared-map))
 
-;; The facts of the module at `path` (`source-facts`): the files it is made
-;; of and its import forms, or the message of the error that stopped reading
-;; them.
-;; - Reads the source again only when a file the module is made of changed
-;;   since it was last read (`facts-read`). An error is not kept.
-;; - Takes the source's stamp before reading it, so a write during the read
-;;   reads it again next time.
+;; Returns `(Tuple source-files import-forms)` for `path`, cached by source file stamps.
+;; Captures the main file's stamp before reading so concurrent writes invalidate the cache.
+;; Errors are not cached.
 (: (-> string string (Result string (Tuple (List string) (List (Option string))))))
 (defun (facts-of home path)
   (def key (module-key-of-path (maker-for home) path))
@@ -360,18 +326,15 @@
        ((Ok (Err message)) (Err message))
        ((Err e) (Err (.-Message e)))))))
 
-;; Whether the package that holds `source` is built by another project
-;; (`Paths.builtBy`).
+;; Returns true if the package containing `source` is built by another project.
 (: (-> string string bool))
 (defun (built-elsewhere? home source)
   (match (package-root (maker-for home) source)
     ((Some root) (some? (record-ref root built-by)))
     (None #f)))
 
-;; The sources of the modules `path` imports, as full paths, each once
-;; (`Pipeline.importedSources`): an import that resolves to an assembly with
-;; a `.bjo` beside it, not built by another project. Raises when the imports
-;; cannot be read.
+;; Returns the deduplicated full source paths of modules imported by `path` that
+;; have a `.bjo` source and are not built by another project. Raises on import parse errors.
 (: (-> string string (List string)))
 (defun (imported-sources home path)
   (def specs
@@ -389,20 +352,14 @@
 ;; Staleness
 ;; ---------------------------------------------------------------------------
 
-;; Whether the module at `path`'s `.dll` is current, without building
-;; anything (`Pipeline.isCurrent`). Against the `.dll`s of its imports as
-;; they are on disk now.
-;; - Stale without a `.dll` or its interface file.
-;; - Stale when the `.dll` holds another module than the one `path` names
-;;   now (`same-key?`).
-;; - Stale when the compiler that built it, a runtime assembly, or one of its
-;;   files was written after it, or it was built against the runtime in
-;;   another directory.
-;; - Stale when an import does not resolve, or an import or a module it
-;;   linked was written after it, unless the build saw the interface that
-;;   module has now (early cutoff).
-;; - The compiler is the one its record names, where the F# compiler takes
-;;   itself: a module either compiler built is judged against that one.
+;; Returns true if `path`'s on-disk `.dll` is up to date without rebuilding anything.
+;; Stale if:
+;; - The `.dll` or `.bjoi` is missing, or the `.dll`'s assembly name does not match
+;;   `path`'s current module key (`same-key?`).
+;; - Frameworks, NuGet inputs, the recording compiler binary, any runtime assembly,
+;;   or any source file is newer than the `.dll` (or the runtime moved directories).
+;; - Any import fails to resolve, or any imported/linked module is newer than the
+;;   `.dll` without matching its recorded interface digest (early cutoff).
 (: (-> string string bool))
 (defun (module-current? home path)
   (def dll (artifact-path path ".dll"))
@@ -476,14 +433,11 @@
                 {listing d (:for d (record-ref r deps)) (:when (not (list-contains? runtime d)))}))
          (None #t))))
 
-;; The assembly name of each `.dll` read, by full path, with the file's last
-;; write and length when it was read.
+;; Cached assembly names keyed by full `.dll` path, validated by `(mtime, length)`.
 (: (SharedMap string (Tuple (Tuple long long) string)))
 (def assembly-names-read (shared-map))
 
-;; The assembly name of `dll`, or `None` when it cannot be read.
-;; - Reads the assembly again only when its last write or its length changed
-;;   since it was last read (`assembly-names-read`).
+;; Returns the assembly name of `dll` (cached by `(mtime, length)`), or `None` if unreadable.
 (: (-> string (Option string)))
 (defun (assembly-name-at dll)
   (def file (full-path dll))
@@ -501,23 +455,17 @@
              ((Err _) None)))))
       None))
 
-;; Whether the assembly at `dll` is the module `path` names now
-;; (`module-key-of-path`). A module's key can change while its sources do
-;; not: the namespace of a file under no package hashes its directory's
-;; identity (`module-namespace`), and an importer looks for the module under
-;; the new key. False when `dll` cannot be read.
+;; Returns true if `dll`'s assembly name matches the current module key for `path`.
+;; A module's key can change without source edits (e.g., if its directory moves).
 (: (-> string string string bool))
 (defun (same-key? home path dll)
   (match (assembly-name-at dll)
     ((Some name) (= name (module-key-of-path (maker-for home) path)))
     (None #f)))
 
-;; Whether the frameworks declared for the module at `path` differ from
-;; those its build record says it was built under
-;; (`Frameworks.declarationsChanged`).
-;; - A declaration removed from a manifest deletes the frameworks file, which
-;;   no time stamp shows.
-;; - False when the module has no record.
+;; Returns true if the frameworks declared for `path` differ from its build record.
+;; Catches removed framework declarations whose deletion leaves no newer timestamp.
+;; Returns false when `path` has no build record.
 (: (-> string bool))
 (defun (declared-frameworks-changed? path)
   (def lines (record-lines path))
@@ -527,13 +475,9 @@
                                    (:when (string-starts-with? l "framework "))})
                (declared-for path)))))
 
-;; Whether the `--nuget` directory has come or gone since the module at
-;; `path` was built (`NuGetRefs.changedSince`): its record's `nuget` line
-;; names another directory than the one installed, or only one of them is
-;; there. The list files' times cover a change in what was restored, but
-;; not the packages taken out of the manifest.
-;; - False when the module has no record, or the packages are no input of
-;;   it (`nuget-applies-to?`).
+;; Returns true if the active `--nuget` directory differs from the one recorded in
+;; `path`'s build record (handles added/removed NuGet directories that mtimes miss).
+;; Returns false if `path` has no record or NuGet does not apply to it.
 (: (-> string bool))
 (defun (nuget-changed? path)
   (def lines (record-lines path))
@@ -548,7 +492,7 @@
              => None))
          (not (= recorded (option-map normal-dir (nuget-directory)))))))
 
-;; `dir` full, without a trailing `/`.
+;; Returns the canonical full path of `dir` without a trailing `/`.
 (: (-> string string))
 (defun (normal-dir dir)
   (def full (full-path dir))
@@ -558,9 +502,8 @@
 ;; The graph
 ;; ---------------------------------------------------------------------------
 
-;; The sources under `path`: the file itself, or every `.bjo` below a
-;; directory, except under directories whose names begin with a dot
-;; (`BuildGraph.sourcesUnder`). Raises when there is neither.
+;; Returns all `.bjo` files under `path` (or `(list path)` for a single file),
+;; skipping dot-prefixed directories. Raises if `path` does not exist.
 (: (-> string (List string)))
 (defun (sources-under path)
   (: (-> string (List string)))
@@ -576,19 +519,19 @@
     ((file-exists? full) (list full))
     (else (fail (string-append/3 "--build-graph: no such file or directory '" path "'.")))))
 
-;; The graph a set of sources and their imports make (`BuildGraph.Graph`).
-;; - `order`: every module, each after all it imports.
-;; - `imports`: what each module imports, of the modules in the graph.
-;; - `imported-by`: what imports each module.
-;; - `unreadable`: the modules whose imports could not be read. Built
-;;   anyway, so that the compiler says what is wrong, and counted stale.
+;; Module dependency graph:
+;; - `order`: topological build order (dependencies before dependents).
+;; - `imports`: adjacency list of in-graph imports for each module.
+;; - `imported-by`: reverse adjacency list for each module.
+;; - `unreadable`: modules whose imports failed to parse (treated as stale so the
+;;   compiler reports the error).
 (type (: Graph (Record (: order (List string))
                        (: imports (MutableMap string (List string)))
                        (: imported-by (MutableMap string (List string)))
                        (: unreadable (List string)))))
 
-;; One import cycle among `modules`, as a chain that starts and ends with
-;; the same module (`findCycle`).
+;; Finds one import cycle among `modules`, returning a chain starting and ending
+;; with the same module.
 (: (-> (MutableMap string (List string)) (List string) (List string)))
 (defun (find-cycle imports modules)
   (def visited (: (mutablemap) (MutableMap string bool)))
@@ -624,18 +567,16 @@
          ((Some c) c)
          (None (try-from more)))))))
 
-;; Whether `d` is a REPL entry, `Bjo_Repl_N.bjo`, in the directory of `m`.
+;; Returns true if `d` is a REPL entry (`Bjo_Repl_N.bjo`) in the same directory as `m`.
 (: (-> string string bool))
 (defun (repl-entry-beside? m d)
   (and (string-starts-with? (file-name-of d) repl-entry-prefix)
        (= (directory-of d) (directory-of m))))
 
-;; The graph of `sources` and everything they import, however far down
-;; (`readGraph`), or the error that an import cycle makes.
-;; - With `deps-only?`, the sources themselves are left out
-;;   (`withoutSources`).
-;; - Leaves out the earlier entries a REPL entry imports
-;;   (`repl-entry-beside?`).
+;; Builds the transitive dependency graph starting from `sources`, or returns an
+;; `Err` describing an import cycle.
+;; - `deps-only?`: excludes `sources` themselves from the returned graph.
+;; - Ignores sibling REPL entries (`repl-entry-beside?`), which are built by the REPL session.
 (: (-> string (List string) bool (Result string Graph)))
 (defun (read-graph home sources deps-only?)
   (def imports (: (mutablemap) (MutableMap string (List string))))
@@ -647,8 +588,7 @@
        (if (mutablemap-contains? imports m)
            (next rest)
            (let ()
-             ;; An earlier entry of a REPL session that `m` is an entry of
-             ;; is built by the session, not the graph.
+             ;; Sibling REPL entries are built by the REPL session, not the graph.
              (def found
                (match (try (imported-sources home m) #:catch (System.Exception))
                  ((Ok fs) (list-filter #(not (repl-entry-beside? m &)) fs))
@@ -667,7 +607,7 @@
         (:subloop)
         (:for d (mutablemap-ref-or imports m '()))
         (:do (mutablemap-set! imported-by d (Cons m (mutablemap-ref-or imported-by d '())))))
-  ;; Kahn's algorithm, taking the ready modules in name order.
+  ;; Kahn's algorithm, breaking ties alphabetically by module path.
   (def remaining (: (mutablemap) (MutableMap string int)))
   (loop (:for m modules)
         (:do (mutablemap-set! remaining m (list-length (mutablemap-ref-or imports m '())))))
@@ -702,10 +642,9 @@
                 (imported-by kept-by)
                 (unreadable unreadable))))))
 
-;; The modules that are behind, and the ones that may have to be built: the
-;; ones behind, and the ones that import one that may be
-;; (`affectedModules`). A module of the second kind is decided when its
-;; imports are done.
+;; Returns `(Tuple behind affected)`:
+;; - `behind`: modules that are unreadable or directly stale (`module-current?` is false).
+;; - `affected`: `behind` plus all transitive dependents (resolved once their imports finish).
 (: (-> string Graph (Tuple (List string) (List string))))
 (defun (affected-modules home graph)
   (let go ((ms (record-ref graph order))

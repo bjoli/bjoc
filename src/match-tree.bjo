@@ -1,26 +1,20 @@
-;; (bjoc match-tree) — a `match` compiled to a decision tree, which the IL
-;; emitter writes as branches.
+;; (bjoc match-tree) — compiles `match` clauses into a decision tree for IL emission.
 ;;
-;; - `compile-match`: the tree of a match's clauses, tried in order.
-;; - An occurrence (`Occ`) is a part of the matched value, read from the
-;;   occurrence it is part of (`Access`). A tree reads a part only below the
-;;   test that makes the read valid: a case's fields below the case's test,
-;;   a vector's items below its length test.
-;; - A test (`DSwitch`, `DLiteral`, `DTest`) is made at most once per
-;;   occurrence on a path. The tests a clause's patterns make are pure, so
-;;   the tree orders them as it likes.
-;; - A clause's views and guard run code, so they run as `Codegen` runs them:
-;;   only once the clause's other tests have passed, the views in order, each
-;;   followed by the tests of its inner pattern, then the guard. The views a
-;;   view's inner pattern holds run after the views already waiting.
-;; - A leaf names its clause and what the clause's names are bound to. The
-;;   body is not in the tree, so a body several paths reach (the
-;;   alternatives of an `or` pattern) is written once.
-;; - An `or` pattern is one row per alternative, in order. Its alternatives
-;;   bind nothing, so each reaches the guard with the same names bound: the
-;;   guard runs once, and when it fails the clause's other alternatives are
-;;   not tried. A `switch` statement, with a label and a copy of the guard
-;;   per alternative, can run it once per alternative that matches.
+;; - `compile-match` compiles a list of `(pattern, guard)` clauses tried in order.
+;; - An `Occ` (occurrence) identifies a sub-value reached from its parent via an
+;;   `Access`. Every access is emitted only below the test that guarantees its
+;;   validity (e.g., union fields below a case test, sequence indices below a
+;;   length test).
+;; - Pure pattern tests (`DSwitch`, `DLiteral`, `DTest`) run at most once per
+;;   occurrence on any path and may be reordered freely.
+;; - Side-effecting steps (views and guards) run only after a clause's pure tests
+;;   succeed: views in source order (each followed by its inner pattern's tests,
+;;   with nested views queued after pending ones), then the guard.
+;; - Leaves reference clauses by index rather than embedding bodies, so shared
+;;   targets (such as `or`-pattern alternatives) are emitted once.
+;; - An `or` pattern expands to one row per alternative in order. Because
+;;   alternatives bind no names, a failed guard skips all remaining alternatives
+;;   of the same clause.
 
 (export
   Access
@@ -62,22 +56,19 @@
 ;; Trees
 ;; ---------------------------------------------------------------------------
 
-;; How an occurrence is read from the occurrence it is part of:
-;; - `AScrutinee`: the matched value itself.
-;; - `ACase`: a value of a union that is classes at run time, as the class
-;;   of its case `name`, below the test for the case.
-;; - `AField`: field `i` of the case `name`: of the `ACase` occurrence for a
-;;   class, `Case_ItemN` of a struct union, `Value` of `Some`, `OkValue` of
-;;   `Ok`, `ErrValue` of `Err`.
-;; - `AHead` and `ATail`: a list cell's `Car` and `Cdr`.
-;; - `AItem`: item `i` of a tuple.
-;; - `ARecord`: a record's field.
-;; - `AIndex` and `ASlice`: item `i` of a vector or an array, and its items
-;;   from `i` on.
-;; - `ACode`: a `char`'s code point.
-;; - `ACast`: the value as the .NET type a type test names, below the test.
-;; - `AView`: a view's result: its number in the match, and its step, which
-;;   is called on the occurrence the view is part of.
+;; How a child occurrence is extracted from its parent:
+;; - `AScrutinee`: the root matched value.
+;; - `ACase`: downcast of a class-based union to the case class `name` (valid below case test).
+;; - `AField`: field `i` of union case `name` (on `ACase` for class unions, `Case_ItemN` for
+;;   struct unions, `Value` for `Some`, `OkValue` for `Ok`, `ErrValue` for `Err`).
+;; - `AHead` / `ATail`: list cell `Car` / `Cdr`.
+;; - `AItem`: tuple element `i`.
+;; - `ARecord`: record field `name`.
+;; - `AIndex` / `ASlice`: vector/array element `i`, or tail slice from `i` onward.
+;; - `ACode`: `char` code point.
+;; - `ACast`: cast to the named .NET type (valid below `TType` test).
+;; - `AView`: result of applying view expression `step` to the parent occurrence,
+;;   identified by view index `n`.
 (type-rec
   (: Access (Union AScrutinee
                    (: ACase Symbol)
@@ -91,49 +82,40 @@
                    ACode
                    (: ACast string)
                    (: AView int TypedExpr)))
-  ;; `id` is the occurrence's number in its match, `parent` the occurrence
-  ;; it is read from, and `type` its type as the patterns have it.
+  ;; Unique occurrence ID within a match, its parent occurrence, access step, and pattern type.
   (: Occ (Record (: id int)
                  (: parent (Option Occ))
                  (: access Access)
                  (: type HMType))))
 
-;; A literal a value is compared with:
-;; - `LInt`: a value of an integer type, or a `char`'s code point;
-;; - `LNumber`: one of another number type, by a key that is the same for
-;;   equal values (`1.0` and `1.00`), and its text;
-;; - `LString`, `LKeyword` and `LSymbol`.
+;; Literal value for equality and range tests:
+;; - `LInt`: integer literal or `char` code point.
+;; - `LNumber`: non-integer numeric literal with canonical equality key (`1.0` == `1.00`) and raw text.
+;; - `LString`, `LKeyword`, `LSymbol`: string, keyword, and symbol literals.
 (type (: Literal (Union (: LInt bigint)
                         (: LNumber string string)
                         (: LString string)
                         (: LKeyword Symbol)
                         (: LSymbol Symbol))))
 
-;; A test with two outcomes:
-;; - `TRange`: the value compares with each bound by its operator.
-;; - `TLength`: a vector's or an array's length is `n`, or at least `n`
-;;   (`exact?` false).
-;; - `TType`: the value is of the .NET type named.
+;; Binary predicate test:
+;; - `TRange`: all `(op, bound)` comparisons hold.
+;; - `TLength`: vector/array length equals `n` (`exact?` true) or is at least `n` (`exact?` false).
+;; - `TType`: runtime .NET type check for the named type.
 (type (: Test (Union (: TRange (List (Tuple string Literal)))
                      (: TLength bool int)
                      (: TType string))))
 
-;; - `DLeaf`: clause `clause` matches, with its names bound to the
-;;   occurrences given.
-;; - `DGuard`: with those names bound, clause `clause`'s guard; when it
-;;   fails, the decision given.
-;; - `DView`: the view whose result is the occurrence given is called, then
-;;   the decision given.
-;; - `DSwitch`: a branch per case of a union (`Option`, `Result`, a list's
-;;   `Cons` and `Nil`, `bool`'s `true` and `false`, or a declared one), in
-;;   the union's order, and the branch for the other cases. No other branch
-;;   is given when the cases cover the union, and then the last case needs
-;;   no test.
-;; - `DLiteral`: a branch per literal, and the branch for any other value.
-;; - `DTest`: a test, the branch where it holds and the one where it fails.
-;; - `DFail`: no clause matches.
-;; Each but `DFail` holds its number first (`decision-number`): equal
-;; decisions of one tree have the same number, and others different ones.
+;; Decision tree node. Every variant except `DFail` carries a structural hash-cons
+;; ID as its first field (`decision-number`), so identical subtrees share an ID:
+;; - `DLeaf`: clause `clause` matches with the given variable bindings.
+;; - `DGuard`: evaluates clause `clause`'s guard with the given bindings; falls back to `else` on failure.
+;; - `DView`: evaluates the view for `occ`, then continues to `next`.
+;; - `DSwitch`: switches on union cases in declaration order; `other` is `None` when exhaustive
+;;   (allowing the last case to be emitted without a test).
+;; - `DLiteral`: switches on literal values with a default fallback branch.
+;; - `DTest`: branches on a `Test` predicate (`yes` / `no`).
+;; - `DFail`: no clause matched.
 (type-rec
   (: Decision (Union (: DLeaf int int (List (Tuple Symbol Occ)))
                      (: DGuard int int (List (Tuple Symbol Occ)) TypedExpr Decision)
@@ -143,7 +125,7 @@
                      (: DTest int Occ Test Decision Decision)
                      DFail)))
 
-;; The number of `d` in its tree; -1 for `DFail`.
+;; Returns the structural node ID of `d`, or -1 for `DFail`.
 (: (-> Decision int))
 (defun (decision-number d)
   (match d
@@ -155,11 +137,11 @@
     ((DTest n _ _ _ _) n)
     (DFail -1)))
 
-;; A match's tree, and the occurrence that is the matched value.
+;; Compiled match decision tree paired with the root scrutinee occurrence.
 (type (: MatchTree (Record (: root Occ)
                            (: decision Decision))))
 
-;; The number of nodes of `d`.
+;; Returns the total number of nodes in decision tree `d`.
 (: (-> Decision int))
 (defun (tree-size d)
   (match d
@@ -183,7 +165,7 @@
     ((DTest _ _ _ yes no) (+ 1 (tree-size yes) (tree-size no)))
     (DFail 1)))
 
-;; `a` as text, the same for the same access.
+;; Returns a canonical string key for `a`.
 (: (-> Access string))
 (defun (access-key a)
   (match a
@@ -200,8 +182,7 @@
     ((ACast t) (string-append "cast " t))
     ((AView n _) (string-append "view " (int->string n)))))
 
-;; The key of the occurrence read from the occurrence numbered `parent` by
-;; `a`: equal where `access-key` is equal, without building the text.
+;; Returns a tuple key for `(parent-id, access)`, avoiding string allocation.
 (: (-> int Access (Tuple int int int string)))
 (defun (child-key parent a)
   (match a
@@ -218,7 +199,7 @@
     ((ACast t) (Tuple parent 10 0 t))
     ((AView n _) (Tuple parent 11 n ""))))
 
-;; `l` as text, the same for equal literals.
+;; Returns a canonical string key for literal `l`.
 (: (-> Literal string))
 (defun (literal-key l)
   (match l
@@ -232,20 +213,17 @@
 ;; Unions
 ;; ---------------------------------------------------------------------------
 
-;; `t` as it is at run time: its metavariables solved, an associated type
-;; projected out of a known type reduced to the type the impl gives it,
-;; and its newtypes erased.
-;; - A scrutinee whose type is still a projection, such as a loop's
-;;   `(assoc Iterable elem (List T))` in an unannotated local function,
-;;   needs the reduction for its union's cases to be known.
+;; Resolves `t` to its runtime representation: follows solved metavariables,
+;; reduces associated type projections (e.g., `(assoc Iterable elem (List T))`),
+;; and erases newtypes.
 (: (-> Cells Registry HMType HMType))
 (defun (runtime-type c reg t)
   (match (followed c t)
     ((TAssoc _ _ _ _) (erase-newtypes reg (followed c (prune (make-checker c) reg t))))
     (f (erase-newtypes reg f))))
 
-;; The cases of the union `t` (`Option`, `Result`, a list, `bool`, or a
-;; declared one), in order, or `None` for a type whose cases are not known.
+;; Returns the ordered case names of union `t` (`Option`, `Result`, `List`, `bool`,
+;; or declared union), or `None` if unknown.
 (: (-> Cells Registry HMType (Option (List Symbol))))
 (defun (signature-of c reg t)
   (match (runtime-type c reg t)
@@ -261,9 +239,9 @@
           (None None)))))
     (_ None)))
 
-;; The case of the union `key` that is `null` at run time, if it has one: a
-;; declared union that is classes, with one case that carries nothing and
-;; one at least that carries something (`TypedAST.nullCaseOf`).
+;; Returns the case of union `key` represented as `null` at runtime, if any:
+;; a non-struct declared union with exactly one nullary case and at least one
+;; payload-carrying case.
 (: (-> Registry Symbol (Option Symbol)))
 (defun (null-case-of reg key)
   (if (or (list-contains? (list "Option" "Result" "Syntax" "CancelReason" "List")
@@ -282,10 +260,8 @@
            (_ None)))
         (None None))))
 
-;; Whether the union `key`'s cases carry the tag `__Tag`, their index in the
-;; declaration, which a `match` over the union switches on
-;; (`Codegen.taggedUnionCases`): a declared union that is classes and has no
-;; `null` case.
+;; Returns true if union `key` uses an integer `__Tag` field for switching:
+;; a declared class-based union with no `null` case.
 (: (-> Registry Symbol bool))
 (defun (tagged-union? reg key)
   (and (not (list-contains? (list "Option" "Result" "Syntax" "CancelReason" "List")
@@ -296,9 +272,8 @@
          ((Some _) #t)
          (None #f))))
 
-;; Whether the union `t`'s cases are classes at run time, which a value is
-;; read as (`ACase`) to read its fields: a declared union that is not a
-;; struct, or one of the runtime's.
+;; Returns true if union `t`'s cases are represented as classes at runtime
+;; (requiring an `ACase` downcast before field access).
 (: (-> Cells Registry HMType bool))
 (defun (class-case? c reg t)
   (match (runtime-type c reg t)
@@ -311,25 +286,26 @@
 ;; Rows
 ;; ---------------------------------------------------------------------------
 
-;; What a row asks of an occurrence, a test each:
-;; - `NCon`: to be the case `name` of its union, with fields that match.
-;; - `NLit`: to equal the literal.
-;; - `NRange`: to compare with each bound by its operator.
-;; - `NSeq`: to be a vector or an array of the items, and a rest.
-;; - `NType`: to be of the .NET type named, bound to the name the pattern
-;;   given binds, if any.
+;; Refutable pattern requirement on an occurrence:
+;; - `NCon`: union case `name` with sub-patterns for its fields.
+;; - `NLit`: equality with a literal.
+;; - `NRange`: numeric/char range bounds.
+;; - `NSeq`: vector/array element patterns and optional tail pattern.
+;; - `NType`: .NET type test with optional binder pattern.
 (type (: Need (Union (: NCon Symbol (List TypedPattern))
                      (: NLit Literal)
                      (: NRange (List (Tuple string Literal)))
                      (: NSeq (List TypedPattern) (Option TypedPattern))
                      (: NType string (Option TypedPattern)))))
 
-;; A clause, or one alternative of it, as far as the tests so far have
-;; matched it: the tests it still needs, the views still to run with their
-;; inner patterns, the names bound so far, and its guard.
-;; - `path`: the clause and the alternative of each `or` pattern taken, as
-;;   text. With `started`, the number of views the row has run, it names
-;;   the row's next view (`view-occ`).
+;; Active clause (or `or`-pattern alternative) during decision-tree compilation:
+;; - `clause`: 0-based clause index.
+;; - `path` / `started`: alternation path and count of views started so far,
+;;   uniquely identifying the row's next view (`view-occ`).
+;; - `needs`: remaining refutable tests.
+;; - `views`: pending view steps and their inner patterns.
+;; - `binds`: variables bound so far.
+;; - `guard`: optional clause guard expression.
 (type (: Row (Record (: clause int)
                      (: path string)
                      (: started int)
@@ -338,17 +314,14 @@
                      (: binds (List (Tuple Symbol Occ)))
                      (: guard (Option TypedExpr)))))
 
-;; What a test's outcome makes of a need of the occurrence it tests:
-;; - `Holds`: it is met, and opens the patterns given, of parts of the
-;;   occurrence;
-;; - `Fails`: it cannot be met, so its row is dropped;
-;; - `Unknown`: it is still to test.
+;; Effect of a test outcome on a row's `Need`:
+;; - `Holds`: satisfied, introducing sub-patterns on child occurrences.
+;; - `Fails`: contradicted; the row is eliminated.
+;; - `Unknown`: unaffected; the need remains.
 (type (: Verdict (Union (: Holds (List (Tuple Occ TypedPattern))) Fails Unknown)))
 
-;; The state of one match's compilation: its occurrences by parent and
-;; access, the number of the next occurrence, the number of each view by
-;; the row and view it is (`view-occ`), and the number of each decision
-;; made, by its key (`numbered`).
+;; Compilation state for a single match: caches occurrences by `(parent, access)`,
+;; view indices by `(path, started)`, and structural decision IDs by key.
 (type (: Builder (Record (: cells Cells)
                          (: reg Registry)
                          (: occs (MutableMap (Tuple int int int string) Occ))
@@ -356,9 +329,7 @@
                          (: views (MutableMap string int))
                          (: decisions (MutableMap string int)))))
 
-;; The number of the decision `key` describes: its kind, its occurrence,
-;; its test or clause, the names it binds, and its branches' numbers. The
-;; same key gets the same number.
+;; Returns the structural node ID for `key`, assigning a new ID if unseen.
 (: (-> Builder string int))
 (defun (numbered b key)
   (def ds (record-ref b decisions))
@@ -369,7 +340,7 @@
      (mutablemap-set! ds key n)
      n)))
 
-;; The parts of a decision's key.
+;; Key-formatting helpers for structural decision numbering.
 (: (-> Occ string))
 (defun (occ-key o) (int->string (record-ref o id)))
 (: (-> (List (Tuple Symbol Occ)) string))
@@ -431,8 +402,7 @@
          yes
          no))
 
-;; The occurrence read from `parent` by `access`, of type `t`: the same one
-;; for the same parent and access.
+;; Returns the cached child occurrence for `(parent, access)` with type `t`, creating it if needed.
 (: (-> Builder Occ Access HMType Occ))
 (defun (child b parent access t)
   (def key (child-key (record-ref parent id) access))
@@ -444,15 +414,10 @@
      (mutablemap-set! (record-ref b occs) key o)
      o)))
 
-;; The occurrence for the result of the next view of the row `r`, `step`
-;; of `arg`.
-;; - The same row and view, which `path` and `started` name, get the same
-;;   occurrence on every path of the tree. Two branches that go on with
-;;   the same rows then make equal decisions, which share their numbers;
-;;   with a fresh occurrence per view, a `match` whose clauses each run a
-;;   view doubled its tree per clause.
-;; - A path runs each view of a row at most once, so on any one path the
-;;   occurrence is the result of one call.
+;; Returns the occurrence for the next view of row `r` (`step` applied to `arg`).
+;; Keyed by `(path, started)` so equivalent branches share the same view
+;; occurrence and structural decision IDs, avoiding exponential tree blowup.
+;; Each path runs a row's view at most once.
 (: (-> Builder Row Occ TypedExpr HMType Occ))
 (defun (view-occ b r arg step t)
   (def views (record-ref b views))
@@ -469,19 +434,18 @@
 (: (-> Occ Occ bool))
 (defun (same? a b) (= (record-ref a id) (record-ref b id)))
 
-;; `p` with the node `n`.
+;; Returns `p` with its `node` field replaced by `n`.
 (: (-> TypedPattern TPatternNode TypedPattern))
 (defun (with-node p n) (record-set p (node n)))
 
-;; Whether `t` is a newtype, whose constructor is its value.
+;; Returns true if `t` is a newtype (erased at runtime).
 (: (-> Builder HMType bool))
 (defun (newtype? b t)
   (match (followed (record-ref b cells) t)
     ((TCon key _ _) (table-has-key? (record-ref (record-ref b reg) newtypes) key))
     (_ #f)))
 
-;; The list pattern of `items` and `tail` as cases of a list: `Cons` cells
-;; ending in `tail`, or in `Nil`.
+;; Desugars a list pattern (`items` and optional `tail`) into nested `Cons`/`Nil` patterns.
 (: (-> TypedPattern (List TypedPattern) (Option TypedPattern) TypedPattern))
 (defun (list-pattern p items tail)
   (match items
@@ -491,8 +455,7 @@
        (None (with-node p (TPConstruct 'Nil '())))))
     ((Cons h more) (with-node p (TPConstruct 'Cons (list h (with-node p (TPList more tail))))))))
 
-;; The key of a number literal of the type `t` that is not an integer one:
-;; equal for equal values.
+;; Returns a canonical numeric equality key for non-integer literal `text` of type `t`.
 (: (-> HMType string string))
 (defun (number-key t text)
   (def digits (string-replace (literal-digits text) "_" ""))
@@ -507,7 +470,7 @@
          (None text)))
     (_ text)))
 
-;; The literal of the number pattern `text` at the type `t`.
+;; Parses numeric pattern `text` at type `t` into an `LInt` or `LNumber`.
 (: (-> Cells Registry HMType string Literal))
 (defun (number-literal c reg t text)
   (def rt (runtime-type c reg t))
@@ -515,14 +478,14 @@
     ((Tuple (Some _) (Some v)) (LInt v))
     (_ (LNumber (number-key rt text) text))))
 
-;; Whether `t` is `char`.
+;; Returns true if `t`'s runtime type is `Char`.
 (: (-> Cells Registry HMType bool))
 (defun (char-type? c reg t)
   (match (runtime-type c reg t)
     ((TCon n Nil _) (= (symbol->string n) "Char"))
     (_ #f)))
 
-;; The literal of a comparison's bound `p`.
+;; Extracts the `Literal` from a comparison bound pattern `p`.
 (: (-> Cells Registry TypedPattern Literal))
 (defun (bound-literal c reg p)
   (match (record-ref p node)
@@ -530,8 +493,7 @@
     ((TPInt text) (number-literal c reg (record-ref p type) text))
     (_ (LNumber "?" "?"))))
 
-;; The test the refutable pattern `p` of `o` makes, and the occurrence it
-;; makes it of: a `char`'s is of its code point.
+;; Converts refutable pattern `p` on `o` into `(target-occ, need)` (`char` tests target `ACode`).
 (: (-> Builder Occ TypedPattern (Tuple Occ Need)))
 (defun (need-of b o p)
   (defun (code) (child b o ACode uint-type))
@@ -560,9 +522,9 @@
                      (None None)))))
     (_ (Tuple o (NLit (LString "?"))))))
 
-;; `row` with `pending`, patterns of its occurrences, applied: each pattern
-;; that tests nothing binds its names and opens its parts, a view waits, and
-;; any other is a need. An alternation is a row per alternative, in order.
+;; Simplifies `pending` patterns into `row`: irrefutable patterns bind names or
+;; expand into sub-patterns, views are queued, refutable patterns become needs,
+;; and `or` patterns split into one row per alternative.
 (: (-> Builder Row (List (Tuple Occ TypedPattern)) (List Row)))
 (defun (settle b row pending)
   (match pending
@@ -606,8 +568,7 @@
         (then (record-set row (needs (list-append (record-ref row needs)
                                                   (list (need-of b o p)))))))))))
 
-;; The parts of `o`, a value of the case `k`, that the field patterns
-;; `args` match.
+;; Maps union case `k`'s field patterns `args` to child occurrences of `o`.
 (: (-> Builder Occ Symbol (List TypedPattern) (List (Tuple Occ TypedPattern))))
 (defun (fields b o k args)
   (def c (record-ref b cells))
@@ -634,14 +595,13 @@
 ;; Compilation
 ;; ---------------------------------------------------------------------------
 
-;; The needs `row` has of `o`.
+;; Returns all needs in `row` that test occurrence `o`.
 (: (-> Row Occ (List Need)))
 (defun (needs-at row o)
   {listing nd (:for (Tuple x nd) (record-ref row needs)) (:when (same? x o))})
 
-;; `rows` after a test of `o` whose outcome makes `decide` of each need of
-;; `o`: a row with a need that fails is dropped, and one that holds is
-;; replaced by the patterns it opens.
+;; Refines `rows` after testing `o`: drops rows with any `Fails` verdict and
+;; settles sub-patterns from `Holds` verdicts.
 (: (-> Builder Occ (-> Need Verdict) (List Row) (List Row)))
 (defun (refine b o decide rows)
   {listing
@@ -664,7 +624,7 @@
    (:subloop)
    (:for r2 (settle b (record-set r (needs kept)) opened))})
 
-;; The occurrence the first row `r` needs that most of `rows` need.
+;; Heuristic: picks the occurrence needed by `r` that appears in the most rows.
 (: (-> Row (List Row) Occ))
 (defun (pick r rows)
   (: (-> Occ int))
@@ -679,7 +639,7 @@
        => best))
     (Nil (fail "pick: a row with no needs"))))
 
-;; Whether the literal `l` meets each of `bounds`, where both are known.
+;; Checks whether integer literal `l` satisfies all integer `bounds`, returning `None` if non-integer.
 (: (-> Literal (List (Tuple string Literal)) (Option bool)))
 (defun (in-range? l bounds)
   (match l
@@ -699,13 +659,13 @@
        => r))
     (_ None)))
 
-;; `bounds` as text, the same for the same bounds.
+;; Returns a canonical string key for range `bounds`.
 (: (-> (List (Tuple string Literal)) string))
 (defun (bounds-key bounds)
   (string-join-list {listing (string-append/3 op " " (literal-key l)) (:for (Tuple op l) bounds)}
                     ", "))
 
-;; The tree of `rows`, the clauses still in play, in order.
+;; Compiles the active `rows` into a `Decision` tree.
 (: (-> Builder (List Row) Decision))
 (defun (compile b rows)
   (match rows
@@ -728,8 +688,7 @@
           (None (leaf b (record-ref r clause) (record-ref r binds)))))
        (_ (branch b r rows))))))
 
-;; The test of the occurrence `pick` chooses, by the kind of need the first
-;; row `r` has of it.
+;; Dispatches to a test node for the occurrence selected by `pick`.
 (: (-> Builder Row (List Row) Decision))
 (defun (branch b r rows)
   (def o (pick r rows))
@@ -740,7 +699,7 @@
     ((NSeq items tail) (length-test b o (none? tail) (list-length items) rows))
     ((NType t _) (type-test b o t rows))))
 
-;; A branch per case of `o`'s union that a row needs.
+;; Compiles a `DSwitch` on union occurrence `o`.
 (: (-> Builder Occ (List Row) Decision))
 (defun (switch b o rows)
   (def needed
@@ -779,7 +738,7 @@
                                            (_ Unknown)))
                                        rows))))))
 
-;; A branch per literal a row needs `o` to equal.
+;; Compiles a `DLiteral` switch on occurrence `o`.
 (: (-> Builder Occ (List Row) Decision))
 (defun (literals b o rows)
   (def lits
@@ -817,7 +776,7 @@
                                          (_ Unknown)))
                                      rows))))
 
-;; Whether `o` meets `bounds`.
+;; Compiles a `TRange` test on occurrence `o`.
 (: (-> Builder Occ (List (Tuple string Literal)) (List Row) Decision))
 (defun (range-test b o bounds rows)
   (def key (bounds-key bounds))
@@ -837,10 +796,10 @@
           (compile b (refine b o (on #t) rows))
           (compile b (refine b o (on #f) rows))))
 
-;; Whether `o`'s length is `n` (`exact?`), or at least `n`.
+;; Compiles a `TLength` test on sequence occurrence `o`.
 (: (-> Builder Occ bool int (List Row) Decision))
 (defun (length-test b o exact? n rows)
-  ;; The items of a row's sequence pattern, and its rest from item `m` on.
+  ;; Produces a `Holds` verdict opening element occurrences and optional tail slice.
   (: (-> (List TypedPattern) (Option TypedPattern) Verdict))
   (defun (opens items tail)
     (def m (list-length items))
@@ -873,8 +832,7 @@
       (_ Unknown)))
   (tested b o (TLength exact? n) (compile b (refine b o yes rows)) (compile b (refine b o no rows))))
 
-;; Whether `o` is of the .NET type `t`. A row's name for the value as that
-;; type is bound where it holds.
+;; Compiles a `TType` test on `o`, binding any type-test binder to `(ACast t)` on success.
 (: (-> Builder Occ string (List Row) Decision))
 (defun (type-test b o t rows)
   (def cast (child b o (ACast t) (record-ref o type)))
@@ -891,8 +849,7 @@
         (_ Unknown))))
   (tested b o (TType t) (compile b (refine b o (on #t) rows)) (compile b (refine b o (on #f) rows))))
 
-;; The tree of a match of a value of type `t` against `clauses`, each a
-;; pattern and its guard, tried in order.
+;; Compiles a match of scrutinee type `t` against `(pattern, guard)` `clauses` into a `MatchTree`.
 (: (-> Cells Registry HMType (List (Tuple TypedPattern (Option TypedExpr))) MatchTree))
 (defun (compile-match c reg t clauses)
   (def b
