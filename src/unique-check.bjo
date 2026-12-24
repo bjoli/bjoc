@@ -91,6 +91,7 @@
                       (: names (Map int string) #:mutable)
                       (: next int #:mutable)
                       (: follow-params bool #:mutable)
+                      (: reg Registry)
                       (: modes-of (-> Symbol bool Modes))
                       (: unlike-any? (-> HMType bool))
                       (: newtype? (-> Symbol bool))
@@ -229,9 +230,6 @@
 (: (-> Flow TypedExpr (Option int) string))
 (defun (value-name fl e cell)
   (match (typed-node e)
-    ;; The parameter of an import that is used as a function value.
-    ((TIdent n _) #:when (string-starts-with? (symbol->string n) "__foreign")
-     "the argument of a function value")
     ((TIdent n _) (quoted (base-name (symbol->string (written-name-of n)))))
     (_
      (match cell
@@ -331,8 +329,15 @@
     ((Tuple "Bjolang.Runtime.BjoArray" _) (modes (list MLent MLent MLent MLent MLent) MPlain))
     (_ no-modes)))
 
-;; Methods of the prelude's own implementations for `Array`, and the result of
-;; `arraying`.
+;; The modes of a trait's method, for every implementation.
+(: (-> Registry Symbol Symbol Modes))
+(defun (trait-modes reg trait method)
+  (match (map-try-ref (record-ref reg traits) trait)
+    ((Some info) (option-ref-or (map-try-ref (record-ref info modes) method) no-modes))
+    (None no-modes)))
+
+;; Methods whose trait says nothing: the prelude's own implementations for
+;; `Array`, and the result of `arraying`.
 (: (-> TraitRef Modes))
 (defun (known-trait-method tref)
   (def method (symbol->string (record-ref tref method)))
@@ -836,6 +841,46 @@
 ;; The check
 ;; ---------------------------------------------------------------------------
 
+;; The array under the cast that a call has where the method takes a span. The
+;; span ends with the call, so what counts is what the import says about its
+;; argument.
+(: (-> TypedExpr TypedExpr))
+(defun (uncast e)
+  (match (typed-node e)
+    ((TCast x _) #:when (array-typed? x) x)
+    (_ e)))
+
+;; The import or trait method that `(fun params body)` was made for, if it takes
+;; a value over. The compiler writes such a function where the name is used as a
+;; value.
+(: (-> Flow (List Symbol) TypedExpr (Option string)))
+(defun (taker-as-value fl params body)
+  (def made?
+    (match params
+      ((Cons p _)
+       (def text (symbol->string p))
+       (or (string-starts-with? text "__foreign") (string-starts-with? text "eta__")))
+      (Nil #f)))
+  (: (-> string Modes (Option string)))
+  (defun (taker member modes)
+    (if (takes-over? modes) (Some (method-name member modes)) None))
+  (if made?
+      (match (typed-node body)
+        ((TForeignStaticCall _ member _ meta) (taker member (meta-modes meta)))
+        ((TDotMethodCall _ member _ meta) (taker member (meta-modes meta)))
+        ((TTraitCall tref _ _)
+         (taker (symbol->string (record-ref tref method))
+                (trait-modes (record-ref fl reg) (record-ref tref trait) (record-ref tref method))))
+        (_ None))
+      None))
+
+(: (-> SrcRange string void))
+(defun (refuse-as-value! r taker)
+  (refuse! r
+           (str taker
+                " takes its argument over, so it has to be called by name and cannot be used as a \
+                 value: the compiler has to see what it takes.")))
+
 ;; Checks `e` and returns the cell of its value, if it has one.
 (: (-> Flow Scope TypedExpr (Option int)))
 (defun (check fl scope e)
@@ -859,10 +904,7 @@
         None)
        (None
         (when (takes-over? ((record-ref fl modes-of) n #f))
-          (refuse! r
-                   (str (written-in-message n)
-                        " takes its argument over, so it has to be called by name and cannot be used \
-                         as a value: the compiler has to see what it takes.")))
+          (refuse-as-value! r (written-in-message n)))
         None)))
     ((TApply target args kw)
      (def kws (keyword-values kw))
@@ -891,18 +933,27 @@
         None)))
     ((TForeignStaticCall _ member args meta)
      (def modes (meta-modes meta))
-     (check-call fl scope (method-name member modes) (fun (_) modes) args Nil r))
+     (check-call fl scope (method-name member modes) (fun (_) modes) (list-map uncast args) Nil r))
     ((TDotMethodCall target member args meta)
      (def modes (meta-modes meta))
-     (check-call fl scope (method-name member modes) (fun (_) modes) (Cons target args) Nil r))
-    ((TTraitCall tref args kw)
      (check-call fl
                  scope
-                 (quoted (symbol->string (record-ref tref method)))
-                 (fun (_) (known-trait-method tref))
-                 args
-                 (keyword-values kw)
+                 (method-name member modes)
+                 (fun (_) modes)
+                 (Cons target (list-map uncast args))
+                 Nil
                  r))
+    ((TTraitCall tref args kw)
+     (check-call
+      fl
+      scope
+      (quoted (symbol->string (record-ref tref method)))
+      (fun (_)
+        (def modes (trait-modes (record-ref fl reg) (record-ref tref trait) (record-ref tref method)))
+        (if (has-modes? modes) modes (known-trait-method tref)))
+      args
+      (keyword-values kw)
+      r))
     ((TArrayMake items) (check-call fl scope "an array literal" (fun (_) makes) items Nil r))
     ((TRecordMake fields)
      (check-call fl scope "a record that stores it" (fun (_) makes) (keyword-values fields) Nil r))
@@ -915,7 +966,11 @@
      (check-kept fl scope (keyword-values fields) "a record that stores it" r)
      (use-name! fl scope n r)
      (Some (new-cell! fl Unique)))
-    ;; A field of a record is not the record. A .NET property can return its
+    ;; A field of a record is not the record.
+    ((TGetField target _)
+     (ignore (check fl scope target))
+     None)
+    ;; The same for a record here, but a .NET property can return its
     ;; object, unless the result is a number or a string.
     ((TDotPropertyGet target name _)
      (def cell (check fl scope target))
@@ -946,6 +1001,9 @@
          (check-kept fl scope (list value) (mutable-name n) r))
      None)
     ((TLambda params body)
+     (match (taker-as-value fl params body)
+       ((Some taker) (refuse-as-value! r taker))
+       (None unit))
      (check-closure fl scope params body "a function that captures it" r)
      None)
     ((TSeq body)
@@ -1192,10 +1250,10 @@
     (_ e)))
 
 ;; A new check of one body. `params` maps each parameter to its first state.
-(: (-> (-> Symbol bool Modes) (-> HMType bool) (-> Symbol bool) (-> HMType bool) (-> Symbol bool)
-       (List (Tuple Symbol CellState))
+(: (-> Registry (-> Symbol bool Modes) (-> HMType bool) (-> Symbol bool) (-> HMType bool)
+       (-> Symbol bool) (List (Tuple Symbol CellState))
        (Tuple Flow Scope (List int))))
-(defun (start-flow modes-of unlike-any? newtype? record? return-only params)
+(defun (start-flow reg modes-of unlike-any? newtype? record? return-only params)
   (def fl
     (Flow (states (map-empty))
           (high (map-empty))
@@ -1206,6 +1264,7 @@
           (names (map-empty))
           (next 0)
           (follow-params #f)
+          (reg reg)
           (modes-of modes-of)
           (unlike-any? unlike-any?)
           (newtype? newtype?)
@@ -1400,7 +1459,8 @@
     (match (mutablemap-try-ref own n)
       ((Some (TDefun _ _ mandatory _ _ _ _ body _))
        (def flow
-         (start-flow modes-of
+         (start-flow reg
+                     modes-of
                      unlike-any?
                      newtype?
                      record?
@@ -1456,31 +1516,33 @@
       ((TIdent n _) (taker? n))
       ((TForeignStaticCall _ _ _ meta) (takes-over? (meta-modes meta)))
       ((TDotMethodCall _ _ _ meta) (takes-over? (meta-modes meta)))
+      ((TTraitCall tref _ _)
+       (takes-over? (trait-modes reg (record-ref tref trait) (record-ref tref method))))
       (_ #f)))
-  ;; `method?`: `d` is in an implementation, where a name is the trait's.
-  (: (-> bool TDecl void))
-  (defun (check-decl method? d)
+  ;; `trait`: that of the implementation `d` is in, whose names are its methods.
+  (: (-> (Option Symbol) TDecl void))
+  (defun (check-decl trait d)
     (match d
       ((TModule _ inner _)
        (loop (:for x inner)
-             (:do (check-decl #f x))))
-      ((TImpl _ _ _ _ _ _ methods _)
+             (:do (check-decl None x))))
+      ((TImpl t _ _ _ _ _ methods _)
        (loop (:for x methods)
-             (:do (check-decl #t x))))
+             (:do (check-decl (Some t) x))))
       (_
        (def written
          (match d
-           ((TDefun n _ _ _ _ _ _ _ _) #:when (not method?)
-            (match (declared-modes n)
-              ((Some m) m)
-              (None no-modes)))
+           ((TDefun n _ _ _ _ _ _ _ _)
+            (match trait
+              ((Some t) (trait-modes reg t n))
+              (None (option-ref-or (declared-modes n) no-modes))))
            (_ no-modes)))
        (when (or (has-modes? written) (any? (fun (e) (exists-expr needs-unique? e)) (decl-exprs d)))
          (recover-with diags
                        "unique"
                        (Some (tdecl-range d))
                        (fun () unit)
-                       #(check-one method? written d))))))
+                       #(check-one (some? trait) written d))))))
   (: (-> bool Modes TDecl void))
   (defun (check-one method? written d)
     (match d
@@ -1492,7 +1554,8 @@
              ((Tuple (Cons _ more) (Cons m ms)) (Cons m (go more ms)))
              ((Tuple (Cons _ more) Nil) (Cons MPlain (go more Nil))))))
        (def (Tuple fl scope cells)
-         (start-flow modes-of
+         (start-flow reg
+                     modes-of
                      unlike-any?
                      newtype?
                      record?
@@ -1506,7 +1569,7 @@
        (def cell (check fl scope body))
        (check-body-modes fl n written modes cells cell body))
       (_
-       (def (Tuple fl scope _) (start-flow modes-of unlike-any? newtype? record? return-only Nil))
+       (def (Tuple fl scope _) (start-flow reg modes-of unlike-any? newtype? record? return-only Nil))
        (loop (:for e (decl-exprs d))
              (:do (ignore (check fl scope e)))))))
   ;; The modes of `n` that other modules see.
@@ -1530,7 +1593,7 @@
                                                                        mandatory)))})))
       (_ written)))
   (loop (:for d decls)
-        (:do (check-decl #f d)))
+        (:do (check-decl None d)))
   (set! arrays-only #t)
   {listing (Tuple n m)
            (:for n (vec-sort-by (fun (a b) (compare (symbol->string a) (symbol->string b)))
