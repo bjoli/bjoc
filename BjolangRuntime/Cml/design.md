@@ -845,6 +845,11 @@ per hop):
     spin limit   70 (default)   30         10         3          0
     CPU / wall   448 / 80       417 / 90   409 / 95   536 / 185  — / 167-184
 
+That was before the scheduler had workers of its own. With them a chain stays
+on its worker, and the limit is 0 by default (`pool-spin-limit`): with 1 to 16
+clients in `bench/service` the wall time is the same or shorter with 0 than
+with 70, and with 1 or 2 clients half the CPU is used.
+
 **A `runnext` slot — measured, not kept.** Built as an experiment: past
 `MaxInlineDepth` a continuation went into a one-item thread-local slot instead of
 the pool, run by the outermost `Dispatch` frame once the stack had unwound; a

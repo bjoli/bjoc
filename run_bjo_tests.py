@@ -1824,13 +1824,20 @@ def test_runtime(work, c):
     c.that("and a runtimeconfig with only the defaults",
            "System.GC.Server" not in runtimeconfig_of(app)
            and "CallCountThreshold" not in runtimeconfig_of(app)
-           and '"System.Runtime.TieredCompilation.CallCountingDelayMs": 0' in runtimeconfig_of(app),
+           and '"System.Runtime.TieredCompilation.CallCountingDelayMs": 0' in runtimeconfig_of(app)
+           and '"System.Threading.ThreadPool.UnfairSemaphoreSpinLimit": 0' in runtimeconfig_of(app),
            runtimeconfig_of(app))
 
     runtime_manifest(app, "(call-counting-delay 100)")
     c.worked("build with .NET's call-counting delay", run_bjo(app, "build"))
     c.that("the delay the manifest gives replaces the default",
            '"System.Runtime.TieredCompilation.CallCountingDelayMs": 100' in runtimeconfig_of(app),
+           runtimeconfig_of(app))
+
+    runtime_manifest(app, "(pool-spin-limit 70)")
+    c.worked("build with .NET's pool spin limit", run_bjo(app, "build"))
+    c.that("the limit the manifest gives replaces the default",
+           '"System.Threading.ThreadPool.UnfairSemaphoreSpinLimit": 70' in runtimeconfig_of(app),
            runtimeconfig_of(app))
 
     runtime_manifest(app, "(call-count-threshold 200)")
@@ -1863,6 +1870,8 @@ def test_runtime(work, c):
     c.says("a count under 1 is refused", run_bjo(app, "build"), "is a whole number from 1")
     runtime_manifest(app, "(call-counting-delay -1)")
     c.says("a delay under 0 is refused", run_bjo(app, "build"), "is a number of milliseconds from 0")
+    runtime_manifest(app, "(pool-spin-limit -1)")
+    c.says("a limit under 0 is refused", run_bjo(app, "build"), "is a whole number from 0")
 
     # The compiler's own flag, in a single-file build.
     lone = work / "lone"
@@ -1894,17 +1903,19 @@ AOT_MAIN = '''(import (std prelude))
 (type (: Named (Record (: name string))))
 (import/extern (process-path (: System.Environment.ProcessPath string #:get)))
 (import/extern (server-gc? (: System.Runtime.GCSettings.IsServerGC bool #:get)))
+(import/extern (app-context (: System.AppContext.GetData (-> string System.Object)))
+               (object-text (: System.Convert.ToString (-> System.Object string))))
 (defun (main)
   (def v (->vec (range 0 100)))
   (def named (record-ref (atomic-ref (make-atomic (Named (name "n")))) name))
   (def up (->list (take 3 (up-from 2147483645))))
   (def down (->list (take 2 (down-from -9223372036854775807L))))
   (def walked (loop (:for x (in-vec v #:from 3 #:to 70)) (:acc s (summing x))))
-  (println #"checks ${named} ${up} ${down} ${walked}")
+  (println #"spin ${(object-text (app-context "System.Threading.ThreadPool.UnfairSemaphoreSpinLimit"))} checks ${named} ${up} ${down} ${walked}")
   (println (str process-path " " (if server-gc? "server" "workstation")))
   0)
 '''
-AOT_CHECKS = "checks n (2147483645 2147483646) (-9223372036854775807) 2412"
+AOT_CHECKS = "spin 0 checks n (2147483645 2147483646) (-9223372036854775807) 2412"
 
 
 def aot_manifest(app, aot, runtime="", cpu="", trim=True):
