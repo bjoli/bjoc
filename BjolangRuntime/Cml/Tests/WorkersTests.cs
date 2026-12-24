@@ -11,6 +11,7 @@
  * availability requirements or notice obligations of Section 3 of the MPL 2.0.
  */
 
+using Bjolang.Runtime;
 using static Bjoml.Tests.Harness;
 
 namespace Bjoml.Tests;
@@ -23,6 +24,7 @@ public static class WorkersTests
         Section("Workers");
         Run("BJO_WORKERS sets the number of workers", ReadsTheCount);
         Run("an invalid BJO_WORKERS gives one worker per processor", IgnoresInvalid);
+        Run("a sync/blocking on a worker does not queue its own wake-up", BlockingSyncWakesItself);
     }
 
     private static void ReadsTheCount()
@@ -38,5 +40,36 @@ public static class WorkersTests
         foreach (var text in new[] { null, "", "0", "-3", "0x0C", "many", "99999999999" })
             AssertEqual(24, Workers.InitialWorkers(text, 24), text ?? "not set");
         AssertEqual(1, Workers.InitialWorkers(null, 0), "never less than one");
+    }
+
+    /// Each read commits on the thread that waits for it, past the inline
+    /// budget. More items than workers: with the wake-ups queued, every pool
+    /// thread waits for one, and the test times out.
+    private static void BlockingSyncWakesItself()
+    {
+        const int items = 100, reads = 40;
+        int read = 0;
+        using var done = new CountdownEvent(items);
+
+        for (int i = 0; i < items; i++)
+        {
+            Scheduler.Enqueue(() =>
+            {
+                try
+                {
+                    for (int k = 0; k < reads; k++)
+                    {
+                        var port = new BjoInputPort(new MemoryStream(new byte[] { 1 }));
+                        Scheduler.InlineBudget = 0;
+                        var got = global::BjolangRuntime.syncdivblocking(BytePorts.ReadBytesEvent(port, 1));
+                        if (got.IsOk) Interlocked.Increment(ref read);
+                    }
+                }
+                finally { done.Signal(); }
+            });
+        }
+
+        done.Wait();
+        AssertEqual(items * reads, read, "every read returned");
     }
 }

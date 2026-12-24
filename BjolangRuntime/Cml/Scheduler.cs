@@ -122,7 +122,27 @@ public static class Scheduler
 
     public static void Enqueue(Action work) => Enqueue(ActionWorkItem.Rent(work));
 
-    public static void Enqueue<T>(Action<T> work, T state) => Enqueue(ActionWorkItem<T>.Rent(work, state));
+    /// <summary>
+    /// Queue a continuation with its value.
+    ///
+    /// The sink of a <c>sync/blocking</c> is not queued but run here:
+    /// - It only wakes the blocked thread, which applies the wraps itself.
+    /// - That thread may be this one, committing its own sync before it parks.
+    ///   Queued, the sink would go to this worker's <c>runnext</c>, which wakes
+    ///   no other worker, and the thread would wait for its own queue.
+    /// - Otherwise the wake-up would need a free pool thread, and there is none
+    ///   when all of them are blocked.
+    /// </summary>
+    public static void Enqueue<T>(Action<T> work, T state)
+    {
+        if (work.Target is IDeferredWrap { WakesThread: true })
+        {
+            work(state);
+            return;
+        }
+
+        Enqueue(ActionWorkItem<T>.Rent(work, state));
+    }
 
     // ---- spawn -------------------------------------------------------------
 

@@ -562,6 +562,13 @@ internal interface IDeferredWrap
     /// sync's own continuation.
     /// </summary>
     void Run();
+
+    /// <summary>
+    /// The commit only wakes a blocked thread, and runs no user code: the sync
+    /// is a <c>sync/blocking</c>. <see cref="Scheduler.Enqueue{T}"/> then
+    /// commits at once.
+    /// </summary>
+    bool WakesThread { get; }
 }
 
 /// <summary>
@@ -578,6 +585,9 @@ internal interface IWrapHost
     /// function directly.
     /// </summary>
     bool TryDefer(IDeferredWrap wrap);
+
+    /// <summary>The syncing side is a blocked thread, not a fiber.</summary>
+    bool IsThread { get; }
 }
 
 /// <summary>
@@ -612,6 +622,8 @@ internal sealed class WrapSink<T, U> : IDeferredWrap
         _mapper = mapper;
         _onSync = onSync;
     }
+
+    public bool WakesThread => _state.WrapHost is { IsThread: true };
 
     public void Commit(T value)
     {

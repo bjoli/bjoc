@@ -153,6 +153,8 @@ public sealed class EventAwaiter<T> : ICriticalNotifyCompletion, IFiberAwaiter, 
         return state;
     }
 
+    bool IWrapHost.IsThread => false;
+
     /// <summary>
     /// Called once by the thread that committed, which then resumes the fiber
     /// with no value yet; and again, from inside the wrap being run by

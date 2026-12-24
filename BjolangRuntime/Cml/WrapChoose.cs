@@ -103,6 +103,8 @@ internal sealed class WrapChooseSink2<T0, T1, R> : IDeferredWrap
         }
     }
 
+    public bool WakesThread => _state.WrapHost is { IsThread: true };
+
     private Action<R> Disarm()
     {
         var k = _onSync!;
@@ -333,6 +335,8 @@ internal sealed class WrapChooseSink3<T0, T1, T2, R> : IDeferredWrap
             }
         }
     }
+
+    public bool WakesThread => _state.WrapHost is { IsThread: true };
 
     private Action<R> Disarm()
     {
@@ -607,6 +611,8 @@ internal sealed class WrapChooseSink4<T0, T1, T2, T3, R> : IDeferredWrap
             }
         }
     }
+
+    public bool WakesThread => _state.WrapHost is { IsThread: true };
 
     private Action<R> Disarm()
     {

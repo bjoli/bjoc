@@ -1585,6 +1585,8 @@ public static partial class BjolangRuntime {
             }
         }
 
+        bool IWrapHost.IsThread => true;
+
         bool IWrapHost.TryDefer(IDeferredWrap wrap) {
             lock (_gate) {
                 if (_deferred is not null) return false;

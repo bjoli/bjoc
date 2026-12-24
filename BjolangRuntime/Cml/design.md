@@ -2348,6 +2348,12 @@ end). Three causes, each measured alone:
   could not run, until another pump stole it: 2 ms for each call. The
   publish of a `sync/blocking` now sets `InBlockingPublish`, and
   `DispatchOwn` runs the sink inline while it is set: 0.8 us.
+  That covered only the events that commit in their publish. A read of a port
+  parks a waiter first and serves it through `InboxWake`, which queued the
+  wake-up all the same: 40 calls of `read-json` in one fiber took 480 ms, and
+  100 such fibers stopped the program. `Scheduler.Enqueue<T>` now runs the
+  sink of any `sync/blocking` at once (`IDeferredWrap.WakesThread`): it runs
+  no user code, and wakes a thread that may be the one that queues it.
 - **The thread parked at once.** `BlockingLanding.Wait` went straight to
   `Monitor.Wait`. It spins first now, as `SemaphoreSlim` does: a round trip
   fiber -> plain thread -> fiber, the thread waiting again at once, went from
