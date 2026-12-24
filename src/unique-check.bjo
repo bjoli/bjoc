@@ -1,0 +1,1111 @@
+;; (bjoc unique-check) — checks that `freeze` is given an array that nothing
+;; else holds, and that the array is not used afterwards.
+;;
+;; - A cell is an array that may be unique. A name maps to at most one cell,
+;;   and `(def b a)` gives a cell a second name.
+;; - A cell is `Unique`, a `Parameter` (the caller may hold it), `Held`
+;;   (something may hold it) or `Gone` (given to `freeze`). A state only moves
+;;   down that list.
+;; - A value without a cell may be held by anything.
+;; - A local function called by name has a `Summary`: what a call does to its
+;;   parameters and to the cells it uses from outside. Recursive functions are
+;;   checked until their summaries are stable.
+;; - An operation that this module does not know is assumed to keep its
+;;   arguments.
+;;
+;; Runs before inlining, on the program as written. Declarations that do not
+;; name `freeze` are skipped. The rules are in unique-design.org.
+
+(export check-unique)
+
+(import (std prelude))
+(import (bjoc names))
+(import (bjoc types))
+(import (std mutable map))
+(import (bjoc registry))
+(import (bjoc reroot-table))
+(import (bjoc env))
+(import (bjoc typed-ast))
+(import (bjoc typed-visit))
+(import (bjoc diagnostics))
+(import (only (bjoc ast) SrcRange ImportAlias))
+(import (only (bjoc fail) fail! format-pos))
+(import (only (bjoc unify) Checker))
+(import (only (bjoc ast-util) base-name))
+(import (only (bjoc loop-desugar) guard-binding?))
+(import (only (bjoc naming) qualified-binding))
+(import (only (bjoc prelude) prelude-env))
+(import (only (bjoc must-use) return-only-generics))
+(import (only (bjoc effect-graph) written-name-of))
+
+;; ---------------------------------------------------------------------------
+;; States
+;; ---------------------------------------------------------------------------
+
+;; `Held` and `Gone` say what took the array, and where.
+(type (: CellState (Union Unique
+                          Parameter
+                          (: Held string SrcRange)
+                          (: Gone string SrcRange))))
+
+(type (: States (Map int CellState)))
+
+;; Where one path of the program ends. `dead`: the path does not continue.
+;; `cell`: the cell of the path's value, if it has one.
+(type (: Out (Record (: states States)
+                     (: dead bool)
+                     (: cell (Option int)))))
+
+;; What a call of a local function does.
+;; - `params`: the cells that stand for the parameters.
+;; - `uses`: the outer cells the function uses.
+;; - `out`: the states after a call. `ever` has the states that a call can
+;;   reach, also on a path that raises.
+;; - `exits`: the paths that leave through a `with-return` outside.
+(type (: Summary (Record (: params (List int))
+                         (: uses (Map int SrcRange))
+                         (: out Out)
+                         (: ever States)
+                         (: exits (Map Symbol Out)))))
+
+(type (: Entry (Union (: Cell int)
+                      (: Local Summary))))
+(type (: Scope (Map Symbol Entry)))
+
+;; The state of the check at the current point of the program.
+;; - `high`: the join of every state since the innermost `try` began.
+;; - `labels`: the states at the start of each open `with-return`.
+(type (: Flow (Record (: states States #:mutable)
+                      (: high States #:mutable)
+                      (: dead bool #:mutable)
+                      (: uses (Map int SrcRange) #:mutable)
+                      (: exits (Map Symbol Out) #:mutable)
+                      (: labels (Map Symbol States) #:mutable)
+                      (: names (Map int string) #:mutable)
+                      (: next int #:mutable)
+                      (: identity (-> Symbol string))
+                      (: return-only (-> Symbol bool)))))
+
+(: (-> CellState int))
+(defun (rank s)
+  (match s
+    (Unique 0)
+    (Parameter 1)
+    ((Held _ _) 2)
+    ((Gone _ _) 3)))
+
+(: (-> CellState CellState CellState))
+(defun (worse a b)
+  (if (> (rank b) (rank a)) b a))
+
+(: (-> States int CellState))
+(defun (state-in states c)
+  (match (map-try-ref states c)
+    ((Some s) s)
+    (None Unique)))
+
+(: (-> States int CellState States))
+(defun (raise-state states c s)
+  (map-set states c (worse (state-in states c) s)))
+
+(: (-> States States States))
+(defun (join-states a b)
+  (loop (:for (Tuple c s) b)
+        (:acc out (folding a (raise-state out c s)))
+    => out))
+
+;; Returns the entries of `after` that are worse than in `before`.
+(: (-> States States States))
+(defun (changed-from before after)
+  (loop (:for (Tuple c s) after)
+        (:acc out (folding (: (map-empty) States)
+                           (if (> (rank s) (rank (state-in before c))) (map-set out c s) out)))
+    => out))
+
+(: (-> Flow int CellState void))
+(defun (set-state! fl c s)
+  (record-set! fl (states (raise-state (record-ref fl states) c s))
+                  (high (raise-state (record-ref fl high) c s))))
+
+(: (-> Flow CellState int))
+(defun (new-cell! fl s)
+  (def c (record-ref fl next))
+  (record-set! fl (next (+ c 1)))
+  (record-set! fl (states (map-set (record-ref fl states) c s))
+                  (high (map-set (record-ref fl high) c s)))
+  c)
+
+(: (-> Flow (Option int) Out))
+(defun (out-now fl cell)
+  (Out (states (record-ref fl states)) (dead (record-ref fl dead)) (cell cell)))
+
+(: (-> Flow Out (Option int)))
+(defun (continue-from! fl out)
+  (record-set! fl (states (record-ref out states)) (dead (record-ref out dead)))
+  (record-ref out cell))
+
+;; Joins paths that all began in `before`.
+;; - The value has a cell when every path gives the same one, or when every
+;;   path gives one that was made on that path.
+;; - Otherwise each path's cell is `Held`: the joined value is one of them.
+(: (-> Flow SrcRange States (List Out) Out))
+(defun (join-outs fl r before outs)
+  (def live {listing o (:for o outs) (:when (not (record-ref o dead)))})
+  (match live
+    (Nil
+     (Out (states (loop (:for o outs)
+                        (:acc s (folding before (join-states s (record-ref o states))))
+                    => s))
+          (dead #t)
+          (cell None)))
+    ((Cons only Nil) only)
+    ((Cons first rest)
+     (def states
+       (loop (:for o rest)
+             (:acc s (folding (record-ref first states) (join-states s (record-ref o states))))
+         => s))
+     (def cells {listing c (:for o live) (:when-let (Some c) (record-ref o cell))})
+     (def every? (= (list-length cells) (list-length live)))
+     (cond
+       ((list-empty? cells) (Out (states states) (dead #f) (cell None)))
+       ((and every? (all? (fun (c) (= c (list-head cells))) cells))
+        (Out (states states) (dead #f) (cell (Some (list-head cells)))))
+       ((and every? (all? (fun (c) (none? (map-try-ref before c))) cells))
+        (def c (record-ref fl next))
+        (record-set! fl (next (+ c 1)))
+        (def s
+          (loop (:for x cells)
+                (:acc s (folding Unique (worse s (state-in states x))))
+            => s))
+        (Out (states (map-set states c s)) (dead #f) (cell (Some c))))
+       (else
+        (def held (Held "a value that a branch chooses" r))
+        (Out (states (loop (:for x cells)
+                           (:acc s (folding states (raise-state s x held)))
+                       => s))
+             (dead #f)
+             (cell None)))))))
+
+;; ---------------------------------------------------------------------------
+;; Errors
+;; ---------------------------------------------------------------------------
+
+(: (-> SrcRange string void))
+(defun (refuse! r text)
+  (fail! (str "Type Error at " (format-pos r) ": " text)))
+
+(: (-> string string))
+(defun (quoted s)
+  (string-append/3 "`" s "`"))
+
+(: (-> SrcRange string))
+(defun (at-line r)
+  (string-append "at line " (int->string (.-StartLine r))))
+
+;; The name of a local function in a message. `loop` makes its own.
+(: (-> Symbol string))
+(defun (callee-name n)
+  (def text (base-name (symbol->string n)))
+  (if (or (= text "looplevel") (= text "loopexit")) "the loop" (quoted text)))
+
+(: (-> Flow int string))
+(defun (cell-name fl c)
+  (match (map-try-ref (record-ref fl names) c)
+    ((Some n) (quoted n))
+    (None "this array")))
+
+;; The name `e` was written with, or that of its cell.
+(: (-> Flow TypedExpr (Option int) string))
+(defun (value-name fl e cell)
+  (match (typed-node e)
+    ((TIdent n _) (quoted (base-name (symbol->string (written-name-of n)))))
+    (_
+     (match cell
+       ((Some c) (cell-name fl c))
+       (None "this array")))))
+
+(: (-> string string))
+(defun (needs-unique taker)
+  (string-append taker " needs an array that nothing else holds, and "))
+
+(def copy-advice "\n  Use `array->iarray` for a copy.")
+
+;; Raises when `taker` cannot take the array in `cell` over.
+(: (-> Flow string string (Option int) SrcRange void))
+(defun (require-unique! fl taker name cell r)
+  (match cell
+    (None
+     (refuse! r
+              (str (needs-unique taker) name " is not known to be new."
+                   "\n  An array is new when this function makes it, with `make-array`, \
+                    `iarray->array` or `arraying` for example."
+                   copy-advice)))
+    ((Some c)
+     (match (state-in (record-ref fl states) c)
+       (Unique unit)
+       (Parameter
+        (refuse! r
+                 (str (needs-unique taker) name " is a parameter, which the caller may hold."
+                      copy-advice)))
+       ((Held what at)
+        (refuse! r
+                 (str (needs-unique taker) name " may be shared since " what " " (at-line at) "."
+                      copy-advice)))
+       ((Gone what at) (refuse-gone! name what at r))))))
+
+(: (-> string string SrcRange SrcRange void))
+(defun (refuse-gone! name what at r)
+  (refuse! r
+           (str name " was given away by " what " " (at-line at)
+                ", and cannot be used after that.\n  Use the value that " what " returned.")))
+
+(: (-> Flow string int SrcRange void))
+(defun (require-present! fl name c r)
+  (match (state-in (record-ref fl states) c)
+    ((Gone what at) (refuse-gone! name what at r))
+    (_ unit)))
+
+;; ---------------------------------------------------------------------------
+;; Known operations
+;; ---------------------------------------------------------------------------
+
+;; What an operation does with its arguments and which result it has.
+;; - `Lends`: keeps no argument.
+;; - `LendsFirst`: keeps any argument but the first.
+;; - `Keeps`: may keep each of them.
+(type (: Holding (Union Lends LendsFirst Keeps)))
+(type (: Known (Record (: holding Holding)
+                       (: fresh bool))))
+
+(def unknown-op (Known (holding Keeps) (fresh #f)))
+(def lends (Known (holding Lends) (fresh #f)))
+(def lends-first (Known (holding LendsFirst) (fresh #f)))
+(def makes (Known (holding Keeps) (fresh #t)))
+(def copies (Known (holding Lends) (fresh #t)))
+
+(def freeze-identity (qualified-binding "BjoMod.std.prelude.core" "freeze"))
+(def std-array-prefix (qualified-binding "BjoMod.std.array" ""))
+
+;; Functions by identity (`name-identities`). Those of `(std array)` keep no
+;; array.
+(: (-> string Known))
+(defun (known-function identity)
+  (match identity
+    ("array-ref" lends)
+    ("array-length" lends)
+    ("array->vec" lends)
+    ("subarray->vec" lends)
+    ("array-set!" lends-first)
+    ("make-array" makes)
+    ("array-resize" copies)
+    (_
+     (cond
+       ((not (string-starts-with? identity std-array-prefix)) unknown-op)
+       ((string-ends-with? identity "::array-fill!") lends-first)
+       (else lends)))))
+
+;; .NET methods. `FromArray`, `FromSubarray` and the vec conversions copy.
+(: (-> string string Known))
+(defun (known-method cls member)
+  (match (Tuple cls member)
+    ((Tuple "Bjolang.Runtime.IArrayModule" "FromArray") lends)
+    ((Tuple "Bjolang.Runtime.IArrayModule" "FromSubarray") lends)
+    ((Tuple "Bjolang.Runtime.IArrayModule" "ToArray") makes)
+    ((Tuple "Bjolang.Runtime.Spans" "ToArray") makes)
+    ((Tuple "BjolangRuntime" "vecsubgtarray") makes)
+    ((Tuple "Bjolang.Runtime.BjoArray" "Copy") lends)
+    (_ unknown-op)))
+
+;; Methods of the prelude's own implementations for `Array`, and the result of
+;; `arraying`.
+(: (-> TraitRef Known))
+(defun (known-trait-method tref)
+  (def method (symbol->string (record-ref tref method)))
+  (match (Tuple (symbol->string (record-ref tref trait)) (record-ref tref resolved))
+    ((Tuple "Refable" (Some (Tuple "Array" _))) lends)
+    ((Tuple "Collection" (Some (Tuple "Array" _))) lends)
+    ((Tuple "Settable!" (Some (Tuple "Array" _))) lends-first)
+    ((Tuple "Iterable" (Some (Tuple "Array" _)))
+     (if (or (string-starts-with? method "iterable-") (= method "count")) lends unknown-op))
+    ((Tuple "Collector" (Some (Tuple "BjoMod.std.prelude.core__Arraying" _)))
+     (if (= method "collector-finish") makes unknown-op))
+    (_ unknown-op)))
+
+;; ---------------------------------------------------------------------------
+;; Expressions
+;; ---------------------------------------------------------------------------
+
+(: (-> Scope Symbol (Option int) Scope))
+(defun (bind-cell scope n cell)
+  (match cell
+    ((Some c) (map-set scope n (Cell c)))
+    (None (map-remove scope n))))
+
+(: (-> Scope (List Symbol) Scope))
+(defun (unbind scope names)
+  (loop (:for n names)
+        (:acc s (folding scope (map-remove s n)))
+    => s))
+
+;; Gives cell `c` the name `n` in messages, unless it has one or `n` is
+;; generated.
+(: (-> Flow Symbol int void))
+(defun (name-cell! fl n c)
+  (def text (base-name (symbol->string n)))
+  (unless (or (string-starts-with? text "loop") (some? (map-try-ref (record-ref fl names) c)))
+    (record-set! fl (names (map-set (record-ref fl names) c text)))))
+
+(: (-> Flow (Option int) string SrcRange void))
+(defun (hold! fl cell what r)
+  (match cell
+    ((Some c) (set-state! fl c (Held what r)))
+    (None unit)))
+
+;; Checks `es` in order and returns their cells. A cell that a later one gave
+;; away is an error, as all of them are used after the last is evaluated.
+(: (-> Flow Scope (List TypedExpr) (List (Option int))))
+(defun (check-all fl scope es)
+  (def cells {listing (check fl scope e) (:for e es)})
+  (loop (:for e es)
+        (:for cell cells)
+        (:when-let (Some c) cell)
+        (:do (require-present! fl (value-name fl e cell) c (typed-range e))))
+  cells)
+
+;; Checks `es` as operands of something that may keep them.
+(: (-> Flow Scope (List TypedExpr) string SrcRange void))
+(defun (check-kept fl scope es what r)
+  (loop (:for cell (check-all fl scope es))
+        (:do (hold! fl cell what r))))
+
+;; Checks an operation in the tables above, and returns its result's cell.
+(: (-> Flow Scope Known (List TypedExpr) (List TypedExpr) string SrcRange (Option int)))
+(defun (check-known fl scope op args kws what r)
+  (def cells (check-all fl scope (list-append args kws)))
+  (def kept
+    (match (record-ref op holding)
+      (Lends Nil)
+      (LendsFirst (if (list-empty? cells) Nil (list-tail cells)))
+      (Keeps cells)))
+  (loop (:for cell kept)
+        (:do (hold! fl cell what r)))
+  (if (record-ref op fresh) (Some (new-cell! fl Unique)) None))
+
+(: (-> (List (Tuple Symbol TypedExpr)) (List TypedExpr)))
+(defun (keyword-values kws)
+  {listing x (:for (Tuple _ x) kws)})
+
+;; Runs `body` with `scope` where a pattern has bound its names to parts of
+;; the value in `cell`.
+(: (-> Flow Scope TypedPattern (Option int) Scope))
+(defun (bind-pattern fl scope p cell)
+  (: (-> Scope (List TypedPattern) (Option int) Scope))
+  (defun (bind-each scope ps cell)
+    (loop (:for q ps)
+          (:acc s (folding scope (bind-pattern fl s q cell)))
+      => s))
+  (: (-> (Option TypedPattern) (List TypedPattern)))
+  (defun (rest-of rest)
+    (match rest
+      ((Some q) (list q))
+      (None Nil)))
+  (match (record-ref p node)
+    ((TPIdent n) (bind-cell scope n cell))
+    ((TPAs q n) (bind-pattern fl (bind-cell scope n cell) q cell))
+    ((TPTypeTest _ (Some n)) (bind-cell scope n cell))
+    ((TPAnd ps) (bind-each scope ps cell))
+    ((TPOr ps) (bind-each scope ps cell))
+    ((TPList ps rest) (bind-each scope (list-append ps (rest-of rest)) None))
+    ((TPVec ps rest) (bind-each scope (list-append ps (rest-of rest)) None))
+    ((TPArray ps rest) (bind-each scope (list-append ps (rest-of rest)) None))
+    ((TPTuple ps) (bind-each scope ps None))
+    ((TPConstruct _ ps) (bind-each scope ps None))
+    ((TPRecord _ fields) (bind-each scope {listing q (:for (Tuple _ q) fields)} None))
+    ((TPCompare parts) (bind-each scope {listing q (:for (Tuple _ q) parts)} None))
+    ((TPApp view q)
+     (def r (record-ref p range))
+     (hold! fl (check fl scope view) "a pattern" r)
+     (hold! fl cell "a pattern" r)
+     (bind-pattern fl scope q None))
+    (_ scope)))
+
+;; Checks each of `paths` from the current state and joins them.
+(: (-> Flow SrcRange (List (-> (Option int))) (Option int)))
+(defun (check-paths fl r paths)
+  (def before (record-ref fl states))
+  (def was-dead (record-ref fl dead))
+  (def outs
+    {listing (let ()
+               (record-set! fl (states before) (dead was-dead))
+               (out-now fl (path)))
+             (:for path paths)})
+  (continue-from! fl (join-outs fl r before outs)))
+
+;; Checks `body`, which may run at any later time, any number of times.
+;; - The outer cells it names are held from here on.
+;; - What it does to other cells stays inside it.
+(: (-> Flow Scope (List Symbol) TypedExpr string SrcRange void))
+(defun (check-closure fl scope params body what r)
+  (def inner (unbind scope params))
+  (: (-> TypedExpr bool))
+  (defun (hold-names x)
+    (match (typed-node x)
+      ((TIdent n _)
+       (match (map-try-ref inner n)
+         ((Some (Cell c))
+          (use-cell! fl (quoted (base-name (symbol->string n))) c (typed-range x))
+          (hold! fl (Some c) what r))
+         ((Some (Local s)) (hold-uses! fl s n (typed-range x) what))
+         (None unit)))
+      (_ unit))
+    #f)
+  (ignore (exists-expr hold-names body))
+  (def states (record-ref fl states))
+  (def high (record-ref fl high))
+  (def dead (record-ref fl dead))
+  (def uses (record-ref fl uses))
+  (def exits (record-ref fl exits))
+  (def with-params
+    (loop (:for n params)
+          (:acc s (folding inner
+                           (let ((c (new-cell! fl Parameter)))
+                             (name-cell! fl n c)
+                             (map-set s n (Cell c)))))
+      => s))
+  (ignore (check fl with-params body))
+  (record-set! fl (states states) (high high) (dead dead) (uses uses) (exits exits)))
+
+(: (-> Flow string int SrcRange void))
+(defun (use-cell! fl name c r)
+  (require-present! fl name c r)
+  (record-set! fl (uses (map-set (record-ref fl uses) c r))))
+
+;; Marks the outer cells of local function `n` as held by `what`.
+(: (-> Flow Summary Symbol SrcRange string void))
+(defun (hold-uses! fl s n r what)
+  (loop (:for (Tuple c _) (record-ref s uses))
+        (:do (use-cell! fl (cell-name fl c) c r)
+             (hold! fl (Some c) what r))))
+
+;; ---------------------------------------------------------------------------
+;; Local functions
+;; ---------------------------------------------------------------------------
+
+;; Checks the body of a local function from the current state and returns its
+;; summary. The state itself is unchanged: a definition runs nothing.
+;; - The parameters begin as `Unique`. A call checks its arguments against
+;;   what the body did with them.
+(: (-> Flow Scope (List int) LocalFun (List Symbol) TypedExpr Summary))
+(defun (summarize fl scope params fn all-names body)
+  (def before (record-ref fl states))
+  (def high (record-ref fl high))
+  (def dead (record-ref fl dead))
+  (def uses (record-ref fl uses))
+  (def exits (record-ref fl exits))
+  (def start
+    (loop (:for c params)
+          (:acc s (folding before (map-set s c Unique)))
+      => s))
+  (record-set! fl (states start) (high start) (dead #f) (uses (map-empty)) (exits (map-empty)))
+  (def inner
+    (loop (:for n (positional-params fn))
+          (:for c params)
+          (:acc s (folding (unbind scope all-names) (map-set s n (Cell c))))
+      => s))
+  (def cell (check fl inner body))
+  (: (-> Out Out))
+  (defun (changes out)
+    (def after (record-ref out states))
+    (def kept (changed-from before after))
+    (record-set out (states (match (record-ref out cell)
+                              ((Some c) (map-set kept c (state-in after c)))
+                              (None kept)))))
+  (def summary
+    (Summary (params params)
+             (uses (loop (:for (Tuple c r) (record-ref fl uses))
+                         (:when (some? (map-try-ref before c)))
+                         (:acc m (folding (: (map-empty) (Map int SrcRange)) (map-set m c r)))
+                     => m))
+             (out (changes (out-now fl cell)))
+             (ever (changed-from before (record-ref fl high)))
+             (exits (loop (:for (Tuple label out) (record-ref fl exits))
+                          (:acc m (folding (: (map-empty) (Map Symbol Out))
+                                           (map-set m label (changes out))))
+                      => m))))
+  (record-set! fl (states before) (high high) (dead dead) (uses uses) (exits exits))
+  summary)
+
+;; Returns #t if `a` and `b` say the same about a call. A cell made in the
+;; function has a new number each time it is checked. `outer` has the cells
+;; that exist before the function.
+(: (-> States Summary Summary bool))
+(defun (same-summary? outer a b)
+  (def params (record-ref a params))
+  (: (-> int bool))
+  (defun (lasting? c) (or (some? (map-try-ref outer c)) (list-contains? params c)))
+  (: (-> States States bool))
+  (defun (covers? x y)
+    (loop (:for (Tuple c s) y)
+          (:finish (and (lasting? c) (not (= (rank s) (rank (state-in x c))))) #f)
+      => #t))
+  (: (-> States States bool))
+  (defun (same-states? x y) (and (covers? x y) (covers? y x)))
+  (: (-> Out int))
+  (defun (cell-key o)
+    (match (record-ref o cell)
+      (None -1)
+      ((Some c) (if (lasting? c) c (- -2 (rank (state-in (record-ref o states) c)))))))
+  (: (-> Out Out bool))
+  (defun (same-out? x y)
+    (and (= (record-ref x dead) (record-ref y dead))
+         (= (cell-key x) (cell-key y))
+         (same-states? (record-ref x states) (record-ref y states))))
+  (and (same-out? (record-ref a out) (record-ref b out))
+       (same-states? (record-ref a ever) (record-ref b ever))
+       (= (map-length (record-ref a uses)) (map-length (record-ref b uses)))
+       (= (map-length (record-ref a exits)) (map-length (record-ref b exits)))
+       (loop (:for (Tuple label x) (record-ref a exits))
+             (:finish (match (map-try-ref (record-ref b exits) label)
+                        ((Some y) (not (same-out? x y)))
+                        (None #t)) #f)
+         => #t)))
+
+;; The parameters of `fn` that take an argument by position. `params` also has
+;; its keyword and rest parameters. Those get no cell, as a default value or
+;; the caller may hold what they are bound to.
+(: (-> LocalFun (List Symbol)))
+(defun (positional-params fn)
+  (def others
+    (list-append {listing n (:for (Tuple n _ _) (record-ref fn keyword-args))}
+                 (match (record-ref fn rest-arg)
+                   ((Some (Tuple n _)) (list n))
+                   (None Nil))))
+  {listing n (:for n (record-ref fn params)) (:when (not (list-contains? others n)))})
+
+(: (-> Flow (List Symbol) (List int)))
+(defun (param-cells! fl names)
+  {listing (let ((c (record-ref fl next)))
+             (record-set! fl (next (+ c 1)))
+             (name-cell! fl n c)
+             c)
+           (:for n names)})
+
+;; Binds local functions that may call each other. A function is first taken
+;; to return nothing and do nothing, and the group is checked until no summary
+;; changes. A summary only grows, so an error in an early round is an error.
+(: (-> Flow Scope (List (Tuple Symbol LocalFun (List Symbol) TypedExpr)) Scope))
+(defun (bind-functions fl scope group)
+  (def outer (record-ref fl states))
+  (: (-> Scope (List (Tuple Symbol Summary)) Scope))
+  (defun (with-all scope summaries)
+    (loop (:for (Tuple n s) summaries)
+          (:acc sc (folding scope (map-set sc n (Local s))))
+      => sc))
+  (let go ((summaries {listing (Tuple n
+                                      (Summary (params (param-cells! fl (positional-params fn)))
+                                               (uses (map-empty))
+                                               (out (Out (states (map-empty)) (dead #t) (cell None)))
+                                               (ever (map-empty))
+                                               (exits (map-empty))))
+                               (:for (Tuple n fn _ _) group)}))
+    (def inner (with-all scope summaries))
+    (def next
+      {listing (Tuple n (summarize fl inner (record-ref s params) fn names body))
+               (:for (Tuple n fn names body) group)
+               (:for (Tuple _ s) summaries)})
+    (if (loop (:for (Tuple _ a) summaries)
+              (:for (Tuple _ b) next)
+              (:finish (not (same-summary? outer a b)) #f)
+          => #t)
+        (with-all scope next)
+        (go next))))
+
+;; Checks a call of local function `n` and applies its summary.
+(: (-> Flow Scope Symbol Summary (List TypedExpr) (List TypedExpr) SrcRange (Option int)))
+(defun (check-local-call fl scope n s args kws r)
+  (def callee (callee-name n))
+  (def cells (check-all fl scope args))
+  (check-kept fl scope kws callee r)
+  (def before (record-ref fl states))
+  (def uses (record-ref s uses))
+  (def ever (record-ref s ever))
+  (: (-> int int))
+  (defun (times-passed c)
+    (loop (:for cell cells)
+          (:acc k (folding 0 (if (= cell (Some c)) (+ k 1) k)))
+      => k))
+  (: (-> int bool))
+  (defun (takes? c)
+    (match (state-in ever c)
+      ((Gone _ _) #t)
+      (_ #f)))
+  (loop (:for (Tuple c _) uses)
+        (:do (match (state-in before c)
+               ((Gone what at)
+                (refuse! r
+                         (str (cell-name fl c) " was given away by " what " " (at-line at) ", and "
+                              callee " uses it again.")))
+               (_ unit))
+             (record-set! fl (uses (map-set (record-ref fl uses) c r)))
+             (when (takes? c)
+               (require-unique! fl callee (cell-name fl c) (Some c) r)
+               (when (> (times-passed c) 0)
+                 (refuse! r
+                          (str callee " gives " (cell-name fl c)
+                               " away, and it is also an argument of the same call."))))))
+  (loop (:for p (record-ref s params))
+        (:for e args)
+        (:for cell cells)
+        (:when (takes? p))
+        (:do (def name (value-name fl e cell))
+             (require-unique! fl callee name cell (typed-range e))
+             (match cell
+               ((Some c)
+                (when (> (times-passed c) 1)
+                  (refuse! (typed-range e)
+                           (str callee " takes " name
+                                " over, and it is also another argument of the same call.")))
+                (when (some? (map-try-ref uses c))
+                  (refuse! (typed-range e)
+                           (str callee " takes " name " over, and also uses it from outside."))))
+               (None unit))))
+  ;; A parameter's cell stands for the argument's.
+  (: (-> int (Option int)))
+  (defun (argument-of p)
+    (loop (:for q (record-ref s params))
+          (:for cell cells)
+          (:finish (= q p) cell)
+      => None))
+  (: (-> States States))
+  (defun (applied effects)
+    (loop (:for (Tuple c st) effects)
+          (:acc m (folding before
+                           (if (list-contains? (record-ref s params) c)
+                               (match (argument-of c)
+                                 ((Some a) (raise-state m a st))
+                                 (None m))
+                               (raise-state m c st))))
+      => m))
+  (: (-> Out Out))
+  (defun (out-of o)
+    (def states (applied (record-ref o states)))
+    (match (record-ref o cell)
+      ((Some c)
+       (cond
+         ((list-contains? (record-ref s params) c)
+          (Out (states states) (dead (record-ref o dead)) (cell (argument-of c))))
+         ((some? (map-try-ref before c))
+          (Out (states states) (dead (record-ref o dead)) (cell (Some c))))
+         ;; Made in the function: another one for each call.
+         (else
+          (def fresh (record-ref fl next))
+          (record-set! fl (next (+ fresh 1)))
+          (Out (states (map-set states fresh (state-in (record-ref o states) c)))
+               (dead (record-ref o dead))
+               (cell (Some fresh))))))
+      (None (Out (states states) (dead (record-ref o dead)) (cell None)))))
+  (record-set! fl (high (join-states (record-ref fl high) (applied ever))))
+  (loop (:for (Tuple label o) (record-ref s exits))
+        (:do (add-exit! fl r label (out-of o))))
+  (def cell (continue-from! fl (out-of (record-ref s out))))
+  ;; An argument past the parameters is in the rest array.
+  (loop (:for i (up-from (: 0 int)))
+        (:for extra cells)
+        (:when (>= i (list-length (record-ref s params))))
+        (:do (hold! fl extra callee r)))
+  cell)
+
+;; Records a path that leaves through `with-return` `label`.
+(: (-> Flow SrcRange Symbol Out void))
+(defun (add-exit! fl r label out)
+  (def exits (record-ref fl exits))
+  (def live (record-set out (dead #f)))
+  (def joined
+    (match (map-try-ref exits label)
+      ((Some other)
+       (def before
+         (match (map-try-ref (record-ref fl labels) label)
+           ((Some s) s)
+           (None (map-empty))))
+       (join-outs fl r before (list other live)))
+      (None live)))
+  (record-set! fl (exits (map-set exits label joined))))
+
+;; ---------------------------------------------------------------------------
+;; The check
+;; ---------------------------------------------------------------------------
+
+;; Checks `(freeze e)`.
+(: (-> Flow Scope (List TypedExpr) SrcRange void))
+(defun (check-freeze fl scope args r)
+  (loop (:for e args)
+        (:for cell (check-all fl scope args))
+        (:do (require-unique! fl "`freeze`" (value-name fl e cell) cell (typed-range e))
+             (match cell
+               ((Some c) (set-state! fl c (Gone "`freeze`" r)))
+               (None unit)))))
+
+;; Checks `e` and returns the cell of its value, if it has one.
+(: (-> Flow Scope TypedExpr (Option int)))
+(defun (check fl scope e)
+  (def r (typed-range e))
+  (match (typed-node e)
+    ((TIdent n _)
+     (match (map-try-ref scope n)
+       ((Some (Cell c))
+        (use-cell! fl (quoted (base-name (symbol->string n))) c r)
+        (Some c))
+       ((Some (Local s))
+        (loop (:for p (record-ref s params))
+              (:do (match (state-in (record-ref s ever) p)
+                     ((Gone _ _)
+                      (refuse!
+                       r
+                       (str (callee-name n) " takes " (cell-name fl p)
+                            " over, so it has to be called by name and cannot be used as a value.")))
+                     (_ unit))))
+        (hold-uses! fl s n r (callee-name n))
+        None)
+       (None
+        (when (= ((record-ref fl identity) n) freeze-identity)
+          (refuse! r
+                   "`freeze` has to be called by name and cannot be used as a value: the compiler \
+                    has to see which array it takes."))
+        None)))
+    ((TApply target args kw)
+     (def kws (keyword-values kw))
+     (match (typed-node target)
+       ((TIdent n _)
+        (match (map-try-ref scope n)
+          ((Some (Local s)) (check-local-call fl scope n s args kws r))
+          (_
+           (cond
+             ((= ((record-ref fl identity) n) freeze-identity)
+              (check-freeze fl scope args r)
+              None)
+             (else
+              (def name (symbol->string (written-name-of n)))
+              (def cell
+                (check-known fl
+                             scope
+                             (known-function ((record-ref fl identity) n))
+                             args
+                             kws
+                             (quoted (base-name name))
+                             r))
+              (when ((record-ref fl return-only) n)
+                (record-set! fl (dead #t)))
+              cell)))))
+       (_
+        (check-kept fl scope (Cons target (list-append args kws)) "a function value" r)
+        None)))
+    ((TForeignStaticCall cls member args _)
+     (check-known fl scope (known-method cls member) args Nil (quoted member) r))
+    ((TTraitCall tref args kw)
+     (check-known fl
+                  scope
+                  (known-trait-method tref)
+                  args
+                  (keyword-values kw)
+                  (quoted (symbol->string (record-ref tref method)))
+                  r))
+    ((TArrayMake items) (check-known fl scope makes items Nil "an array literal" r))
+    ((TLet n #t fn value body) (check-local-definition fl scope (list (Tuple n #t fn value)) #f body))
+    ((TLetRec bindings body) (check-local-definition fl scope bindings #t body))
+    ((TLet n _ _ value body)
+     (def cell (check fl scope value))
+     (match cell
+       ((Some c) (name-cell! fl n c))
+       (None unit))
+     (check fl (bind-cell scope n cell) body))
+    ((TLetTuple names value body)
+     (check-kept fl scope (list value) "a tuple" r)
+     (check fl (unbind scope names) body))
+    ((TLetMutable n value body)
+     (if (guard-binding? n)
+         (check-guard-value fl scope value)
+         (check-kept fl scope (list value) (mutable-name n) r))
+     (check fl (map-remove scope n) body))
+    ((TSet n value)
+     (if (guard-binding? n)
+         (check-guard-value fl scope value)
+         (check-kept fl scope (list value) (mutable-name n) r))
+     None)
+    ((TLambda params body)
+     (check-closure fl scope params body "a function that captures it" r)
+     None)
+    ((TSeq body)
+     (check-closure fl scope Nil body "a `seq` that captures it" r)
+     None)
+    ((TBjo body _)
+     (check-closure fl scope Nil body "a `bjo` that captures it" r)
+     None)
+    ((THoist body)
+     (check-closure fl scope Nil body "a value kept by the module" r)
+     None)
+    ((TIf c t f)
+     (ignore (check fl scope c))
+     (check-paths fl r (list #(check fl scope t) #(check fl scope f))))
+    ((TWhen c body _)
+     (ignore (check fl scope c))
+     (check-paths fl
+                  r
+                  (list (fun () None) (fun ()
+                                        (ignore (check fl scope body))
+                                        None))))
+    ((TMatch target clauses)
+     (def cell (check fl scope target))
+     (check-clauses fl scope r cell clauses))
+    ((TDefMatch binder scrutinee sequel arms)
+     (def cell (check fl scope scrutinee))
+     (check-paths fl
+                  r
+                  (Cons #(check fl (bind-pattern fl scope binder cell) sequel)
+                        {listing #(check fl
+                                         (bind-pattern fl scope (record-ref a pattern) cell)
+                                         (record-ref a body))
+                                 (:for a arms)})))
+    ((TWithReturn label body)
+     (def before (record-ref fl states))
+     (def labels (record-ref fl labels))
+     (record-set! fl (labels (map-set labels label before)))
+     (def normal (out-now fl (check fl scope body)))
+     (record-set! fl (labels labels))
+     (match (map-try-ref (record-ref fl exits) label)
+       ((Some early)
+        (record-set! fl (exits (map-remove (record-ref fl exits) label)))
+        (continue-from! fl (join-outs fl r before (list normal early))))
+       (None (record-ref normal cell))))
+    ((TReturn label value)
+     (def cell
+       (match value
+         ((Some x) (check fl scope x))
+         (None None)))
+     (add-exit! fl r label (out-now fl cell))
+     (record-set! fl (dead #t))
+     None)
+    ((TTryFinally body cleanup) (check-finally fl scope body cleanup))
+    ((TTryCatch body _)
+     (def high (record-ref fl high))
+     (def dead (record-ref fl dead))
+     (record-set! fl (high (record-ref fl states)))
+     (hold! fl (check fl scope body) "the `Result` of a `try`" r)
+     (def reached (record-ref fl high))
+     (record-set! fl (states reached) (high (join-states high reached)) (dead dead))
+     None)
+    ((TThrow x)
+     (check-kept fl scope (list x) "an exception" r)
+     (record-set! fl (dead #t))
+     None)
+    (_
+     (def children (listbuilder-empty))
+     (iter-children (fun (x) (listbuilder-add! children x)) e)
+     (check-kept fl scope (listbuilder->list children) "a value that stores it" r)
+     None)))
+
+(: (-> Symbol string))
+(defun (mutable-name n)
+  (string-append "the mutable name " (quoted (base-name (symbol->string n)))))
+
+;; Checks the clauses of a `match` on the value in `cell`. A guard that fails
+;; has still run when the next clause is tried.
+(: (-> Flow Scope SrcRange (Option int) (List TMatchClause) (Option int)))
+(defun (check-clauses fl scope r cell clauses)
+  (def before (record-ref fl states))
+  (def was-dead (record-ref fl dead))
+  (def/mutable start before)
+  (def outs
+    {listing (let ()
+               (record-set! fl (states start) (dead was-dead))
+               (def inner (bind-pattern fl scope (record-ref c pattern) cell))
+               (match (record-ref c guard)
+                 ((Some g) (ignore (check fl inner g)))
+                 (None unit))
+               (set! start (join-states start (record-ref fl states)))
+               (record-set! fl (dead was-dead))
+               (out-now fl (check fl inner (record-ref c body))))
+             (:for c clauses)})
+  (continue-from! fl (join-outs fl r before outs)))
+
+;; Checks `body`, then `cleanup` from the join of every state in `body`.
+;; What `cleanup` does is then added to each path out of `body`.
+(: (-> Flow Scope TypedExpr TypedExpr (Option int)))
+(defun (check-finally fl scope body cleanup)
+  (def high (record-ref fl high))
+  (def exits (record-ref fl exits))
+  (record-set! fl (high (record-ref fl states)) (exits (map-empty)))
+  (def out (out-now fl (check fl scope body)))
+  (def inner-exits (record-ref fl exits))
+  (def reached (record-ref fl high))
+  (record-set! fl (states reached) (dead #f) (exits exits))
+  (ignore (check fl scope cleanup))
+  (def done (changed-from reached (record-ref fl states)))
+  (record-set! fl (high (join-states high (record-ref fl high))))
+  (loop (:for (Tuple label o) inner-exits)
+        (:do (add-exit! fl
+                        (typed-range body)
+                        label
+                        (record-set o (states (join-states (record-ref o states) done))))))
+  (record-set! fl (states (join-states (record-ref out states) done))
+                  (dead (or (record-ref out dead) (record-ref fl dead))))
+  (record-ref out cell))
+
+;; A loop's guard cell holds the collection for `iterable-cleanup`. Nothing
+;; else can read it, so storing an array there does not share it.
+(: (-> Flow Scope TypedExpr void))
+(defun (check-guard-value fl scope e)
+  (match (typed-node e)
+    ((TApply _ args _)
+     (loop (:for x args)
+           (:do (check-guard-value fl scope x))))
+    ((TTupleMake items)
+     (loop (:for x items)
+           (:do (check-guard-value fl scope x))))
+    (_ (ignore (check fl scope e)))))
+
+;; Checks `body` with the local functions in `bindings`. Another binding of a
+;; recursive group is kept by the closures that name it.
+(: (-> Flow Scope (List (Tuple Symbol bool LocalFun TypedExpr)) bool TypedExpr (Option int)))
+(defun (check-local-definition fl scope bindings recursive body)
+  (def names {listing n (:for (Tuple n _ _ _) bindings)})
+  (def outside (if recursive (unbind scope names) scope))
+  (def functions
+    {listing (Tuple n fn all-names inner)
+             (:for (Tuple n function? fn value) bindings)
+             (:when function?)
+             (:when-let (TLambda all-names inner) (typed-node value))})
+  (loop (:for (Tuple _ _ fn _) bindings)
+        (:do (check-kept fl
+                         outside
+                         {listing x (:for (Tuple _ _ x) (record-ref fn keyword-args))}
+                         "a default value"
+                         (typed-range body))))
+  (def bound
+    (if recursive
+        (bind-functions fl outside functions)
+        (loop (:for (Tuple n fn all-names inner) functions)
+              (:acc s (folding scope
+                               (map-set s
+                                        n
+                                        (Local (summarize fl
+                                                          scope
+                                                          (param-cells! fl (positional-params fn))
+                                                          fn
+                                                          all-names
+                                                          inner)))))
+          => s)))
+  (loop (:for (Tuple n _ _ value) bindings)
+        (:when (not (any? (fun (f)
+                            (match f
+                              ((Tuple m _ _ _) (= m n))))
+                          functions)))
+        (:do (check-kept fl bound (list value) "a recursive value" (typed-range value))))
+  (check fl bound body))
+
+;; ---------------------------------------------------------------------------
+;; Declarations
+;; ---------------------------------------------------------------------------
+
+;; Returns a function from a name to what it is bound to: `Module_Module::name`
+;; in the module that defines it, or the plain name of a builtin. A renamed,
+;; aliased or re-exported name has the identity of its origin.
+(: (-> Env (-> Symbol string)))
+(defun (name-identities env)
+  (def bindings (record-ref env bindings))
+  (def aliases (record-ref (record-ref env registry) import-aliases))
+  (def builtins (record-ref (prelude-env) bindings))
+  (def known (: (mutablemap) (MutableMap Symbol string)))
+  (: (-> Symbol bool))
+  (defun (builtin? n)
+    (match (Tuple (names-ref bindings n) (names-ref builtins n))
+      ((Tuple (Some b) (Some own)) (eq? b own))
+      (_ #f)))
+  (: (-> Symbol string))
+  (defun (resolve n)
+    (def text (symbol->string n))
+    (match (table-ref aliases n)
+      ((Some a)
+       (def original (record-ref a original-name))
+       (def home (record-ref a origin-module))
+       (cond
+         ((not (string-empty? home)) (qualified-binding home (symbol->string original)))
+         ((= original n) text)
+         (else (resolve original))))
+      (None
+       (cond
+         ((builtin? n) text)
+         ((string-starts-with? text "BjolangRuntime::")
+          (string-drop text (string-length "BjolangRuntime::")))
+         ((string-contains? text "::") text)
+         (else (qualified-binding (record-ref env current-module) text))))))
+  (fun (n)
+    (match (mutablemap-try-ref known n)
+      ((Some id) id)
+      (None
+       (def id (resolve n))
+       (mutablemap-set! known n id)
+       id))))
+
+;; Returns #f for most names that are not `freeze`, without building the name's
+;; identity. Runs on every name in a module.
+(: (-> (Table Symbol ImportAlias) Symbol bool))
+(defun (may-be-freeze? aliases n)
+  (match (table-ref aliases n)
+    ((Some a)
+     (or (= (record-ref a original-name) 'freeze) (string-empty? (record-ref a origin-module))))
+    (None (string-ends-with? (symbol->string n) "freeze"))))
+
+;; Checks every use of `freeze` in `decls`. Each declaration is checked on its
+;; own, and its first error is recorded under `unique`.
+(: (-> Checker Env Diags (List TDecl) void))
+(defun (check-unique ch env diags decls)
+  (def identity (name-identities env))
+  (def aliases (record-ref (record-ref env registry) import-aliases))
+  (: (-> Symbol bool))
+  (defun (freeze? n)
+    (and (may-be-freeze? aliases n) (= (identity n) freeze-identity)))
+  (def return-only (return-only-generics ch env))
+  (: (-> TypedExpr bool))
+  (defun (names-freeze? e)
+    (match (typed-node e)
+      ((TIdent n _) (freeze? n))
+      (_ #f)))
+  (: (-> TDecl void))
+  (defun (check-decl d)
+    (match d
+      ((TModule _ inner _) (check-decls inner))
+      ((TImpl _ _ _ _ _ _ methods _) (check-decls methods))
+      (_
+       (when (any? (fun (e) (exists-expr names-freeze? e)) (decl-exprs d))
+         (recover-with diags "unique" (Some (tdecl-range d)) (fun () unit) #(check-one d))))))
+  (: (-> (List TDecl) void))
+  (defun (check-decls ds)
+    (loop (:for d ds)
+          (:do (check-decl d))))
+  (: (-> TDecl void))
+  (defun (check-one d)
+    (def fl
+      (Flow (states (map-empty))
+            (high (map-empty))
+            (dead #f)
+            (uses (map-empty))
+            (exits (map-empty))
+            (labels (map-empty))
+            (names (map-empty))
+            (next 0)
+            (identity identity)
+            (return-only return-only)))
+    (def params
+      (match d
+        ((TDefun _ _ mandatory _ _ _ _ _ _) {listing n (:for (Tuple n _) mandatory)})
+        (_ Nil)))
+    (def scope
+      (loop (:for n params)
+            (:acc s (folding (: (map-empty) Scope)
+                             (let ((c (new-cell! fl Parameter)))
+                               (name-cell! fl n c)
+                               (map-set s n (Cell c)))))
+        => s))
+    (loop (:for e (decl-exprs d))
+          (:do (ignore (check fl scope e)))))
+  (check-decls decls))
