@@ -62,6 +62,10 @@ public readonly struct IArray<T> : IEquatable<IArray<T>>, IReadOnlyList<T>
         get => Items[index];
     }
 
+    /// A copy of `count` elements from `start`: the `rest` of an
+    /// `#i[first rest ...]` pattern.
+    public IArray<T> Slice(int start, int count) => new(Items.Slice(start, count));
+
     public ReadOnlySpan<T> AsSpan() => Items.AsSpan();
 
     public ImmutableArray<T>.Enumerator GetEnumerator() => Items.GetEnumerator();
