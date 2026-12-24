@@ -25,6 +25,8 @@ public static class WorkersTests
         Run("BJO_WORKERS sets the number of workers", ReadsTheCount);
         Run("an invalid BJO_WORKERS gives one worker per processor", IgnoresInvalid);
         Run("a sync/blocking on a worker does not queue its own wake-up", BlockingSyncWakesItself);
+        Run("slow inline resumes end a work item's inline budget early", SlowResumesAreQueued);
+        Run("quick inline resumes get the whole budget", QuickResumesRunInline);
     }
 
     private static void ReadsTheCount()
@@ -71,5 +73,48 @@ public static class WorkersTests
 
         done.Wait();
         AssertEqual(items * reads, read, "every read returned");
+    }
+
+    /// The scheduler checks the time at every fourth resume, so three slow
+    /// resumes run inline before the rest are queued.
+    private static void SlowResumesAreQueued()
+        => AssertEqual(3, InlineResumes(() => Thread.Sleep(1)), "resumes run inline");
+
+    /// Retries, because a preempted thread can exceed the time limit. One work
+    /// item that gets the whole budget is enough.
+    private static void QuickResumesRunInline()
+    {
+        int most = 0;
+        for (int i = 0; i < 1000 && most < Scheduler.WorkerInlineBudget; i++)
+            most = Math.Max(most, InlineResumes(() => { }));
+        AssertEqual(Scheduler.WorkerInlineBudget, most, "resumes run inline");
+    }
+
+    /// Dispatches 40 resumes from one work item and returns how many ran inline.
+    private static int InlineResumes(Action resume)
+    {
+        const int resumes = 40;
+        int inline = 0;
+        using var done = new CountdownEvent(resumes + 1);
+
+        Scheduler.Enqueue(() =>
+        {
+            int thread = Environment.CurrentManagedThreadId;
+            bool dispatching = true;
+            for (int i = 0; i < resumes; i++)
+            {
+                Scheduler.Dispatch(() =>
+                {
+                    if (Environment.CurrentManagedThreadId == thread && dispatching) inline++;
+                    resume();
+                    done.Signal();
+                });
+            }
+            dispatching = false;
+            done.Signal();
+        });
+
+        done.Wait();
+        return inline;
     }
 }

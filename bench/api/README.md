@@ -53,9 +53,10 @@ so what the reads return does not depend on the writes.
 
 `--only bjolang-fiber` runs the Bjolang server with another pool: a fiber that
 owns the connections and hands them out through `with-nack`, as in
-`bench/nack`. It is correct, and it is slow here. A send runs a waiting
-receiver inline, on the sender's stack, so the pool's fiber runs the queries of
-the clients that it hands connections to, one at a time.
+`bench/nack`. A send runs a waiting receiver inline, on the sender's stack, so
+the pool's fiber can run the queries of the clients that it hands connections
+to. The scheduler's time limit on inline resumes keeps that short: without it,
+this server did not keep up with 15,000 requests/s.
 
 ## The load
 

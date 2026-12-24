@@ -52,8 +52,8 @@ namespace Bjoml;
 /// FIFO queues are half of it. The other half is that a resume run inline is
 /// the newest work first, and one work item could go on resuming fibers inline
 /// for as long as they kept waking each other. With these queues, each item may
-/// run <see cref="Scheduler.WorkerInlineBudget"/> resumes inline in all, and
-/// past that a resume goes to <c>runnext</c>, so the queue gets its turn.
+/// run <see cref="Scheduler.WorkerInlineBudget"/> resumes inline in all, for
+/// about 20 us, and past that a resume goes to <c>runnext</c>, so the queue gets its turn.
 ///
 /// A <see cref="Pump"/> is a pool work item that binds a worker to the thread
 /// it runs on and runs items until there are none, then gives the worker and

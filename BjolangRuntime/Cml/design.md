@@ -2179,6 +2179,41 @@ of a chain this core runs. `Scheduler.DispatchOwn` queues such a sink
 through `Workers.PushYield`. The A/B against the build before, 50 reps each,
 found no difference in wall, CPU, p99 or p99.9 in any of the four runs.
 
+### A time limit on inline resumes
+
+The inline budget counts resumes, not time. In `bench/service` and
+`bench/nack` a resumed fiber runs for about a microsecond before it parks. In
+`bench/api` it can run an SQL query, and a sender's own reply waited for up to
+32 of them. The pool fiber of `bjolang-fiber` ran its clients' queries one at
+a time, and did not keep up with 15,000 requests/s.
+
+`Scheduler.TakeInline` also ends the budget 20 us after the work item's first
+inline resume. It reads the clock at the first resume and at every fourth, so
+three slow resumes can still run inline. Medians of alternating runs, server
+on 12 threads:
+
+    bench/api                      before            after
+    15,000/s, p99                  4.8 ms            3.4 ms
+    25,000/s, p99                  8.2 ms            4.7 ms
+    25,000/s, CPU a request        318 us            328 us
+    bjolang-fiber 15,000/s, p99    1,543 ms          5.4 ms
+    service, nack: wall            within 3%, on 4 cores and on all
+
+At 25,000/s, 2 of 16 runs after the change had a p99 of 12 and 26 ms. The
+highest of 16 before it was 11 ms. The cause is not known.
+
+Measured and rejected:
+
+- A budget of 4: the same gain here, but `service` and `nack` took up to 17%
+  longer.
+- The clock read at every resume: the reads alone cost `service` and `nack`
+  2-7% on four cores.
+- The clock read first at the fourth resume: `bjolang-fiber` had a p99 of
+  373 ms at 15,000/s.
+- No spinning (`SpinRounds` 0): 80% of the spins in `bench/api` find nothing,
+  and without them a request takes about 27 us less CPU. But 2 of 12 runs at
+  25,000/s had a p99 of 85 and 110 ms. The cause is not known.
+
 ### A full queue spills one entry
 
 A burst of spawns from one fiber fills its worker's queue faster than the

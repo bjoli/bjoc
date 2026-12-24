@@ -14,6 +14,7 @@
 namespace Bjoml;
 
 using System;
+using System.Diagnostics;
 using System.Threading;
 using System.Runtime.CompilerServices;
 
@@ -76,6 +77,42 @@ public static class Scheduler
     /// thread is running. Refilled by <see cref="Workers"/> per item.
     [ThreadStatic]
     internal static int InlineBudget;
+
+    /// <summary>
+    /// Time limit on the inline resumes of one work item, measured from the
+    /// first: 20 us. <see cref="WorkerInlineBudget"/> only limits their number,
+    /// and 32 resumes that each run an SQL query delay the sender by
+    /// milliseconds. See BjolangRuntime/Cml/design.md, "A time limit on inline resumes".
+    /// </summary>
+    private static readonly long s_inlineTicks = Stopwatch.Frequency / 50_000;
+
+    /// Reads the clock at the first resume of a work item and at every fourth.
+    /// Reading it at each resume slowed `bench/service` and `bench/nack` by 2-7%.
+    private const int InlineClockEvery = 4;
+
+    /// Timestamp of the current work item's first inline resume.
+    [ThreadStatic]
+    private static long s_inlineSince;
+
+    /// Takes one resume from the inline budget. Returns false once the budget or
+    /// the time limit is used up, for the rest of the work item.
+    private static bool TakeInline()
+    {
+        int left = --InlineBudget;
+        if (left < 0) return false;
+
+        int taken = WorkerInlineBudget - left;
+        if (taken == 1)
+        {
+            s_inlineSince = Stopwatch.GetTimestamp();
+            return true;
+        }
+
+        if (taken % InlineClockEvery != 0) return true;
+        if (Stopwatch.GetTimestamp() - s_inlineSince < s_inlineTicks) return true;
+        InlineBudget = 0;
+        return false;
+    }
 
     /// True while this thread publishes the events of a <c>sync/blocking</c>:
     /// see <see cref="DispatchOwn{T}"/>.
@@ -253,7 +290,7 @@ public static class Scheduler
     public static void Dispatch(Action action)
     {
         int depth = InlineDepth;
-        if (depth < MaxInlineDepth && (!Workers.Enabled || --InlineBudget >= 0))
+        if (depth < MaxInlineDepth && (!Workers.Enabled || TakeInline()))
         {
             InlineDepth = depth + 1;
             try { action(); }
@@ -272,7 +309,7 @@ public static class Scheduler
     internal static void Dispatch(IResume resume)
     {
         int depth = InlineDepth;
-        if (depth < MaxInlineDepth && (!Workers.Enabled || --InlineBudget >= 0))
+        if (depth < MaxInlineDepth && (!Workers.Enabled || TakeInline()))
         {
             InlineDepth = depth + 1;
             try { resume.Resume(); }
@@ -288,7 +325,7 @@ public static class Scheduler
     internal static void DispatchTaken(IResume resume, bool moreTakers)
     {
         int depth = InlineDepth;
-        if (depth < MaxInlineDepth && (!Workers.Enabled || (--InlineBudget >= 0 && !moreTakers)))
+        if (depth < MaxInlineDepth && (!Workers.Enabled || (TakeInline() && !moreTakers)))
         {
             InlineDepth = depth + 1;
             try { resume.Resume(); }
@@ -319,7 +356,7 @@ public static class Scheduler
     public static void DispatchTaken(Action action, bool moreTakers)
     {
         int depth = InlineDepth;
-        if (depth < MaxInlineDepth && (!Workers.Enabled || (--InlineBudget >= 0 && !moreTakers)))
+        if (depth < MaxInlineDepth && (!Workers.Enabled || (TakeInline() && !moreTakers)))
         {
             InlineDepth = depth + 1;
             try { action(); }
@@ -335,7 +372,7 @@ public static class Scheduler
     public static void DispatchTaken<T>(Action<T> action, T state, bool moreTakers)
     {
         int depth = InlineDepth;
-        if (depth < MaxInlineDepth && (!Workers.Enabled || (--InlineBudget >= 0 && !moreTakers)))
+        if (depth < MaxInlineDepth && (!Workers.Enabled || (TakeInline() && !moreTakers)))
         {
             InlineDepth = depth + 1;
             try { action(state); }
@@ -376,7 +413,7 @@ public static class Scheduler
     {
         int depth = InlineDepth;
         if (depth < MaxInlineDepth
-            && (!Workers.Enabled || InBlockingPublish || --InlineBudget >= 0))
+            && (!Workers.Enabled || InBlockingPublish || TakeInline()))
         {
             InlineDepth = depth + 1;
             try { onSync(value); }
@@ -395,7 +432,7 @@ public static class Scheduler
     public static void Dispatch<T>(Action<T> action, T state)
     {
         int depth = InlineDepth;
-        if (depth < MaxInlineDepth && (!Workers.Enabled || --InlineBudget >= 0))
+        if (depth < MaxInlineDepth && (!Workers.Enabled || TakeInline()))
         {
             InlineDepth = depth + 1;
             try { action(state); }
