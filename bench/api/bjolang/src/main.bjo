@@ -1,0 +1,482 @@
+;; This Source Code Form is subject to the terms of the Mozilla Public
+;; License, v. 2.0. If a copy of the MPL was not distributed with this
+;; file, You can obtain one at http://mozilla.org/MPL/2.0/.
+;;
+;; As a special exception to the Mozilla Public License, version 2.0, if you
+;; compile your application source code and portions of this software are
+;; embedded into the generated object code or executable form as a normal
+;; consequence of the compilation process (such as inline functions,
+;; templates, generics, or macros), you may redistribute such embedded portions
+;; in such object code or executable form without complying with the source code
+;; availability requirements or notice obligations of Section 3 of the MPL 2.0.
+;;
+;;
+;; The Bjolang server of bench/api. README.md has the specification.
+;;
+;;     main DATABASE PORT READERS [inbox|fiber]
+;;
+;; The last argument chooses the pool: an inbox of free connections, which is
+;; the default, or a fiber that hands them out through `with-nack`.
+
+(import (std prelude))
+(import (std inbox))
+(import (std mutable deque))
+(import (std mutable vec))
+(import (text json-codec))
+(import (bjosql core))
+(import (bjosqlite core))
+(import (bjoweb core))
+(import (bjoweb router))
+(import (bjoweb server))
+
+(def deadline (seconds 1))
+
+;; ---------------------------------------------------------------------------
+;; Requests and responses
+;; ---------------------------------------------------------------------------
+
+(def/json-type
+  (: Customer (Record (: id int)
+                      (: name string)
+                      (: email string)
+                      (: city string)
+                      (: tier int))))
+
+(def/json-type
+  (: OrderLine (Record (: product int)
+                       (: sku string)
+                       (: name string)
+                       (: quantity int)
+                       (: unit_cents long)
+                       (: line_cents long))))
+
+(def/json-type
+  (: Order (Record (: id int)
+                   (: created string)
+                   (: status string)
+                   (: customer Customer)
+                   (: lines (Vec OrderLine))
+                   (: total_cents long))))
+
+(def/json-type
+  (: WantedLine (Record (: product int)
+                        (: quantity int))))
+
+(def/json-type
+  (: Wanted (Record (: customer int)
+                    (: lines (Vec WantedLine)))))
+
+(def/json-type
+  (: QuoteLine (Record (: product int)
+                       (: name string)
+                       (: quantity int)
+                       (: unit_cents long)
+                       (: line_cents long))))
+
+(def/json-type
+  (: Quote (Record (: customer int)
+                   (: lines (Vec QuoteLine))
+                   (: subtotal_cents long)
+                   (: discount_cents long)
+                   (: total_cents long))))
+
+(def/json-type
+  (: Placed (Record (: id int)
+                    (: total_cents long))))
+
+(def/json-type
+  (: RecentOrder (Record (: id int)
+                         (: created string)
+                         (: status string)
+                         (: total_cents long))))
+
+(def/json-type
+  (: Totals (Record (: orders int)
+                    (: spent_cents long))))
+
+(def/json-type
+  (: Favourite (Record (: product int)
+                       (: name string)
+                       (: quantity int))))
+
+(def/json-type
+  (: Summary (Record (: customer Customer)
+                     (: recent (Vec RecentOrder))
+                     (: totals Totals)
+                     (: favourites (Vec Favourite)))))
+
+(def/json-type
+  (: Problem (Record (: error string))))
+
+(: problem (-> int string Response))
+(defun (problem status why) (json (Problem (error why)) #:status status))
+
+(def busy (problem 503 "no connection within the deadline"))
+
+;; ---------------------------------------------------------------------------
+;; The connection pool
+;; ---------------------------------------------------------------------------
+
+(type
+  (: Get (Record (: reply (Chan Db))
+                 (: withdrawn (Event Unit))))
+  ;; `free` takes a connection. If it loses in a `choose`, the pool keeps the
+  ;; connection. A post to `puts` returns one.
+  (: Pool (Record (: free (Event Db))
+                  (: puts (Inbox Db))
+                  ;; Ends the pool's fiber, if it has one.
+                  (: close! (-> void))))
+  (: PoolMsg (Union (: Asked Get)
+                    (: Returned Db)
+                    Closed)))
+
+(: within (-> Duration (Event %a) (Event (Option %a))) #:inline)
+(defun (within d ev)
+  (choose (wrap ev (fun (v) (Some v))) (wrap (timeout d) (fun (_) None))))
+
+;; Asks the fiber that serves `gets` for a connection.
+(: ask (-> (Inbox Get) (Event Db)))
+(defun (ask gets)
+  (with-nack
+    (fun (nack)
+      (def reply (make-chan))
+      (ignore (inbox-post! gets (Get (reply reply) (withdrawn nack))))
+      (chan-recv reply))))
+
+;; Whether the borrower took the connection.
+(: offer (-bjo-> Get Db bool))
+(defbjo (offer g db)
+  (sync (choose (wrap (chan-send (record-ref g reply) db) (fun (_) #t))
+                (wrap (record-ref g withdrawn) (fun (_) #f)))))
+
+;; Offers `db` to those waiting, in order. Returns whether one took it.
+(: hand-over (-bjo-> (Deque Get) Db bool))
+(defbjo (hand-over waiting db)
+  (match (deque-try-pop-first! waiting)
+    ((Some g) (if (offer g db) #t (hand-over waiting db)))
+    (None #f)))
+
+(: serve-pool (-bjo-> (Inbox Get) (Inbox Db) Unit))
+(defbjo (serve-pool gets puts)
+  (def waiting (deque))
+  (def free (mutablevec-with-capacity 16))
+  (def next
+    (choose (wrap (inbox-recv puts) (fun (db) (Returned db)))
+            (wrap (inbox-recv gets) (fun (g) (Asked g)))
+            (wrap (inbox-closed gets) (fun (_) Closed))))
+  (let go ()
+    (match (sync next)
+      (Closed unit)
+      ((Asked g)
+       (def n (mutablevec-length free))
+       (cond
+         ((= n 0) (deque-push-back! waiting g))
+         ((offer g (mutablevec-ref free (- n 1))) (mutablevec-remove-at! free (- n 1)))
+         (else unit))
+       (go))
+      ((Returned db)
+       (unless (hand-over waiting db)
+         (mutablevec-add! free db))
+       (go)))))
+
+(: make-pool (-bjo-> string int bool Pool))
+(defbjo (make-pool path size fiber?)
+  (def puts (make-inbox 1024 DropNewest))
+  (loop (:for _ (range 0 size))
+        (:do (ignore (inbox-post! puts (connect path)))))
+  (if fiber?
+      (let ((gets (make-inbox 65536 DropNewest)))
+        (spawn (serve-pool gets puts))
+        (Pool (free (ask gets)) (puts puts) (close! (fun () (inbox-close! gets)))))
+      (Pool (free (inbox-recv puts)) (puts puts) (close! (fun () unit)))))
+
+(: connect (-> string Db))
+(defun (connect path)
+  (def db (checked (open-db path)))
+  (loop (:for pragma ["PRAGMA journal_mode=WAL" "PRAGMA synchronous=NORMAL"
+                      "PRAGMA cache_size=-8000"])
+        (:do (ignore (rows db pragma Nil))))
+  db)
+
+;; Runs `f` with a connection, or returns `None` if there is none within the
+;; deadline.
+(: borrowing (-bjo-> Pool (-> Db %a) (Option %a)))
+(defbjo (borrowing p f)
+  (match (sync (within deadline (record-ref p free)))
+    ((Some db) (try (Some (f db)) #:finally (ignore (inbox-post! (record-ref p puts) db))))
+    (None None)))
+
+;; ---------------------------------------------------------------------------
+;; Queries
+;; ---------------------------------------------------------------------------
+
+(: checked (-> (Result SqlError %a) %a))
+(defun (checked r)
+  (match r
+    ((Ok v) v)
+    ((Err e) (panic! (sql-error-message e)))))
+
+(: rows (-> Db string (List SqlValue) (List Row)))
+(defun (rows db text values) (checked (query-sql db (sql text values))))
+
+(: field (-> Row string %v) (where (FromSql %v)))
+(defun (field row column) (checked (row-field row column)))
+
+(: customer-by-id (-> Db int (Option Customer)))
+(defun (customer-by-id db id)
+  (match (rows db "SELECT id, name, email, city, tier FROM customers WHERE id = ?" (list (to-sql id)))
+    ((Cons r _) (Some (row->customer r)))
+    (Nil None)))
+
+(: row->customer (-> Row Customer))
+(defun (row->customer r)
+  (Customer (id (field r "id"))
+            (name (field r "name"))
+            (email (field r "email"))
+            (city (field r "city"))
+            (tier (field r "tier"))))
+
+(: order-lines (-> Db int (Vec OrderLine)))
+(defun (order-lines db order)
+  (loop (:for r (rows
+                 db
+                 "SELECT l.product_id, p.sku, p.name, l.quantity, l.unit_cents FROM order_lines l \
+                  JOIN products p ON p.id = l.product_id WHERE l.order_id = ? ORDER BY l.line_no"
+                 (list (to-sql order))))
+        (:acc out (vecing (row->order-line r)))))
+
+(: row->order-line (-> Row OrderLine))
+(defun (row->order-line r)
+  (def quantity (: (field r "quantity") int))
+  (def unit-cents (: (field r "unit_cents") long))
+  (OrderLine (product (field r "product_id"))
+             (sku (field r "sku"))
+             (name (field r "name"))
+             (quantity quantity)
+             (unit_cents unit-cents)
+             (line_cents (* (cast long quantity) unit-cents))))
+
+(: order-by-id (-> Db int (Option Order)))
+(defun (order-by-id db id)
+  (match (rows db
+               "SELECT o.id AS order_id, o.created_at, o.status, c.id, c.name, c.email, c.city, \
+                c.tier FROM orders o JOIN customers c ON c.id = o.customer_id WHERE o.id = ?"
+               (list (to-sql id)))
+    ((Cons r _)
+     (def lines (order-lines db id))
+     (Some (Order (id (field r "order_id"))
+                  (created (field r "created_at"))
+                  (status (field r "status"))
+                  (customer (row->customer r))
+                  (lines lines)
+                  (total_cents (loop (:for l lines)
+                                     (:acc t (summing (record-ref l line_cents))))))))
+    (Nil None)))
+
+;; The discount in percent.
+(: tier-discount (-> int long))
+(defun (tier-discount tier)
+  (match tier
+    (0 0L)
+    (1 3L)
+    (2 5L)
+    (_ 10L)))
+
+(: bad-quantity? (-> WantedLine bool))
+(defun (bad-quantity? l)
+  (or (< (record-ref l quantity) 1) (> (record-ref l quantity) 100)))
+
+;; What is wrong with the request, if anything.
+(: refusal (-> Wanted (Option string)))
+(defun (refusal w)
+  (def lines (record-ref w lines))
+  (cond
+    ((or (= (vec-length lines) 0) (> (vec-length lines) 20)) (Some "an order has 1 to 20 lines"))
+    ((any? bad-quantity? lines) (Some "a quantity is from 1 to 100"))
+    (else None)))
+
+(: priced-line (-> Db WantedLine (Result string QuoteLine)))
+(defun (priced-line db l)
+  (def id (record-ref l product))
+  (def quantity (record-ref l quantity))
+  (match (rows db "SELECT name, price_cents FROM products WHERE id = ?" (list (to-sql id)))
+    ((Cons r _)
+     (def price (: (field r "price_cents") long))
+     (Ok (QuoteLine (product id)
+                    (name (field r "name"))
+                    (quantity quantity)
+                    (unit_cents price)
+                    (line_cents (* (cast long quantity) price)))))
+    (Nil (Err (str "no product " (int->string id))))))
+
+(: priced-lines (-> Db (Vec WantedLine) (Result string (Vec QuoteLine))))
+(defun (priced-lines db wanted)
+  (let go ((i 0) (out (vec-empty)))
+    (if (= i (vec-length wanted))
+        (Ok out)
+        (match (priced-line db (vec-ref wanted i))
+          ((Ok l) (go (+ i 1) (vec-add out l)))
+          ((Err why) (Err why))))))
+
+(: quote-for (-> Db Wanted (Result string Quote)))
+(defun (quote-for db w)
+  (def id (record-ref w customer))
+  (match (rows db "SELECT tier FROM customers WHERE id = ?" (list (to-sql id)))
+    (Nil (Err (str "no customer " (int->string id))))
+    ((Cons r _)
+     (match (priced-lines db (record-ref w lines))
+       ((Err why) (Err why))
+       ((Ok lines)
+        (def subtotal
+          (loop (:for l lines)
+                (:acc t (summing (record-ref l line_cents)))))
+        (def discount (/ (* subtotal (tier-discount (field r "tier"))) 100L))
+        (Ok (Quote (customer id)
+                   (lines lines)
+                   (subtotal_cents subtotal)
+                   (discount_cents discount)
+                   (total_cents (- subtotal discount)))))))))
+
+;; Stores the order in one transaction. An `Err` inside `Ok` is a refusal.
+(: place-order (-> Db Wanted (Result string Placed)))
+(defun (place-order db w)
+  (checked (with-transaction db
+             (fun ()
+               (match (quote-for db w)
+                 ((Err why) (Ok (Err why)))
+                 ((Ok q)
+                  (def id (insert-order db q))
+                  (loop (:for l (record-ref q lines))
+                        (:with n 1 (+ n 1))
+                        (:do (insert-line db id n l)))
+                  (Ok (Ok (Placed (id id) (total_cents (record-ref q total_cents)))))))))))
+
+(: insert-order (-> Db Quote int))
+(defun (insert-order db q)
+  (match (rows db
+               "INSERT INTO orders (customer_id, created_at, status) VALUES \
+                (?, '2026-12-01T12:00:00Z', 'new') RETURNING id"
+               (list (to-sql (record-ref q customer))))
+    ((Cons r _) (field r "id"))
+    (Nil (panic! "the insert returned no id"))))
+
+(: insert-line (-> Db int int QuoteLine void))
+(defun (insert-line db order n l)
+  (ignore (checked
+           (execute-sql
+            db
+            (sql "INSERT INTO order_lines (order_id, line_no, product_id, quantity, unit_cents) \
+                  VALUES (?, ?, ?, ?, ?)"
+                 (list (to-sql order)
+                       (to-sql n)
+                       (to-sql (record-ref l product))
+                       (to-sql (record-ref l quantity))
+                       (to-sql (record-ref l unit_cents))))))))
+
+(: recent-orders (-> Db int (Vec RecentOrder)))
+(defun (recent-orders db customer)
+  (loop (:for r (rows
+                 db
+                 "SELECT o.id, o.created_at, o.status, \
+                  (SELECT SUM(l.quantity * l.unit_cents) FROM order_lines l WHERE l.order_id = o.id) \
+                  AS total FROM orders o WHERE o.customer_id = ? ORDER BY o.id DESC LIMIT 5"
+                 (list (to-sql customer))))
+        (:acc out (vecing (RecentOrder (id (field r "id"))
+                                       (created (field r "created_at"))
+                                       (status (field r "status"))
+                                       (total_cents (field r "total")))))))
+
+(: totals (-> Db int Totals))
+(defun (totals db customer)
+  (match (rows
+          db
+          "SELECT COUNT(DISTINCT o.id) AS orders, COALESCE(SUM(l.quantity * l.unit_cents), 0) AS \
+           spent FROM orders o JOIN order_lines l ON l.order_id = o.id WHERE o.customer_id = ?"
+          (list (to-sql customer)))
+    ((Cons r _) (Totals (orders (field r "orders")) (spent_cents (field r "spent"))))
+    (Nil (panic! "an aggregate returned no row"))))
+
+(: favourites (-> Db int (Vec Favourite)))
+(defun (favourites db customer)
+  (loop (:for r (rows db
+                      "SELECT p.id, p.name, SUM(l.quantity) AS quantity FROM orders o JOIN \
+                       order_lines l ON l.order_id = o.id JOIN products p ON p.id = l.product_id \
+                       WHERE o.customer_id = ? GROUP BY p.id ORDER BY quantity DESC, p.id LIMIT 3"
+                      (list (to-sql customer))))
+        (:acc out (vecing (Favourite (product (field r "id"))
+                                     (name (field r "name"))
+                                     (quantity (field r "quantity")))))))
+
+;; ---------------------------------------------------------------------------
+;; Handlers
+;; ---------------------------------------------------------------------------
+
+(: id-param (-> Request (Option int)))
+(defun (id-param req) (string->int (request-param-or req "id" "")))
+
+(: get-order (-bjo-> Pool Request Response))
+(defbjo (get-order readers req)
+  (match (id-param req)
+    (None (problem 400 "the id is not a number"))
+    ((Some id)
+     (match (borrowing readers (fun (db) (order-by-id db id)))
+       ((Some (Some order)) (json order))
+       ((Some None) (problem 404 "no such order"))
+       (None busy)))))
+
+(: joined (-bjo-> (Promise %a) %a))
+(defbjo (joined p)
+  (match (sync (promise-join p))
+    ((Ok v) v)
+    ((Err e) (raise e))))
+
+;; Four queries at the same time, each with a connection of its own.
+(: get-summary (-bjo-> Pool Request Response))
+(defbjo (get-summary readers req)
+  (match (id-param req)
+    (None (problem 400 "the id is not a number"))
+    ((Some id)
+     (def customer (bjo (borrowing readers (fun (db) (customer-by-id db id)))))
+     (def recent (bjo (borrowing readers (fun (db) (recent-orders db id)))))
+     (def sums (bjo (borrowing readers (fun (db) (totals db id)))))
+     (def top (bjo (borrowing readers (fun (db) (favourites db id)))))
+     (match (Tuple (joined customer) (joined recent) (joined sums) (joined top))
+       ((Tuple (Some (Some c)) (Some r) (Some s) (Some f))
+        (json (Summary (customer c) (recent r) (totals s) (favourites f))))
+       ((Tuple (Some None) _ _ _) (problem 404 "no such customer"))
+       (_ busy)))))
+
+;; Reads and checks the body, and answers with `work` on a connection.
+(: with-wanted (-bjo-> Request Pool int (-> Db Wanted (Result string %a)) Response)
+   (where (->json %a)))
+(defbjo (with-wanted req pool status work)
+  (match (: (request-json-as req) (Result string Wanted))
+    ((Err why) (problem 400 why))
+    ((Ok w)
+     (match (refusal w)
+       ((Some why) (problem 400 why))
+       (None
+        (match (borrowing pool (fun (db) (work db w)))
+          ((Some (Ok v)) (json v #:status status))
+          ((Some (Err why)) (problem 400 why))
+          (None busy)))))))
+
+(defbjo (main args)
+  (def path (ref args 0))
+  (def port (string->int/raise (ref args 1)))
+  (def size (string->int/raise (ref args 2)))
+  (def fiber? (and (> (length args) 3) (= (ref args 3) "fiber")))
+  (with-scope
+    (def writers (make-pool path 1 fiber?))
+    (def readers (make-pool path size fiber?))
+    (serve (router (route-get "/orders/:id" (bjoroutine (req) (get-order readers req)))
+                   (route-get "/customers/:id/summary" (bjoroutine (req) (get-summary readers req)))
+                   (route-post "/quote" (bjoroutine (req) (with-wanted req readers 200 quote-for)))
+                   (route-post "/orders" (bjoroutine (req)
+                                           (with-wanted req writers 201 place-order))))
+           #:port port
+           #:workers 256)
+    ;; The scope waits for the fibers of the pools.
+    ((record-ref readers close!))
+    ((record-ref writers close!)))
+  0)
