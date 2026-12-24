@@ -35,6 +35,7 @@ so what the reads return does not depend on the writes.
 - Every query is prepared again each time. This is what `bjosqlite` does, and
   what a plain `Query` or `CreateCommand` does in Go and C#.
 - A query runs on the thread that asked for it.
+- Columns are read by position, in Bjolang with `query-map`.
 - The connection pool is a queue of free connections: an inbox in Bjolang, a
   `Channel` in C#, and a buffered channel in Go.
 - Bjolang and C# use the same web server (Kestrel), the same SQLite library
@@ -45,8 +46,6 @@ so what the reads return does not depend on the writes.
 - Go uses another SQLite build, from `mattn/go-sqlite3`, called through cgo.
 - C# makes its JSON code at compile time, with `JsonSerializerContext`. Bjolang
   builds a tree of the JSON and then writes it. Go uses `encoding/json`.
-- Bjolang reads a result as a list of rows whose fields are looked up by name.
-  C# and Go read the columns by position.
 - Go runs twice, the second time with as much memory as the .NET servers took.
 
 ## The pool fiber
