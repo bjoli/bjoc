@@ -1,20 +1,23 @@
-;; (bjoc unique-check) — checks that `freeze` is given an array that nothing
-;; else holds, and that the array is not used afterwards.
+;; (bjoc unique-check) — checks values that something needs to be unique: the
+;; argument of `freeze`, and `(Unique T)` and `(Lent T)` in signatures.
 ;;
-;; - A cell is an array that may be unique. A name maps to at most one cell,
+;; - A cell is a value that may be unique. A name maps to at most one cell,
 ;;   and `(def b a)` gives a cell a second name.
 ;; - A cell is `Unique`, a `Parameter` (the caller may hold it), `Held`
-;;   (something may hold it) or `Gone` (given to `freeze`). A state only moves
-;;   down that list.
+;;   (something may hold it) or `Gone` (given to a `Unique` parameter). A state
+;;   only moves down that list.
 ;; - A value without a cell may be held by anything.
 ;; - A local function called by name has a `Summary`: what a call does to its
 ;;   parameters and to the cells it uses from outside. Recursive functions are
 ;;   checked until their summaries are stable.
-;; - An operation that this module does not know is assumed to keep its
-;;   arguments.
+;; - A function of the module lends a plain parameter when its body does not
+;;   keep it. Another module sees that only for a parameter of type `Array`,
+;;   and otherwise needs `(Lent T)` in the signature.
+;; - Any other function is assumed to keep its arguments.
 ;;
-;; Runs before inlining, on the program as written. Declarations that do not
-;; name `freeze` are skipped. The rules are in unique-design.org.
+;; Runs before inlining, on the program as written. A declaration is checked
+;; when its signature has a mode, or when it names a function that takes a
+;; `Unique` parameter. The rules are in unique-design.org.
 
 (export check-unique)
 
@@ -27,10 +30,13 @@
 (import (bjoc env))
 (import (bjoc typed-ast))
 (import (bjoc typed-visit))
+(import (std hashset))
 (import (bjoc diagnostics))
-(import (only (bjoc ast) SrcRange ImportAlias))
+(import (only (bjoc ast) SrcRange ImportAlias Mode Modes))
+(import (only (bjoc modes) no-modes has-modes?))
+(import (only (bjoc trait-decl) suspending-copy?))
 (import (only (bjoc fail) fail! format-pos))
-(import (only (bjoc unify) Checker))
+(import (only (bjoc unify) Checker prune))
 (import (only (bjoc ast-util) base-name))
 (import (only (bjoc loop-desugar) guard-binding?))
 (import (only (bjoc naming) qualified-binding))
@@ -42,9 +48,10 @@
 ;; States
 ;; ---------------------------------------------------------------------------
 
-;; `Held` and `Gone` say what took the array, and where.
+;; `Held` and `Gone` say what took the value, and where. `Parameter` is `#t` for
+;; a parameter whose signature could say `(Unique T)`.
 (type (: CellState (Union Unique
-                          Parameter
+                          (: Parameter bool)
                           (: Held string SrcRange)
                           (: Gone string SrcRange))))
 
@@ -83,14 +90,18 @@
                       (: labels (Map Symbol States) #:mutable)
                       (: names (Map int string) #:mutable)
                       (: next int #:mutable)
-                      (: identity (-> Symbol string))
+                      (: follow-params bool #:mutable)
+                      (: modes-of (-> Symbol bool Modes))
+                      (: unlike-any? (-> HMType bool))
+                      (: newtype? (-> Symbol bool))
+                      (: record? (-> HMType bool))
                       (: return-only (-> Symbol bool)))))
 
 (: (-> CellState int))
 (defun (rank s)
   (match s
     (Unique 0)
-    (Parameter 1)
+    ((Parameter _) 1)
     ((Held _ _) 2)
     ((Gone _ _) 3)))
 
@@ -212,52 +223,64 @@
 (defun (cell-name fl c)
   (match (map-try-ref (record-ref fl names) c)
     ((Some n) (quoted n))
-    (None "this array")))
+    (None "this value")))
 
 ;; The name `e` was written with, or that of its cell.
 (: (-> Flow TypedExpr (Option int) string))
 (defun (value-name fl e cell)
   (match (typed-node e)
+    ;; The parameter of an import that is used as a function value.
+    ((TIdent n _) #:when (string-starts-with? (symbol->string n) "__foreign")
+     "the argument of a function value")
     ((TIdent n _) (quoted (base-name (symbol->string (written-name-of n)))))
     (_
      (match cell
        ((Some c) (cell-name fl c))
-       (None "this array")))))
+       (None "this value")))))
 
-(: (-> string string))
-(defun (needs-unique taker)
-  (string-append taker " needs an array that nothing else holds, and "))
+(: (-> TypedExpr bool))
+(defun (array-typed? e)
+  (match (typed-type e)
+    ((TCon n _ _) (= (symbol->string n) "Array"))
+    (_ #f)))
 
-(def copy-advice "\n  Use `array->iarray` for a copy.")
-
-;; Raises when `taker` cannot take the array in `cell` over.
-(: (-> Flow string string (Option int) SrcRange void))
-(defun (require-unique! fl taker name cell r)
+;; Raises when `taker` cannot take the value in `cell` over.
+(: (-> Flow string string bool (Option int) SrcRange void))
+(defun (require-unique! fl taker name array? cell r)
+  (def needs
+    (str taker " needs " (if array? "an array" "a value") " that nothing else holds, and " name))
+  (def advice (if (= taker "`freeze`") "\n  Use `array->iarray` for a copy." ""))
   (match cell
     (None
-     (refuse! r
-              (str (needs-unique taker) name " is not known to be new."
-                   "\n  An array is new when this function makes it, with `make-array`, \
-                    `iarray->array` or `arraying` for example."
-                   copy-advice)))
+     (refuse!
+      r
+      (str needs " is not known to be new."
+           (if array?
+               "\n  An array is new when this function makes it, with `make-array`, `iarray->array` \
+                or `arraying` for example, or when it is the `Unique` result of a call."
+               "\n  A value is new when this function makes it, or when it is the `Unique` result of \
+                a call.")
+           advice)))
     ((Some c)
      (match (state-in (record-ref fl states) c)
        (Unique unit)
-       (Parameter
+       ((Parameter declared)
         (refuse! r
-                 (str (needs-unique taker) name " is a parameter, which the caller may hold."
-                      copy-advice)))
+                 (str needs " is a parameter, which the caller may hold."
+                      (if declared
+                          "\n  With `(Unique ...)` around its type in the signature, this function \
+                           takes it over."
+                          "")
+                      advice)))
        ((Held what at)
-        (refuse! r
-                 (str (needs-unique taker) name " may be shared since " what " " (at-line at) "."
-                      copy-advice)))
+        (refuse! r (str needs " may be shared since " what " " (at-line at) "." advice)))
        ((Gone what at) (refuse-gone! name what at r))))))
 
 (: (-> string string SrcRange SrcRange void))
 (defun (refuse-gone! name what at r)
   (refuse! r
-           (str name " was given away by " what " " (at-line at)
-                ", and cannot be used after that.\n  Use the value that " what " returned.")))
+           (str name " was given away by " what " " (at-line at) ", and cannot be used after that."
+                (if (= what "`freeze`") "\n  Use the value that `freeze` returned." ""))))
 
 (: (-> Flow string int SrcRange void))
 (defun (require-present! fl name c r)
@@ -269,56 +292,48 @@
 ;; Known operations
 ;; ---------------------------------------------------------------------------
 
-;; What an operation does with its arguments and which result it has.
-;; - `Lends`: keeps no argument.
-;; - `LendsFirst`: keeps any argument but the first.
-;; - `Keeps`: may keep each of them.
-(type (: Holding (Union Lends LendsFirst Keeps)))
-(type (: Known (Record (: holding Holding)
-                       (: fresh bool))))
+(: (-> (List Mode) Mode Modes))
+(defun (modes params result)
+  (Modes (params params) (result result) (alias "")))
 
-(def unknown-op (Known (holding Keeps) (fresh #f)))
-(def lends (Known (holding Lends) (fresh #f)))
-(def lends-first (Known (holding LendsFirst) (fresh #f)))
-(def makes (Known (holding Keeps) (fresh #t)))
-(def copies (Known (holding Lends) (fresh #t)))
+(def lends (modes (list MLent MLent MLent) MPlain))
+(def lends-first (modes (list MLent) MPlain))
+(def makes (modes Nil MUnique))
 
-(def freeze-identity (qualified-binding "BjoMod.std.prelude.core" "freeze"))
-(def std-array-prefix (qualified-binding "BjoMod.std.array" ""))
-
-;; Functions by identity (`name-identities`). Those of `(std array)` keep no
-;; array.
-(: (-> string Known))
-(defun (known-function identity)
-  (match identity
+;; The compiler's own functions, which have no signature in a module.
+(: (-> string Modes))
+(defun (builtin-modes name)
+  (match name
     ("array-ref" lends)
     ("array-length" lends)
+    ;; These two copy.
     ("array->vec" lends)
     ("subarray->vec" lends)
     ("array-set!" lends-first)
     ("make-array" makes)
-    ("array-resize" copies)
-    (_
-     (cond
-       ((not (string-starts-with? identity std-array-prefix)) unknown-op)
-       ((string-ends-with? identity "::array-fill!") lends-first)
-       (else lends)))))
+    ("array-resize" (modes (list MLent) MUnique))
+    (_ no-modes)))
 
-;; .NET methods. `FromArray`, `FromSubarray` and the vec conversions copy.
-(: (-> string string Known))
-(defun (known-method cls member)
+;; `freeze` and the .NET methods that the prelude imports. Its signatures cannot
+;; say it themselves while a bjoc that does not know modes has to build it.
+(def freeze-identity (qualified-binding "BjoMod.std.prelude.core" "freeze"))
+(def freeze-modes (modes (list MUnique) MPlain))
+
+(: (-> string string Modes))
+(defun (method-modes cls member)
   (match (Tuple cls member)
     ((Tuple "Bjolang.Runtime.IArrayModule" "FromArray") lends)
     ((Tuple "Bjolang.Runtime.IArrayModule" "FromSubarray") lends)
     ((Tuple "Bjolang.Runtime.IArrayModule" "ToArray") makes)
     ((Tuple "Bjolang.Runtime.Spans" "ToArray") makes)
     ((Tuple "BjolangRuntime" "vecsubgtarray") makes)
-    ((Tuple "Bjolang.Runtime.BjoArray" "Copy") lends)
-    (_ unknown-op)))
+    ((Tuple "Bjolang.Runtime.BjoArray" "Fill") lends-first)
+    ((Tuple "Bjolang.Runtime.BjoArray" _) (modes (list MLent MLent MLent MLent MLent) MPlain))
+    (_ no-modes)))
 
 ;; Methods of the prelude's own implementations for `Array`, and the result of
 ;; `arraying`.
-(: (-> TraitRef Known))
+(: (-> TraitRef Modes))
 (defun (known-trait-method tref)
   (def method (symbol->string (record-ref tref method)))
   (match (Tuple (symbol->string (record-ref tref trait)) (record-ref tref resolved))
@@ -326,10 +341,10 @@
     ((Tuple "Collection" (Some (Tuple "Array" _))) lends)
     ((Tuple "Settable!" (Some (Tuple "Array" _))) lends-first)
     ((Tuple "Iterable" (Some (Tuple "Array" _)))
-     (if (or (string-starts-with? method "iterable-") (= method "count")) lends unknown-op))
+     (if (or (string-starts-with? method "iterable-") (= method "count")) lends no-modes))
     ((Tuple "Collector" (Some (Tuple "BjoMod.std.prelude.core__Arraying" _)))
-     (if (= method "collector-finish") makes unknown-op))
-    (_ unknown-op)))
+     (if (= method "collector-finish") makes no-modes))
+    (_ no-modes)))
 
 ;; ---------------------------------------------------------------------------
 ;; Expressions
@@ -378,18 +393,83 @@
   (loop (:for cell (check-all fl scope es))
         (:do (hold! fl cell what r))))
 
-;; Checks an operation in the tables above, and returns its result's cell.
-(: (-> Flow Scope Known (List TypedExpr) (List TypedExpr) string SrcRange (Option int)))
-(defun (check-known fl scope op args kws what r)
-  (def cells (check-all fl scope (list-append args kws)))
-  (def kept
-    (match (record-ref op holding)
-      (Lends Nil)
-      (LendsFirst (if (list-empty? cells) Nil (list-tail cells)))
-      (Keeps cells)))
-  (loop (:for cell kept)
-        (:do (hold! fl cell what r)))
-  (if (record-ref op fresh) (Some (new-cell! fl Unique)) None))
+;; Whether it makes a difference that a call keeps `c`. A cell that is not
+;; unique can only be kept, which matters for a parameter whose own mode is
+;; being found or checked.
+(: (-> Flow int bool))
+(defun (matters? fl c)
+  (match (state-in (record-ref fl states) c)
+    (Unique #t)
+    ((Parameter _) (record-ref fl follow-params))
+    (_ #f)))
+
+;; Checks a call of `taker` and returns its result's cell. `modes-of` gets
+;; whether an argument may be unique, and returns what the call does with each.
+(: (-> Flow Scope string (-> bool Modes) (List TypedExpr) (List TypedExpr) SrcRange (Option int)))
+(defun (check-call fl scope taker modes-of args kws r)
+  (def all (list-append args kws))
+  (def cells (check-all fl scope all))
+  (def modes
+    (modes-of (loop (:for e args)
+                    (:for cell cells)
+                    (:finish (match cell
+                               ((Some c)
+                                (and (matters? fl c) ((record-ref fl unlike-any?) (typed-type e))))
+                               (None #f)) #t)
+                => #f)))
+  ;; One mode for each argument. A keyword argument has none.
+  (def each
+    (let go ((left all)
+             (given (record-ref modes params))
+             (k (list-length args)))
+      (match left
+        (Nil Nil)
+        ((Cons _ more)
+         (match given
+           ((Cons m ms) #:when (> k 0) (Cons m (go more ms (- k 1))))
+           (_ (Cons MPlain (go more Nil 0))))))))
+  (loop (:for e all)
+        (:for cell cells)
+        (:for m each)
+        (:when (= m MUnique))
+        (:when-let (Some c) cell)
+        (:do (when (> (list-length {listing x (:for x cells) (:when (= x (Some c)))}) 1)
+               (refuse! (typed-range e)
+                        (str taker " takes " (value-name fl e cell)
+                             " over, and it is also another argument of the same call.")))))
+  (loop (:for cell cells)
+        (:for m each)
+        (:when (= m MPlain))
+        (:do (hold! fl cell taker r)))
+  (loop (:for e all)
+        (:for cell cells)
+        (:for m each)
+        (:when (= m MUnique))
+        (:do (require-unique! fl taker (value-name fl e cell) (array-typed? e) cell (typed-range e))
+             (match cell
+               ((Some c) (set-state! fl c (Gone taker r)))
+               (None unit))))
+  (if (= (record-ref modes result) MUnique) (Some (new-cell! fl Unique)) None))
+
+;; The name of a .NET method in a message: that of its import, if known.
+(: (-> string Modes string))
+(defun (method-name member modes)
+  (def alias (record-ref modes alias))
+  (quoted (if (string-empty? alias) member alias)))
+
+;; What an import says about its method, or else what is known about it.
+(: (-> (Option DotNetMethodMetadata) Modes))
+(defun (meta-modes meta)
+  (match meta
+    ((Some m)
+     (if (has-modes? (record-ref m modes))
+         (record-ref m modes)
+         (method-modes (record-ref m declaring-type) (record-ref m method-name))))
+    (None no-modes)))
+
+(: (-> Modes bool))
+(defun (takes-over? m)
+  (any? (fun (p) (= p MUnique)) (record-ref m params)))
 
 (: (-> (List (Tuple Symbol TypedExpr)) (List TypedExpr)))
 (defun (keyword-values kws)
@@ -419,7 +499,8 @@
     ((TPVec ps rest) (bind-each scope (list-append ps (rest-of rest)) None))
     ((TPArray ps rest) (bind-each scope (list-append ps (rest-of rest)) None))
     ((TPTuple ps) (bind-each scope ps None))
-    ((TPConstruct _ ps) (bind-each scope ps None))
+    ;; A newtype and the value in it are one object.
+    ((TPConstruct n ps) (bind-each scope ps (if ((record-ref fl newtype?) n) cell None)))
     ((TPRecord _ fields) (bind-each scope {listing q (:for (Tuple _ q) fields)} None))
     ((TPCompare parts) (bind-each scope {listing q (:for (Tuple _ q) parts)} None))
     ((TPApp view q)
@@ -447,6 +528,12 @@
 (: (-> Flow Scope (List Symbol) TypedExpr string SrcRange void))
 (defun (check-closure fl scope params body what r)
   (def inner (unbind scope params))
+  (: (-> Symbol SrcRange void))
+  (defun (hold-target! n at)
+    (use-name! fl inner n at)
+    (match (map-try-ref inner n)
+      ((Some (Cell c)) (hold! fl (Some c) what r))
+      (_ unit)))
   (: (-> TypedExpr bool))
   (defun (hold-names x)
     (match (typed-node x)
@@ -457,6 +544,8 @@
           (hold! fl (Some c) what r))
          ((Some (Local s)) (hold-uses! fl s n (typed-range x) what))
          (None unit)))
+      ((TRecordSet n _) (hold-target! n (typed-range x)))
+      ((TRecordUpdate n _) (hold-target! n (typed-range x)))
       (_ unit))
     #f)
   (ignore (exists-expr hold-names body))
@@ -468,17 +557,29 @@
   (def with-params
     (loop (:for n params)
           (:acc s (folding inner
-                           (let ((c (new-cell! fl Parameter)))
+                           (let ((c (new-cell! fl (Parameter #f))))
                              (name-cell! fl n c)
                              (map-set s n (Cell c)))))
       => s))
   (ignore (check fl with-params body))
   (record-set! fl (states states) (high high) (dead dead) (uses uses) (exits exits)))
 
+;; The name of a module-level function in a message.
+(: (-> Symbol string))
+(defun (written-in-message n)
+  (quoted (base-name (symbol->string (written-name-of n)))))
+
 (: (-> Flow string int SrcRange void))
 (defun (use-cell! fl name c r)
   (require-present! fl name c r)
   (record-set! fl (uses (map-set (record-ref fl uses) c r))))
+
+;; Uses the value named `n`, if it has a cell.
+(: (-> Flow Scope Symbol SrcRange void))
+(defun (use-name! fl scope n r)
+  (match (map-try-ref scope n)
+    ((Some (Cell c)) (use-cell! fl (quoted (base-name (symbol->string n))) c r))
+    (_ unit)))
 
 ;; Marks the outer cells of local function `n` as held by `what`.
 (: (-> Flow Summary Symbol SrcRange string void))
@@ -648,7 +749,7 @@
                (_ unit))
              (record-set! fl (uses (map-set (record-ref fl uses) c r)))
              (when (takes? c)
-               (require-unique! fl callee (cell-name fl c) (Some c) r)
+               (require-unique! fl callee (cell-name fl c) #f (Some c) r)
                (when (> (times-passed c) 0)
                  (refuse! r
                           (str callee " gives " (cell-name fl c)
@@ -658,7 +759,7 @@
         (:for cell cells)
         (:when (takes? p))
         (:do (def name (value-name fl e cell))
-             (require-unique! fl callee name cell (typed-range e))
+             (require-unique! fl callee name (array-typed? e) cell (typed-range e))
              (match cell
                ((Some c)
                 (when (> (times-passed c) 1)
@@ -735,16 +836,6 @@
 ;; The check
 ;; ---------------------------------------------------------------------------
 
-;; Checks `(freeze e)`.
-(: (-> Flow Scope (List TypedExpr) SrcRange void))
-(defun (check-freeze fl scope args r)
-  (loop (:for e args)
-        (:for cell (check-all fl scope args))
-        (:do (require-unique! fl "`freeze`" (value-name fl e cell) cell (typed-range e))
-             (match cell
-               ((Some c) (set-state! fl c (Gone "`freeze`" r)))
-               (None unit)))))
-
 ;; Checks `e` and returns the cell of its value, if it has one.
 (: (-> Flow Scope TypedExpr (Option int)))
 (defun (check fl scope e)
@@ -767,10 +858,11 @@
         (hold-uses! fl s n r (callee-name n))
         None)
        (None
-        (when (= ((record-ref fl identity) n) freeze-identity)
+        (when (takes-over? ((record-ref fl modes-of) n #f))
           (refuse! r
-                   "`freeze` has to be called by name and cannot be used as a value: the compiler \
-                    has to see which array it takes."))
+                   (str (written-in-message n)
+                        " takes its argument over, so it has to be called by name and cannot be used \
+                         as a value: the compiler has to see what it takes.")))
         None)))
     ((TApply target args kw)
      (def kws (keyword-values kw))
@@ -780,36 +872,58 @@
           ((Some (Local s)) (check-local-call fl scope n s args kws r))
           (_
            (cond
-             ((= ((record-ref fl identity) n) freeze-identity)
-              (check-freeze fl scope args r)
-              None)
+             ((and ((record-ref fl newtype?) n) (= (list-length args) 1))
+              (list-head (check-all fl scope args)))
              (else
-              (def name (symbol->string (written-name-of n)))
               (def cell
-                (check-known fl
-                             scope
-                             (known-function ((record-ref fl identity) n))
-                             args
-                             kws
-                             (quoted (base-name name))
-                             r))
+                (check-call fl
+                            scope
+                            (written-in-message n)
+                            #((record-ref fl modes-of) n &)
+                            args
+                            kws
+                            r))
               (when ((record-ref fl return-only) n)
                 (record-set! fl (dead #t)))
               cell)))))
        (_
         (check-kept fl scope (Cons target (list-append args kws)) "a function value" r)
         None)))
-    ((TForeignStaticCall cls member args _)
-     (check-known fl scope (known-method cls member) args Nil (quoted member) r))
+    ((TForeignStaticCall _ member args meta)
+     (def modes (meta-modes meta))
+     (check-call fl scope (method-name member modes) (fun (_) modes) args Nil r))
+    ((TDotMethodCall target member args meta)
+     (def modes (meta-modes meta))
+     (check-call fl scope (method-name member modes) (fun (_) modes) (Cons target args) Nil r))
     ((TTraitCall tref args kw)
-     (check-known fl
-                  scope
-                  (known-trait-method tref)
-                  args
-                  (keyword-values kw)
-                  (quoted (symbol->string (record-ref tref method)))
-                  r))
-    ((TArrayMake items) (check-known fl scope makes items Nil "an array literal" r))
+     (check-call fl
+                 scope
+                 (quoted (symbol->string (record-ref tref method)))
+                 (fun (_) (known-trait-method tref))
+                 args
+                 (keyword-values kw)
+                 r))
+    ((TArrayMake items) (check-call fl scope "an array literal" (fun (_) makes) items Nil r))
+    ((TRecordMake fields)
+     (check-call fl scope "a record that stores it" (fun (_) makes) (keyword-values fields) Nil r))
+    ;; `n` is written or copied when every field's value is evaluated.
+    ((TRecordSet n fields)
+     (check-kept fl scope (keyword-values fields) "a record that stores it" r)
+     (use-name! fl scope n r)
+     None)
+    ((TRecordUpdate n fields)
+     (check-kept fl scope (keyword-values fields) "a record that stores it" r)
+     (use-name! fl scope n r)
+     (Some (new-cell! fl Unique)))
+    ;; A field of a record is not the record. A .NET property can return its
+    ;; object, unless the result is a number or a string.
+    ((TDotPropertyGet target name _)
+     (def cell (check fl scope target))
+     (when (and ((record-ref fl unlike-any?) (typed-type e))
+                (not ((record-ref fl record?) (typed-type target))))
+       (hold! fl cell (string-append "the property " (quoted name)) r))
+     None)
+    ((TNewObject cls args _) (check-call fl scope (quoted cls) (fun (_) makes) args Nil r))
     ((TLet n #t fn value body) (check-local-definition fl scope (list (Tuple n #t fn value)) #f body))
     ((TLetRec bindings body) (check-local-definition fl scope bindings #t body))
     ((TLet n _ _ value body)
@@ -1046,66 +1160,383 @@
        (mutablemap-set! known n id)
        id))))
 
-;; Returns #f for most names that are not `freeze`, without building the name's
-;; identity. Runs on every name in a module.
-(: (-> (Table Symbol ImportAlias) Symbol bool))
-(defun (may-be-freeze? aliases n)
-  (match (table-ref aliases n)
-    ((Some a)
-     (or (= (record-ref a original-name) 'freeze) (string-empty? (record-ref a origin-module))))
-    (None (string-ends-with? (symbol->string n) "freeze"))))
+;; The names of types whose values have no use for uniqueness, as nothing can
+;; write to one or close it.
+(def immutable-types
+  {hash-setting n
+                (:for n (list "System.Int32"
+                              "System.Int64"
+                              "System.Boolean"
+                              "System.Double"
+                              "System.Char"
+                              "System.Byte"
+                              "System.String"
+                              "String"
+                              "Symbol"
+                              "Keyword"
+                              "Unit"
+                              "System.Void"
+                              "List"
+                              "Vec"
+                              "Map"
+                              "Bjolang.Runtime.IArray"))})
 
-;; Checks every use of `freeze` in `decls`. Each declaration is checked on its
-;; own, and its first error is recorded under `unique`.
-(: (-> Checker Env Diags (List TDecl) void))
+;; The path a function's value comes from last, for the position of an error.
+(: (-> TypedExpr TypedExpr))
+(defun (last-of e)
+  (match (typed-node e)
+    ((TLet _ _ _ _ body) (last-of body))
+    ((TLetRec _ body) (last-of body))
+    ((TLetTuple _ _ body) (last-of body))
+    ((TLetMutable _ _ body) (last-of body))
+    (_ e)))
+
+;; A new check of one body. `params` maps each parameter to its first state.
+(: (-> (-> Symbol bool Modes) (-> HMType bool) (-> Symbol bool) (-> HMType bool) (-> Symbol bool)
+       (List (Tuple Symbol CellState))
+       (Tuple Flow Scope (List int))))
+(defun (start-flow modes-of unlike-any? newtype? record? return-only params)
+  (def fl
+    (Flow (states (map-empty))
+          (high (map-empty))
+          (dead #f)
+          (uses (map-empty))
+          (exits (map-empty))
+          (labels (map-empty))
+          (names (map-empty))
+          (next 0)
+          (follow-params #f)
+          (modes-of modes-of)
+          (unlike-any? unlike-any?)
+          (newtype? newtype?)
+          (record? record?)
+          (return-only return-only)))
+  (def cells
+    {listing (let ((c (new-cell! fl s)))
+               (name-cell! fl n c)
+               c)
+             (:for (Tuple n s) params)})
+  (def scope
+    (loop (:for (Tuple n _) params)
+          (:for c cells)
+          (:acc s (folding (: (map-empty) Scope) (map-set s n (Cell c))))
+      => s))
+  (Tuple fl scope cells))
+
+;; Checks that the body of `n`, whose value is in `cell`, does what its
+;; signature says.
+(: (-> Flow Symbol Modes (List Mode) (List int) (Option int) TypedExpr void))
+(defun (check-body-modes fl n written modes cells cell body)
+  (def end (typed-range (last-of body)))
+  (def name (quoted (base-name (symbol->string n))))
+  (loop (:for m modes)
+        (:for c cells)
+        (:when (= m MLent))
+        (:do (def p (cell-name fl c))
+             (match (state-in (record-ref fl high) c)
+               ((Held what at)
+                (refuse! at
+                         (str p " is `Lent` in the signature of " name ", and may be kept by " what
+                              ".")))
+               (_ unit))
+             (when (= cell (Some c))
+               (refuse! end (str p " is `Lent` in the signature of " name ", and is returned.")))))
+  (when (and (= (record-ref written result) MUnique) (not (record-ref fl dead)))
+    (def promise (str "the signature of " name " says that its result is `Unique`, and "))
+    (match cell
+      (None (refuse! end (str promise "the value returned here is not known to be new.")))
+      ((Some c)
+       (def value (cell-name fl c))
+       (match (state-in (record-ref fl states) c)
+         (Unique unit)
+         ((Parameter _)
+          (refuse! end (str promise value " is a parameter, which the caller may hold.")))
+         ((Held what at)
+          (refuse! end (str promise value " may be shared since " what " " (at-line at) ".")))
+         ((Gone what at) (refuse-gone! value what at end)))))))
+
+;; Checks the declarations of `decls` that have modes or need a unique value.
+;; - Each is checked on its own, and its first error is recorded under
+;;   `unique`.
+;; - Returns the modes of each exported function that has some: those of its
+;;   signature, and `Lent` for each other parameter of type `Array` that it
+;;   does not keep. A re-exported name has those of its origin.
+(: (-> Checker Env Diags (List TDecl) (List (Tuple Symbol Modes))))
 (defun (check-unique ch env diags decls)
+  (def reg (record-ref env registry))
   (def identity (name-identities env))
-  (def aliases (record-ref (record-ref env registry) import-aliases))
-  (: (-> Symbol bool))
-  (defun (freeze? n)
-    (and (may-be-freeze? aliases n) (= (identity n) freeze-identity)))
+  (def aliases (record-ref reg import-aliases))
   (def return-only (return-only-generics ch env))
-  (: (-> TypedExpr bool))
-  (defun (names-freeze? e)
-    (match (typed-node e)
-      ((TIdent n _) (freeze? n))
+  (def current (record-ref env current-module))
+  ;; While the modes to publish are inferred, only arrays are followed: other
+  ;; modules see an inferred `Lent` for those alone.
+  (def/mutable arrays-only #f)
+  (: (-> HMType bool))
+  (defun (array? t)
+    (match (prune ch reg t)
+      ((TCon n _ _) (= (symbol->string n) "Array"))
       (_ #f)))
-  (: (-> TDecl void))
-  (defun (check-decl d)
-    (match d
-      ((TModule _ inner _) (check-decls inner))
-      ((TImpl _ _ _ _ _ _ methods _) (check-decls methods))
-      (_
-       (when (any? (fun (e) (exists-expr names-freeze? e)) (decl-exprs d))
-         (recover-with diags "unique" (Some (tdecl-range d)) (fun () unit) #(check-one d))))))
+  (: (-> HMType bool))
+  (defun (unlike-any? t)
+    (if arrays-only
+        (array? t)
+        (match (prune ch reg t)
+          ((TCon n _ _) (not (hashset-contains? immutable-types (symbol->string n))))
+          ((TVar _) #t)
+          (_ #f))))
+  (: (-> Symbol bool))
+  (defun (newtype? n) (table-has-key? (record-ref reg newtypes) n))
+  (: (-> HMType bool))
+  (defun (record? t)
+    (match (prune ch reg t)
+      ((TCon n _ _) (table-has-key? (record-ref reg records) n))
+      (_ #f)))
+  ;; The modes that signatures give, by identity, and the original names of the
+  ;; functions that take a value over.
+  (def declared (: (mutablemap) (MutableMap string Modes)))
+  (def takers (transienthashset-empty))
+  (mutablemap-set! declared freeze-identity freeze-modes)
+  (transienthashset-add! takers 'freeze)
+  (loop (:for (Tuple key m) (map->list (record-ref reg param-modes)))
+        (:let (Tuple home n) key)
+        (:do (mutablemap-set! declared
+                              (qualified-binding (if (string-empty? home) current home)
+                                                 (symbol->string n))
+                              m)
+             (when (takes-over? m)
+               (transienthashset-add! takers n))))
+  ;; The module's own functions.
+  (def own (: (mutablemap) (MutableMap Symbol TDecl)))
+  (def exported (: (mutablemap) (MutableMap Symbol bool)))
   (: (-> (List TDecl) void))
-  (defun (check-decls ds)
+  (defun (note-own! ds)
     (loop (:for d ds)
-          (:do (check-decl d))))
-  (: (-> TDecl void))
-  (defun (check-one d)
-    (def fl
-      (Flow (states (map-empty))
-            (high (map-empty))
-            (dead #f)
-            (uses (map-empty))
-            (exits (map-empty))
-            (labels (map-empty))
-            (names (map-empty))
-            (next 0)
-            (identity identity)
-            (return-only return-only)))
-    (def params
-      (match d
-        ((TDefun _ _ mandatory _ _ _ _ _ _) {listing n (:for (Tuple n _) mandatory)})
-        (_ Nil)))
-    (def scope
-      (loop (:for n params)
-            (:acc s (folding (: (map-empty) Scope)
-                             (let ((c (new-cell! fl Parameter)))
-                               (name-cell! fl n c)
-                               (map-set s n (Cell c)))))
-        => s))
-    (loop (:for e (decl-exprs d))
-          (:do (ignore (check fl scope e)))))
-  (check-decls decls))
+          (:do (match d
+                 ((TModule _ inner _) (note-own! inner))
+                 ((TDefun n _ _ _ _ _ _ _ _) (mutablemap-set! own n d))
+                 ((TExport names _)
+                  (loop (:for n names)
+                        (:do (mutablemap-set! exported n #t))))
+                 ((TReExport names _)
+                  (loop (:for n names)
+                        (:do (mutablemap-set! exported n #t))))
+                 (_ unit)))))
+  (note-own! decls)
+  (: (-> Symbol (Option Modes)))
+  (defun (declared-modes n)
+    (mutablemap-try-ref declared (identity n)))
+  ;; Inferred `Lent`, by function. While a group is checked, each of its
+  ;; functions is first taken to lend every parameter.
+  (def inferred-for-all (: (mutablemap) (MutableMap Symbol Modes)))
+  (def inferred-for-arrays (: (mutablemap) (MutableMap Symbol Modes)))
+  (: (-> (MutableMap Symbol Modes)))
+  (defun (inferred)
+    (if arrays-only inferred-for-arrays inferred-for-all))
+  (def/mutable group (: Nil (List Symbol)))
+  (def/mutable inferring #f)
+  (: (-> Symbol bool Modes))
+  (defun (modes-of n unique-argument?)
+    (match (declared-modes n)
+      ((Some m) (if (and unique-argument? (mutablemap-contains? own n)) (own-modes n) m))
+      (None
+       (cond
+         ((and unique-argument? (mutablemap-contains? own n)) (own-modes n))
+         (else (builtin-modes (identity n)))))))
+  ;; `declared` with the inferred `Lent` in place of each plain parameter.
+  (: (-> Symbol Modes))
+  (defun (own-modes n)
+    (match (mutablemap-try-ref (inferred) n)
+      ((Some m) m)
+      (None
+       (def written
+         (match (declared-modes n)
+           ((Some m) m)
+           (None no-modes)))
+       (def (Some d) (mutablemap-try-ref own n) :panic)
+       (def count
+         (match d
+           ((TDefun _ _ mandatory _ _ _ _ _ _) (list-length mandatory))
+           (_ 0)))
+       (: (-> (List Mode) int (List Mode)))
+       (defun (hopeful given k)
+         (if (= k 0)
+             Nil
+             (match given
+               (Nil (Cons MLent (hopeful Nil (- k 1))))
+               ((Cons MPlain more) (Cons MLent (hopeful more (- k 1))))
+               ((Cons m more) (Cons m (hopeful more (- k 1)))))))
+       (mutablemap-set! (inferred)
+                        n
+                        (record-set written (params (hopeful (record-ref written params) count))))
+       (set! group (Cons n group))
+       (unless inferring
+         (set! inferring #t)
+         (infer-group)
+         (set! group Nil)
+         (set! inferring #f))
+       (mutablemap-ref (inferred) n))))
+  (: (-> void))
+  (defun (infer-group)
+    (def size (list-length group))
+    (def changed
+      (loop (:for n group)
+            (:acc any (folding #f
+                               (let ((before (mutablemap-ref (inferred) n))
+                                     (after (lending n)))
+                                 (if (= before after)
+                                     any
+                                     (begin
+                                       (mutablemap-set! (inferred) n after)
+                                       #t)))))
+        => any))
+    (when (or changed (> (list-length group) size))
+      (infer-group)))
+  ;; What the body of `n` does with its parameters, by what is known so far. A
+  ;; body with an error lends nothing: the error is reported when the
+  ;; declaration itself is checked.
+  (: (-> Symbol Modes))
+  (defun (lending n)
+    (def now (mutablemap-ref (inferred) n))
+    (match (mutablemap-try-ref own n)
+      ((Some (TDefun _ _ mandatory _ _ _ _ body _))
+       (def flow
+         (start-flow modes-of
+                     unlike-any?
+                     newtype?
+                     record?
+                     return-only
+                     {listing (Tuple p (if (= m MUnique) Unique (Parameter #f)))
+                              (:for (Tuple p _) mandatory)
+                              (:for m (record-ref now params))}))
+       (def (Tuple fl scope cells) flow)
+       (record-set! fl (follow-params #t))
+       (def result (try (check fl scope body) #:catch (System.Exception)))
+       (record-set now
+                   (params {listing (match m
+                                      (MLent
+                                       (if (match result
+                                             ((Ok returned)
+                                              (and (not (= returned (Some c)))
+                                                   (= (rank (state-in (record-ref fl high) c)) 1)))
+                                             ((Err _) #f))
+                                           MLent
+                                           MPlain))
+                                      (_ m))
+                                    (:for m (record-ref now params))
+                                    (:for c cells)})))
+      (_ now)))
+  ;; Whether `n` names a function that takes a value over. Runs on every name
+  ;; in a module, so each name is looked up once.
+  (def known-takers (: (mutablemap) (MutableMap Symbol bool)))
+  (: (-> Symbol bool))
+  (defun (taker? n)
+    (match (mutablemap-try-ref known-takers n)
+      ((Some known) known)
+      (None
+       (def original
+         (match (table-ref aliases n)
+           ((Some a) #:when (not (string-empty? (record-ref a origin-module)))
+            (record-ref a original-name))
+           (_ (written-name-of n))))
+       ;; An alias of a name of this module.
+       (def own-alias?
+         (match (table-ref aliases n)
+           ((Some a) (string-empty? (record-ref a origin-module)))
+           (None #f)))
+       (def takes
+         (and (or (transienthashset-contains? takers original) own-alias?)
+              (match (declared-modes n)
+                ((Some m) (takes-over? m))
+                (None #f))))
+       (mutablemap-set! known-takers n takes)
+       takes)))
+  (: (-> TypedExpr bool))
+  (defun (needs-unique? e)
+    (match (typed-node e)
+      ((TIdent n _) (taker? n))
+      ((TForeignStaticCall _ _ _ meta) (takes-over? (meta-modes meta)))
+      ((TDotMethodCall _ _ _ meta) (takes-over? (meta-modes meta)))
+      (_ #f)))
+  ;; `method?`: `d` is in an implementation, where a name is the trait's.
+  (: (-> bool TDecl void))
+  (defun (check-decl method? d)
+    (match d
+      ((TModule _ inner _)
+       (loop (:for x inner)
+             (:do (check-decl #f x))))
+      ((TImpl _ _ _ _ _ _ methods _)
+       (loop (:for x methods)
+             (:do (check-decl #t x))))
+      (_
+       (def written
+         (match d
+           ((TDefun n _ _ _ _ _ _ _ _) #:when (not method?)
+            (match (declared-modes n)
+              ((Some m) m)
+              (None no-modes)))
+           (_ no-modes)))
+       (when (or (has-modes? written) (any? (fun (e) (exists-expr needs-unique? e)) (decl-exprs d)))
+         (recover-with diags
+                       "unique"
+                       (Some (tdecl-range d))
+                       (fun () unit)
+                       #(check-one method? written d))))))
+  (: (-> bool Modes TDecl void))
+  (defun (check-one method? written d)
+    (match d
+      ((TDefun n _ mandatory kws _ _ _ body _)
+       (def modes
+         (let go ((left mandatory) (given (record-ref written params)))
+           (match (Tuple left given)
+             ((Tuple Nil _) Nil)
+             ((Tuple (Cons _ more) (Cons m ms)) (Cons m (go more ms)))
+             ((Tuple (Cons _ more) Nil) (Cons MPlain (go more Nil))))))
+       (def (Tuple fl scope cells)
+         (start-flow modes-of
+                     unlike-any?
+                     newtype?
+                     record?
+                     return-only
+                     {listing (Tuple p (if (= m MUnique) Unique (Parameter (not method?))))
+                              (:for (Tuple p _) mandatory)
+                              (:for m modes)}))
+       (record-set! fl (follow-params (any? (fun (m) (= m MLent)) modes)))
+       (loop (:for (Tuple _ _ x) kws)
+             (:do (ignore (check fl (map-empty) x))))
+       (def cell (check fl scope body))
+       (check-body-modes fl n written modes cells cell body))
+      (_
+       (def (Tuple fl scope _) (start-flow modes-of unlike-any? newtype? record? return-only Nil))
+       (loop (:for e (decl-exprs d))
+             (:do (ignore (check fl scope e)))))))
+  ;; The modes of `n` that other modules see.
+  (: (-> Symbol TDecl Modes))
+  (defun (published-modes n d)
+    (def written
+      (match (declared-modes n)
+        ((Some m) m)
+        (None no-modes)))
+    (match d
+      ((TDefun _ _ mandatory _ _ _ _ _ _) #:when (any? (fun (p) (array? (snd p))) mandatory)
+       (def all (own-modes n))
+       (record-set written
+                   (params {listing (if (and (= m MLent) (not (array? t)) (not (= given MLent)))
+                                        MPlain
+                                        m)
+                                    (:for (Tuple _ t) mandatory)
+                                    (:for m (record-ref all params))
+                                    (:for given (list-append (record-ref written params)
+                                                             (list-map (fun (_) MPlain)
+                                                                       mandatory)))})))
+      (_ written)))
+  (loop (:for d decls)
+        (:do (check-decl #f d)))
+  (set! arrays-only #t)
+  {listing (Tuple n m)
+           (:for n (vec-sort-by (fun (a b) (compare (symbol->string a) (symbol->string b)))
+                                {vecing n (:for (Tuple n _) (mutablemap->list exported))}))
+           (:let m (match (mutablemap-try-ref own n)
+                     ((Some d) (published-modes n d))
+                     ;; Re-exported, or an alias.
+                     (None (option-ref-or (declared-modes n) no-modes))))
+           (:when (has-modes? m))})

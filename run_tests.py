@@ -1110,6 +1110,15 @@ def run_cutoff_rules(check_that, say):
     check_that("cutoff: a module with no build record is judged by timestamps",
                built_here(unrecorded) == ["base", "mid"], say(unrecorded))
 
+    # Ett gränssnitt i ett annat format, från en äldre eller nyare kompilator,
+    # går inte att läsa: modulen byggs om fast inget är nyare.
+    graph()
+    record = CUT_DIR / "base.bjobuild"
+    record.write_text(re.sub(r"(?m)^interface-format .*$", "interface-format 1.1", record.read_text()))
+    foreign = graph()
+    check_that("cutoff: an interface in another format is rebuilt",
+               built_here(foreign)[:1] == ["base"], say(foreign))
+
     remove_artifacts(app, extra=(".bjobuild",))
 
 
