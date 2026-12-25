@@ -38,6 +38,16 @@ public sealed class ByteStringBuilder {
 
     public byte[] ToArray() => buffer.AsSpan(0, length).ToArray();
 
+    // Hands the bytes over and empties the builder. The first Length bytes of
+    // the result are the content, so read Length first. The result is a copy
+    // when more than half of the buffer is unused.
+    public byte[] Take() {
+        var taken = length < buffer.Length / 2 ? ToArray() : buffer;
+        buffer = Array.Empty<byte>();
+        length = 0;
+        return taken;
+    }
+
     public void Clear() => length = 0;
 
     public void AddByte(byte b) => Space(1)[0] = b;
