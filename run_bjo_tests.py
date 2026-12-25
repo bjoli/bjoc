@@ -599,6 +599,20 @@ def test_outside_a_project(work, c):
     c.worked("bjo run on that module after the import built it as a library", module_ran)
     c.says("and it runs the module's main", module_ran, "module main")
 
+    # A program that inlined all it used of a module does not link it. The
+    # module is still an input, also behind another module.
+    write(loose / "shout.bjo", '(export Shout shout)\n(def/trait (Shout %s) (: shout (-> %s string)))\n'
+                               '(impl (Shout int) (defun (shout x) "one"))\n')
+    write(loose / "shouts.bjo", '(import "shout.bjo")\n(re-export (everything-from "shout.bjo"))\n'
+                                '(export twice)\n(: (-> int int))\n(defun (twice x) (* 2 x))\n')
+    write(loose / "direct.bjo", '(import "shout.bjo")\n(defun (main) (println (shout 1)) 0)\n')
+    write(loose / "behind.bjo", '(import "shouts.bjo")\n(defun (main) (println (shout (twice 1))) 0)\n')
+    for user in ("direct.bjo", "behind.bjo"):
+        c.says(f"{user} runs with an inlined method", run_bjo(loose, "run", user), "one")
+    write(loose / "shout.bjo", (loose / "shout.bjo").read_text().replace("one", "two"))
+    for user in ("direct.bjo", "behind.bjo"):
+        c.says(f"{user} is rebuilt when the method changes", run_bjo(loose, "run", user), "two")
+
     write(loose / "nomain.bjo", '(import (std prelude))\n(export f)\n(: f (-> int))\n(defun (f) 1)\n')
     for attempt in ("built", "from its record"):
         no_main = run_bjo(loose, "run", "nomain.bjo")
