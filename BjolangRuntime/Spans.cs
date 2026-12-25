@@ -128,4 +128,7 @@ public static class Spans {
         global::BjolangRuntime.Panic<int>(BjoString.Utf8String.FromUtf16(
             $"span->: {length} {typeof(TFrom).Name} are {bytes} bytes, which is not a whole number of {typeof(TTo).Name} of {Unsafe.SizeOf<TTo>()} bytes. Slice the span first."), 1);
     }
+
+    /// <summary>The characters as their numbers. For the prelude, which writes only valid ones.</summary>
+    public static Span<uint> CharNumbers(BjoChar[] chars) => MemoryMarshal.Cast<BjoChar, uint>(chars.AsSpan());
 }
