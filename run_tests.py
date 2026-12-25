@@ -1036,6 +1036,14 @@ def run_cutoff_rules(check_that, say):
                '  (syntax-match form ((_) (SInt (int->string (base-answer))))))\n',
         "user": '(import "mac.bjo")\n(export val)\n(: val (-> int))\n(defun (val) (answer))\n',
         "inlined": '(export add-one)\n(: add-one (-> int int) #:inline)\n(defun (add-one x)\n  (+ x 1))\n',
+        "grammar": '(export Port Conn conn-port limit)\n(type (: Port (Record (: number int))))\n'
+                   '(: limit (-> int (Result string Port)))\n'
+                   '(defun (limit n) (if (> n 100) (Err "too large") (Ok (Port (number n)))))\n'
+                   '(def/grammar Conn (Conn (conn (: port Port))) (Port (int #:check limit)))\n'
+                   '(: conn-port (-> Conn int))\n'
+                   '(defun (conn-port c) (record-ref (record-ref c port) number))\n',
+        "literal": '(import "grammar.bjo")\n(export nine)\n(: nine (-> int))\n'
+                   "(defun (nine)\n  (def (: c Conn) '(conn 9))\n  (conn-port c))\n",
         "caller": '(import "inlined.bjo")\n(export eight)\n(: eight (-> int))\n(defun (eight) (add-one 7))\n',
     }
     for name, text in sources.items():
@@ -1097,6 +1105,19 @@ def run_cutoff_rules(check_that, say):
     check_that("cutoff: a body a macro runs rebuilds what uses the macro",
                built_here(macro) == ["helper", "user"], say(macro))
     check_that("cutoff: and the program sees the new expansion", runs() == "10\n43\n")
+
+    # Kontrollen i grammatiken körs medan literal kompileras, så
+    # literal måste byggas om fast grammars gränssnitt är detsamma.
+    edit("grammar", "(> n 100)", "(> n 50)")
+    checked = graph()
+    check_that("cutoff: a changed check of a grammar rebuilds what writes its literals",
+               built_here(checked) == ["grammar", "literal"], say(checked))
+    edit("grammar", "(> n 50)", "(> n 5)")
+    refused = graph()
+    check_that("cutoff: and a literal it now refuses is an error",
+               refused.returncode != 0 and "too large" in refused.stdout + refused.stderr, say(refused))
+    edit("grammar", "(> n 5)", "(> n 50)")
+    graph()
 
     # caller har en kopia av add-ones kropp. Raderna i kroppen når bara
     # felsökningsinformationen, så flyttade rader bygger inte om caller, men
