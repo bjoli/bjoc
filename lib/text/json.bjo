@@ -35,7 +35,11 @@
   ;; The same parsers, on the bytes in the reader's buffer: a number that is
   ;; whole in the chunk is parsed where it is, without a copy.
   (span->long    (: BjoString.Utf8Number.ParseLong   (-> (RoSpan byte) long) #:raises (System.OverflowException)))
-  (span->double  (: BjoString.Utf8Number.ParseDouble (-> (RoSpan byte) double) #:no-raise)))
+  (span->double  (: BjoString.Utf8Number.ParseDouble (-> (RoSpan byte) double) #:no-raise))
+  ;; A string of a copy of the bytes, or None when they are not UTF-8.
+  (span->string  (: BjoString.Utf8String.TryFromUtf8 (-> (RoSpan byte) (out string) (Option string)) #:no-raise))
+  (string->span  (: BjoString.Utf8String.AsSpan (-> string (RoSpan byte)) #:no-raise))
+  (same-bytes?   (: System.MemoryExtensions.SequenceEqual (-> (RoSpan byte) (RoSpan byte) bool) #:no-raise)))
 
 (type (: Json (Union JsonNull
                      (: JsonBool bool)
@@ -93,6 +97,9 @@
 ;; UTF-8 and copied as it is; one that is not UTF-8 is refused. A column
 ;; counts characters: only a byte that starts one moves it.
 ;;
+;; Only an error needs the line and the column, so the reader does not keep
+;; them: it has those of one byte, `base`, and `settle!` counts on from there.
+;;
 ;; The byte is handled as a number, so that the end of the document is a
 ;; value, `spent`, rather than a second case.
 
@@ -117,11 +124,14 @@
                         (: bytes (Array byte) #:mutable)
                         (: next int #:mutable)
                         (: limit int #:mutable)
+                        ;; The line and column of the byte at `base`, which is at
+                        ;; or before `next`.
+                        (: base int #:mutable)
                         (: row int #:mutable)
                         (: col int #:mutable)
-                        ;; One buffer for every string and every number in the
-                        ;; document.
-                        (: scratch StringBuilder)
+                        ;; One buffer for every string with an escape, and every
+                        ;; string or number that the end of a chunk cuts.
+                        (: scratch (Option StringBuilder) #:mutable)
                         ;; One array for every array in the document, and how much
                         ;; of it is in use.
                         (: stack (Array Json) #:mutable)
@@ -133,8 +143,8 @@
                         (: as-fields bool)
                         ;; One builder for every JsonObj's entries, as `stack` is
                         ;; for arrays: an object takes its own entries off the
-                        ;; end.
-                        (: entries (MapBuilder string Json))
+                        ;; end. None when objects are read as JsonFields.
+                        (: entries (Option (MapBuilder string Json)))
                         ;; One array for every JsonFields' pairs, as `stack` is
                         ;; for arrays.
                         (: pairs (Array (Tuple string Json)) #:mutable)
@@ -151,6 +161,10 @@
 (: (Array string))
 (def no-keys (make-array 0))
 
+;; What a reader's stack is until the first element of an array.
+(: (Array Json))
+(def no-values (make-array 0))
+
 ;; What a reader's pair stack and hash table are until the first JsonFields
 ;; that needs them.
 (: (Array (Tuple string Json)))
@@ -166,7 +180,9 @@
           (as-fields (match objects
                        (ObjectsAsMap #f)
                        (ObjectsAsFields #t)))
-          (entries (mapbuilder-empty))
+          (entries (match objects
+                     (ObjectsAsMap (Some (mapbuilder-empty)))
+                     (ObjectsAsFields None)))
           (pairs no-pairs)
           (ptop 0)
           (slot-stamps no-slots)
@@ -176,10 +192,11 @@
           (bytes bytes)
           (next 0)
           (limit (array-length bytes))
+          (base 0)
           (row 1)
           (col 1)
-          (scratch (stringbuilder-empty))
-          (stack (make-array 16))
+          (scratch None)
+          (stack no-values)
           (top 0)
           (keys no-keys)))
 
@@ -188,57 +205,70 @@
 ;; ---------------------------------------------------------------------------
 ;; An array of objects repeats its keys: twenty thousand records write the same
 ;; five keys twenty thousand times. This holds the last key read in each slot
-;; and compares the buffer with it, without making a string, which is what
-;; `stringbuilder=?` is for. A key read before costs that comparison and no
-;; allocation, and the objects share one string for it. `(text bjodat-core)`
-;; caches its names the same way, with the same slots.
+;; and compares the document's bytes with it, without making a string. A key
+;; read before costs that comparison and no allocation, and the objects share
+;; one string for it. `(text bjodat-core)` caches its names in the same way.
 ;;
-;; 64 slots, because an object may have many keys: a tweet has forty. Keys that
-;; share a slot take turns in it and are made each time, as without a cache.
+;; There are 8 slots at first, as most documents are small, and 64 from the
+;; first time that two keys want one slot, because an object may have many
+;; keys: a tweet has forty. Keys that share one of the 64 take turns in it and
+;; are made each time, as without a cache.
 
 (: int)
-(def key-slots 64)
+(def few-slots 8)
 
-;; Empty slots hold `""`, which no key but the empty one equals, and that one
-;; is `""` anyway.
-(: (-> (Array string)))
-(defun (new-key-cache)
-  (def a (make-array key-slots))
-  (loop (:for i (range 0 key-slots))
-        (:do (array-set! a i "")))
-  a)
+(: int)
+(def many-slots 64)
 
-;; The first, middle and last byte and the length: three reads whatever the
+;; The slot of the key from `start` to `end`, of `slots`, a power of two. The
+;; first, middle and last byte and the length: three reads whatever the
 ;; length, and enough to part the keys of one object. With the first byte and
 ;; the length alone, `name` and `note` shared a slot, and so did `name` and
 ;; `pinned`, and each made the other a string every time.
-(: (-> StringBuilder int int))
-(defun (key-slot sb n)
+(: (-> (Array byte) int int int int))
+(defun (key-slot b start end slots)
+  (def n (- end start))
+  (: (-> int int))
+  (defun (code i) (cast int (array-ref b i)))
   (if (= n 0)
       0
-      (bitwise-and (+ (* (+ (* (+ (* (stringbuilder-byte-ref sb 0) 31)
-                                  (stringbuilder-byte-ref sb (shift-right n 1)))
-                               31)
-                            (stringbuilder-byte-ref sb (- n 1)))
+      (bitwise-and (+ (* (+ (* (+ (* (code start) 31) (code (+ start (shift-right n 1)))) 31)
+                            (code (- end 1)))
                          31)
                       n)
-                   (- key-slots 1))))
+                   (- slots 1))))
 
-;; The buffer as a string, the one already made for the same key if there is
+;; The bytes from `start` to `end` as a string, or None when they are not
+;; UTF-8.
+(: (-> (Array byte) int int (Option string)))
+(defun (text-at b start end)
+  (span->string (array->ro-span b #:from start #:to end)))
+
+(: (-> (Array byte) int int string bool))
+(defun (text-is? b start end s)
+  (same-bytes? (array->ro-span b #:from start #:to end) (string->span s)))
+
+;; `text-at` for a key: the string already made for the same key if there is
 ;; one.
-(: (-> Reader StringBuilder string))
-(defun (cached-key rd sb)
+(: (-> Reader (Array byte) int int (Option string)))
+(defun (cached-key rd b start end)
   (when (= (array-length (record-ref rd keys)) 0)
-    (record-set! rd (keys (new-key-cache))))
+    (record-set! rd (keys (make-array few-slots #:fill ""))))
   (def cache (record-ref rd keys))
-  (def i (key-slot sb (stringbuilder-length sb)))
+  (def slots (array-length cache))
+  (def i (key-slot b start end slots))
   (def known (array-ref cache i))
   (cond
-    ((stringbuilder=? sb known) known)
-    (else
-     (def s (stringbuilder->string sb))
+    ((text-is? b start end known) (Some known))
+    (:def (Some s) (text-at b start end) :leave-with None)
+    ((or (= slots many-slots) (string-empty? known))
      (array-set! cache i s)
-     s)))
+     (Some s))
+    (else
+     (def more (make-array many-slots #:fill ""))
+     (array-set! more (key-slot b start end many-slots) s)
+     (record-set! rd (keys more))
+     (Some s))))
 
 ;; Pushes a new element into the array or grows it
 (: (-> Reader Json void))
@@ -248,7 +278,11 @@
   (cond
     ((< n (array-length a)) (array-set! a n v))
     (else
-     (def bigger (array-resize a (* n 2)))
+     (def bigger
+       (array-resize a
+                     (if (< n 4)
+                         8
+                         (* n 2))))
      (array-set! bigger n v)
      (record-set! rd (stack bigger))))
   (record-set! rd (top (+ n 1))))
@@ -263,9 +297,14 @@
 ;; The buffer, emptied and ready.
 (: (-> Reader StringBuilder))
 (defun (buffer rd)
-  (def sb (record-ref rd scratch))
-  (stringbuilder-clear! sb)
-  sb)
+  (match (record-ref rd scratch)
+    ((Some sb)
+     (stringbuilder-clear! sb)
+     sb)
+    (None
+     (def sb (stringbuilder-empty))
+     (record-set! rd (scratch (Some sb)))
+     sb)))
 
 ;; `count` bytes of `old` from `from`, then `more`: what is left of one chunk
 ;; and the next. Almost always nothing is left, and `more` is the answer.
@@ -277,6 +316,46 @@
         (array-copy! old from joined 0 count)
         (array-copy! more 0 joined count (array-length more))
         joined)))
+
+;; The line and column after the bytes from `start` to `end`, for those at
+;; `start`. A newline starts a line, and every byte that is not a continuation
+;; byte (10xxxxxx) is a column. 16 bytes at a time, as a port's chunks are
+;; counted whole.
+(: (-> (Array byte) int int int int (Tuple int int)))
+(defun (position-after b start end row col)
+  (let go ((i start)
+           (row row)
+           (col col))
+    (cond
+      ((<= (+ i 16) end)
+       (def v (simd128-load b i))
+       (def nls (simd-mask-bits (simd-eq v (simd128-splat 10uy))))
+       (def conts
+         (simd-mask-bits (simd-eq (simd-and v (simd128-splat 192uy)) (simd128-splat 128uy))))
+       (if (= nls 0)
+           (go (+ i 16) row (+ col (- 16 (popcount conts))))
+           ;; The columns of the bytes after the last newline.
+           (let ((after (- 32 (leading-zeros nls))))
+             (go (+ i 16)
+                 (+ row (popcount nls))
+                 (+ 1 (- (- 16 after) (popcount (shift-right conts after))))))))
+      ((>= i end) (Tuple row col))
+      (:def c (cast int (array-ref b i)))
+      ((= c 10) (go (+ i 1) (+ row 1) 1))
+      ((continuation? c) (go (+ i 1) row col))
+      (else (go (+ i 1) row (+ col 1))))))
+
+;; Moves `base`, and the line and column with it, to where the reader is.
+(: (-> Reader void))
+(defun (settle! rd)
+  (def next (record-ref rd next))
+  (def (Tuple row col)
+    (position-after (record-ref rd bytes)
+                    (record-ref rd base)
+                    next
+                    (record-ref rd row)
+                    (record-ref rd col)))
+  (record-set! rd (base next) (row row) (col col)))
 
 ;; Whether there are at least `n` bytes from `next` on, reading from the port
 ;; until there are or it ends. Bytes not yet looked at are kept, so a
@@ -298,8 +377,10 @@
           (record-set! rd (refill None))
           #f)
          ((Some more)
+          (settle! rd)
           (record-set! rd (bytes (join-bytes (record-ref rd bytes) (record-ref rd next) have more))
                           (next 0)
+                          (base 0)
                           (limit (+ have (array-length more)))
                           (ask (if (< ask read-most)
                                    (* ask 2)
@@ -336,11 +417,11 @@
 ;; several bytes is taken by `take-character!`.
 (: (-> Reader void))
 (defun (step! rd)
-  (record-set! rd (next (+ (record-ref rd next) 1)) (col (+ (record-ref rd col) 1))))
+  (record-set! rd (next (+ (record-ref rd next) 1))))
 
 (: (-> int bool))
 (defun (space? c)
-  (or (= c 32) (= c 10) (= c 9) (= c 13)))
+  (and (<= c 32) (or (= c 32) (= c 10) (= c 9) (= c 13))))
 
 ;; Moves past the white space. Usually there is none, and that costs one look
 ;; at the next byte.
@@ -351,67 +432,41 @@
 
 ;; White space from `start`, 32 or 16 bytes at a time, to the first byte that
 ;; is not white space or the last whole block before `limit`: where it ends,
-;; the line and column there, and whether a byte that is not white space was
-;; found. The line moves by the newlines; after one, the column is counted
-;; from it. 256 bits where the CPU has them, as `scan-run` has.
-(: (-> (Array byte) int int int int (Tuple int int int bool)))
-(defun (scan-space b start limit row col)
+;; and whether a byte that is not white space was found. 256 bits where the
+;; CPU has them, as `scan-run` has.
+(: (-> (Array byte) int int (Tuple int bool)))
+(defun (scan-space b start limit)
   (if simd256-accelerated?
-      (scan-space/256 b start limit row col)
-      (scan-space/128 b start limit row col)))
+      (scan-space/256 b start limit)
+      (scan-space/128 b start limit)))
 
-;; The line and column after `n` bytes of white space whose newlines are the
-;; set bits of `nls`.
-(: (-> int int int int (Tuple int int)))
-(defun (after-space nls n row col)
-  (if (= nls 0)
-      (Tuple row (+ col n))
-      ;; The bytes after the last newline are the column, less one.
-      (Tuple (+ row (popcount nls)) (- n (- 31 (leading-zeros nls))))))
-
-(: (-> (Array byte) int int int int (Tuple int int int bool)))
-(defun (scan-space/256 b start limit row col)
-  (let go ((i start)
-           (row row)
-           (col col))
+(: (-> (Array byte) int int (Tuple int bool)))
+(defun (scan-space/256 b start limit)
+  (let go ((i start))
     (cond
-      ((> (+ i 32) limit) (Tuple i row col #f))
+      ((> (+ i 32) limit) (Tuple i #f))
       (:def v (simd256-load b i))
-      (:def nl (simd-eq v (simd256-splat 10uy)))
       (:def spaces
-            (simd-mask-bits (simd-or (simd-or nl (simd-eq v (simd256-splat 32uy)))
+            (simd-mask-bits (simd-or (simd-or (simd-eq v (simd256-splat 10uy))
+                                              (simd-eq v (simd256-splat 32uy)))
                                      (simd-or (simd-eq v (simd256-splat 9uy))
                                               (simd-eq v (simd256-splat 13uy))))))
-      (:def nls (simd-mask-bits nl))
-      ((= spaces -1)
-       (def (Tuple r c) (after-space nls 32 row col))
-       (go (+ i 32) r c))
-      (else
-       (def t (trailing-zeros (bitwise-not spaces)))
-       (def (Tuple r c) (after-space (bitwise-and nls (- (shift-left 1 t) 1)) t row col))
-       (Tuple (+ i t) r c #t)))))
+      ((= spaces -1) (go (+ i 32)))
+      (else (Tuple (+ i (trailing-zeros (bitwise-not spaces))) #t)))))
 
-(: (-> (Array byte) int int int int (Tuple int int int bool)))
-(defun (scan-space/128 b start limit row col)
-  (let go ((i start)
-           (row row)
-           (col col))
+(: (-> (Array byte) int int (Tuple int bool)))
+(defun (scan-space/128 b start limit)
+  (let go ((i start))
     (cond
-      ((> (+ i 16) limit) (Tuple i row col #f))
+      ((> (+ i 16) limit) (Tuple i #f))
       (:def v (simd128-load b i))
-      (:def nl (simd-eq v (simd128-splat 10uy)))
       (:def spaces
-            (simd-mask-bits (simd-or (simd-or nl (simd-eq v (simd128-splat 32uy)))
+            (simd-mask-bits (simd-or (simd-or (simd-eq v (simd128-splat 10uy))
+                                              (simd-eq v (simd128-splat 32uy)))
                                      (simd-or (simd-eq v (simd128-splat 9uy))
                                               (simd-eq v (simd128-splat 13uy))))))
-      (:def nls (simd-mask-bits nl))
-      ((= spaces 65535)
-       (def (Tuple r c) (after-space nls 16 row col))
-       (go (+ i 16) r c))
-      (else
-       (def t (trailing-zeros (bitwise-xor spaces 65535)))
-       (def (Tuple r c) (after-space (bitwise-and nls (- (shift-left 1 t) 1)) t row col))
-       (Tuple (+ i t) r c #t)))))
+      ((= spaces 65535) (go (+ i 16)))
+      (else (Tuple (+ i (trailing-zeros (bitwise-xor spaces 65535))) #t)))))
 
 ;; White space a chunk at a time: the chunk is scanned with a local index, and
 ;; the reader is moved once for it. A chunk that ends in white space is
@@ -420,19 +475,13 @@
 (defun (skip-space-run! rd)
   (def b (record-ref rd bytes))
   (def limit (record-ref rd limit))
-  (def (Tuple fast-end fast-row fast-col stopped)
-    (scan-space b (record-ref rd next) limit (record-ref rd row) (record-ref rd col)))
-  (def (Tuple end row col)
-    (let go ((i fast-end)
-             (row fast-row)
-             (col fast-col))
-      (cond
-        ((or stopped (>= i limit)) (Tuple i row col))
-        (:def c (cast int (array-ref b i)))
-        ((= c 10) (go (+ i 1) (+ row 1) 1))
-        ((or (= c 32) (= c 9) (= c 13)) (go (+ i 1) row (+ col 1)))
-        (else (Tuple i row col)))))
-  (record-set! rd (next end) (row row) (col col))
+  (def (Tuple fast-end stopped) (scan-space b (record-ref rd next) limit))
+  (def end
+    (let go ((i fast-end))
+      (if (or stopped (>= i limit) (not (space? (cast int (array-ref b i)))))
+          i
+          (go (+ i 1)))))
+  (record-set! rd (next end))
   (when (and (>= end limit) (ensure! rd 1))
     (skip-space-run! rd)))
 
@@ -506,14 +555,14 @@
     (else 0)))
 
 ;; Copies the `n` bytes of the character being looked at into `sb`, and moves
-;; past them: one column.
+;; past them.
 (: (-> Reader StringBuilder int void))
 (defun (take-character! rd sb n)
   (def b (record-ref rd bytes))
   (def i (record-ref rd next))
   (loop (:for k (range 0 n))
         (:do (stringbuilder-add-byte! sb (cast int (array-ref b (+ i k))))))
-  (record-set! rd (next (+ i n)) (col (+ (record-ref rd col) 1))))
+  (record-set! rd (next (+ i n))))
 
 ;; ---------------------------------------------------------------------------
 ;; Refusals
@@ -522,6 +571,7 @@
 
 (: (-> Reader string string))
 (defun (at rd what)
+  (settle! rd)
   (str "line "
        (int->string (record-ref rd row))
        ", column "
@@ -652,108 +702,91 @@
         (else (Err (at rd (str "\\" (list->string (list (peek rd))) " is not an escape")))))))
 
 ;; Where a run from `start` stops, 32 or 16 bytes at a time: at the first `"`, `\`
-;; or control character, or at the last whole block before `limit`.
-;; Also how many characters are before it, which is the bytes that are not a
-;; continuation byte (10xxxxxx), whether one of them is 128 or more, and
-;; whether a stop was found. The count is the characters' count only when the
-;; bytes are UTF-8, which `take-run!` checks when one is 128 or more.
+;; or control character, or at the last whole block before `limit`. Also
+;; whether a byte before it is 128 or more, and whether a stop was found.
 ;;
 ;; 256 bits where the CPU has them, and 128 where it has not, which is every
 ;; ARM64 CPU: there a 256-bit vector is two 128-bit ones done in software.
-(: (-> (Array byte) int int (Tuple int int bool bool)))
+(: (-> (Array byte) int int (Tuple int bool bool)))
 (defun (scan-run b start limit)
   (if simd256-accelerated?
       (scan-run/256 b start limit)
       (scan-run/128 b start limit)))
 
-(: (-> (Array byte) int int (Tuple int int bool bool)))
+(: (-> (Array byte) int int (Tuple int bool bool)))
 (defun (scan-run/128 b start limit)
   (let go ((i start)
-           (chars 0)
            (high #f))
-    (if (> (+ i 16) limit)
-        (Tuple i chars high #f)
-        (let ()
-          (def v (simd128-load b i))
-          (def stops
+    (cond
+      ((> (+ i 16) limit) (Tuple i high #f))
+      (:def v (simd128-load b i))
+      (:def stops
             (simd-mask-bits (simd-or (simd-or (simd-eq v (simd128-splat 34uy))
                                               (simd-eq v (simd128-splat 92uy)))
                                      (simd-lt v (simd128-splat 32uy)))))
-          (def conts
-            (simd-mask-bits (simd-eq (simd-and v (simd128-splat 192uy)) (simd128-splat 128uy))))
-          (def highs (simd-mask-bits (simd-ge v (simd128-splat 128uy))))
-          (if (= stops 0)
-              (go (+ i 16) (+ chars (- 16 (popcount conts))) (or high (not (= highs 0))))
-              (let ()
-                (def t (trailing-zeros stops))
-                (def before (- (shift-left 1 t) 1))
-                (Tuple (+ i t)
-                       (+ chars (- t (popcount (bitwise-and conts before))))
-                       (or high (not (= (bitwise-and highs before) 0)))
-                       #t)))))))
+      (:def highs (simd-mask-bits (simd-ge v (simd128-splat 128uy))))
+      ((= stops 0) (go (+ i 16) (or high (not (= highs 0)))))
+      (else
+       (def t (trailing-zeros stops))
+       (Tuple (+ i t)
+              (or high (not (= (bitwise-and highs (- (shift-left 1 t) 1)) 0)))
+              #t)))))
 
-(: (-> (Array byte) int int (Tuple int int bool bool)))
+(: (-> (Array byte) int int (Tuple int bool bool)))
 (defun (scan-run/256 b start limit)
   (let go ((i start)
-           (chars 0)
            (high #f))
-    (if (> (+ i 32) limit)
-        (Tuple i chars high #f)
-        (let ()
-          (def v (simd256-load b i))
-          (def stops
+    (cond
+      ((> (+ i 32) limit) (Tuple i high #f))
+      (:def v (simd256-load b i))
+      (:def stops
             (simd-mask-bits (simd-or (simd-or (simd-eq v (simd256-splat 34uy))
                                               (simd-eq v (simd256-splat 92uy)))
                                      (simd-lt v (simd256-splat 32uy)))))
-          (def conts
-            (simd-mask-bits (simd-eq (simd-and v (simd256-splat 192uy)) (simd256-splat 128uy))))
-          (def highs (simd-mask-bits (simd-ge v (simd256-splat 128uy))))
-          (if (= stops 0)
-              (go (+ i 32) (+ chars (- 32 (popcount conts))) (or high (not (= highs 0))))
-              (let ()
-                ;; The lanes before the first stop.
-                (def t (trailing-zeros stops))
-                (def before (- (shift-left 1 t) 1))
-                (Tuple (+ i t)
-                       (+ chars (- t (popcount (bitwise-and conts before))))
-                       (or high (not (= (bitwise-and highs before) 0)))
-                       #t)))))))
+      (:def highs (simd-mask-bits (simd-ge v (simd256-splat 128uy))))
+      ((= stops 0) (go (+ i 32) (or high (not (= highs 0)))))
+      (else
+       (def t (trailing-zeros stops))
+       (Tuple (+ i t)
+              (or high (not (= (bitwise-and highs (- (shift-left 1 t) 1)) 0)))
+              #t)))))
+
+;; The run of characters from `start` that need no attention: where the first
+;; `"`, `\` or control character is, or `limit`, and whether a byte before it
+;; is 128 or more. A block at a time by `scan-run`, and the bytes left before
+;; `limit` one at a time.
+(: (-> (Array byte) int int (Tuple int bool)))
+(defun (run-from b start limit)
+  (def (Tuple fast-end fast-high stopped) (scan-run b start limit))
+  (if stopped
+      (Tuple fast-end fast-high)
+      (let go ((i fast-end)
+               (high fast-high))
+        (cond
+          ((>= i limit) (Tuple i high))
+          (:def c (cast int (array-ref b i)))
+          ((or (= c 34) (= c 92) (< c 32)) (Tuple i high))
+          (else (go (+ i 1) (or high (>= c 128))))))))
 
 ;; Copies the run of characters that need no attention, from where the reader
 ;; is to the first `"`, `\`, control character, byte that is not UTF-8 or end
 ;; of the chunk, into `sb` in one piece, and moves past it. Whatever stopped
-;; the run is left for `read-text` to look at.
+;; the run is left for `read-text/slow` to look at.
 ;;
-;; The run is found a block at a time by `scan-run`, and the bytes left
-;; before `limit` one at a time. A run with a byte of 128 or more is checked
-;; as UTF-8 in one call. A run that is not UTF-8, or that the end of the chunk
-;; cuts inside a character, is read again by `take-run/checked!`, which stops
-;; before the byte at fault, so that the error and its column are where they
-;; were.
+;; A run with a byte of 128 or more is checked as UTF-8 in one call. A run
+;; that is not UTF-8, or that the end of the chunk cuts inside a character, is
+;; read again by `take-run/checked!`, which stops before the byte at fault, so
+;; that an error is where that byte is.
 (: (-> Reader StringBuilder void))
 (defun (take-run! rd sb)
   (def b (record-ref rd bytes))
   (def start (record-ref rd next))
-  (def limit (record-ref rd limit))
-  (def (Tuple fast-end fast-chars fast-high stopped) (scan-run b start limit))
-  (def (Tuple end chars high)
-    (if stopped
-        (Tuple fast-end fast-chars fast-high)
-        (let go ((i fast-end)
-                 (chars fast-chars)
-                 (high fast-high))
-          (cond
-            ((>= i limit) (Tuple i chars high))
-            (:def c (cast int (array-ref b i)))
-            ((or (= c 34) (= c 92) (< c 32)) (Tuple i chars high))
-            ((< c 128) (go (+ i 1) (+ chars 1) high))
-            ((continuation? c) (go (+ i 1) chars #t))
-            (else (go (+ i 1) (+ chars 1) #t))))))
+  (def (Tuple end high) (run-from b start (record-ref rd limit)))
   (cond
     ((and high (not (bytes-utf-8? b start end))) (take-run/checked! rd sb))
     ((> end start)
      (stringbuilder-add-bytes! sb b start end)
-     (record-set! rd (next end) (col (+ (record-ref rd col) chars))))
+     (record-set! rd (next end)))
     (else unit)))
 
 ;; `take-run!` a byte at a time, each character checked as UTF-8: the run
@@ -764,27 +797,46 @@
   (def b (record-ref rd bytes))
   (def start (record-ref rd next))
   (def limit (record-ref rd limit))
-  (def (Tuple end chars)
-    (let go ((i start)
-             (chars 0))
+  (def end
+    (let go ((i start))
       (cond
-        ((>= i limit) (Tuple i chars))
+        ((>= i limit) i)
         (:def c (cast int (array-ref b i)))
-        ((or (= c 34) (= c 92) (< c 32)) (Tuple i chars))
-        ((< c 128) (go (+ i 1) (+ chars 1)))
-        (else
-         (def n (sequence-length-at b i limit))
-         (if (= n 0)
-             (Tuple i chars)
-             (go (+ i n) (+ chars 1)))))))
+        ((or (= c 34) (= c 92) (< c 32)) i)
+        ((< c 128) (go (+ i 1)))
+        (:def n (sequence-length-at b i limit))
+        ((= n 0) i)
+        (else (go (+ i n))))))
   (when (> end start)
     (stringbuilder-add-bytes! sb b start end)
-    (record-set! rd (next end) (col (+ (record-ref rd col) chars)))))
+    (record-set! rd (next end))))
 
 ;; Reads a json string. An object's key goes through the key cache.
+;;
+;; A string that is whole in the chunk, has no escape and is UTF-8 is made of
+;; its bytes there. Any other is read again by `read-text/slow`, which also
+;; finds what is wrong with it.
 (: (-> Reader bool (Result string string)))
 (defun (read-text rd key?)
   (step! rd)
+  (def b (record-ref rd bytes))
+  (def start (record-ref rd next))
+  (def limit (record-ref rd limit))
+  (def (Tuple end _) (run-from b start limit))
+  (def whole
+    (cond
+      ((or (>= end limit) (not (= (cast int (array-ref b end)) 34))) None)
+      (key? (cached-key rd b start end))
+      (else (text-at b start end))))
+  (match whole
+    ((Some s)
+     (record-set! rd (next (+ end 1)))
+     (Ok s))
+    (None (read-text/slow rd))))
+
+;; A string through the buffer, from after its first quote.
+(: (-> Reader (Result string string)))
+(defun (read-text/slow rd)
   (def sb (buffer rd))
   (let go ()
     (take-run! rd sb)
@@ -793,9 +845,7 @@
       ((= c spent) (Err (at rd "the document ended inside a string")))
       ((= c 34)
        (step! rd)
-       (Ok (if key?
-               (cached-key rd sb)
-               (stringbuilder->string sb))))
+       (Ok (stringbuilder->string sb)))
       ((= c 92)
        (step! rd)
        (def (Ok piece) (read-escape rd) :propagate)
@@ -903,8 +953,7 @@
 ;; Numbers off the chunk
 ;; ---------------------------------------------------------------------------
 ;; A number is read off the chunk's bytes with a local index, and the reader
-;; moves past it once at the end, rather than once a byte. A number is ASCII,
-;; so the column moves by as many bytes as the number has.
+;; moves past it once at the end, rather than once a byte.
 ;;
 ;; A number that reaches the end of the chunk, when the port may have more,
 ;; could be longer than the chunk shows. That one is read by
@@ -986,6 +1035,12 @@
          (scan-fraction-at b (+ first 1) limit)))
     (else (scan-fraction-at b (digits-end b first limit) limit))))
 
+;; The numbers from 0 to 255, which most documents have many of: one node each.
+(: (Array Json))
+(def small-ints
+  (loop (:for i (range 0 256))
+        (:acc (arraying (JsonInt (cast long i))))))
+
 ;; Up to 18 digits cannot overflow a long, so they are added up as they are.
 ;; Longer ones go through the parser, which answers a double when the number
 ;; is too wide for a long.
@@ -999,9 +1054,10 @@
          (if (< i end)
              (go (+ i 1) (+ (* acc 10L) (cast System.Int64 (- (cast int (array-ref b i)) 48))))
              acc)))
-     (JsonInt (if (= first start)
-                  n
-                  (- 0L n))))
+     (cond
+       ((not (= first start)) (JsonInt (- 0L n)))
+       ((< n 256L) (array-ref small-ints (cast int n)))
+       (else (JsonInt n))))
     (else
      (match (try (long-at b start end) #:catch (System.OverflowException))
        ((Ok n) (JsonInt n))
@@ -1018,6 +1074,43 @@
 (defun (double-at b start end)
   (span->double (array->ro-span b #:from start #:to end)))
 
+;; The powers of ten that a double holds exactly and that are needed here.
+(: (Array double))
+(def powers-of-ten
+  #[1.0 10.0 100.0 1000.0 10000.0 100000.0 1000000.0 10000000.0 100000000.0 1000000000.0
+    10000000000.0 100000000000.0 1000000000000.0 10000000000000.0 100000000000000.0
+    1000000000000000.0])
+
+;; The number from `start` to `end`, whose digits start at `first`, and which
+;; has a point or an exponent.
+;;
+;; With at most 15 digits and no exponent, the digits without the point are a
+;; whole number below 2^53, which a double holds exactly, as it does the
+;; power of ten. Their quotient is then the double nearest to the number, as
+;; a division is rounded once. Any other number goes through the parser.
+(: (-> (Array byte) int int int double))
+(defun (fractional-of b start first end)
+  (if (> (- end first) 16)
+      (double-at b start end)
+      (let go ((i first)
+               (digits 0L)
+               (point -1))
+        (cond
+          ((= i end)
+           (def x
+             (/ (cast double digits)
+                (if (< point 0)
+                    1.0
+                    (array-ref powers-of-ten (- end (+ point 1))))))
+           ;; Not a subtraction from 0, which would lose the sign of -0.0.
+           (if (= first start)
+               x
+               (* -1.0 x)))
+          (:def c (cast int (array-ref b i)))
+          ((= c 46) (go (+ i 1) digits i))
+          ((or (< c 48) (> c 57)) (double-at b start end))
+          (else (go (+ i 1) (+ (* digits 10L) (cast long (- c 48))) point))))))
+
 (: (-> Reader (Result string Json)))
 (defun (read-number rd)
   (def* (b (record-ref rd bytes))
@@ -1033,10 +1126,10 @@
   (cond
     ((and more? (>= end limit)) (read-number/slow rd))
     (else
-     (record-set! rd (next end) (col (+ (record-ref rd col) (- end start))))
+     (record-set! rd (next end))
      (cond
        ((= status num-int) (Ok (integer-of rd b start first end)))
-       ((= status num-frac) (Ok (JsonFloat (double-at b start end))))
+       ((= status num-frac) (Ok (JsonFloat (fractional-of b start first end))))
        ((= status num-no-digit)
         (Err (at rd (str "a number needs a digit here, and this is " (found rd)))))
        ((= status num-leading-zero) (Err (at rd "a number may not have a leading zero")))
@@ -1059,6 +1152,9 @@
 (: Json)
 (def json-null JsonNull)
 
+(: Json)
+(def json-no-items (JsonArr (iarray-empty)))
+
 (: (-> Reader string Json (Result string Json)))
 (defun (read-word rd word value)
   (let go ((k (string-cursor-start word)))
@@ -1078,23 +1174,24 @@
      (step! rd)
      (skip-space! rd))
     (:def mark (record-ref rd top))
-    ((at-end? rd) (Err (at rd "the document ended inside an array")))
-    ((char=? (peek rd) #\])
+    ((= (held-code rd) 93)
      (step! rd)
-     (Ok (JsonArr (harvest! rd mark))))
+     (Ok json-no-items))
+    ((at-end? rd) (Err (at rd "the document ended inside an array")))
     (else
      (let go ()
        (def (Ok v) (read-value rd (+ depth 1)) :propagate)
        (push! rd v)
        (skip-space! rd)
+       (def c (held-code rd))
        (cond
-         ((at-end? rd) (Err (at rd "the document ended inside an array")))
-         ((char=? (peek rd) #\,)
+         ((= c 44)
           (step! rd)
           (go))
-         ((char=? (peek rd) #\])
+         ((= c 93)
           (step! rd)
           (Ok (JsonArr (harvest! rd mark))))
+         ((= c spent) (Err (at rd "the document ended inside an array")))
          (else (Err (at rd (str "an array wants ',' or ']' here, and this is " (found rd))))))))))
 
 ;; ---------------------------------------------------------------------------
@@ -1117,8 +1214,8 @@
     (else
      (def bigger
        (array-resize a
-                     (if (< n 8)
-                         16
+                     (if (< n 4)
+                         4
                          (* n 2))))
      (array-set! bigger n p)
      (record-set! rd (pairs bigger))))
@@ -1206,6 +1303,13 @@
   (record-set! rd (ptop mark))
   v)
 
+;; The error where an object wants a key and has something else.
+(: (-> Reader string))
+(defun (no-key rd)
+  (if (at-end? rd)
+      (at rd "the document ended inside an object")
+      (at rd (str "an object's key has to be a string, and this is " (found rd)))))
+
 ;; Reads an object as a JsonFields. On a duplicate key, the last value wins.
 (: (-> Reader int (Result string Json)))
 (defun (read-object/fields rd depth)
@@ -1215,33 +1319,31 @@
      (step! rd)
      (skip-space! rd))
     (:def mark (record-ref rd ptop))
-    ((at-end? rd) (Err (at rd "the document ended inside an object")))
-    ((char=? (peek rd) #\})
+    ((= (held-code rd) 125)
      (step! rd)
      (Ok (JsonFields (harvest-pairs! rd mark))))
     (else
      (let go ()
        (skip-space! rd)
        (cond
-         ((at-end? rd) (Err (at rd "the document ended inside an object")))
-         ((not (char=? (peek rd) #\"))
-          (Err (at rd (str "an object's key has to be a string, and this is " (found rd)))))
+         ((not (= (held-code rd) 34)) (Err (no-key rd)))
          (:def (Ok key) (read-text rd #t) :propagate)
          (:do (skip-space! rd))
-         ((or (at-end? rd) (not (char=? (peek rd) #\:)))
+         ((not (= (held-code rd) 58))
           (Err (at rd (str "an object wants ':' after a key, and this is " (found rd)))))
          (:do (step! rd))
          (:def (Ok v) (read-value rd (+ depth 1)) :propagate)
          (:do
           (push-pair! rd (Tuple key v))
           (skip-space! rd))
-         ((at-end? rd) (Err (at rd "the document ended inside an object")))
-         ((char=? (peek rd) #\,)
+         (:def c (held-code rd))
+         ((= c 44)
           (step! rd)
           (go))
-         ((char=? (peek rd) #\})
+         ((= c 125)
           (step! rd)
           (Ok (JsonFields (harvest-pairs! rd mark))))
+         ((= c spent) (Err (at rd "the document ended inside an object")))
          (else (Err (at rd (str "an object wants ',' or '}' here, and this is " (found rd))))))))))
 
 ;; Reads an object as `#:objects` says.
@@ -1259,54 +1361,52 @@
     (:do
      (step! rd)
      (skip-space! rd))
-    (:def b (record-ref rd entries))
+    (:def (Some b) (record-ref rd entries) :panic)
     (:def mark (mapbuilder-length b))
-    ((at-end? rd) (Err (at rd "the document ended inside an object")))
-    ((char=? (peek rd) #\})
+    ((= (held-code rd) 125)
      (step! rd)
      (Ok (JsonObj (map-empty))))
     (else
      (let go ()
        (skip-space! rd)
        (cond
-         ((at-end? rd) (Err (at rd "the document ended inside an object")))
-         ((not (char=? (peek rd) #\"))
-          (Err (at rd (str "an object's key has to be a string, and this is " (found rd)))))
+         ((not (= (held-code rd) 34)) (Err (no-key rd)))
          (:def (Ok key) (read-text rd #t) :propagate)
          (:do (skip-space! rd))
-         ((or (at-end? rd) (not (char=? (peek rd) #\:)))
+         ((not (= (held-code rd) 58))
           (Err (at rd (str "an object wants ':' after a key, and this is " (found rd)))))
          (:do (step! rd))
          (:def (Ok v) (read-value rd (+ depth 1)) :propagate)
          (:do
           (mapbuilder-add! b key v)
           (skip-space! rd))
-         ((at-end? rd) (Err (at rd "the document ended inside an object")))
-         ((char=? (peek rd) #\,)
+         (:def c (held-code rd))
+         ((= c 44)
           (step! rd)
           (go))
-         ((char=? (peek rd) #\})
+         ((= c 125)
           (step! rd)
           (Ok (JsonObj (mapbuilder-take! b mark))))
+         ((= c spent) (Err (at rd "the document ended inside an object")))
          (else (Err (at rd (str "an object wants ',' or '}' here, and this is " (found rd))))))))))
 
 (: (-> Reader int (Result string Json)))
 (defun (read-value rd depth)
   (skip-space! rd)
-  (if (at-end? rd)
-      (Err (at rd "the document ended where a value was expected"))
-      (case (peek rd)
-        (#\{ (read-object rd depth))
-        (#\[ (read-array rd depth))
-        (#\"
-         (match (read-text rd #f)
-           ((Err e) (Err e))
-           ((Ok s) (Ok (JsonStr s)))))
-        (#\t (read-word rd "true" json-true))
-        (#\f (read-word rd "false" json-false))
-        (#\n (read-word rd "null" json-null))
-        ((#\- #\0 #\1 #\2 #\3 #\4 #\5 #\6 #\7 #\8 #\9) (read-number rd))
-        (else (Err (at rd (str (found rd) " does not begin a value")))))))
+  (def c (held-code rd))
+  (cond
+    ((= c 34)
+     (match (read-text rd #f)
+       ((Err e) (Err e))
+       ((Ok s) (Ok (JsonStr s)))))
+    ((or (= c 45) (and (>= c 48) (<= c 57))) (read-number rd))
+    ((= c 123) (read-object rd depth))
+    ((= c 91) (read-array rd depth))
+    ((= c 116) (read-word rd "true" json-true))
+    ((= c 102) (read-word rd "false" json-false))
+    ((= c 110) (read-word rd "null" json-null))
+    ((= c spent) (Err (at rd "the document ended where a value was expected")))
+    (else (Err (at rd (str (found rd) " does not begin a value"))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Reading a document
@@ -1326,7 +1426,8 @@
   ;; A byte order mark ahead of the value is skipped, as RFC 8259 lets a
   ;; parser do, and does not count as a column.
   (when (at-mark? rd)
-    (record-set! rd (next (+ (record-ref rd next) 3))))
+    (def start (+ (record-ref rd next) 3))
+    (record-set! rd (next start) (base start)))
   (def (Ok v) (read-value rd 1) :propagate)
   (skip-space! rd)
   (if (at-end? rd)
