@@ -1075,6 +1075,13 @@ def run_cutoff_rules(check_that, say):
     body = graph()
     check_that("cutoff: a body edit rebuilds nothing above it", built_here(body) == ["base"], say(body))
 
+    # En privat funktion före scaled flyttar scaleds rad i metodtabellen, men
+    # inte dess standardvärde.
+    edit("base", "(: scaled", "(: hidden (-> int int))\n(defun (hidden x) (- x 1))\n(: scaled")
+    hidden = graph()
+    check_that("cutoff: a new private function rebuilds nothing above it",
+               built_here(hidden) == ["base"], say(hidden))
+
     # C# kopierar standardvärdet in i mid, så mid måste byggas om, och top
     # länkar base och läste dess metadata.
     edit("base", "#:by 2)", "#:by 3)")
