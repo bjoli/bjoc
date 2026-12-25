@@ -1044,6 +1044,16 @@ def run_cutoff_rules(check_that, say):
                    '(defun (conn-port c) (record-ref (record-ref c port) number))\n',
         "literal": '(import "grammar.bjo")\n(export nine)\n(: nine (-> int))\n'
                    "(defun (nine)\n  (def (: c Conn) '(conn 9))\n  (conn-port c))\n",
+        "bounce": '(export bounce)\n(: bounce (-> (-> int int) int int int int int int int int int))\n'
+                  '(defun (bounce k x a b c d e f g)\n'
+                  '  (def/mutable sum 0)\n  (loop (:for i (range 0 3))\n'
+                  '        (:do (set! sum (+ sum (* i (+ a b c d e f g))))\n'
+                  '             (when (> sum 2000000000)\n               (println "large"))\n'
+                  '             (when (< sum -2000000000)\n               (println "small"))))\n'
+                  '  (+ 1 (k x)))\n',
+        "looping": '(import "bounce.bjo")\n(export count-down)\n(: count-down (-> int int int))\n'
+                   '(defun (count-down n acc)\n'
+                   '  (if (= n 0) acc (bounce (fun (x) (count-down (- n 1) x)) acc 1 2 3 4 5 6 7)))\n',
         "caller": '(import "inlined.bjo")\n(export eight)\n(: eight (-> int))\n(defun (eight) (add-one 7))\n',
     }
     for name, text in sources.items():
@@ -1118,6 +1128,28 @@ def run_cutoff_rules(check_that, say):
                refused.returncode != 0 and "too large" in refused.stdout + refused.stderr, say(refused))
     edit("grammar", "(> n 5)", "(> n 50)")
     graph()
+
+    # looping och bounce anropar varandra sist, och looping skriver `tail.`
+    # efter vad bounce kan nå. bounce är för stor för att kopieras dit, vilket
+    # annars hade byggt om looping ändå. Med nio parametrar gör .NET inget svansanrop
+    # på egen hand, så utan `tail.` tar stacken slut.
+    edit("bounce", "(export bounce)\n",
+         "(export bounce)\n(: hidden (-> (-> int int) int int))\n"
+         "(defun (hidden k x)\n  (println \"hidden\")\n  (k x))\n")
+    unseen = graph()
+    check_that("cutoff: a tail call in a new private function rebuilds nothing above it",
+               built_here(unseen) == ["bounce"], say(unseen))
+    edit("bounce", "(+ 1 (k x))", "(k x)")
+    reaching = graph()
+    check_that("cutoff: a body that ends in a call of its callback rebuilds what calls it last",
+               built_here(reaching) == ["bounce", "looping"], say(reaching))
+    deep = CUT_DIR / "deep.bjo"
+    deep.write_text('(import "looping.bjo")\n(defun (main) (println (int->string (count-down 1000000 7))))\n')
+    subprocess.run(["dotnet", str(COMPILER_DLL), str(deep)], capture_output=True, text=True)
+    ran = subprocess.run(["dotnet", str(deep.with_suffix(".exe"))], capture_output=True, text=True)
+    check_that("cutoff: and a loop through both modules uses no stack", ran.stdout == "7\n",
+               (ran.stdout + ran.stderr)[:200])
+    remove_artifacts(deep, extra=(".bjobuild",))
 
     # caller har en kopia av add-ones kropp. Raderna i kroppen når bara
     # felsökningsinformationen, så flyttade rader bygger inte om caller, men
