@@ -1009,7 +1009,9 @@ def test_frameworks(work, c):
           '(import/class (Ctx (: Microsoft.AspNetCore.Http.HttpContext)))\n'
           '(defun (main) 0)\n')
 
-    hinted = run_bjo(hint, "build")
+    # Without a compile server: one that has built a program with the framework
+    # has it loaded, so it finds the type and gives check 18's error instead.
+    hinted = run_bjo(hint, "build", env={"BJOLANG_SERVE": "0"})
     c.failed("a framework type nothing declared is not found", hinted)
     c.says("and the error says where such types live", hinted,
            f"live in the shared framework {ASPNET}")

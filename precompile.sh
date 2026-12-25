@@ -23,21 +23,22 @@ here=$(cd "$(dirname "$0")" && pwd)
 src="$here/src"
 home=${BJOLANG_HOME:-${BJO_ROOT:-$here}}
 
-# The runtime main.exe runs on, as its runtimeconfig.json names it.
-version=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$src/main.runtimeconfig.json" | head -1)
-framework=$(dotnet --list-runtimes | sed -n "s/^Microsoft.NETCore.App $version \[\(.*\)\]$/\1/p")/$version
+# The runtime main.exe runs on: the newest installed patch of the version that
+# its runtimeconfig.json names, as .NET picks it. A preview is taken as named.
+wanted=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$src/main.runtimeconfig.json" | head -1)
+case $wanted in
+    *-*) pattern=$wanted ;;
+    *) pattern="${wanted%.*}\.[0-9][0-9]*" ;;
+esac
+read -r version framework < <(dotnet --list-runtimes |
+    sed -n "s/^Microsoft\.NETCore\.App \($pattern\) \[\(.*\)\]$/\1 \2/p" | sort -V | tail -1) || true
+framework=$framework/$version
 if [ ! -f "$framework/System.Private.CoreLib.dll" ]; then
-    echo "precompile.sh: no .NET runtime $version (main.runtimeconfig.json)" >&2
+    echo "precompile.sh: no .NET runtime for $wanted (main.runtimeconfig.json)" >&2
     exit 1
 fi
 
-# The crossgen2 of that runtime, as the F# compiler's own publish restored it.
-packages=${NUGET_PACKAGES:-$HOME/.nuget/packages}
-crossgen2="$packages/microsoft.netcore.app.crossgen2.linux-x64/$version/tools/crossgen2"
-if [ ! -x "$crossgen2" ]; then
-    echo "precompile.sh: no crossgen2 $version at $crossgen2" >&2
-    exit 1
-fi
+crossgen2=$("$(dirname "$0")/find-crossgen2.sh" "$version")
 
 # The inputs are copied first, so that crossgen2 reads the references while
 # the results are moved over src/.

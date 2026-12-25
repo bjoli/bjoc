@@ -25,7 +25,8 @@
 # - OUT must not exist. The bundle is made beside it and moved to OUT when
 #   it is complete, so a failed run leaves nothing at OUT.
 # - The installation is $BJOLANG_HOME, else $BJO_ROOT, else this tree
-#   (crossgen2 and the .NET runtime are found as precompile.sh finds them).
+#   (the .NET runtime is found as precompile.sh finds it).
+# - find-crossgen2.sh downloads crossgen2 when it is missing.
 set -euo pipefail
 
 usage() { echo "usage: bundle.sh SRC OUT [--r2r]" >&2; exit 2; }
@@ -78,19 +79,21 @@ if [ "$r2r" = 0 ]; then
     exit 0
 fi
 
-# The runtime main.exe runs on, as its runtimeconfig.json names it.
-version=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$src/main.runtimeconfig.json" | head -1)
-framework=$(dotnet --list-runtimes | sed -n "s/^Microsoft.NETCore.App $version \[\(.*\)\]$/\1/p")/$version
+# The runtime main.exe runs on: the newest installed patch of the version that
+# its runtimeconfig.json names, as .NET picks it. A preview is taken as named.
+wanted=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$src/main.runtimeconfig.json" | head -1)
+case $wanted in
+    *-*) pattern=$wanted ;;
+    *) pattern="${wanted%.*}\.[0-9][0-9]*" ;;
+esac
+read -r version framework < <(dotnet --list-runtimes |
+    sed -n "s/^Microsoft\.NETCore\.App \($pattern\) \[\(.*\)\]$/\1 \2/p" | sort -V | tail -1) || true
+framework=$framework/$version
 if [ ! -f "$framework/System.Private.CoreLib.dll" ]; then
-    echo "bundle.sh: no .NET runtime $version (main.runtimeconfig.json)" >&2
+    echo "bundle.sh: no .NET runtime for $wanted (main.runtimeconfig.json)" >&2
     exit 1
 fi
-packages=${NUGET_PACKAGES:-$HOME/.nuget/packages}
-crossgen2="$packages/microsoft.netcore.app.crossgen2.linux-x64/$version/tools/crossgen2"
-if [ ! -x "$crossgen2" ]; then
-    echo "bundle.sh: no crossgen2 $version at $crossgen2" >&2
-    exit 1
-fi
+crossgen2=$("$(dirname "$0")/find-crossgen2.sh" "$version")
 
 # The profile. A profile of an older bjoc still works: crossgen2 uses the
 # methods it finds and skips the others.
