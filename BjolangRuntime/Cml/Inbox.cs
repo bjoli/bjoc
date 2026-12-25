@@ -182,7 +182,10 @@ public sealed class Inbox<T>
             {
                 if (_closed) return Deposit.Closed;
 
-                r = TakeReceiverLocked();
+                // Behind what is queued, also when a receiver waits: `Settle` has
+                // admitted a sender's item and not handed it over yet. It looks
+                // again after this one, so it delivers both, in order.
+                r = HasLiveItemLocked() ? null : TakeReceiverLocked();
 
                 if (r is null)
                 {
@@ -263,7 +266,10 @@ public sealed class Inbox<T>
             {
                 if (_closed) return false;
 
-                r = TakeReceiverLocked();
+                // Behind what is queued, also when a receiver waits: `Settle` has
+                // admitted a sender's item and not handed it over yet. It looks
+                // again after this one, so it delivers both, in order.
+                r = HasLiveItemLocked() ? null : TakeReceiverLocked();
 
                 if (r is null)
                 {

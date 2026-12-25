@@ -56,6 +56,7 @@ public static class FiberTests
         Run("losing inbox-closed branches do not accumulate waiters", ClosedWaitersArePruned);
         Run("losing inbox receives and sends do not accumulate", InboxLosersArePruned);
         Run("an inbox wakes its receivers oldest first, or newest first", InboxWakeOrder);
+        Run("an item does not pass one that an inbox has just admitted", InboxKeepsOrderWhileItSettles);
         Run("the first completion wins the value, not the last", FirstCompletionWins);
 
         Section("Task interop");
@@ -662,6 +663,51 @@ public static class FiberTests
             var expected = newestFirst ? new[] { "first 2", "second 1" } : new[] { "first 1", "second 2" };
             if (got[0] != expected[0] || got[1] != expected[1])
                 throw new Exception($"newest first {newestFirst}: got [{got[0]}, {got[1]}]");
+        }
+    }
+
+    /// <summary>
+    /// Posts 6 from the sender of 5, when 5 is queued and not yet handed to a
+    /// receiver that waits. The sender of 4 empties the inbox and leaves two
+    /// receivers waiting, so that admitting 5 is the inbox's next step.
+    /// </summary>
+    private static void InboxKeepsOrderWhileItSettles()
+    {
+        // The resumes have to run inline, which they do for 20 us of a work
+        // item: long enough only when the code is compiled.
+        for (int round = 0; round < 2000; round++)
+        {
+            var inbox = new Inbox<int>(2, dropOldest: false);
+            // By receiver, the one that waited longest first: their callbacks
+            // can run on two threads.
+            var got = new int[2];
+            var done = new CountdownEvent(2);
+
+            void Receive(int receiver) => Cml.Sync(inbox.Receive, x => { got[receiver] = x; done.Signal(); });
+
+            Scheduler.Enqueue(_ =>
+            {
+                // Without a fiber's context, an inbox queues its resumes.
+                FiberContext.Current = new Ctx("inbox");
+                try
+                {
+                    inbox.Post(1);
+                    inbox.Post(2);
+                    Cml.Sync(inbox.SendEvent(4), _ =>
+                    {
+                        Cml.Sync(inbox.Receive, _ => { });
+                        Cml.Sync(inbox.Receive, _ => { });
+                        Receive(0);
+                        Receive(1);
+                    });
+                    Cml.Sync(inbox.SendEvent(5), _ => inbox.Post(6));
+                    Cml.Sync(inbox.Receive, _ => { });
+                }
+                finally { FiberContext.Current = null; }
+            }, 0);
+
+            Assert(done.Wait(5000), $"round {round}: {done.CurrentCount} of 2 receivers got nothing");
+            Assert(got[0] == 5 && got[1] == 6, $"round {round}: the receivers got {got[0]} and {got[1]}");
         }
     }
 
