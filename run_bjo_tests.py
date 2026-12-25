@@ -3149,7 +3149,7 @@ def test_completions(work, c):
     if shutil.which("fish"):
         def fish_completes(line):
             script = f'source "{scripts["fish"]}"; complete -C "{line}"'
-            done = subprocess.run(["fish", "-c", script], cwd=project, env=env, capture_output=True, text=True)
+            done = subprocess.run(["fish", "--no-config", "-c", script], cwd=project, env=env, capture_output=True, text=True)
             return [l.split("\t")[0] for l in done.stdout.splitlines()]
 
         c.that("fish completes the dep subcommands", fish_completes("bjo dep ") == ["add", "list", "remove"])
