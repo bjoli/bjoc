@@ -1010,6 +1010,30 @@ def run_package_tests():
                    ran is not None and ran.stdout == "2 20 80\n",
                    (res.stdout + res.stderr)[-300:] if ran is None else ran.stdout + ran.stderr)
 
+    # - The same for a module of types alone. Nothing has loaded its assembly when
+    #   the importer writes the types, so they are found by namespace. A trait or
+    #   a function of the module would have loaded it.
+    base = reserved / "types_alone"
+    write(base / "base" / "core.bjo", """(export Point Shape)
+(type (: Point (Record (: x int))))
+(type (: Shape (Union (: Circle int) (: At Point))))
+""")
+    write(base / "app.bjo", """(import (std prelude))
+(import (base core))
+(export at)
+(: at (-> int Shape))
+(defun (at n) (At (Point (x n))))
+(: x-of (-> Shape int))
+(defun (x-of s) (match s ((At p) (record-ref p x)) ((Circle r) r)))
+(defun (main) (println (int->string (x-of (at 3)))) 0)
+""")
+    res = compile_with(write(base / "roots.bjo", '(roots (root (base) "base"))\n'), base / "app.bjo")
+    ran = subprocess.run(["dotnet", str(base / "app.exe")], capture_output=True, text=True) \
+        if res.returncode == 0 else None
+    check_that("the types of a package named after a reserved word, which exports no function",
+               ran is not None and ran.stdout == "3\n",
+               (res.stdout + res.stderr)[-300:] if ran is None else ran.stdout + ran.stderr)
+
     return "packages", p_total, p_failed, p_failures
 
 
