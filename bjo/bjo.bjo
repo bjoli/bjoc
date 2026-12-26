@@ -58,6 +58,7 @@
 (import "publish.bjo")
 (import "android.bjo")
 (import "bench.bjo")
+(import "apidiff.bjo")
 (import "format.bjo")
 (import "fmtrecord.bjo")
 (import "dep.bjo")
@@ -1856,6 +1857,11 @@
   (println "  bjo raises <file.bjo>...                What each definition can raise that a")
   (println "                                          caller could rescue, and from where, and")
   (println "                                          the .NET calls that no import declares.")
+  (println "  bjo api-diff [--against REF] [--strict]  What this version of a library breaks for the")
+  (println "                                          users of its last release, or of REF. With")
+  (println "                                          --strict, exits with 1 if the version is too")
+  (println "                                          low for it. --dump prints the interface, and")
+  (println "                                          --against-api FILE compares with such a file.")
   (println "  bjo test [-d] [-c] [files...] [names...]")
   (println "                                          Build and run test files: those named, or")
   (println "                                          every one under tests/. A name that is not")
@@ -1965,6 +1971,242 @@
     :leave-with "unknown")
   (def v (string-trim out))
   (if (string-starts-with? v "v") (string-drop v 1) v))
+
+;; ---------------------------------------------------------------------------
+;; api-diff
+;; ---------------------------------------------------------------------------
+
+(import/extern
+  (make-link! (: System.IO.Directory.CreateSymbolicLink (-> string string FileSystemInfo)
+                 #:raises (System.IO.IOException System.UnauthorizedAccessException)))
+  (relative-path (: System.IO.Path.GetRelativePath (-> string string string) #:no-raise))
+  (process-id (: System.Environment.ProcessId int #:get #:no-raise)))
+
+(import/class
+  (FileSystemInfo (: System.IO.FileSystemInfo)))
+
+(: (-> Project string))
+(defun (version-of project)
+  (version->string (record-ref (project-package project) version)))
+
+;; What `bjo api-diff` was asked for.
+;; - `against`: a tag, a commit, a branch or a directory. `None` for the newest
+;;   release.
+;; - `file`: `--against-api`, a file that `--dump` wrote.
+(type (: ApiDiff (Record (: against (Option string))
+                         (: file (Option string))
+                         (: dump bool)
+                         (: strict bool))))
+
+(: (-> (List string) ApiDiff (Result string ApiDiff)))
+(defun (api-diff-flags args o)
+  (match args
+    (Nil (Ok o))
+    ((Cons "--against" (Cons ref rest)) (api-diff-flags rest (record-set o (against (Some ref)))))
+    ((Cons "--against-api" (Cons f rest)) (api-diff-flags rest (record-set o (file (Some f)))))
+    ((Cons "--dump" rest) (api-diff-flags rest (record-set o (dump #t))))
+    ((Cons "--strict" rest) (api-diff-flags rest (record-set o (strict #t))))
+    ((Cons a _)
+     (Err #"bjo api-diff: '${a}' is not one of --against REF, --against-api FILE, --dump and \
+            --strict."))))
+
+;; Builds the modules of `project`, except the entry of a program, and returns
+;; their interface as the compiler's `--api` prints it. What the build says goes
+;; to standard error.
+(: api-of (-> Project bool (Result string string)) #:sync)
+(defun (api-of project locked?)
+  (with-return ret
+    (def (Ok ready) (prepare-built project locked?) :propagate)
+    (def sources
+      (list-filter #(not (= & (project-entry project))) (sources-under (project-src project))))
+    (when (empty? sources)
+      (ret (Err #"there are no modules under ${(project-src project)}")))
+    (def roots (prepared-against ready))
+    (def status
+      (parameterize ((child-out-to-stderr #t))
+        (compile-graph sources #f roots)))
+    (unless (= status 0)
+      (ret (Err #"${(project-dir project)} does not build")))
+    (def out (option-ref-or (record-ref roots out-dir) (project-dir project)))
+    (def dlls
+      {listing
+       (path-combine out (str (string-drop-right (relative-path (project-dir project) s) 4) ".dll"))
+       : (s sources)})
+    (def errors (path-combine (temp-directory) "bjo-api-errors"))
+    (match (run/output
+            '(errors-into-file ,errors (dotnet ,(list->vec (Cons compiler-dll (Cons "--api" dlls))))))
+      ((Ok (Tuple 0 text)) (Ok text))
+      (_
+       (Err (str "the compiler could not read the interface\n"
+                 (raise-err (file-read-text errors))))))))
+
+;; The newest `vX.Y.Z` among `tags` that is not above `version`: the release of
+;; that version, or else the one before it.
+(: (-> (List string) Version (Option string)))
+(defun (release-before tags version)
+  (def releases
+    {listing v
+             : (t tags)
+               (:when (string-starts-with? t "v"))
+               (:when-let (Ok v) (parse-version (string-drop t 1)))
+               (:when (<= (version-compare v version) 0))})
+  (loop (:for v releases)
+        (:acc best (folding None
+                            (match best
+                              ((Some b) #:when (>= (version-compare b v) 0) best)
+                              (_ (Some v)))))
+    => (option-map #(str "v" (version->string &)) best)))
+
+;; Runs `f` with the project as it is at `ref`: a directory, or a commit, tag
+;; or branch checked out in a temporary worktree. The worktree shares the git
+;; clones of `.bjo/git`, so that a dependency is fetched only if it is missing.
+(: with-project-at (-> Project string (-> Project string (Result string string))
+                       (Result string string))
+   #:sync)
+(defun (with-project-at project ref f)
+  (def dir (project-dir project))
+  (cond
+    ((directory-exists? ref)
+     (def (Ok (Some other)) (project-around (path-absolute ref))
+       :leave ((Ok None) (Err #"${ref} has no ${manifest-name}"))
+              ((Err why) (Err why)))
+     (f other ""))
+    (else
+     (def (Ok commit) (git-out (list "-C" dir "rev-parse" "--verify" "--quiet" (str ref "^{commit}")))
+       :leave-with (Err #"${ref} is not a directory, a commit, a branch or a tag"))
+     (def (Ok top) (git-out (list "-C" dir "rev-parse" "--show-toplevel")) :propagate)
+     (def tree (path-combine (temp-directory) #"bjo-api-${(string-take commit 12)}-${process-id}"))
+     (def (Ok _) (git-out (list "-C" top "worktree" "add" "--detach" "--quiet" tree commit))
+       :propagate)
+     (def at (path-combine tree (relative-path top dir)))
+     (def result
+       (match (project-around at)
+         ((Ok (Some other))
+          (def clones (path-combine (project-dot-bjo project) "git"))
+          (when (directory-exists? clones)
+            (raise-err (directory-create (project-dot-bjo other)))
+            (ignore (make-link! (path-combine (project-dot-bjo other) "git") clones)))
+          (f other commit))
+         ((Ok None) (Err #"${ref} has no ${manifest-name}"))
+         ((Err why) (Err why))))
+     (ignore (git-out (list "-C" top "worktree" "remove" "--force" tree)))
+     result)))
+
+;; The interface at `ref`, after its header line. It is kept in
+;; `.bjo/api/` by commit and compiler.
+(: api-at (-> Project string (Result string string)) #:sync)
+(defun (api-at project ref)
+  (def kept (path-combine (project-dot-bjo project) "api"))
+  (def compiler (string-take (formatter-stamp (list compiler-dll)) 16))
+  (: (-> string string))
+  (defun (kept-as commit)
+    (path-combine kept #"${commit}-${compiler}.bjodat"))
+  (match (git-out
+          (list "-C" (project-dir project) "rev-parse" "--verify" "--quiet" (str ref "^{commit}")))
+    ((Ok commit) #:when (and (not (directory-exists? ref)) (file-exists? (kept-as commit)))
+     (Ok (raise-err (file-read-text (kept-as commit)))))
+    (_
+     (with-project-at project
+       ref
+       (fun (other commit)
+         (def (Ok text) (api-of other #f) :propagate)
+         (def whole (str (api-header (project-package other)) text))
+         (unless (= commit "")
+           (raise-err (directory-create kept))
+           (raise-err (file-write-text (kept-as commit) whole)))
+         (Ok whole))))))
+
+(: (-> (List Finding) void))
+(defun (print-findings found)
+  (def several?
+    (match found
+      ((Cons f rest) (any? #(not (= (finding-module &) (finding-module f))) rest))
+      (Nil #f)))
+  (: (-> Finding string))
+  (defun (name-of f)
+    (if (and several? (not (= (finding-module f) "")))
+        (str (module-shown (finding-module f)) " " (finding-name f))
+        (finding-name f)))
+  (def widest (min 34 (fold max 0 (list-map #(string-length (name-of &)) found))))
+  (list-for-each #(println (str "  " (string-pad-right (name-of &) widest) "  " (finding-text &)))
+                 found))
+
+;; `BjoMod.bjosql.core` as `(bjosql core)`.
+(: (-> string string))
+(defun (module-shown key)
+  (str "(" (string-replace (string-replace key "BjoMod." "") "." " ") ")"))
+
+;; `bjo api-diff`: what this version of a library breaks for the users of an
+;; earlier one. See `apidiff.bjo` and `api-diff-design.org`.
+(: cmd-api-diff (-> (List string) bool int) #:sync)
+(defun (cmd-api-diff args locked?)
+  (with-return ret
+    (: (-> string int))
+    (defun (stop why) (fail #"bjo api-diff: ${why}"))
+    (def (Ok o) (api-diff-flags args (ApiDiff (against None) (file None) (dump #f) (strict #f)))
+      :leave ((Err why) (fail why)))
+    (def (Ok project) (project-here "api-diff")
+      :leave ((Err why) (fail why)))
+    (unless (have-compiler?)
+      (ret 1))
+    (def (Ok text) (api-of project locked?)
+      :leave ((Err why) (stop why)))
+    (when (record-ref o dump)
+      (ret (begin
+             (print (str (api-header (project-package project)) text))
+             0)))
+    (def (Ok (Tuple what old))
+      (match (record-ref o file)
+        ((Some f)
+         (match (file-read-text f)
+           ((Ok whole) (Ok (Tuple f whole)))
+           ((Err _) (Err #"cannot read ${f}"))))
+        (None
+         (def (Ok tags) (git-out (list "-C" (project-dir project) "tag" "--list" "v*")) :propagate)
+         (def (Some ref) (option-or (record-ref o against)
+                                    (release-before (->list (string-split tags "\n"))
+                                                    (record-ref (project-package project) version)))
+           :leave-with (Err "there is no release to compare with: no tag vX.Y.Z. Name one with \
+                             --against."))
+         (def (Ok whole) (api-at project ref) :propagate)
+         (Ok (Tuple ref whole))))
+      :leave ((Err why) (stop why)))
+    (def (Ok (Tuple was old-api)) (split-header old)
+      :leave ((Err why) (stop #"${what}: ${why}")))
+    (def (Ok (Tuple is _)) (split-header (api-header (project-package project)))
+      :leave ((Err why) (stop why)))
+    (def (Ok changes) (api-changes old-api text)
+      :leave ((Err why) (stop #"${what}: ${why}")))
+    (def found (list-append changes (dependency-changes was is text)))
+    (def old-version (record-ref was version))
+    (def version (version-of project))
+    (println #"${(package-name-of project)} ${version} against ${what}")
+    (: (-> Severity (List Finding)))
+    (defun (only s) (list-filter #(= (finding-severity &) s) found))
+    (loop (:for (Tuple title s)
+                (list (Tuple "Breaks" Breaks) (Tuple "Worth a look" Look) (Tuple "Adds" Adds)))
+          (:let some (only s))
+          (:when (not (list-empty? some)))
+          (:do (println #"\n${title}:")
+               (print-findings some)))
+    (when (list-empty? found)
+      (println "\nThe interface is the same."))
+    (match (version-advice old-version version found)
+      (None 0)
+      ((Some (Tuple enough? least))
+       (def kind
+         (cond
+           ((not (list-empty? (only Breaks))) "a change that breaks")
+           ((not (list-empty? (only Adds))) "an addition")
+           (else "this")))
+       (cond
+         ((list-empty? found) 0)
+         (enough?
+          (println #"\n${old-version} -> ${version} is enough for ${kind}.")
+          0)
+         (else
+          (println #"\n${old-version} -> ${version} is not enough for ${kind}: it needs ${least}.")
+          (if (record-ref o strict) 1 0)))))))
 
 ;; `bjo version`: the versions of bjo and .NET, the system, and where bjo is.
 (: cmd-version (-> int) #:sync)
@@ -2121,6 +2363,11 @@
        (def (Ok roots) (roots-for-file first locked?)
          :leave ((Err why) (fail why)))
        (cmd-raises resolved roots)))
+
+    ("api-diff"
+     (if (or debug? force? lib?)
+         (fail "bjo api-diff: takes no build flags.")
+         (cmd-api-diff rest locked?)))
 
     ;; The test files named, or every one under the project's tests/. An
     ;; argument that is not a file is a filter on test names.
@@ -2299,6 +2546,7 @@
                       (or (= command "test")
                           (= command "bench")
                           (= command "fmt")
+                          (= command "api-diff")
                           (= command "task")
                           (= command "sz")
                           (= command "completions")))

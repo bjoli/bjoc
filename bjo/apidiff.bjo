@@ -1,0 +1,694 @@
+;; bjo/apidiff.bjo — what a new version of a library breaks, for `bjo api-diff`.
+;;
+;; Compares two texts that the compiler's `--api` prints, the old version's and
+;; the new one's. The rules are in `api-diff-design.org`. Nothing here builds or
+;; runs anything.
+
+(export
+  Severity
+  Finding finding-severity finding-module finding-name finding-text
+  api-changes
+  Header api-header split-header dependency-changes
+  version-advice)
+
+(import (std prelude))
+(import (text bjodat-core))
+(import (only "manifest.bjo"
+              Version
+              VersionReq
+              Dep
+              Package
+              version
+              version->string
+              parse-version
+              version-compare))
+
+;; - `Breaks`: code that uses the old version may stop compiling.
+;; - `Look`: it compiles, but may behave differently, or needs an annotation.
+(type (: Severity (Union Breaks Look Adds)))
+
+(type (: Finding (Record (: severity Severity)
+                         (: module string)
+                         (: name string)
+                         (: text string))))
+
+(: (-> Finding Severity))
+(defun (finding-severity f) (record-ref f severity))
+
+(: (-> Finding string))
+(defun (finding-module f) (record-ref f module))
+
+(: (-> Finding string))
+(defun (finding-name f) (record-ref f name))
+
+(: (-> Finding string))
+(defun (finding-text f) (record-ref f text))
+
+;; ---------------------------------------------------------------------------
+;; Reading
+;; ---------------------------------------------------------------------------
+
+;; An entry of a module: `(KIND "NAME" part ...)`.
+(type (: Entry (Record (: kind string)
+                       (: name string)
+                       (: parts (List Bjodat)))))
+
+(type (: Module (Record (: key string)
+                        (: entries (List Entry)))))
+
+(: (-> Bjodat string))
+(defun (text-of b)
+  (match b
+    ((BjoStr s) s)
+    ((BjoSym s) (symbol->string s))
+    (_ (bjodat->string b))))
+
+(: (-> Bjodat (Option Entry)))
+(defun (entry-of b)
+  (match b
+    ((BjoList (Cons (BjoSym kind) (Cons name parts)))
+     (Some (Entry (kind (symbol->string kind)) (name (text-of name)) (parts parts))))
+    (_ None)))
+
+(: (-> string (Result string (List Module))))
+(defun (read-modules text)
+  (def (Ok forms) (parse-bjodat-all text) :propagate)
+  (Ok {listing (Module (key (text-of key))
+                       (entries {listing e : (b entries) (:when-let (Some e) (entry-of b))}))
+               : (form forms)
+                 (:when-let (BjoList (Cons (BjoSym _) (Cons key entries))) form)}))
+
+;; What follows the head of the part `(HEAD ...)`, or `None` without that part.
+(: (-> (List Bjodat) string (Option (List Bjodat))))
+(defun (part parts head)
+  (loop (:for p parts)
+        (:when-let (BjoList (Cons (BjoSym h) rest)) p)
+        (:finish (= (symbol->string h) head) (Some rest))
+    => None))
+
+(: (-> (List Bjodat) string (List Bjodat)))
+(defun (part-or-nil parts head)
+  (option-ref-or (part parts head) Nil))
+
+(: (-> (List Bjodat) string string))
+(defun (part-text parts head)
+  (match (part-or-nil parts head)
+    ((Cons b _) (text-of b))
+    (Nil "")))
+
+(: (-> (List Bjodat) string bool))
+(defun (flagged? parts name)
+  (any? (fun (p)
+          (match p
+            ((BjoSym s) (= (symbol->string s) name))
+            (_ #f)))
+        parts))
+
+;; ---------------------------------------------------------------------------
+;; Names of types
+;; ---------------------------------------------------------------------------
+
+;; `t` with `change` of each name in it.
+(: (-> string (-> string string) string))
+(defun (with-names t change)
+  (def out (stringbuilder-empty))
+  (def word (stringbuilder-empty))
+  (: (-> void))
+  (defun (flush!)
+    (def w (stringbuilder->string word))
+    (unless (= w "")
+      (stringbuilder-add-string! out (change w))
+      (stringbuilder-clear! word)))
+  (loop (:for c t)
+        (:do (match c
+               ((or #\( #\) #\space #\[ #\])
+                (flush!)
+                (stringbuilder-add! out c))
+               (_ (stringbuilder-add! word c)))))
+  (flush!)
+  (stringbuilder->string out))
+
+;; A name as source has it: without its module, and Bjolang's name for a .NET
+;; type that has one.
+(: (-> string string))
+(defun (short-name key)
+  (match key
+    ("%1" "%a")
+    ("%2" "%b")
+    ("%3" "%c")
+    ("%4" "%d")
+    ("%5" "%e")
+    ("System.Int32" "int")
+    ("System.Int64" "long")
+    ("System.UInt32" "uint")
+    ("System.UInt64" "ulong")
+    ("System.Double" "double")
+    ("System.Boolean" "bool")
+    ("System.Byte" "byte")
+    ("System.Decimal" "decimal")
+    ("System.Void" "void")
+    ("System.Object" "object")
+    ("String" "string")
+    ("Bjolang.Runtime.IArray" "IArray")
+    (_
+     (match (list-reverse (->list (string-split key "__")))
+       ((Cons last (Cons _ _)) last)
+       (_ key)))))
+
+(: (-> string string))
+(defun (short t)
+  (with-names t short-name))
+
+;; The full key of each type that a module exports, by `MODULE TYPE`.
+(: (-> (List Module) (Map string string)))
+(defun (places modules)
+  {mapping* (Tuple (str (record-ref m key) " " (record-ref e name)) (part-kind e))
+            : (m modules)
+              (e (record-ref m entries))
+              (:when (list-contains? (list "type" "ref") (record-ref e kind)))})
+
+;; The old key of each type that both versions export from one place under
+;; different keys: it was moved, and an importer cannot tell.
+(: (-> (List Module) (List Module) (Map string string)))
+(defun (moved old new)
+  (def before (places old))
+  {mapping (Tuple key was)
+           : ((Tuple place key) (map->list (places new)))
+             (:when-let (Some was) (map-try-ref before place))
+             (:when (not (= was key)))})
+
+(: (-> (Map string string) Bjodat Bjodat))
+(defun (renamed m b)
+  (match b
+    ((BjoStr s) (BjoStr (with-names s #(map-ref-or m & &))))
+    ((BjoList bs) (BjoList (list-map #(renamed m &) bs)))
+    (_ b)))
+
+;; ---------------------------------------------------------------------------
+;; Comparing two entries
+;; ---------------------------------------------------------------------------
+
+(type (: Change (Record (: how Severity)
+                        (: what string))))
+
+(: (-> string Change))
+(defun (breaks what) (Change (how Breaks) (what what)))
+
+(: (-> string Change))
+(defun (look what) (Change (how Look) (what what)))
+
+(: (-> string Change))
+(defun (adds what) (Change (how Adds) (what what)))
+
+(: (-> (List Bjodat) (List string)))
+(defun (texts bs)
+  (list-map text-of bs))
+
+;; The items of `xs` that `ys` has not.
+(: (-> (List string) (List string) (List string)))
+(defun (missing xs ys)
+  (list-filter #(not (list-contains? ys &)) xs))
+
+(: (-> (List Bjodat) (List string)))
+(defun (written-forms bs)
+  (list-map bjodat->string bs))
+
+;; A constraint as source has it: `(Trait T #:assoc U)`.
+(: (-> string string))
+(defun (constraint-shown c)
+  (short (string-replace c "\"" "")))
+
+;; Parts with a name: `("NAME" rest ...)`.
+(: (-> (List Bjodat) (List (Tuple string string))))
+(defun (named bs)
+  {listing (Tuple (text-of n) (string-join-list (written-forms rest) " "))
+           : (b bs)
+             (:when-let (BjoList (Cons n rest)) b)})
+
+(: (-> (List (Tuple string string)) string (Option string)))
+(defun (find-named xs name)
+  (loop (:for (Tuple n rest) xs)
+        (:finish (= n name) (Some rest))
+    => None))
+
+(: (-> (List Bjodat) string))
+(defun (fun-shown f)
+  (str "(" (part-arrow f) " "
+       (string-join-list (list-append (texts (part-or-nil f "params"))
+                                      (texts (part-or-nil f "result")))
+                         " ")
+       ")"))
+
+(: (-> (List Bjodat) string))
+(defun (part-arrow f)
+  (match f
+    ((Cons a _) (text-of a))
+    (Nil "->")))
+
+;; - `l` is a written `Lent`, and `i` one that the compiler found.
+;; - A result is `u` or `p`.
+;;
+;; A mode of a parameter or a result, as `(bjoc modes)` writes it.
+(: (-> (List Bjodat) (Tuple string string)))
+(defun (modes-of parts)
+  (match (->list (string-split (part-text parts "modes") ","))
+    ((Cons params (Cons result _)) (Tuple params result))
+    (_ (Tuple "" ""))))
+
+(: (-> string int string))
+(defun (mode-at modes i)
+  (match (loop (:for c modes)
+               (:for k (up-from 0))
+               (:finish (= k i) (Some c))
+           => None)
+    ((Some c) (char->string c))
+    (None "p")))
+
+(: (-> (List Bjodat) (List Bjodat) (List Change)))
+(defun (mode-changes a b)
+  (def (Tuple was-params was-result) (modes-of a))
+  (def (Tuple params result) (modes-of b))
+  (def longest (max (string-length was-params) (string-length params)))
+  (def changed
+    {listing c
+             : (i (range 0 longest))
+               (:let n (int->string (+ i 1)))
+               (:when-let (Some c)
+                          (match (Tuple (mode-at was-params i) (mode-at params i))
+                            ((Tuple "u" "u") None)
+                            ((Tuple _ "u")
+                             (Some (breaks #"parameter ${n} is taken over now (Unique)")))
+                            ((Tuple "l" "p") (Some (breaks #"parameter ${n} is no longer Lent")))
+                            ((Tuple "i" "p")
+                             (Some (look (str #"parameter ${n} may be kept now, which counts for a "
+                                              "caller that freezes it"))))
+                            (_ None)))})
+  (list-append changed
+               (match (Tuple was-result result)
+                 ((Tuple "u" "u") Nil)
+                 ((Tuple "u" _) (list (breaks "the result is no longer Unique")))
+                 (_ Nil))))
+
+(: (-> (List Bjodat) (List Bjodat) (List Change)))
+(defun (where-changes a b)
+  (def was (written-forms (part-or-nil a "where")))
+  (def is (written-forms (part-or-nil b "where")))
+  (list-append {listing (breaks #"needs ${(constraint-shown c)} now") : (c (missing is was))}
+               {listing (adds #"no longer needs ${(constraint-shown c)}") : (c (missing was is))}))
+
+(: (-> (List Bjodat) (List Bjodat) (List Change)))
+(defun (def-changes a b)
+  (def type-changes
+    (match (Tuple (Tuple (part a "fun") (part b "fun")) (Tuple (part a "value") (part b "value")))
+      ((Tuple (Tuple (Some f) (Some g)) _)
+       (def (Tuple was is) (Tuple (part-arrow f) (part-arrow g)))
+       (cond
+         ((not (and (= (part f "params") (part g "params")) (= (part f "result") (part g "result"))))
+          (list (breaks #"was ${(short (fun-shown f))}, is ${(short (fun-shown g))}")))
+         ((= was is) Nil)
+         ((= is "-bjo->") (list (breaks "suspends now")))
+         (else (list (look #"its arrow was ${was}, is ${is}")))))
+      ((Tuple _ (Tuple (Some (Cons t _)) (Some (Cons u _))))
+       (if (= (text-of t) (text-of u))
+           Nil
+           (list (breaks #"was ${(short (text-of t))}, is ${(short (text-of u))}"))))
+      (_ (list (breaks "was a function and is a value now, or the other way round")))))
+  (def was-keywords (named (part-or-nil a "keywords")))
+  (def is-keywords (named (part-or-nil b "keywords")))
+  (def keywords
+    (list-append {listing c
+                          : ((Tuple k t) was-keywords)
+                            (:when-let (Some c) (match (find-named is-keywords k)
+                                                  (None (Some (breaks #"has lost #:${k}")))
+                                                  ((Some u) #:when (not (= t u))
+                                                   (Some (breaks #"#:${k} has another type")))
+                                                  (_ None)))}
+                 {listing (look #"has a new #:${k}, which counts when it is used as a value")
+                          : ((Tuple k _) is-keywords)
+                            (:when (none? (find-named was-keywords k)))}))
+  (def rest
+    (match (Tuple (part a "rest") (part b "rest"))
+      ((Tuple (Some _) None) (list (breaks "has lost #:rest")))
+      ((Tuple None (Some _))
+       (list (look "has a new #:rest, which counts when it is used as a value")))
+      ((Tuple (Some t) (Some u)) #:when (not (= t u)) (list (breaks "#:rest has another type")))
+      (_ Nil)))
+  (def flags
+    (list-append (if (and (flagged? a "mutable") (not (flagged? b "mutable")))
+                     (list (breaks "cannot be set any more"))
+                     Nil)
+                 (if (and (flagged? a "doubled") (not (flagged? b "doubled")))
+                     (list (breaks "has one copy now, not one that suspends and one that does not"))
+                     Nil)))
+  (def raises
+    (match (missing (texts (part-or-nil b "raises")) (texts (part-or-nil a "raises")))
+      (Nil Nil)
+      (new (list (look (str "can raise " (string-join-list new ", ") " now"))))))
+  (def deprecated
+    (if (and (none? (part a "deprecated")) (some? (part b "deprecated")))
+        (list (look "is deprecated"))
+        Nil))
+  (list-append type-changes
+               keywords
+               rest
+               (where-changes a b)
+               (mode-changes a b)
+               flags
+               raises
+               deprecated))
+
+;; The kind of a type and what is in it: `(record (field ...) ...)`.
+(: (-> (List Bjodat) (Tuple string (List Bjodat))))
+(defun (kind-of parts)
+  (loop (:for p parts)
+        (:when-let (BjoList (Cons (BjoSym h) rest)) p)
+        (:finish (list-contains? (list "alias" "newtype" "record" "struct" "union")
+                                 (symbol->string h))
+                 (Tuple (symbol->string h) rest))
+    => (Tuple "" Nil)))
+
+;; Fields or cases, without the `field` or `case` they begin with.
+(: (-> (List Bjodat) (List (Tuple string string))))
+(defun (members bs)
+  (named {listing (BjoList rest) : (b bs) (:when-let (BjoList (Cons _ rest)) b)}))
+
+(: (-> string (List Bjodat) (List Bjodat) (List Change)))
+(defun (member-changes what a b)
+  (def was (members a))
+  (def is (members b))
+  (def (Tuple lost new)
+    (Tuple {listing (short n) : ((Tuple n _) was) (:when (none? (find-named is n)))}
+           {listing (short n) : ((Tuple n _) is) (:when (none? (find-named was n)))}))
+  (: (-> (List string) string))
+  (defun (all names)
+    (str what (if (= (list-length names) 1) " " "s ") (string-join-list names ", ")))
+  (list-append (if (list-empty? lost) Nil (list (breaks #"has lost the ${(all lost)}")))
+               (if (list-empty? new) Nil (list (breaks #"has the new ${(all new)}")))
+               {listing c
+                        : ((Tuple n t) was)
+                          (:when-let (Some u) (find-named is n))
+                          (:when (not (= t u)))
+                          (:let (Tuple bare-t bare-u) (Tuple (string-replace t " mutable" "")
+                                                             (string-replace u " mutable" "")))
+                          (:let c (cond
+                                    ((not (= bare-t bare-u))
+                                     (breaks #"the ${what} ${(short n)} has another type"))
+                                    ((= t bare-t) (look #"the ${what} ${(short n)} is #:mutable now"))
+                                    (else
+                                     (breaks #"the ${what} ${(short n)} is no longer #:mutable"))))}))
+
+(: (-> (List Bjodat) (List Bjodat) (List Change)))
+(defun (type-changes a b)
+  (def (Tuple was-opaque opaque) (Tuple (flagged? a "opaque") (flagged? b "opaque")))
+  (def (Tuple was-kind was) (kind-of a))
+  (def (Tuple kind is) (kind-of b))
+  (def params
+    (if (= (list-length (part-or-nil a "params")) (list-length (part-or-nil b "params")))
+        Nil
+        (list (breaks "has other type parameters"))))
+  (def (Tuple record? was-record?)
+    (Tuple (or (= kind "record") (= kind "struct")) (or (= was-kind "record") (= was-kind "struct"))))
+  (def inside
+    (cond
+      ;; Nobody could see what an opaque type is made of.
+      (was-opaque (if opaque Nil (list (adds "is no longer #:opaque"))))
+      (opaque (list (breaks "is #:opaque now: it cannot be built or taken apart")))
+      ((and record? was-record?)
+       (list-append (if (= kind was-kind) Nil (list (look #"was a ${was-kind}, is a ${kind}")))
+                    (member-changes "field" was is)))
+      ((not (= kind was-kind)) (list (breaks #"was a ${was-kind}, is a ${kind}")))
+      ((= kind "union") (member-changes "case" was is))
+      ((= was is) Nil)
+      (else (list (breaks #"is another ${kind}")))))
+  (list-append params inside))
+
+(: (-> (List Bjodat) (List Bjodat) (List Change)))
+(defun (trait-changes a b)
+  (def (Tuple was is) (Tuple (members (part-or-nil a "methods")) (members (part-or-nil b "methods"))))
+  (: (-> string string))
+  (defun (bare t) (string-replace t " default" ""))
+  (list-append
+   {listing (breaks #"has lost the method ${n}")
+            : ((Tuple n _) was) (:when (none? (find-named is n)))}
+   {listing (if (= t (bare t))
+                (breaks #"has the new method ${n}, without a default")
+                (adds #"has the new method ${n}, with a default"))
+            : ((Tuple n t) is)
+              (:when (none? (find-named was n)))}
+   {listing (if (= (bare t) (bare u))
+                (breaks #"the method ${n} has no default any more")
+                (breaks #"the method ${n} has another type"))
+            : ((Tuple n t) was)
+              (:when-let (Some u) (find-named is n))
+              (:when (and (not (= t u)) (not (and (= (bare t) (bare u)) (= t (bare t))))))}
+   {listing (breaks #"has the new associated type ${n}")
+            : (n (missing (texts (part-or-nil b "assoc")) (texts (part-or-nil a "assoc"))))}
+   {listing (breaks #"has lost the associated type ${n}")
+            : (n (missing (texts (part-or-nil a "assoc")) (texts (part-or-nil b "assoc"))))}
+   (where-changes a b)
+   (if (= (part a "arity") (part b "arity")) Nil (list (breaks "is of another kind of type")))))
+
+;; A grammar's productions, and the cases of each that is a union.
+(: (-> (List Bjodat) (List Bjodat) (List Change)))
+(defun (grammar-changes a b)
+  (: (-> (List Bjodat) (List (Tuple string (List Bjodat)))))
+  (defun (productions bs)
+    {listing (Tuple (text-of key) shape)
+             : (b bs)
+               (:when-let (BjoList (Cons _ (Cons key shape))) b)})
+  (def (Tuple was is) (Tuple (productions a) (productions b)))
+  (: (-> (List (Tuple string (List Bjodat))) string (Option (List Bjodat))))
+  (defun (at ps key)
+    (option-map snd (find #(= (fst &) key) ps)))
+  (list-append {listing (breaks #"has lost the production ${(short k)}")
+                        : ((Tuple k _) was) (:when (none? (at is k)))}
+               {listing (adds #"has the new production ${(short k)}")
+                        : ((Tuple k _) is) (:when (none? (at was k)))}
+               {listing* (Change (how (record-ref c how))
+                                 (what #"in ${(short k)}: ${(record-ref c what)}"))
+                         : ((Tuple k p) was)
+                           (:when-let (Some q) (at is k))
+                           (c (match (Tuple (part p "cases") (part q "cases"))
+                                ((Tuple (Some cs) (Some ds)) (case-changes (named cs) (named ds)))
+                                (_ (if (= p q) Nil (list (breaks "reads something else now"))))))}))
+
+(: (-> (List (Tuple string string)) (List (Tuple string string)) (List Change)))
+(defun (case-changes was is)
+  (list-append
+   {listing (breaks #"${(short n)} is gone") : ((Tuple n _) was) (:when (none? (find-named is n)))}
+   {listing (adds #"${(short n)} is new") : ((Tuple n _) is) (:when (none? (find-named was n)))}
+   {listing (breaks #"${(short n)} reads something else now")
+            : ((Tuple n t) was) (:when-let (Some u) (find-named is n)) (:when (not (= t u)))}))
+
+(: (-> (List Bjodat) (List Bjodat) (List Change)))
+(defun (impl-changes a b)
+  (list-append (if (= (part a "assoc") (part b "assoc"))
+                   Nil
+                   (list (breaks "binds an associated type to another type")))
+               (where-changes a b)))
+
+;; ---------------------------------------------------------------------------
+;; Comparing two versions
+;; ---------------------------------------------------------------------------
+
+;; What an entry is found by in the other version. Functions, imported .NET
+;; methods, types and re-exported types share a name space.
+(: (-> Entry string))
+(defun (identity e)
+  (match (record-ref e kind)
+    ((or "def" "extern") (str "value " (record-ref e name)))
+    ((or "type" "ref" "class") (str "type " (record-ref e name)))
+    ("macro" (str "macro " (part-kind e) " " (record-ref e name)))
+    ("impl" (str "impl " (record-ref e name) " " (part-kind e)))
+    (k (str k " " (record-ref e name)))))
+
+(: (-> Entry string))
+(defun (part-kind e)
+  (match (record-ref e parts)
+    ((Cons b _) (text-of b))
+    (Nil "")))
+
+(: (-> Entry string))
+(defun (shown e)
+  (match (record-ref e kind)
+    ("impl" #"(${(short (record-ref e name))} ${(short (part-kind e))})")
+    (_ (short (record-ref e name)))))
+
+(: (-> Entry string))
+(defun (noun e)
+  (match (record-ref e kind)
+    ("impl" "the implementation")
+    ("macro" "the macro")
+    ("grammar" "the grammar")
+    ("trait" "the trait")
+    ((or "type" "ref" "class") "the type")
+    (_ "")))
+
+(: (-> Entry Entry (List Change)))
+(defun (entry-changes a b)
+  (def (Tuple p q) (Tuple (record-ref a parts) (record-ref b parts)))
+  (match (Tuple (record-ref a kind) (record-ref b kind))
+    ((Tuple "def" "def") (def-changes p q))
+    ((Tuple "type" "type") (type-changes p q))
+    ((Tuple "trait" "trait") (trait-changes p q))
+    ((Tuple "impl" "impl") (impl-changes p q))
+    ((Tuple "grammar" "grammar") (grammar-changes p q))
+    ((Tuple j k)
+     (if (and (= j k) (= p q))
+         Nil
+         (list (breaks "is something else now"))))))
+
+;; `e`, or the type itself for a re-exported type that `modules` declares.
+(: (-> (List Module) Entry Entry))
+(defun (followed modules e)
+  (if (= (record-ref e kind) "ref")
+      (match (loop* (:for m modules)
+                    (:for t (record-ref m entries))
+                    (:finish (and (= (record-ref t kind) "type") (= (part-kind t) (part-kind e)))
+                             (Some t))
+               => None)
+        ((Some t) (record-set t (name (record-ref e name))))
+        (None e))
+      e))
+
+(: (-> (List Module) string (Option Module)))
+(defun (module-named modules key)
+  (find #(= (record-ref & key) key) modules))
+
+;; The changes between two texts of `--api`, breaks first.
+(: (-> string string (Result string (List Finding))))
+(defun (api-changes old-text new-text)
+  (def (Ok old) (read-modules old-text) :propagate)
+  (def (Ok read) (read-modules new-text) :propagate)
+  (def renames (moved old read))
+  (def new
+    {listing (record-set m (entries {listing (record-set e (parts (list-map #(renamed renames &)
+                                                                            (record-ref e parts))))
+                                             : (e (record-ref m entries))}))
+             : (m read)})
+  (: (-> string Entry Change Finding))
+  (defun (finding module e c)
+    (Finding (severity (record-ref c how))
+             (module module)
+             (name (shown e))
+             (text (record-ref c what))))
+  (: (-> string Severity string (List Entry) (List Finding)))
+  (defun (whole module how text entries)
+    {listing (Finding (severity how)
+                      (module module)
+                      (name (shown e))
+                      (text (string-trim (str (noun e) " " text))))
+             : (e entries)})
+  (: (-> string (List Entry) (List Entry) (List Finding)))
+  (defun (compared module was is)
+    (def before {mapping (Tuple (identity e) e) : (e was)})
+    (def after {mapping (Tuple (identity e) e) : (e is)})
+    (list-append
+     (whole module Breaks "is gone" (list-filter #(none? (map-try-ref after (identity &))) was))
+     {listing* (finding module e c)
+               : (e was)
+                 (:when-let (Some f) (map-try-ref after (identity e)))
+                 (c (entry-changes (followed old e) (followed new f)))}
+     (whole module Adds "is new" (list-filter #(none? (map-try-ref before (identity &))) is))))
+  (: (-> (List Module) string (List Entry)))
+  (defun (entries-of modules key)
+    (match (module-named modules key)
+      ((Some m) (record-ref m entries))
+      (None Nil)))
+  (def keys
+    (list-append {listing (record-ref m key) : (m old)}
+                 {listing (record-ref m key)
+                          : (m new) (:when (none? (module-named old (record-ref m key))))}))
+  (def found {listing* f : (k keys) (f (compared k (entries-of old k) (entries-of new k)))})
+  (: (-> Severity (List Finding)))
+  (defun (only s) (list-filter #(= (finding-severity &) s) found))
+  (Ok (list-append (only Breaks) (only Look) (only Adds))))
+
+;; ---------------------------------------------------------------------------
+;; The package
+;; ---------------------------------------------------------------------------
+
+;; What a saved interface begins with: the version, and the lowest version that
+;; each dependency is asked for, "" for any.
+(type (: Header (Record (: version string)
+                        (: depends (List (Tuple string string))))))
+
+(: (-> Package string))
+(defun (api-header p)
+  (: (-> Dep string))
+  (defun (dep d)
+    (def lowest
+      (match (record-ref d version)
+        ((Some (AtLeast v)) (version->string v))
+        ((Some (Between v _)) (version->string v))
+        (_ "")))
+    #" (\"${(string-join-list (list-map symbol->string (record-ref d name)) ".")}\" \"${lowest}\")")
+  (str "(package \""
+       (version->string (record-ref p version))
+       "\""
+       (string-join-list (list-map dep (record-ref p depends)) "")
+       ")\n"))
+
+;; The header line of a saved interface, and the interface.
+(: (-> string (Result string (Tuple Header string))))
+(defun (split-header whole)
+  (match (string-split-once whole "\n")
+    ((Some (Tuple first rest))
+     (match (parse-bjodat-all first)
+       ((Ok (List (BjoList (Cons _ (Cons (BjoStr v) ds)))))
+        (Ok (Tuple (Header (version v)
+                           (depends {listing (Tuple (text-of n) (text-of lowest))
+                                             : (d ds)
+                                               (:when-let (BjoList (List n lowest)) d)}))
+                   rest)))
+       (_ (Err "that is not an interface that `bjo api-diff --dump` wrote"))))
+    (None (Err "that is not an interface that `bjo api-diff --dump` wrote"))))
+
+;; The dependencies whose types the interface `api` shows and that `new` asks a
+;; higher version of than `old`. A break in one of them reaches the users of this
+;; package.
+(: (-> Header Header string (List Finding)))
+(defun (dependency-changes old new api)
+  (: (-> string string bool))
+  (defun (higher? v than)
+    (match (Tuple (parse-version v) (parse-version than))
+      ((Tuple (Ok a) (Ok b)) (> (version-compare a b) 0))
+      ((Tuple (Ok _) _) #t)
+      (_ #f)))
+  {listing (Finding (severity Look)
+                    (module "")
+                    (name n)
+                    (text (str "its types are in the interface, and version "
+                               lowest
+                               " is asked for"
+                               (match was
+                                 ((Some "") "")
+                                 ((Some v) #", was ${v}")
+                                 (None "")))))
+           : ((Tuple n lowest) (record-ref new depends))
+             (:let was (find-named (record-ref old depends) n))
+             (:when (and (higher? lowest (option-ref-or was ""))
+                         (string-contains? api #"BjoMod.${n}.")))})
+
+;; ---------------------------------------------------------------------------
+;; The version
+;; ---------------------------------------------------------------------------
+
+;; Whether `new` is enough after `old` for `findings`, and the lowest version that
+;; is. `None` for a version that cannot be read. Below 1.0.0 a break needs a new Y
+;; and an addition a new Z, and from there on a new X and a new Y.
+(: (-> string string (List Finding) (Option (Tuple bool string))))
+(defun (version-advice old new findings)
+  (def (Ok was) (parse-version old)
+    :leave-with None)
+  (def (Ok given) (parse-version new)
+    :leave-with None)
+  (def (Tuple x y z) (Tuple (record-ref was major) (record-ref was minor) (record-ref was patch)))
+  (def breaks? (any? #(= (finding-severity &) Breaks) findings))
+  (def adds? (any? #(= (finding-severity &) Adds) findings))
+  (def least
+    (cond
+      ((and breaks? (> x 0)) (version (+ x 1) 0 0))
+      ((or breaks? (and adds? (> x 0))) (version x (+ y 1) 0))
+      (else (version x y (+ z 1)))))
+  (Some (Tuple (>= (version-compare given least) 0) (version->string least))))

@@ -2130,6 +2130,140 @@ def test_builds_at_once(work, c):
     c.that("no temporary file is left", not leftovers, ", ".join(leftovers))
 
 
+API_OLD = """(import (std prelude))
+(export Shape Point Handle Named name-of area scale limit fill total twice Item gone pair)
+(type (: Shape (Union (: Circle double) (: Square double))))
+(type (: Point (Record (: x int) (: y int))))
+(type (: Handle (Record (: id int))))
+(def/trait (Named %a)
+  (: name-of (-> %a string)))
+(def/grammar Item
+  (Item (:or (: Word symbol) (: Num int))))
+(: area (-> Shape double))
+(defun (area s) 1.0)
+(: scale (-> int (#:by int) int))
+(defun (scale n #:by 1) (* n by))
+(: limit int)
+(def limit 3)
+(: fill (-> (Lent (Array int)) int))
+(defun (fill a) (array-length a))
+(: total (-> (Array int) int))
+(defun (total a) (array-length a))
+(: twice (-> int int))
+(defun (twice n) (+ n n))
+(: gone (-> int))
+(defun (gone) 1)
+(: pair (-> %a %b (Tuple %b %a)))
+(defun (pair x y) (Tuple y x))
+"""
+
+# The same interface: other names for variables, another order, another body and
+# a private function.
+API_SAME = (API_OLD
+            .replace("(: pair (-> %a %b (Tuple %b %a)))\n(defun (pair x y) (Tuple y x))\n", "")
+            .replace("(: area ", "(: pair (-> %left %right (Tuple %right %left)))\n"
+                                 "(defun (pair l r) (Tuple r l))\n(: area ")
+            .replace("(+ n n)", "(doubled n)")
+            + "(: doubled (-> int int))\n(defun (doubled n) (* 2 n))\n")
+
+API_NEW = (API_OLD
+           .replace("gone", "fresh")
+           .replace("(: Square double)", "(: Square double) (: Dot int)")
+           .replace("(: y int)", "(: y long)")
+           .replace("(: Handle ", "(: Handle #:opaque ")
+           .replace("(: name-of (-> %a string))",
+                    "(: name-of (-> %a string)) (: size-of (-> %a int))")
+           .replace("(: Num int)", "(: Num string)")
+           .replace("(#:by int)", "(#:by int) (#:to int)").replace("#:by 1", "#:by 1 #:to 0")
+           .replace("(: limit int)", "(: limit long)").replace("limit 3", "limit 3L")
+           .replace("(Lent (Array int))", "(Array int)")
+           .replace("(array-length a)", "(match (Some a) ((Some b) (array-length b)) (None 0))")
+           .replace("(defun (twice n) (+ n n))",
+                    '(defun (twice n) (+ n (string->int/raise "1")))'))
+
+
+@test("api-diff: what a new version breaks")
+def test_api_diff(work, c):
+    lib = work / "lib"
+    release(lib, "shapes", "0.3.0", body=API_OLD)
+
+    make_package(lib, "shapes", "0.3.1", body=API_SAME)
+    same = run_bjo(lib, "api-diff", "--strict")
+    c.worked("api-diff of an unchanged interface", same)
+    c.says("compares with the last release", same, "(shapes) 0.3.1 against v0.3.0")
+    c.says("and sees no difference in names of variables, order or bodies", same,
+           "The interface is the same.")
+    c.that("and leaves no worktree behind", git(lib, "worktree", "list").count("\n") == 1,
+           git(lib, "worktree", "list"))
+    dumped = run_bjo(lib, "api-diff", "--dump")
+    c.worked("--dump", dumped)
+    saved = write(work / "old.api", dumped.stdout)
+    c.that("prints the same twice", run_bjo(lib, "api-diff", "--dump").stdout == dumped.stdout)
+
+    make_package(lib, "shapes", "0.3.2", body=API_NEW)
+    new = run_bjo(lib, "api-diff")
+    c.worked("a break is no failure by itself", new)
+    said_so = " ".join(said(new).split())
+    breaks, _, rest = said_so.partition("Worth a look:")
+    look, _, adds = rest.partition("Adds:")
+    for text in ("gone is gone",
+                 "Shape has the new case Dot",
+                 "Point the field y has another type",
+                 "Handle is #:opaque now",
+                 "Named has the new method size-of, without a default",
+                 "Item in Item: Num reads something else now",
+                 "limit was int, is long",
+                 "fill parameter 1 is no longer Lent"):
+        c.that(f"breaks: {text}", text in breaks, said(new))
+    for text in ("scale has a new #:to",
+                 "twice can raise System.FormatException",
+                 "total parameter 1 may be kept now"):
+        c.that(f"worth a look: {text}", text in look, said(new))
+    c.that("adds: fresh is new", "fresh is new" in adds, said(new))
+    c.says("and says which version it needs", new,
+           "0.3.0 -> 0.3.2 is not enough for a change that breaks: it needs 0.4.0.")
+
+    strict = run_bjo(lib, "api-diff", "--strict", "--against-api", str(saved))
+    c.failed("--strict fails when the version is too low", strict)
+    c.says("also against a saved interface", strict, "0.3.1 -> 0.3.2 is not enough")
+    make_package(lib, "shapes", "0.4.0", body=API_NEW)
+    c.worked("--strict accepts a high enough version", run_bjo(lib, "api-diff", "--strict"))
+
+    c.failed("a ref that is nothing is refused", run_bjo(lib, "api-diff", "--against", "no-such"))
+    write(work / "bad.api", "(nothing)\n")
+    c.failed("a file that --dump did not write is refused",
+             run_bjo(lib, "api-diff", "--against-api", str(work / "bad.api")))
+    c.failed("an unknown flag is refused", run_bjo(lib, "api-diff", "--stricter"))
+
+
+@test("api-diff: a dependency's higher version")
+def test_api_diff_dependency(work, c):
+    base = work / "base"
+    release(base, "shapes", "0.1.0", body="(export T U)\n(type (: T (Record (: n int))))\n"
+                                        "(type (: U (Record (: n int))))\n")
+    other = make_package(work / "other", "other", "0.1.0")
+
+    def depends(v):
+        return ("  (depends"
+                f' (package (name (shapes)) (version (version-at-least "{v}"))'
+                f' (source (path (dir "{base}"))))'
+                f' (package (name (other)) (version (version-at-least "{v}"))'
+                f' (source (path (dir "{other}")))))\n')
+
+    body = ("(import (shapes core))\n(import (other core))\n(export get)\n"
+            "(: get (-> int T))\n(defun (get n) (T (n (+ n (string-length (hello))))))\n")
+    lib = work / "lib"
+    release(lib, "lib", "0.1.0", depends=depends("0.0.1"), body=body)
+    make_package(lib, "lib", "0.1.1", depends=depends("0.1.0"), body=body)
+    ran = run_bjo(lib, "api-diff")
+    c.worked("api-diff of a library with dependencies", ran)
+    text = " ".join(said(ran).split())
+    c.that("a dependency whose types are shown is worth a look",
+           "Worth a look: shapes its types are in the interface, and version 0.1.0 is asked for, "
+           "was 0.0.1" in text, said(ran))
+    c.that("and one whose types are not is left out", "other its types" not in text, said(ran))
+
+
 # --- bjo bench ----------------------------------------------------------------
 
 BENCH_A = """(import (std bench))

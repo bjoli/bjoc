@@ -1,0 +1,352 @@
+;; (bjoc api) — the public interface of a built module as bjodat, for
+;; `bjo api-diff`.
+;;
+;; - `write-api` prints one `(module "KEY" entry ...)` for an assembly, with an
+;;   entry on each line. The entries are read from the module's `.bjoi`.
+;; - The text depends only on what an importer can see. Names published for the
+;;   sake of inlined bodies alone are left out, entries are sorted, and
+;;   type variables are numbered `%1`, `%2`, ... by first appearance in an entry.
+;; - Types are strings, with each type and trait named by its full key. A `ref`
+;;   entry says by which name the module exports a type of another module.
+
+(export write-api)
+
+(import (std prelude))
+(import (std mutable map))
+(import (bjoc types))
+(import (bjoc registry))
+(import (bjoc typed-kind))
+(import (bjoc typed-interface))
+(import (only (bjoc env) FunMeta))
+(import (only (bjoc metadata) Metadata MacroEntry TypedSection read-metadata))
+(import (only (bjoc load-dll) assembly-key))
+(import (only (bjoc type-text) type-writer type-text effect-arrow))
+(import (only (bjoc typed-imports) parse-trait-defaults))
+(import (only (bjoc modes) modes->text))
+(import (only (bjoc ast) Decl GRep))
+(import (only (bjoc import-view) published-alias-prefix))
+
+;; Writes types of one entry, and numbers their variables.
+(type (: Namer (Record (: vars (MutableMap string string)))))
+
+(: (-> Namer))
+(defun (new-namer)
+  (Namer (vars (mutablemap))))
+
+(: (-> Namer Symbol string))
+(defun (name-in n s)
+  (def text (symbol->string s))
+  (if (string-starts-with? text "'")
+      (match (mutablemap-try-ref (record-ref n vars) text)
+        ((Some v) v)
+        (None
+         (def v (string-append "%" (int->string (+ (mutablemap-length (record-ref n vars)) 1))))
+         (mutablemap-set! (record-ref n vars) text v)
+         v))
+      text))
+
+(: (-> Namer HMType string))
+(defun (type-in n t)
+  (type-text (type-writer (make-cells) #(name-in n &)) t))
+
+(: (-> string string))
+(defun (quoted s)
+  (written s))
+
+(: (-> Namer HMType string))
+(defun (qtype n t)
+  (quoted (type-in n t)))
+
+;; `(head part ...)`, without the parts that are "".
+(: (-> string (List string) string))
+(defun (form head parts)
+  (str "(" (string-join-list (Cons head (list-filter #(not (= & "")) parts)) " ") ")"))
+
+;; `(head part ...)`, or "" for no parts.
+(: (-> string (List string) string))
+(defun (form-if head parts)
+  (if (list-empty? parts)
+      ""
+      (form head parts)))
+
+(: (-> string bool string))
+(defun (flag name on?)
+  (if on? name ""))
+
+;; The constraints in alphabetical order, as the order they are written in means
+;; nothing.
+(: (-> Namer (List TraitConstraint) string))
+(defun (where-form n cs)
+  (form-if "where"
+           (list-sort {listing (form (quoted (symbol->string (record-ref c trait)))
+                                     (Cons (qtype n (record-ref c target))
+                                           {listing (form (symbol->string p) (list (qtype n t)))
+                                                    (:for (Tuple p t) (record-ref c pins))}))
+                               (:for c cs)})))
+
+(: (-> Symbol string))
+(defun (qsym s)
+  (quoted (symbol->string s)))
+
+(: (-> string TypedTypeDef string))
+(defun (type-entry module t)
+  (def n (new-namer))
+  (def params {listing (quoted (name-in n p)) (:for p (record-ref t params))})
+  (def kind
+    (match (record-ref t kind)
+      ((TkAlias of) (form "alias" (list (qtype n of))))
+      ((TkNewtype of) (form "newtype" (list (qtype n of))))
+      ((TkRecord fields struct? mutable)
+       (form (if struct? "struct" "record")
+             {listing (form "field"
+                            (list (qsym f) (qtype n ft) (flag "mutable" (list-contains? mutable f))))
+                      (:for (Tuple f ft) fields)}))
+      ((TkUnion cases)
+       (form "union"
+             {listing (form "case" (Cons (qsym c) {listing (qtype n p) (:for p payload)}))
+                      (:for (Tuple c payload) cases)}))))
+  (form "type"
+        (list (qsym (record-ref t name))
+              (qsym (record-ref t key))
+              (form "params" params)
+              kind
+              (flag "opaque" (some? (record-ref t opaque)))
+              (form-if "carries" {listing (quoted c) (:for c (list-sort (record-ref t carries)))}))))
+
+;; What the metadata lists by name beside the definitions.
+(type (: Facts (Record (: raises (Map string string))
+                       (: modes (Map string string))
+                       (: doubles (List string))
+                       (: blocking (List string)))))
+
+;; `NAME|REST` entries by name.
+(: (-> (List string) (Map string string)))
+(defun (by-name entries)
+  {mapping (match (->list (string-split e "|"))
+             ((Cons name (Cons rest _)) (Tuple name rest))
+             (_ (Tuple e "")))
+           (:for e entries)})
+
+(: (-> Metadata Facts))
+(defun (facts-of m)
+  (Facts (raises (by-name (record-ref m raising-defs)))
+         (modes (by-name (record-ref m mode-defs)))
+         (doubles (record-ref m double-defs))
+         (blocking (record-ref m blocking-defs))))
+
+;; - A function is `(fun ARROW (params T ...) (result T))`, and any other value
+;;   `(value T)`.
+(: (-> Facts TypedDef string))
+(defun (def-entry facts d)
+  (def n (new-namer))
+  (def name (symbol->string (record-ref d name)))
+  (def c (make-cells))
+  ;; Without its keyword and rest parameters, which have forms of their own.
+  (def type
+    (match (resolve-head c (scheme-type (record-ref d scheme)))
+      ((TFun params ret eff _)
+       (def own
+         (match (record-ref d meta)
+           ((Some m) (->list (take (record-ref m mandatory-count) params)))
+           (None params)))
+       (form "fun"
+             (list (quoted (effect-arrow (type-writer c symbol->string) eff))
+                   (form "params" {listing (qtype n p) : (p own)})
+                   (form "result" (list (qtype n ret))))))
+      (t (form "value" (list (qtype n t))))))
+  (def (Tuple keywords rest)
+    (match (record-ref d meta)
+      (None (Tuple "" ""))
+      ((Some m)
+       (Tuple (form-if "keywords"
+                       (list-sort {listing (form (qsym k) (list (qtype n t)))
+                                           (:for (Tuple k t) (record-ref m keyword-params))}))
+              (match (record-ref m rest-param)
+                ((Some t) (form "rest" (list (qtype n t))))
+                (None ""))))))
+  (def where (where-form n (scheme-constraints (record-ref d scheme))))
+  (form "def"
+        (list (quoted name)
+              type
+              keywords
+              rest
+              where
+              (flag "mutable" (record-ref d mutable))
+              (flag "doubled" (list-contains? (record-ref facts doubles) name))
+              (match (map-try-ref (record-ref facts modes) name)
+                ((Some m) (quoted-modes m))
+                (None ""))
+              (match (map-try-ref (record-ref facts raises) name)
+                ((Some r)
+                 (form-if "raises"
+                          {listing (quoted x)
+                                   (:for x (list-sort (->list (string-split r ","))))
+                                   (:when (not (= x "")))}))
+                (None ""))
+              (if (= (record-ref d deprecated) "")
+                  ""
+                  (form "deprecated" (list (quoted (record-ref d deprecated)))))
+              (match (record-ref d origin)
+                ((Some (Tuple m o)) (form "from" (list (quoted m) (quoted o))))
+                (None "")))))
+
+(: (-> string string))
+(defun (quoted-modes text)
+  (if (= text "")
+      ""
+      (form "modes" (list (quoted text)))))
+
+;; `defaults` are the methods with a default body, by trait key.
+(: (-> (Map Symbol (List Decl)) TypedTrait string))
+(defun (trait-entry defaults t)
+  (def info (record-ref t info))
+  (def n (new-namer))
+  ;; The type that implements the trait is `%1` in every method.
+  (ignore (name-in n (record-ref info implementor-var)))
+  (def with-default
+    {listing (symbol->string d)
+             : (decl (map-ref-or defaults (record-ref t key) Nil))
+               (:when-let (DDefun d _ _ _ _) decl)})
+  (def methods
+    {listing (form "method"
+                   (list (qsym m)
+                         (qtype n mt)
+                         (match (map-try-ref (record-ref info member-wheres) m)
+                           ((Some cs) (where-form n cs))
+                           (None ""))
+                         (match (map-try-ref (record-ref info modes) m)
+                           ((Some modes) (quoted-modes (modes->text modes)))
+                           (None ""))
+                         (flag "default" (list-contains? with-default name))))
+             (:for name (list-sort {listing (symbol->string m)
+                                            (:for (Tuple m _) (map->list (record-ref info
+                                                                                     signatures)))}))
+             (:let m (string->symbol name))
+             (:let mt (map-ref (record-ref info signatures) m))})
+  (form "trait"
+        (list (qsym (record-ref t key))
+              (form "arity" (list (int->string (record-ref info hole-arity))))
+              (where-form n (record-ref info superclasses))
+              (form-if "assoc"
+                       (list-sort {listing (qsym a) (:for a (record-ref info associated-types))}))
+              (form "methods" methods))))
+
+(: (-> TypedImpl string))
+(defun (impl-entry i)
+  (def n (new-namer))
+  (form "impl"
+        (list (qsym (record-ref i trait))
+              (qtype n (record-ref i target))
+              (form-if "assoc"
+                       (list-sort {listing (form (qsym a) (list (qtype n t)))
+                                           (:for (Tuple a t) (map->list (record-ref i assocs)))}))
+              (match (record-ref i impl-target)
+                ((Some t) (where-form n (record-ref t constraints)))
+                (None "")))))
+
+(: (-> string (List MacroEntry) (List string)))
+(defun (macro-entries kind ms)
+  {listing (form "macro" (list (quoted (record-ref m name)) (quoted kind))) (:for m ms)})
+
+;; What a grammar accepts, without the source positions.
+(: (-> Namer GrammarItem string))
+(defun (item-text n item)
+  (: (-> (List (Tuple Symbol GrammarItem)) (List string)))
+  (defun (choices cs)
+    {listing (form (qsym c) (list (item-text n i))) : ((Tuple c i) cs)})
+  (match item
+    ((GrType t) (qtype n t))
+    ((GrSpliceOnly t) (form "splice" (list (qtype n t))))
+    ((GrKeyword k) (form "keyword" (list (qsym k))))
+    ((GrList head es)
+     (form "list"
+           (Cons (match head
+                   ((Some h) (qsym h))
+                   (None ""))
+                 (list-map #(element-text n &) es))))
+    ((GrVec es) (form "vec" (list-map #(element-text n &) es)))
+    ((GrOpt i) (form "opt" (list (item-text n i))))
+    ((GrOr cs) (form "or" (choices cs)))
+    ((GrEach cs) (form "each" (choices cs)))))
+
+(: (-> Namer GrammarElement string))
+(defun (element-text n e)
+  (def item (item-text n (record-ref e item)))
+  (def repeated
+    (match (record-ref e rep)
+      (GOne item)
+      (GStar (form "star" (list item)))
+      (GPlus (form "plus" (list item)))))
+  (match (record-ref e label)
+    ((Some l) (form "field" (list (qsym l) repeated)))
+    (None repeated)))
+
+;; `(grammar "NAME" (production "TYPE KEY" SHAPE) ...)`, where a union's shape
+;; is `(cases ("CASE" ITEM) ...)`.
+(: (-> TypedGrammar string))
+(defun (grammar-entry g)
+  (: (-> Symbol GrammarProduction string))
+  (defun (production key p)
+    (def n (new-namer))
+    (form "production"
+          (list (qsym key)
+                (match (record-ref p shape)
+                  ((GsUnion cs)
+                   (form "cases" {listing (form (qsym c) (list (item-text n i))) : ((Tuple c i) cs)}))
+                  ((GsAlias i) (form "is" (list (item-text n i))))
+                  ((GsNested i) (form "nested" (list (item-text n i))))
+                  ((GsSequence es) (form "sequence" (list-map #(element-text n &) es)))
+                  ((GsChecked t check module)
+                   (form "checked" (list (qtype n t) (qsym check) (quoted module))))))))
+  (form "grammar"
+        (Cons (qsym (record-ref g name))
+              (list-sort {listing (production key p) : ((Tuple key p) (record-ref g productions))}))))
+
+;; Prints the interface of the module in `assembly`. Raises if it has none.
+(: (-> string void))
+(defun (write-api assembly)
+  (def key (assembly-key assembly))
+  (match (read-metadata assembly)
+    ((Err why) (panic! (str "no interface for " assembly ": " why)))
+    ((Ok m)
+     (def (Some s) (record-ref m typed) :panic)
+     (def (Some ti) (decode-typed (record-ref s bytes)
+                                  (record-ref s start)
+                                  (record-ref s limit)
+                                  (record-ref s strings))
+       :panic)
+     (def facts (facts-of m))
+     (def defaults (parse-trait-defaults assembly key (record-ref m trait-decls)))
+     (def entries
+       (list-sort (list-append
+                   {listing (type-entry key t) (:for t (record-ref ti types))}
+                   {listing (form "ref"
+                                  (list (quoted (record-ref r visible)) (qsym (record-ref r key))))
+                            (:for r (record-ref ti type-refs))
+                            (:when (not (= (record-ref r visible) "")))}
+                   {listing (form "class"
+                                  (list (qsym (record-ref c alias))
+                                        (int->string (list-length (record-ref c type-params)))
+                                        (quoted (record-ref c clr-name))))
+                            (:for c (record-ref ti class-aliases))}
+                   {listing (trait-entry defaults t) (:for t (record-ref ti traits))}
+                   {listing (impl-entry i) (:for i (record-ref ti impls))}
+                   {listing (def-entry facts d)
+                            (:for d (record-ref ti defs))
+                            (:when (not (record-ref d implicit)))}
+                   {listing (form "extern"
+                                  (list (qsym (record-ref e alias))
+                                        (quoted (record-ref e clr-type))
+                                        (quoted (record-ref e member-name))))
+                            (:for e (record-ref ti externs))
+                            (:when (not (string-starts-with? (symbol->string (record-ref e alias))
+                                                             published-alias-prefix)))}
+                   {listing (grammar-entry g) : (g (record-ref ti grammars))}
+                   (macro-entries "macro" (record-ref m macros))
+                   (macro-entries "pattern" (record-ref m pattern-macros))
+                   (macro-entries "hash" (record-ref m hash-macros))
+                   (macro-entries "clause" (record-ref m clause-macros))
+                   (macro-entries "acc" (record-ref m acc-macros)))))
+     (println (str "(module " (quoted key)))
+     (list-for-each #(println (str "  " &)) entries)
+     (println ")"))))
