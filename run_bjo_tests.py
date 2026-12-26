@@ -2289,6 +2289,16 @@ def test_fmt(work, c):
          "(def x 1)   \n\n\n", "(def x 1)\n"),
         ("several blank lines become one",
          "(def x 1)\n\n\n\n\n(def y 2)\n\n(def z 3)\n", "(def x 1)\n\n(def y 2)\n\n(def z 3)\n"),
+        ("a comprehension too long for a line is divided at its `:`",
+         "(def a\n  {listing* (+ x (* y width-of-the-grid)) : (y (range 0 height-of-the-grid)) "
+         "(x (range 0 width-of-the-grid)) ? (roll? x y)})\n",
+         "(def a\n  {listing* (+ x (* y width-of-the-grid))\n"
+         "            : (y (range 0 height-of-the-grid)) (x (range 0 width-of-the-grid)) ? (roll? x y)})\n"),
+        ("one written with a clause on each line keeps them",
+         "(def a\n  {listing x : (x xs)\n ? (odd? x)})\n",
+         "(def a\n  {listing x\n           : (x xs)\n           ? (odd? x)})\n"),
+        ("a break after a sign or before the `:` is not one of them",
+         "(def a\n  {listing x\n : (x xs) ?\n (odd? x)})\n", "(def a {listing x : (x xs) ? (odd? x)})\n"),
         ("no spaces just inside brackets", "( f  x )\n", "(f x)\n"),
         ("a tab between tokens becomes a space", "(f\tx)\n", "(f x)\n"),
         ("a ;;; comment keeps its place", "(defun (f)\n      ;;; here\n  1)\n",

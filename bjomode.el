@@ -40,8 +40,8 @@
 ;;
 ;; And one that is Bjolang's own: the `=>' of a `loop', a `:subloop' or a
 ;; `seql' is two spaces in from the paren, as a body is, out of line with the
-;; clauses it follows. The clauses of a comprehension after its `:' line up
-;; under the first of them.
+;; clauses it follows. After the `:' of a comprehension, the clauses line up
+;; under the first of them, and the signs under the `:'.
 ;;
 ;; The third is the default, so a form only appears in `bjo-indent-forms' below
 ;; if it has a body. A call, a `loop' clause list, a `def*' clause list and a
@@ -332,9 +332,13 @@ other line."
         (when (looking-at "=>\\_>")
           (+ (bjo--column-at open) 2))))))
 
+(defconst bjo--comprehension-sign-re "\\(?:=[?!]?\\|[?!*~]\\)\\(?:[][ \t(){}]\\|$\\)"
+  "A sign after the `:' of a comprehension, which begins a clause.")
+
 (defun bjo--colon-indent (indent-point state)
-  "The column for a clause at INDENT-POINT after the `:' of a comprehension.
-That is the column of the first clause after it. Nil for any other line."
+  "The column for a line at INDENT-POINT after the `:' of a comprehension.
+A sign goes under the `:', and any other clause under the first one.
+Nil for any other line."
   (let ((open (elt state 1)))
     (when (and open (eq (char-after open) ?\{))
       (save-excursion
@@ -347,11 +351,14 @@ That is the column of the first clause after it. Nil for any other line."
                 (cond
                  (colon (setq first (point)))
                  ((looking-at ":\\(?:[][ \t(){}]\\|$\\)")
-                  (setq colon t)
+                  (setq colon (point))
                   (forward-char 1))
                  (t (forward-sexp 1))))
             (scan-error nil))
-          (and first (bjo--column-at first)))))))
+          (when first
+            (goto-char indent-point)
+            (skip-chars-forward " \t")
+            (bjo--column-at (if (looking-at bjo--comprehension-sign-re) colon first))))))))
 
 ;; `calculate-lisp-indent' asks `lisp-indent-function' only about a line whose
 ;; previous form starts on the list's first line. The second arm after a

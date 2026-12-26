@@ -223,6 +223,17 @@
               (:when (and (roll? x y) (< (neighbours x y) 4)))})
 ")
 
+(bjo-deftest-indent comprehension-signs
+  "A sign goes under the `:', and the other clauses under the first one."
+  "(defun (reachable-with-many-neighbours w h)
+  {listing (Tuple x y number-of-neighbours)
+           : (y (range 0 h))
+           * (x (range 0 w))
+             (names-of-the-rolls names)
+           =? ((Some number-of-neighbours) (neighbours-of x y))
+           ? (and (roll? x y) (< number-of-neighbours 4))})
+")
+
 (bjo-deftest-indent loop-clauses
   "`loop' aligns its clauses, and its `=>' is two in from the paren."
   "(defun (mean ys)
