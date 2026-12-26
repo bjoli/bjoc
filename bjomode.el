@@ -315,7 +315,7 @@ arm. Nil for any other line, which indents as it would anyway."
 Those are the forms whose result a `=>' introduces."
   (save-excursion
     (goto-char open)
-    (looking-at "(\\s-*\\(?::?\\(?:loop\\|subloop\\)\\|seql\\)\\_>")))
+    (looking-at "(\\s-*\\(?::?\\(?:loop\\|subloop\\)\\|loop\\*\\|seql\\)\\_>")))
 
 (defun bjo--result-indent (indent-point state)
   "The column for a `=>' at INDENT-POINT in a `loop', a `:subloop' or a `seql'.
@@ -541,7 +541,7 @@ is not decided here; see `bjo--calculate-indent'."
 
 (defconst bjo-special-forms
   '("if" "when" "unless" "match" "case" "else" "let" "let*" "let/mono" "letrec"
-    "loop" "seq" "seql" "do" "begin" "try" "with-open" "with-return" "fun"
+    "loop" "loop*" "seq" "seql" "do" "begin" "try" "with-open" "with-return" "fun"
     "parameterize" "parameterize*"
     "and" "or" "not" "set!" "cast"
     ;; Makron biblioteket skriver. En som skriver bjolang ser ingen skillnad

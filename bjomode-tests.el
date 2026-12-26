@@ -251,6 +251,15 @@
     => 99))
 ")
 
+(bjo-deftest-indent star-loop
+  "A `loop*''s `=>' is two in from its paren, as a `loop''s is."
+  "(defun (products xs ys)
+  (loop* (:for x xs)
+         (:for y ys)
+         (:acc t (summing (* x y)))
+    => t))
+")
+
 (bjo-deftest-indent arrow-elsewhere
   "A `=>' outside a `loop' is an argument like any other."
   "(defun (f)

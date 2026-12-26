@@ -1446,6 +1446,52 @@ def fields(server, tmp):
     server.diagnostics_after("textDocument/didClose", uri)
 
 
+STARS = """(type (: Tally (Union tally)))
+
+(impl (Collector Tally)
+  (type %elem bool)
+  (type %acc int)
+  (type %out int)
+  (defun (collector-init c) 0)
+  (defun (collector-step c acc x) (if x (+ acc 1) acc))
+  (defun (collector-finish c acc) acc))
+
+(: Tally)
+(def equals tally)
+
+(defun (main)
+  (def xs (list 1 2))
+  (println (written {equals* (= x y) (:for x xs) (:for y xs)}))
+  (println (written {listing* (* a b) (:for a xs) (:for b xs)}))
+  (println (written (loop* (:for a xs) (:for b xs) (:acc t (summing (* a b))) => t)))
+  0)
+"""
+
+
+def stars(server, tmp):
+    """The name in front of a `*`, which is no part of it."""
+    path = os.path.join(tmp, "stars.bjo")
+    uri = "file://" + path
+    with open(path, "w") as f:
+        f.write(STARS)
+    found = server.diagnostics_after("textDocument/didOpen", uri, STARS)
+    expect("stars: the file checks", [d for d in found if d["severity"] == 1] == [], found)
+
+    def ask(method, needle, offset, **more):
+        params = {"textDocument": {"uri": uri}, "position": position_of(STARS, needle, 0, offset), **more}
+        return server.send(method, params, request=True)
+
+    answer = ask("textDocument/rename", "equals* (", 2, newName="matches")
+    edits = answer.get("result", {}).get("changes", {}).get(uri, [])
+    expect("stars: a rename keeps the star",
+           len(edits) == 2 and all(e["range"]["end"]["character"] - e["range"]["start"]["character"] == len("equals")
+                                   for e in edits),
+           answer)
+    h = ask("textDocument/hover", "listing* ", 2)["result"]
+    expect("stars: hover shows the collector", h and "listing" in h["contents"]["value"], h)
+    server.diagnostics_after("textDocument/didClose", uri)
+
+
 RENAMING = """(export area)
 
 (:doc helper
@@ -2293,6 +2339,7 @@ with tempfile.TemporaryDirectory() as tmp:
         responding(server, tmp)
     if wanted("renaming"):
         renaming(server, tmp)
+        stars(server, tmp)
     if wanted("referencing"):
         referencing(server, tmp)
     if wanted("acting"):
