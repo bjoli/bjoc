@@ -212,6 +212,17 @@
            (:when (even? x))})
 ")
 
+(bjo-deftest-indent comprehension-colon
+  "The clauses after a `:' go under the first of them."
+  "(defun (reachable w h)
+  {listing* (+ x (* y w))
+            :when
+            (> x y)
+            : (y (range 0 h))
+              (x (range 0 w))
+              (:when (and (roll? x y) (< (neighbours x y) 4)))})
+")
+
 (bjo-deftest-indent loop-clauses
   "`loop' aligns its clauses, and its `=>' is two in from the paren."
   "(defun (mean ys)

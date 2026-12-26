@@ -40,7 +40,8 @@
 ;;
 ;; And one that is Bjolang's own: the `=>' of a `loop', a `:subloop' or a
 ;; `seql' is two spaces in from the paren, as a body is, out of line with the
-;; clauses it follows.
+;; clauses it follows. The clauses of a comprehension after its `:' line up
+;; under the first of them.
 ;;
 ;; The third is the default, so a form only appears in `bjo-indent-forms' below
 ;; if it has a body. A call, a `loop' clause list, a `def*' clause list and a
@@ -331,6 +332,27 @@ other line."
         (when (looking-at "=>\\_>")
           (+ (bjo--column-at open) 2))))))
 
+(defun bjo--colon-indent (indent-point state)
+  "The column for a clause at INDENT-POINT after the `:' of a comprehension.
+That is the column of the first clause after it. Nil for any other line."
+  (let ((open (elt state 1)))
+    (when (and open (eq (char-after open) ?\{))
+      (save-excursion
+        (goto-char (1+ open))
+        (let (colon first)
+          (condition-case nil
+              (while (and (not first)
+                          (progn (forward-comment (point-max))
+                                 (< (point) indent-point)))
+                (cond
+                 (colon (setq first (point)))
+                 ((looking-at ":\\(?:[][ \t(){}]\\|$\\)")
+                  (setq colon t)
+                  (forward-char 1))
+                 (t (forward-sexp 1))))
+            (scan-error nil))
+          (and first (bjo--column-at first)))))))
+
 ;; `calculate-lisp-indent' asks `lisp-indent-function' only about a line whose
 ;; previous form starts on the list's first line. The second arm after a
 ;; `:leave' follows one that does not, so the failure part is decided here,
@@ -343,7 +365,8 @@ other line."
 ;; failure keyword or an arm that indents differently. The same goes for a
 ;; `loop', whose `=>' is out of line with the clauses above it.
 (defun bjo--calculate-indent (calculate &rest args)
-  "Answer the failure part's or the `=>''s column, or call CALCULATE with ARGS."
+  "Answer the column of a failure part, a `=>' or a clause after a `:'.
+For any other line, call CALCULATE with ARGS."
   (if (not (derived-mode-p 'bjo-mode))
       (apply calculate args)
     (let* ((state (save-excursion (beginning-of-line) (syntax-ppss)))
@@ -352,11 +375,13 @@ other line."
                           (or (bjo--clause-elements open (save-excursion
                                                            (beginning-of-line)
                                                            (point)))
-                              (bjo--result-form-p open))))
+                              (bjo--result-form-p open)
+                              (eq (char-after open) ?\{))))
            (indent (or (save-excursion
                          (beginning-of-line)
                          (or (bjo--failure-indent (point) state)
-                             (bjo--result-indent (point) state)))
+                             (bjo--result-indent (point) state)
+                             (bjo--colon-indent (point) state)))
                        (apply calculate args))))
       (if (and no-reuse (integerp indent))
           (list indent open)

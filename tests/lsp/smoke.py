@@ -1462,6 +1462,7 @@ STARS = """(type (: Tally (Union tally)))
 (defun (main)
   (def xs (list 1 2))
   (println (written {equals* (= x y) (:for x xs) (:for y xs)}))
+  (println (written {listing (* m 2) : (m xs) (:when (> m 1))}))
   (println (written {listing* (* a b) (:for a xs) (:for b xs)}))
   (println (written (loop* (:for a xs) (:for b xs) (:acc t (summing (* a b))) => t)))
   0)
@@ -1487,6 +1488,9 @@ def stars(server, tmp):
            len(edits) == 2 and all(e["range"]["end"]["character"] - e["range"]["start"]["character"] == len("equals")
                                    for e in edits),
            answer)
+    answer = ask("textDocument/rename", "(m xs)", 1, newName="each")
+    edits = answer.get("result", {}).get("changes", {}).get(uri, [])
+    expect("stars: a variable bound after a `:`", len(edits) == 3, answer)
     h = ask("textDocument/hover", "listing* ", 2)["result"]
     expect("stars: hover shows the collector", h and "listing" in h["contents"]["value"], h)
     server.diagnostics_after("textDocument/didClose", uri)
