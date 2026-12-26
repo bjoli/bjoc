@@ -1,5 +1,5 @@
 #!/bin/bash
-# bundle.sh SRC OUT [--r2r]: makes a copy of a built bjoc that runs from any
+# bundle.sh SRC OUT [--r2r | --r2r-portable]: makes a copy of a built bjoc that runs from any
 # directory.
 #
 # - SRC is a src/ directory that `bjo build` has built. Its main.exe names
@@ -18,6 +18,13 @@
 #   instantiates is precompiled too. It starts in about half the time of the
 #   IL (a cold compile of hello: 0.53 s against 0.93 s).
 #   `--codegenopt JitObjectStackAllocation=0`: see compile-speed-plan.org.
+#   The bubble holds the .NET framework too, so the image runs only on the
+#   exact .NET patch it was made with. On any other, .NET stops the process
+#   ("MVID mismatch").
+# - With --r2r-portable, the bubble holds only our own assemblies, and the
+#   image runs on every patch of its .NET version. For releases. Less is
+#   precompiled: a cold compile of one file takes 0.9 s against 0.5, and a
+#   self-build about 10% longer.
 # - The image is compiled with the profile in pgo/bjoc.mibc, which makes
 #   bjoc compile 3-6% faster (speed-15kloc-plan.org, step 1.2). The task
 #   `bjo task pgo-profile` makes a new one. BJOC_MIBC names another profile;
@@ -29,13 +36,15 @@
 # - find-crossgen2.sh downloads crossgen2 when it is missing.
 set -euo pipefail
 
-usage() { echo "usage: bundle.sh SRC OUT [--r2r]" >&2; exit 2; }
+usage() { echo "usage: bundle.sh SRC OUT [--r2r | --r2r-portable]" >&2; exit 2; }
 [ $# -ge 2 ] || usage
 src=$(cd "$1" && pwd)
 out=$2
 r2r=0
+portable=0
 case ${3:-} in
     --r2r) r2r=1 ;;
+    --r2r-portable) r2r=1; portable=1 ;;
     "") ;;
     *) usage ;;
 esac
@@ -107,10 +116,15 @@ if [ -n "$mibc" ]; then
     profile=(--mibc "$mibc" --embed-pgo-data)
 fi
 
+bubble=(--inputbubble)
+if [ "$portable" = 1 ]; then
+    bubble+=(--inputbubbleref "$stage/in/*.dll" --inputbubbleref "$stage/in/main.exe")
+fi
+
 start=$(date +%s.%N)
 mkdir "$stage/out"
 if ! "$crossgen2" -O --targetos linux --targetarch x64 --codegenopt JitObjectStackAllocation=0 "${profile[@]}" \
-        -r "$framework/*.dll" --composite --inputbubble "$stage/in"/*.dll "$stage/in/main.exe" \
+        -r "$framework/*.dll" --composite "${bubble[@]}" "$stage/in"/*.dll "$stage/in/main.exe" \
         -o "$stage/out/main.r2r.dll" > "$stage/crossgen2.log" 2>&1; then
     echo "bundle.sh: crossgen2 failed: $(grep -m1 -v '^\s*$' "$stage/crossgen2.log")" >&2
     exit 1

@@ -41,6 +41,8 @@
 #    that one in place, modules would be compiled against the assemblies the
 #    process has loaded, not against the ones it just wrote.
 # 4. bundle.sh --r2r makes a copy of stage 2 that runs from any directory.
+#    With BJOC_PORTABLE=1, --r2r-portable makes it: slower, and not bound to
+#    the .NET patch of this machine, as a release must be.
 # 5. Stage 3: the copy builds REV once more.
 # 6. The copy runs the full run_tests.py and run_bjo_tests.py in this tree.
 #    A run_tests.py failure, of a check or of a numbered test, must be
@@ -266,7 +268,13 @@ build stage2 "$stage1_exe"
 
 # 4. The copy.
 candidate="$work/candidate"
-"$here/bundle.sh" "$work/stage2/src" "$candidate" --r2r > "$logs/bundle.log" 2>&1 \
+image=local
+image_flag=--r2r
+if [ "${BJOC_PORTABLE:-0}" = 1 ]; then
+    image=portable
+    image_flag=--r2r-portable
+fi
+"$here/bundle.sh" "$work/stage2/src" "$candidate" "$image_flag" > "$logs/bundle.log" 2>&1 \
     || die "bundle.sh failed; see $logs/bundle.log"
 say "$(tail -1 "$logs/bundle.log")"
 # The installation goes with the copy, and the rest runs against it there.
@@ -306,6 +314,7 @@ say "run_bjo_tests.py passed in $((SECONDS - start)) s"
     echo "commit $commit"
     echo "subject $(git log -1 --format=%s "$commit")"
     echo "installed $(date -Iseconds)"
+    echo "image $image"
     echo "built-by ${seed_arg:-${current:-unknown}}"
     if [ -n "$current" ]; then echo "previous $current"; fi
 } > "$candidate/INSTALL-INFO"

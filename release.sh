@@ -17,8 +17,8 @@
 #
 # - Writes dist/bjolang-VERSION-RID.tar.gz, where RID is the platform
 #   (`build_runtime.sh --rid`), and adds its line to dist/SHA256SUMS.
-# - The installed bjoc (bin) must be HEAD's, installed by install.sh, and
-#   the tree must have no uncommitted changes.
+# - The installed bjoc (bin) must be HEAD's, installed by install.sh with
+#   BJOC_PORTABLE=1, and the tree must have no uncommitted changes.
 #
 # The tarball holds one directory, bjolang-VERSION-RID, laid out as this
 # tree is, with what is needed to compile and run programs:
@@ -38,7 +38,9 @@
 # - By bootstrap.sh in a checkout, as the bjoc that builds it.
 #
 # Before it is written to SHA256SUMS, the tarball is unpacked in a temporary
-# directory, where bjo builds itself and runs a program.
+# directory, where bjo builds itself and runs a program. With
+# BJOC_OTHER_DOTNET=DIR, it does so again on the .NET SDK in DIR, which should
+# have another patch of the same version.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -57,6 +59,8 @@ install_dir=$(readlink -f bin)
 commit=$(git rev-parse HEAD)
 installed=$(sed -n 's/^commit //p' "$install_dir/INSTALL-INFO" | head -1)
 [ "$installed" = "$commit" ] || die "the installed bjoc is not HEAD's; run ./install.sh"
+grep -qx "image portable" "$install_dir/INSTALL-INFO" \
+    || die "the installed bjoc runs only on this machine's .NET patch; run BJOC_PORTABLE=1 ./install.sh --force"
 [ -z "$(git status --porcelain --untracked-files=no)" ] || die "the tree has uncommitted changes"
 
 rid=$(./build_runtime.sh --rid)
@@ -102,6 +106,17 @@ said=$(cd "$check/work" && "${clean_env[@]}" "$check/$name/bjo/bjo" run hello.bj
 rebuilt=$(find "$check/$name/lib" -newer "$check/$name/bjo/bjo.exe" -name '*.dll' | head -3)
 [ -z "$rebuilt" ] || die "the unpacked release built its library again: $rebuilt"
 say "checked: unpacked elsewhere, it builds bjo and runs a program"
+
+if [ -n "${BJOC_OTHER_DOTNET:-}" ]; then
+    other=$(cd "$BJOC_OTHER_DOTNET" && pwd)
+    mkdir "$check/other"
+    tar -xzf "$dist/$name.tar.gz" -C "$check/other"
+    cp "$check/work/hello.bjo" "$check/other/hello.bjo"
+    said=$(cd "$check/other" && PATH="$other:$PATH" DOTNET_ROOT="$other" "${clean_env[@]}" "./$name/bjo/bjo" run hello.bjo 2>&1) \
+        || die "the release does not run on .NET SDK $("$other/dotnet" --version): $said"
+    [ "$(printf '%s\n' "$said" | tail -1)" = hello ] || die "on another .NET patch, the release printed: $said"
+    say "checked: runs on .NET SDK $("$other/dotnet" --version) too, made with $(dotnet --version)"
+fi
 
 # SHA256SUMS keeps the lines of the other platforms' tarballs.
 sums="$dist/SHA256SUMS"
