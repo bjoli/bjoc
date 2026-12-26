@@ -168,8 +168,7 @@
          '()))
     (_ '())))
 
-;; Records how the body of `m` uses its variables, and where its tail calls
-;; go.
+;; Records how the body of `m` uses its variables.
 ;; - A read or a store of `Value`, and making the box, leave the variable
 ;;   free. Passing the box to a parameter that is a variable joins the two.
 ;;   Any other use keeps the box.
@@ -178,7 +177,6 @@
 (defun (examine! w m)
   (def f (record-ref m function))
   (def/mutable yields? #f)
-  (def/mutable targets (: '() (List string)))
   ;; The locals passed, each with the ID called where a tail call passes it.
   (def/mutable passed (: '() (List (Tuple int (Option string)))))
   (: (-> IrExpr bool bool Unit))
@@ -213,8 +211,6 @@
       ((IRead member xs) #:when (>= (accessed m member xs) 0) (ignore 0))
       ((IWrite member xs) #:when (>= (accessed m member xs) 0) (operand (iarray-ref xs 1)))
       ((ICall member xs)
-       (when tail?
-         (set! targets (list-append (tail-targets w member) targets)))
        (match (function-named w member)
          ((Some callee)
           (loop (:for i (range 0 (iarray-length xs)))
@@ -269,12 +265,49 @@
                                                       (record-ref w tail-passed)))))
                    (None (ignore 0))))))
   (match (record-ref m id)
-    ((Some id)
+    ((Some _)
      (when (record-ref f async)
        (loop (:for p (record-ref m args))
-             (:do (keep! w p))))
-     (mutablemap-set! (record-ref w tails) id targets))
+             (:do (keep! w p)))))
     (None (ignore 0))))
+
+;; Collects tail-call targets of `m` into `w.tails`. Called only when at least
+;; one box local is passed in a tail call (`tail-passed` is non-empty).
+(: (-> Work Method Unit))
+(defun (collect-tails! w m)
+  (match (record-ref m id)
+    (None (ignore 0))
+    ((Some id)
+     (def/mutable targets (: '() (List string)))
+     (: (-> IrExpr bool bool Unit))
+     (defun (visit e tail? in-try?)
+       (: (-> IrExpr Unit))
+       (defun (same-place x)
+         (visit x tail? in-try?)
+         unit)
+       (: (-> IrExpr Unit))
+       (defun (protected x)
+         (visit x #f #t)
+         unit)
+       (match (record-ref e node)
+         ((ICall member _)
+          (when tail?
+            (set! targets (list-append (tail-targets w member) targets))))
+         ((ISeq xs)
+          (def last (- (iarray-length xs) 1))
+          (when (>= last 0)
+            (same-place (iarray-ref xs last))))
+         ((IIf _ a b)
+          (same-place a)
+          (same-place b))
+         ((IJoin _ _) (iter-ir-children same-place e))
+         ((IReturn v) (visit v (not in-try?) in-try?))
+         ((ITryFinally _ _) (iter-ir-children protected e))
+         ((ITryFault _ _) (iter-ir-children protected e))
+         ((ITryCatch _ _ _ _) (iter-ir-children protected e))
+         (_ (ignore 0))))
+     (visit (record-ref (record-ref m function) body) #t #f)
+     (mutablemap-set! (record-ref w tails) id targets))))
 
 ;; Whether a chain of tail calls from the function `from` may come back to
 ;; the method `to`, which has no ID when it is not one of the module
@@ -390,9 +423,60 @@
         (:finish (some? (boxed-type box (record-ref l type))) #t)
     => #f))
 
+;; Whether `f` has a `<>c__` parameter that is a box.
+(: (-> ClrType IrFunction bool))
+(defun (has-box-param? box f)
+  (loop (:for (Tuple n t) (record-ref f params))
+        (:finish (and (string-starts-with? n "<>c__") (some? (boxed-type box t))) #t)
+    => #f))
+
+;; Unboxes a single function when no lifted function in the module accepts a
+;; box parameter (no cross-function box passing is possible).
+(: (-> ClrType IrFunction IrFunction))
+(defun (unbox-local-only box f)
+  (if (not (makes-box? box f))
+      f
+      (let ()
+        (def w
+          (Work (box box)
+                (parents (mutablevec))
+                (kept (mutablevec))
+                (functions (mutablemap))
+                (tails (mutablemap))
+                (tail-passed '())))
+        (def m (method-of w None f))
+        (examine! w m)
+        (if (any? #(freed? w &) (record-ref m locals))
+            (rewritten w (mutablemap) m)
+            f))))
+
 ;; `unbox-locals` of a module with a method that makes a box.
 (: (-> ClrType IrModule IrModule))
 (defun (unbox-module box m)
+  (if (not (any? #(has-box-param? box &) (record-ref m functions)))
+      (record-set m
+                  (init (match (record-ref m init)
+                          ((Some f) (Some (unbox-local-only box f)))
+                          (None None)))
+                  (functions {listing (unbox-local-only box f) (:for f (record-ref m functions))})
+                  (closures {listing (record-set c
+                                                 (methods {listing (record-set k
+                                                                               (function (unbox-local-only
+                                                                                          box
+                                                                                          (record-ref k function))))
+                                                                   (:for k (record-ref c methods))}))
+                                     (:for c (record-ref m closures))})
+                  (classes {listing (record-set c
+                                                (methods {listing (record-set d
+                                                                              (function (unbox-local-only
+                                                                                         box
+                                                                                         (record-ref d function))))
+                                                                  (:for d (record-ref c methods))}))
+                                    (:for c (record-ref m classes))}))
+      (unbox-module-full box m)))
+
+(: (-> ClrType IrModule IrModule))
+(defun (unbox-module-full box m)
   (def cls (module-class (record-ref m key)))
   (def w
     (Work (box box)
@@ -408,14 +492,17 @@
                        (record-ref f name)
                        (record-ref f type-params)
                        {listing t (:for (Tuple _ t) params)}))
-  ;; Every function has its variables before any body is read: a call joins
-  ;; the caller's to the callee's.
+  ;; Only functions with a box parameter or box local need a doc ID up front:
+  ;; other functions never appear in `w.functions` or `tail-passed`.
   (def functions
-    {listing (let ()
-               (def id (id-with f (record-ref f params)))
-               (def x (method-of w (Some id) f))
-               (mutablemap-set! (record-ref w functions) id x)
-               x)
+    {listing (if (or (has-box-param? box f) (makes-box? box f))
+                 (let ()
+                   (def id (id-with f (record-ref f params)))
+                   (def x (method-of w (Some id) f))
+                   (when (has-box-param? box f)
+                     (mutablemap-set! (record-ref w functions) id x))
+                   x)
+                 (method-of w None f))
              (:for f (record-ref m functions))})
   (def init
     (match (record-ref m init)
@@ -444,10 +531,24 @@
         (:subloop)
         (:for k ds)
         (:do (examine! w (snd k))))
-  (loop (:for (Tuple v from to) (record-ref w tail-passed))
-        (:when (freed? w v))
-        (:do (when (returns-to? w from to)
-               (keep! w v))))
+  (unless (list-empty? (record-ref w tail-passed))
+    ;; Populate doc IDs for remaining functions before collecting tail edges.
+    (def all-named
+      {listing (match (record-ref x id)
+                 ((Some _) x)
+                 (None
+                  (def f (record-ref x function))
+                  (def id (id-with f (record-ref f params)))
+                  (def x* (record-set x (id (Some id))))
+                  (mutablemap-set! (record-ref w functions) id x*)
+                  x*))
+               (:for x functions)})
+    (loop (:for x all-named)
+          (:do (collect-tails! w x)))
+    (loop (:for (Tuple v from to) (record-ref w tail-passed))
+          (:when (freed? w v))
+          (:do (when (returns-to? w from to)
+                 (keep! w v)))))
   (def ids (: (mutablemap) (MutableMap string string)))
   (loop (:for x functions)
         (:when (any? #(freed? w &) (record-ref x args)))

@@ -153,6 +153,7 @@
                              PortablePdbBuilder)))
   (DocumentHandle (: System.Reflection.Metadata.DocumentHandle))
   (ImportScopeHandle (: System.Reflection.Metadata.ImportScopeHandle))
+  (DateTime (: System.DateTime))
   (Hasher (: System.Security.Cryptography.IncrementalHash))
   (HashAlgorithmName (: System.Security.Cryptography.HashAlgorithmName)))
 
@@ -179,6 +180,7 @@
   (change-extension (: System.IO.Path.ChangeExtension (-> string string string)))
   (path-combine (: System.IO.Path.Combine (-> string string string)))
   (file-exists? (: System.IO.File.Exists (-> string bool)))
+  (file-mtime (: System.IO.File.GetLastWriteTimeUtc (-> string DateTime)))
   (file-move (: System.IO.File.Move (-> string string bool void)))
   (read-all-lines (: System.IO.File.ReadAllLines (-> string (Array ClrString))))
   (temp-directory (: System.IO.Path.GetTempPath (-> string)))
@@ -389,6 +391,21 @@
         (f-use use)
         (f-ids '())))
 
+;; A label: its handle, the stack depth where it is, whether a branch goes
+;; to it, and the number of `try` blocks it is in.
+(type (: Lab (Record (: l-handle LabelHandle)
+                     (: l-depth int #:mutable)
+                     (: l-used bool #:mutable)
+                     (: l-tries int))))
+
+;; An exception region of a body, by the numbers of its labels: the `try`
+;; block's start and end, the handler's start and end, and for a filter
+;; the filter's start, for a `catch` the type it catches.
+(type (: Region (Union (: RFinally int int int int)
+                       (: RFault int int int int)
+                       (: RCatch int int int int EntityHandle)
+                       (: RFilter int int int int int))))
+
 (type (: Em (Record (: md MetadataBuilder)
                     (: bodies MethodBodyStreamEncoder)
                     (: cls string)
@@ -453,11 +470,15 @@
                     ;; Reusable scratch BlobBuilders for signatures and method bodies.
                     (: blob-pool (MutableVec BlobBuilder))
                     (: body-blob-pool (MutableVec BlobBuilder))
-                    ;; Reusable per-body scratch vectors.
+                    ;; Reusable per-body scratch vectors and maps.
                     (: flow-pool (MutableVec (MutableVec Flow)))
                     (: points-pool (MutableVec (MutableVec (Tuple int SrcRange))))
                     (: locals-pool (MutableVec (MutableVec IrType)))
-                    ;; Reusable per-body scratch maps for `branch-plan` and `dropped-pairs`.
+                    (: labels-pool (MutableVec (MutableMap int Lab)))
+                    (: scratch-pool (MutableVec (MutableMap string int)))
+                    (: regions-pool (MutableVec (MutableVec Region)))
+                    ;; Reusable per-body scratch maps for `branch-plan`, `dropped-pairs`, and `rewritten`.
+                    (: rw-labels (MutableMap int LabelHandle))
                     (: bp-placed (MutableMap int int))
                     (: bp-written (MutableMap int (Tuple ILOpCode int)))
                     (: bp-labels-at (MutableMap int (List int)))
@@ -1274,14 +1295,18 @@
     ((IrNested _ bare Nil) (token-of table-type-def (record-ref (closure-plan em bare) cp-row)))
     (_ (type-spec em t))))
 
-;; `System.Void`'s full name, as a .NET string (`void-type?`).
-(def void-name (to-clr "System.Void"))
+;; `System.Void`'s runtime type (`void-type?`).
+(: ClrType)
+(def clr-void
+  (match (try-resolve-type "System.Void")
+    ((Some t) t)
+    (None (fail "no System.Void"))))
 
 ;; Whether `t` has no value.
 (: (-> IrType bool))
 (defun (void-type? t)
   (match t
-    ((IrClr c Nil) (clr-string=? (clr-full-name c) void-name))
+    ((IrClr c Nil) (eq? c clr-void))
     (_ #f)))
 
 ;; Whether a value of `t` is a reference.
@@ -1856,21 +1881,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Method bodies
 ;; ---------------------------------------------------------------------------
-
-;; A label: its handle, the stack depth where it is, whether a branch goes
-;; to it, and the number of `try` blocks it is in.
-(type (: Lab (Record (: l-handle LabelHandle)
-                     (: l-depth int #:mutable)
-                     (: l-used bool #:mutable)
-                     (: l-tries int))))
-
-;; An exception region of a body, by the numbers of its labels: the `try`
-;; block's start and end, the handler's start and end, and for a filter
-;; the filter's start, for a `catch` the type it catches.
-(type (: Region (Union (: RFinally int int int int)
-                       (: RFault int int int int)
-                       (: RCatch int int int int EntityHandle)
-                       (: RFilter int int int int int))))
 
 ;; Pushes the function pointer of the .NET method `mb`, virtual for a
 ;; virtual one, whose target is on the stack.
@@ -3909,15 +3919,33 @@
        (mutablevec-clear! v)
        v)
       (None (: (mutablevec) (MutableVec Flow)))))
+  (def labels-map
+    (match (mutablevec-try-pop! (record-ref em labels-pool))
+      ((Some m)
+       (mutablemap-clear! m)
+       m)
+      (None (: (mutablemap) (MutableMap int Lab)))))
+  (def scratch-map
+    (match (mutablevec-try-pop! (record-ref em scratch-pool))
+      ((Some m)
+       (mutablemap-clear! m)
+       m)
+      (None (: (mutablemap) (MutableMap string int)))))
+  (def regions-vec
+    (match (mutablevec-try-pop! (record-ref em regions-pool))
+      ((Some v)
+       (mutablevec-clear! v)
+       v)
+      (None (: (mutablevec) (MutableVec Region)))))
   (Bx (b-il (InstructionEncoder. (rent-body-blob em) cfb))
       (b-cfb cfb)
       (b-depth 0)
       (b-max 0)
       (b-live #t)
-      (b-labels (mutablemap))
+      (b-labels labels-map)
       (b-locals local-vec)
       (b-local-count (mutablevec-length local-vec))
-      (b-scratch (mutablemap))
+      (b-scratch scratch-map)
       (b-tries 0)
       (b-return None)
       (b-tail None)
@@ -3928,7 +3956,7 @@
       (b-points points-vec)
       (b-named '())
       (b-flow flow-vec)
-      (b-regions (mutablevec))))
+      (b-regions regions-vec)))
 
 ;; Adds the body written in `bx` for the method at `row`.
 (: (-> Em Bx int Unit))
@@ -3974,6 +4002,12 @@
      (mutablevec-add! (record-ref em points-pool) (record-ref bx b-points))
      (mutablevec-clear! locals)
      (mutablevec-add! (record-ref em locals-pool) locals)
+     (mutablemap-clear! (record-ref bx b-labels))
+     (mutablevec-add! (record-ref em labels-pool) (record-ref bx b-labels))
+     (mutablemap-clear! (record-ref bx b-scratch))
+     (mutablevec-add! (record-ref em scratch-pool) (record-ref bx b-scratch))
+     (mutablevec-clear! (record-ref bx b-regions))
+     (mutablevec-add! (record-ref em regions-pool) (record-ref bx b-regions))
      (mutablemap-set! (record-ref em offsets) row offset))))
 
 ;; The size a branch written as the long form takes when the code is
@@ -4348,7 +4382,8 @@
   (def old (.ToArray (.-CodeBuilder (record-ref bx b-il))))
   (def cfb (ControlFlowBuilder.))
   (def il (InstructionEncoder. (rent-body-blob em) cfb))
-  (def labels (: (mutablemap) (MutableMap int LabelHandle)))
+  (def labels (record-ref em rw-labels))
+  (mutablemap-clear! labels)
   (: (-> int LabelHandle))
   (defun (label id)
     (match (mutablemap-try-ref labels id)
@@ -5690,6 +5725,23 @@
 ;;   the program's under the name written, the compiler's hidden.
 ;; - The ID is the SHA-256 of the PDB with the ID zeroed, which is also the
 ;;   checksum.
+;; Cached SHA-256 hashes of source files for PDB document entries, keyed by
+;; path and validated by UTC last-write ticks.
+(: (SharedMap string (Tuple long (Array byte))))
+(def pdb-file-hashes (shared-map))
+
+(: (-> string (Option (Array byte))))
+(defun (pdb-file-hash file)
+  (if (file-exists? file)
+      (let ((ticks (.-Ticks (file-mtime file))))
+        (match (shared-map-try-ref pdb-file-hashes file)
+          ((Some (Tuple cached-ticks bytes)) #:when (= cached-ticks ticks) (Some bytes))
+          (_
+           (def bytes (sha256-of (read-all-bytes file)))
+           (shared-map-set! pdb-file-hashes file (Tuple ticks bytes))
+           (Some bytes))))
+      None))
+
 (: (-> Em string int DebugDirectoryBuilder))
 (defun (write-pdb! em path entry-row)
   (def pdb-path (change-extension path ".pdb"))
@@ -5703,15 +5755,19 @@
     (match (mutablemap-try-ref documents file)
       ((Some row) row)
       (None
-       (def hash
-         (if (file-exists? file)
-             (.GetOrAddBlob pmb (sha256-of (read-all-bytes file)))
-             (: (clr-default) BlobHandle)))
-       (ignore (.AddDocument pmb
-                             (.GetOrAddDocumentName pmb file)
-                             (if (file-exists? file) sha256 (: (clr-default) GuidHandle))
-                             hash
-                             csharp))
+       (match (pdb-file-hash file)
+         ((Some bytes)
+          (ignore (.AddDocument pmb
+                                (.GetOrAddDocumentName pmb file)
+                                sha256
+                                (.GetOrAddBlob pmb bytes)
+                                csharp)))
+         (None
+          (ignore (.AddDocument pmb
+                                (.GetOrAddDocumentName pmb file)
+                                (: (clr-default) GuidHandle)
+                                (: (clr-default) BlobHandle)
+                                csharp))))
        (def row (+ (mutablemap-length documents) 1))
        (mutablemap-set! documents file row)
        row)))
@@ -5839,6 +5895,10 @@
         (flow-pool (mutablevec))
         (points-pool (mutablevec))
         (locals-pool (mutablevec))
+        (labels-pool (mutablevec))
+        (scratch-pool (mutablevec))
+        (regions-pool (mutablevec))
+        (rw-labels (mutablemap))
         (bp-placed (mutablemap))
         (bp-written (mutablemap))
         (bp-labels-at (mutablemap))
