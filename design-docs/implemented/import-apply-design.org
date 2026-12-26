@@ -1,0 +1,914 @@
+#+TITLE: Applying module interfaces directly
+
+Status: partly built.
+
+- *Phase A*, the registry's tables, is built and in use: =(bjoc
+  reroot-table)= (d82655d, b10b938, b292988).
+- *Phase B step 2*, the replay of imported declarations, is built
+  (f09c707, 52ae9c7) and off by default: =BJOC_IMPORT_APPLY=1= turns it on.
+- *Phase B step 1* was not built: 73fbb44 and 9a48689 took its place.
+- *Option 4*, imports looked up on demand, was dropped 2026-12-18.
+
+This works out steps 3 and 4 of typed-bjoi-design.org. "Phase A" and
+"Phase B" are the names from Gemini's review.
+
+* Goal
+
+An importing file gets each imported module's checked interface by adding a
+prepared contribution to its environment, once per module. The declarations
+are not rebuilt from text, normalized, letrecified or dispatched through
+=check-decl-group= again. Import modifiers are applied afterwards, as a view.
+
+* Measurements this starts from
+
+A self-build of 4b61f6d with the installed compiler and =BJOC_PHASES=1=.
+The full output is in the scratchpad (=counters-w1.trace=,
+=counters-w8.trace=).
+
+| part                         | 1 worker         | 8 workers         |
+|------------------------------+------------------+-------------------|
+| wall time                    | 12.5 s           | 5.3 s             |
+| start-env                    | 1,059 ms, 1.4 GB | 3,101 ms (summed) |
+| start-env: other imports     | 624 ms, 820 MB   | 1,372 ms          |
+| start-env: prelude part      | 150 ms           | 691 ms            |
+| start-env: normalize         | 101 ms           | 375 ms            |
+| start-env: facts             | 48 ms            |                   |
+| env: imports (import-graph)  | 479 ms           | 1,551 ms          |
+| metadata                     | 660 ms           | 1,146 ms          |
+
+Counters at 1 worker:
+
+- =START-CACHE hits 4 misses 27=. Only 31 of 159 files reach the
+  start-environment cache: =start-key= returns None when any import has a
+  modifier, and bjoc's sources use =(only ...)= about 700 times. The files
+  that reach it import different sets of modules, so they miss.
+- =START-SPLIT split 155 whole 0 prelude-hits 132=. The prelude part is
+  checked once and reused; what it costs now is the copy into each file
+  (=copy-ctx-into!=).
+- =TYPED-IMPORTS= finds every entry (37,567 defs, 34,641 types, 73,901
+  impls, 3,909 externs, 1,538 traits; 0 missing). Typed entries are applied
+  by default already. The typed section therefore covers the data; what
+  remains is the path around it.
+
+The CPU profile of start-env (one worker, R2R and tiered compilation off)
+shows where the 624 ms go:
+
+- =check-imports= → =check-decl-group= → =check-module= is 70% of
+  start-env. Each imported declaration is still dispatched through the
+  checker; the typed entry replaces only the inference inside it.
+- Persistent hash-trie inserts (=hm-insert=, =map-set=) are 49% of
+  start-env inclusive. By caller: =add-implementation= 25%,
+  =register-type-defs= 20%, =check-decl-group= and =check-module= 12%,
+  =add-binding= 10%, =facts-registry= 7.5%, =add-spelling= 4%.
+- An implementation's target type is still resolved to find its key
+  (=impl-key= in =check-decl.bjo=), before the typed entry is looked up.
+
+Carried modules repeat: each direct import carries its own subset of the
+types it mentions, so a file applies =std.prelude.core= about nine times
+(typed-bjoi-design.org: 9,776 module checks for 181 distinct modules,
+63 per file).
+
+** Step 0 results
+
+Counters (=IMPORT-MODULES=, one worker, 155 files after the prelude part):
+
+- 9,757 module copies, 5,114 distinct modules per file (1.9 copies each,
+  about 33 distinct modules per file). Each module is applied in about 28
+  files, so a contribution built once is reused about 28 times.
+- 160,359 declarations in all copies; the largest copies hold 128,722. At
+  most about 20% of the declarations are duplicates. The earlier "nine
+  copies of =std.prelude.core=" are mostly small subsets.
+
+The CPU profile under =check-imports= (1,142 samples):
+
+- Map inserts: 59.3%.
+- The rest is dispatch: =check-decl-group= itself 12.1%, =check-decl-node=
+  3.5%, and many small parts (type registration, impl target resolution,
+  .NET method resolution for externs about 3%).
+
+So deduplication alone saves little. Direct application removes the
+dispatch (about 40% of "other imports"), =normalize= and the text parsing in
+=import-graph=, but the inserts stay unless the tables change too.
+
+* What runs today, per file
+
+1. =import-graph= (=env: imports=): orders the assemblies, parses each
+   one's declaration text (=dll-decls=), puts carried modules and linked
+   traits ahead of it, and builds a =module-view= for each modifier.
+2. =loaded-start-env=: =facts-registry=, =normalize-module=,
+   =letrecify-module=.
+3. =check-split=: the prelude part from its snapshot, then =check-imports=
+   over the rest. Each declaration looks up its typed entry and adds it
+   through =register-type-defs=, =add-implementation=, =bind-extern=,
+   =add-trait= and so on.
+4. The checked declarations are kept as =imported-typed= (a list of
+   =TModule=) and =imported-decls=, which later passes read.
+
+* Design
+
+** A module's contribution
+
+A =ModuleContribution= is everything a module adds to an importer's =Env=
+and =Registry=, in the order it is added. It is built once per process per
+assembly and module, from the typed section that =typed-lookup-of= already
+decodes and indexes, and kept in a =SharedMap= keyed like =decoded= (the
+assembly path and its write time).
+
+- It holds resolved values only: =TypeKind= entries, =TraitInfo=,
+  =ImplTarget= with its key, =Binding= and =FunMeta=, =ClrExternInfo=,
+  =ClrClassInfo=, grammars, unit entries, and the module's facts.
+- It is immutable once built, so worker threads can share it.
+- It is keyed by the module that declares each entry (its origin), not by
+  the module that carries it. A re-exporter's contribution names the
+  origin modules of what it passes on, plus the spellings it makes visible.
+
+** Applying contributions
+
+=apply-imports file-graph= replaces steps 2 and 3 for everything after the
+prelude part:
+
+1. Order the origin modules as today's =import-graph= orders them, without
+   repeats. The order matters: it decides which binding wins
+   (=call-context=, =module-of-name=) and the order of list-valued entries
+   (=impls-by-head=, =case-spellings=, =record-fields=, the unit lists).
+2. Add each module's contribution once: traits before impls, so
+   =pending-impls= stays empty, as today.
+3. Apply each direct import's modifiers to the visible names only:
+   bindings, type and trait spellings, and =DImportAlias= ranges. The
+   registry entries (types, traits, impls) do not depend on modifiers.
+4. Run the steps that depend on the importing file or the order of its
+   imports, listed in typed-bjoi-design.org under "The importer":
+   collisions and ambiguity notes, shadowing, =take-over=,
+   =linked-traits=, =facts-registry= pruning, the REPL rule for
+   =def/mutable=, =note-trait-key!=, and the unit table's =current=.
+
+Inserts still go into the persistent maps in this step. A contribution can
+carry its entries pre-sorted so that a bulk insert (one transient builder
+per map, frozen at the end) replaces the per-entry =map-set=. Flat tables
+come later, if the inserts still matter (see [[*After this][After this]]).
+
+** What later passes read instead of imported-typed
+
+| reader                               | reads today                                   | reads instead                                          |
+|--------------------------------------+-----------------------------------------------+--------------------------------------------------------|
+| =module-names= (=imported-typed-names=) | name entries of imported =TModule=s           | each contribution's surface: name → origin module, name |
+| =call-context= (to-ir)               | =decl-summary= of each imported =TModule=, cached | the same summary, built from the contribution          |
+| =uniquify-program=                   | top-level names of imported declarations      | the surface's names                                    |
+| =binding-lines=                      | imported declarations                         | to check                                               |
+| =monomorphise=                       | =imported-externs (imported-decls)=           | exported bindings with their =FType= and constraints   |
+| =library-metadata=                   | imported =TType= declarations, to write carried types | origin references (below)                       |
+
+*Carried types become references.* =library-metadata= writes a carried
+type as (origin module key, type key) instead of a copy of its
+declaration. This removes most of the =declarations= text writer, which is
+44% of the metadata phase, and it is what lets the importer add each origin
+once.
+
+** What stops running
+
+- =dll-decls= parsing of declaration text, and the =DExtern=s built from it.
+- =normalize-module= and =letrecify-module= over imports. Trait defaults
+  stay code and are still normalized; they are the only gensym source
+  (typed-bjoi-design.org, "Gensyms and reserved names").
+- =check-imports= for everything after the prelude part, and later for the
+  prelude part too.
+- =impl-key= resolution of imported implementation targets.
+- The start-environment cache by import set (=start-snapshots=). The
+  prelude snapshot stays.
+
+** Renamed types
+
+=start-key= gives up on modifiers because a renamed type's alias holds the
+importing file's source range (=module-view=). In this design the alias is
+part of the view in step 3, which is built per file anyway, so it no longer
+blocks reuse of the contribution.
+
+* Checking
+
+=BJOC_CHECK_IMPORT_APPLY=PATH= builds the start environment both ways and
+appends each difference to PATH: every =Registry= field and =Env.bindings=,
+compared as sorted entry lists, plus the order of each list-valued entry.
+Once it reports nothing over std, bjoc and the tests:
+
+- 650 test programs give byte-identical output.
+- The 159 DLLs of the self-build are byte-identical. If carried-type
+  references change the =.bjoi= files, the DLLs must still match, and the
+  check-determinism script must pass.
+
+* Plan
+
+Each step is its own commit, with a timing.
+
+0. Measure carried duplication: per file, the number of module
+   applications against distinct origin modules, and the share of
+   "other imports" spent in inserts and in dispatch. These are counters
+   under =BJOC_PHASES=, no behaviour change.
+1. Build =ModuleContribution= from the typed section, and the
+   per-process cache. Not used yet; the checking mode compares each one to
+   what =check-imports= adds for that module.
+2. =apply-imports= behind =BJOC_IMPORT_APPLY=1=, with the checking mode.
+   Fix differences until it reports none.
+3. Make it the default. Move the =imported-typed= readers to the
+   contribution summaries. Drop the import-set start cache.
+4. Write carried types as references (a new =metadata-version=; two
+   installs, as typed-bjoi-design.org step 4 describes), and drop the
+   declaration text writer and =dll-decls=.
+
+** Step 2, revised after a survey of the import check (2026-12-18)
+
+Step 1 was not built: 73fbb44 and 9a48689 took its place. A survey of
+what each imported declaration writes found that much of it depends on
+the importing file, so a contribution cannot be added whole, once:
+
+- Modifiers: visible names (one =DExtern= per edge spelling), hidden
+  qualified externs (whether any edge keeps a name), the =kept= filter on
+  bare spellings, the edges' extra spellings, renamed =DDeprecated= and
+  =DImportExtern= aliases.
+- Import order: =bindings= is last-writer-wins; =add-binding='s
+  =shadowing= and =take-over= remove what earlier imports added; a
+  carried trait re-binds its methods; =drop-imported-type-spelling= and
+  =DDeprecated= read earlier imports; =check-module= copies the final
+  binding of each visible name to its qualified name. List entries
+  (=impls-by-head=, =case-spellings=, =record-fields=, unit lists) follow
+  application order.
+- Deferred impls (=pending-impls=): attached when the trait arrives, with
+  =impl-origins= set to the trait's module and resolved against the
+  registry then. The =DImplVia= head pre-pass can add an impl before its
+  trait.
+- Linked traits (placement, =DLinked= restore), =facts-registry=
+  pruning over all imports, trait defaults (normalized per file, with
+  gensyms), the REPL's =mutable= rule, =unit-table= =current= left at the
+  last module, and side state (=trait-keys=, diagnostics, gensym
+  reservations). =decl-summaries= in =call-context= caches by =eq?= on
+  =TModule= objects.
+
+So step 2 becomes a /replay/: a contribution is the list of a module's
+resolved effects, in the order =check-imported-group= applies them, and a
+file applies them through the same functions (=add-binding=,
+=add-implementation=, =add-spelling=, =take-over=, the deferral), so
+order, last-writer and shadowing hold by construction. What it removes is
+the per-file work in between: the group dispatch, typed lookups,
+=impl-key= and =resolve-type-annotation= of imported targets, and the
+normalizing of everything but trait defaults.
+
+Where the view is applied:
+
+- (a) Effects of the viewed module, cached by (assembly, write time,
+  module, the edges' modifiers as text). No view logic changes; files
+  that import a module the same way share it (most use =only= lists that
+  differ, so the hit rate must be measured first).
+- (b) Effects of the unviewed module, with =module-view= reimplemented
+  as a transform on effects (rename, drop, add spellings). One entry per
+  module; a second implementation of the view to keep equal to the first.
+
+Proposed: measure (a)'s hit rate with a counter first; build (a) if it is
+high, else (b). =DLinked= and =attach-pending= stay on the checker in
+either case.
+
+Counter (=IMPORT-SHARE=, uncommitted; self-build at 1 worker, 8 the same):
+
+| class                       | applications | keys with modifiers | keys without |
+|-----------------------------+--------------+---------------------+--------------|
+| carried modules             |        4,668 | 732 (84% shared)    |              |
+| own modules, no modifiers   |          883 | 100 (89% shared)    |          100 |
+| own modules, with modifiers |          700 | 504 (28% shared)    | 149 (79%)    |
+
+By count, (a) shares 79% of all applications; the modified ones, which
+are whole assemblies rather than carried subsets, mostly miss. Gemini's
+refinement of (b): split each module's effects into registry effects,
+shared by every importer, and visibility effects (bindings, spellings),
+filtered by the edge's view, which needs no second view implementation.
+
+*** Progress
+
+- =DExtern= (uncommitted): =(bjoc import-apply)= keeps each binding's
+  resolved scheme and parameters per process, with the typed scheme it came
+  from (=eq?=, so a decoded-again assembly gets new ones). =bind-extern=
+  is split into =extern-scheme= (resolve) and =apply-extern= (write);
+  =replayed= in =check-imported-group= applies the kept value after the
+  same per-declaration reset (=declaration-env=), =set-declaring!= and
+  =located-at=. Checking mode: no difference over a self-build. With
+  =BJOC_IMPORT_APPLY=1=: self-build identical at 1 and 8 workers, 650 tests
+  identical; start-env 1,170 -> 1,138 MB, wall 15.30 -> 15.16 s (1 worker,
+  3 rounds, IL bundle).
+- Implementations (uncommitted): =DImplExtern=, extern =DImplVia= and their
+  =DLinked= forms already applied their typed entries; what remained per
+  file was resolving the written target to find its key. =replay-impl=
+  keeps that key per process, by the declaration object (=eq?=; the
+  declarations of an assembly are decoded once), and applies the typed
+  entry through =add-implementation=. A trait not registered yet still
+  defers to the checker, as does a target with no key or no typed entry.
+  The =DImplVia= head pre-pass replays too (not compared in checking mode).
+  Checking mode: no difference (the run takes 107 s, against 49 s without
+  the linked forms: it compares whole environments). With the flag: output
+  identical; =check-imported-group= 741 -> 664 samples.
+
+Expected gain: "other imports" (624 ms), most of =env: imports= (479 ms) and
+=normalize= (101 ms) are the target; with what remains for applying and
+views, about 0.9–1.2 s of the 12.5 s one-worker build (8–10%). The 8-worker
+build gains less, because the import chain bounds it.
+
+* Phase B option 2: layered tables for the import writes
+
+Status: design, 2026-12-18. Chosen over finishing the step 2 kinds: after
+the extern and implementation replays (f09c707, 52ae9c7), more than half of
+=check-imports= is writes, which a replay repeats.
+
+** What the writes cost
+
+One-worker self-build with =BJOC_IMPORT_APPLY=1= (14,118 samples in bjoc
+code):
+
+- =check-imports=: 715 samples (5.1%). 412 of them write a map or a table:
+  HAMT inserts 45%, reroot-table writes 11%.
+- By writer: =register-type-defs= 158 + 37 (the constructors' =bindings=,
+  then the type tables), =add-implementation= 64, =apply-extern= and
+  =add-binding= ~60 (=bindings=, =fun-metas=, =import-aliases=),
+  traits ~25, =check-module='s qualified copies 22.
+- So about 60% of the writes go to =bindings= and =fun-metas=, and the rest
+  to registry tables.
+- start-env (prelude part included): 1,086 samples, 39% HAMT inserts.
+- A HAMT insert into a large shared map copies a path of 32-wide nodes, and
+  a transient (=register-type-defs=) copies each path once per session.
+  The prelude part's maps are large and shared, so every file pays the
+  copies.
+
+** Why not one layer per module
+
+The pitch was to stack a frozen layer per imported module. A lookup then
+probes every layer until one has the name: a file applies tens of modules
+(step 0 counted 9,757 module copies, 5,114 distinct; the counter below
+measures modules per file), and =bindings= is read at every name inference
+meets. Merging layers on
+read only moves the inserts. So the layers are few and fixed, and the per
+module part comes later, from counters.
+
+** The design
+
+A table version is a short stack of frozen layers under one top:
+
+1. Layer 1, the prelude part: the frozen environment
+   =check-prelude-part= already shares per (assembly, raw prefix).
+2. Layer 2, the file's other imports: written in place while
+   =check-imports= runs, then frozen without a copy: it becomes a layer.
+3. The top, the own module's writes: a persistent HAMT of changes over the
+   layers, small, so its inserts copy short paths.
+
+- A layer is a frozen dictionary of entries: =(Some v)= for a key set,
+  =None= for a key removed over the layers under it (=take-over=,
+  =shadowing=, =check-module='s =filtered=).
+- A read probes the top, then each layer, newest first: at most three
+  probes, where today it is one HAMT lookup in a map of about 1,800
+  entries.
+- Writes before the freeze go to a dictionary (the reroot table's
+  =TableRoot=, used only in order, as Phase A measured for the
+  implementation tables). The freeze turns it into a layer: no copy,
+  unlike today's =table-freeze=, which copies base and changes into a new
+  base.
+- Writes after the freeze go to the HAMT top. Two versions read
+  alternately then cost nothing: =resolved= and =bindings= (and
+  =resolved-fun-metas= and =fun-metas=) are versions of one table, which is
+  what made =fun-metas= thrash as a reroot table in Phase A.
+- More than a fixed depth (three) merges the two newest layers. That keeps
+  reads bounded if a later use freezes more often.
+
+Applied to:
+
+- =bindings=, =resolved=, =fun-metas=, =resolved-fun-metas=: today =Map=s,
+  about 55 read sites (=check-decl= 14, =trait-inline= 9, =monomorphise= 8,
+  =check-env= 6, the rest 1–4 each).
+- The registry =Table=s of Phase A: they get the same layers in place of
+  the one frozen base, with no change at their call sites.
+- The registry =Map=s that imports write (=traits=, =trait-methods=,
+  =inline-methods=, =clr-externs=, =extern-origins=, =trait-spellings=):
+  after the counter shows their share.
+
+** What stays the same
+
+- The write functions (=add-binding=, =add-implementation=, =add-spelling=,
+  =take-over=, the deferral) and their order: last writer, shadowing and
+  list entries hold as now. Only the representation changes.
+- Thread safety: layers are frozen before another thread can see them, as
+  =env-frozen= does for the snapshots; the top is persistent.
+- Output: every site that iterates goes through =table->map=, which builds
+  the HAMT of today, so iteration order is unchanged. The iterating sites of
+  =bindings=: =env-read= 556 (writing the environment out),
+  =monomorphise= 425, =import-macros= 494 (a list, not this map), and the
+  Eq comparisons of checking mode (=table-equal?=, entry by entry).
+
+** Doors this opens
+
+- Layer 2 can be shared per import set (module, view, assembly stamp per
+  edge), as the start cache shares whole environments. Its hit rate in a
+  self-build was 4 of 32. The note on (a) above has the per-module numbers.
+- A module most files import (the prelude's own parts, =(bjoc ast)=,
+  =(bjoc types)=) could get a layer of its own between 1 and 2, if the
+  counter shows a few modules hold most entries.
+- With writes cheap, the rest of =check-imports= is resolution and
+  dispatch, which the step 2 replays and steps 3–4 remove.
+
+** Counter, before any code
+
+Per file, in =check-imports= (=BJOC_PHASES=, uncommitted):
+
+- the entries of the prelude part's =bindings=, =fun-metas= and registry
+  tables, and the writes the rest of the imports make to each (sets and
+  removes, and how many replace an entry of the prelude part);
+- the own module's writes to =bindings= and =fun-metas=;
+- reads of =bindings=, split by which layer answers (top, layer 2,
+  layer 1, absent), to price the extra probes;
+- for each imported module: how many files apply it and how many entries
+  it writes, to find modules worth a layer of their own;
+- distinct import sets.
+
+Decision rule: build it if the writes into layer 2 are most of the import
+writes, and reads that miss the top and layer 2 are a small cost next to
+the inserts saved. Otherwise report back before writing code.
+
+** Expected gain
+
+The ~412 write samples of =check-imports=, and the copies in start-env
+outside the prelude part, become dictionary writes: perhaps 250–300
+samples, about 2% of a one-worker self-build, before any sharing of layer
+2. Reads may cost more or less than today's single HAMT lookup; the
+counter prices that.
+
+* Phase B option 4: imports looked up on demand
+
+Status: design, 2026-12-18, the alternative to option 2. Option 2 makes the
+per-file copy of the imports cheaper; option 4 removes the copy.
+
+** The idea
+
+Today each file inserts every binding, type, trait and implementation its
+imports make into its own maps: about 1,800 bindings and the registry
+entries, of which it reads a few percent (counter below). Instead:
+
+- Names (the visibility effects): a file's scope is a resolver over its
+  import edges. A lookup of a name asks each edge, in import order, whether
+  its view shows the name and what the module binds it to, and memoizes
+  the answer per file. A module's bindings are built once per process from
+  its typed entries (=lookup-def=), which are already that interface.
+- The registry (the registry effects): types, traits and implementations
+  are keyed by canonical keys, and an entry is the same in every file. They
+  go into tables built once per process per module. A file keeps the set of
+  modules it imports. A query whose answer depends on what is imported
+  filters by origin: implementations at a head, opaque types, orphans.
+  =impl-origins=, =trait-origins= and =extern-origins= already record it.
+
+The cost per file then follows the names and keys the file reads, not the
+ones it imports.
+
+** What it removes
+
+Most of =check-imports= (5.1% of a one-worker self-build), of start-env
+outside the shared prelude part (7.7% with it), the dll-decls parse (1.4%)
+and the normalizing of imports (0.5%): about 10–14%. Also most of
+start-env's allocation (1.1 GB per self-build), which counts for more at 8
+workers than the time. Steps 3–4 of the plan become this design rather than
+a clean-up after it.
+
+** The hard parts
+
+- Import order. Last writer, =shadowing=, =take-over=,
+  =drop-imported-type-spelling= and =DDeprecated= are effects of the order
+  of the writes today. They become a written rule for resolving a name
+  over the edges, which must give the same answer: the main risk to
+  identical output. Checking mode builds today's environment and compares
+  each answer the resolver gives.
+- =resolved= and =bindings=: the own module's writes stay an overlay over
+  the resolver, so the two versions stay cheap (=resolved= is the overlay
+  at module level).
+- About 55 read sites of =bindings= and =fun-metas= go through the resolver
+  instead of =map-try-ref=. Sites that iterate need an enumeration of every
+  name in scope: =env-read=, =monomorphise= 425, spelling suggestions
+  (=hidden-spelling-note=, =spellings-of=), exhaustiveness views. They are
+  rare and can materialize.
+- The REPL and the LSP keep an environment across inputs; the overlay
+  covers them, but they need their own checks.
+- Thread safety: per-file memos are owned by one thread; the shared tables
+  are built as =(bjoc typed-imports)= builds its index (=SharedMap=, values
+  immutable).
+
+** Staging
+
+Behind a flag, each stage checked by checking mode and identical output:
+
+1. The registry tables, kind by kind: implementations first (their writes
+   are the largest registry share), then types, traits, spellings.
+2. Names: =bindings= and =fun-metas= through the resolver, the import edges
+   resolved on demand.
+3. Drop the application of imports, the start cache, the dll-decls parse
+   and the metadata text writer.
+
+** The deciding number
+
+How much of what a file imports it reads. A counter (below) records, per
+file, the distinct names it looks up in =bindings= against the names its
+imports put there. A few percent: option 4. Most of them: option 2.
+
+Counter (=READ-COUNT=, uncommitted, patch kept in the scratchpad;
+one-worker self-build, 160 files; reads of =bindings= at module level from
+the start of the own module's check to the next file's imports, through
+=try-find-binding=, =shadows-module-level?=, =bound-locally?= and the
+direct reads in =infer=, =trait-inline=, =monomorphise= and =check-decl=):
+
+| per file                                  |  mean | median |   p90 |   max |
+|-------------------------------------------+-------+--------+-------+-------|
+| bindings the imports made                 | 1,778 |        |       | 2,904 |
+| distinct names read, found                |   138 |        |       |   694 |
+| share of the imported bindings read       |  7.8% |   6.5% | 12.7% | 26.5% |
+| distinct names read, not bound            |   136 |        |       | 1,362 |
+
+- The largest readers are the compiler's own big modules (=il-emit=,
+  =to-ir=, =infer=, =check-decl=: 20–27%); a 106-line module reads 26 of
+  1,352 (2%).
+- One sweep is left out of the counts: =inline-program= iterates every
+  imported name (=module-of=) to find the mutable ones, 529 reads in that
+  small module. Under option 4 it needs a per-module list of mutable names.
+- Absent names are about as many as found ones (locals, case candidates,
+  spelling probes). A resolver answers them by asking every edge, so the
+  memo must keep misses too.
+- Per file the registry holds about 29 traits, 422 implementations and 129
+  types; reads of it were not counted.
+- A file's environment is smaller than assumed above: about 1,800 bindings,
+  not tens of thousands. Option 2's copies are of that size.
+
+Result: files read a few percent of what they import, so option 4 fits.
+
+* Phase B option 4, stage 1: names
+
+Status: design, 2026-12-18. The first stage of option 4: the names a file's
+imports bind are looked up on demand. The registry stays as it is (applied
+eagerly) until stage 2.
+
+** Scope
+
+The =Env= fields that =shadowing= keeps together, one /slot/ per name:
+
+- =bindings= and =resolved=: the binding.
+- =fun-metas= and =resolved-fun-metas=: the call shape.
+- =trait-method-names=: whether the name still dispatches as a method.
+- =deprecated-names=: its deprecation.
+
+=escapes= is local only. =import-aliases= (a registry table, written beside
+the binding by =apply-extern=, =take-over= and =check-module='s =filtered=)
+stays eager in this stage, and moves with the spellings in stage 2.
+
+** The rule a lookup implements
+
+Today's writes, from the code:
+
+- =add-binding= sets the binding and =shadowing= clears the name's meta,
+  method flag, deprecation and escape; =bind-function= sets binding, meta
+  and method flag together; =take-over= removes binding, meta and method
+  flag. So the last write to a name replaces its whole slot, or removes it.
+- =check-imports= applies the file's =decls= in order: the prelude part
+  (=check-prelude-part=), then per assembly its carried modules, the linked
+  traits before it, and its module under the file's view
+  (=import-graph=). Within a module, types, traits and spellings come
+  before the rest (=check-imported-group=), and =check-module= then copies
+  each name the module defines to =M_Module::name=.
+- One origin module can be applied several times in a file: carried subsets
+  in several assemblies, and the module itself.
+
+The rule, then: *a name's slot is the net write of the last module copy, in
+application order, that writes the name; or the own module's write, above
+all of them.* A module copy's net write is a slot or a removal. A removal
+hides the copies before it. =DLinked= traits write no names (their bindings
+are restored after the check), so linked modules are not providers.
+
+Two kinds of names:
+
+- Key names: constructors, newtype constructors and trait methods, bound
+  under their keys, and the =M_Module::name= copies. No view renames them.
+  A non-standard module's keys carry its prefix. A standard module's keys
+  are bare (=trait-key=, =type-key=), so =Some= or =map= can meet a def of
+  the same name, and the rule above, not the key, decides.
+- Def names: =DExtern=, =DImportExtern= aliases and =DDeprecated=, which a
+  view renames (=apply-def-renaming=): each original under every name an
+  edge keeps it as, and an extern no edge keeps under its own name also
+  under its qualified name.
+
+** Structures
+
+- =ModuleNames=, once per process per module copy: the copy's net writes
+  under the plain view (no modifiers), by original name, each a slot or a
+  removal and marked key or def; the names of its mutable bindings (for
+  =inline-program=); an integer id from an atomic counter.
+- A name index, once per process: name -> the ids of the =ModuleNames= that
+  write it (=SharedMap=, appended as tables are built). It finds the
+  providers of a name without asking every module, so a miss costs one
+  probe. That covers =M_Module::name= too, which a facade can write for its
+  origin; a prefix-directed fast path would miss that writer.
+- =FileScope=, once per file, owned by its thread:
+  - the providers in application order, each its =ModuleNames= id and
+    position;
+  - for each provider applied under modifiers, the inverse of its renaming
+    (visible -> original) and the hidden qualified names; none for a plain
+    one;
+  - the memo: =MutableMap Symbol (Option Slot)=. It keeps misses too, about
+    as many as hits (=READ-COUNT=: 136 against 138 per file).
+- =Names v=, the type of each field in scope: =own=, a persistent =Map= of
+  =Option v= (=None= a removal), and the =FileScope= with the slot field it
+  reads. =own= holds the own module's writes, a few hundred.
+  - =resolved= is a =Names= whose =own= is the module-level snapshot. Both
+    read one memo, so a name the own module does not write is the same
+    object through either: =shadows-module-level?= and =bound-locally?=
+    compare with =eq?=, which this keeps true.
+  - Reading is =own=, then the memo, then resolution. Writing goes to =own=
+    only. No version ever reroots or copies.
+
+** A lookup
+
+For a name =n= that =own= does not have and the memo does not know:
+
+1. Candidates: the index's ids for =n=, kept if the file applies them
+   under a view that shows =n= (a key name; a def a plain view keeps; a
+   modified view whose inverse has =n=), plus, for each modified provider
+   whose inverse maps =n= to an original =o=, =(provider, o)=.
+2. The candidate of the highest position wins; its slot, or =None= when it
+   removes =n= or there is no candidate, goes into the memo.
+
+** How =ModuleNames= are built
+
+- Stage 1 records them. The write functions note each name write while a
+  module copy is applied (=add-binding=, =bind-function=, =take-over=,
+  =shadowing=, =register-type-defs='s constructors, =register-trait='s
+  methods, =apply-extern=, =check-module='s copies, =DDeprecated=, the
+  =DLinked= restore), and the net writes of the copy become its table.
+- The key is the copy: the assembly's path and write time, the module key,
+  and which copy (own, or carried in which assembly), checked against the
+  declarations by =eq?= as =view-of= checks its plain views.
+- A table is kept only if its copy was applied without a diagnostic, with
+  every value closed (no type variable the checker's cells bind: the start
+  snapshot copies a whole context into each file, so this needs a check),
+  and from typed entries rather than a resolution against what was applied
+  before. Otherwise the copy stays eager in that file.
+- Later (stage 3): tables built from the typed entries directly, without
+  applying the copy.
+
+** Sweeps and iterations
+
+| site                                        | today                         | then                                              |
+|---------------------------------------------+-------------------------------+---------------------------------------------------|
+| =inline-program= =mutable-origins=          | every name of =module-of=     | each provider's list of mutable names             |
+| =monomorphise= =separate-shadowing=         | every binding, for constraints | a predicate: is this local's name bound to a constrained scheme |
+| =check-module='s =M_Module::name= copies    | own names                     | unchanged (=own=)                                 |
+| =env-summary-lines= (=LexBench= comparison) | all of =bindings=             | materialize (=names->map=)                        |
+| spelling suggestions, =docs=                | all names, on error or for docs | materialize                                    |
+
+Materializing builds today's map: the slot of every name any provider
+writes, by the rule above.
+
+** Read and write sites
+
+- About 55 reads of =bindings= and =fun-metas= become =names-ref= (=READ-COUNT=
+  already routed most through =bound-at-module=). =hoist-check= passes
+  the map on; it takes a =Names=.
+- Writes keep their functions, which now write =Names=. While imports are
+  applied in apply mode, a copy with a kept table writes nothing; its
+  registry effects still apply eagerly.
+
+** The five points raised in review
+
+1. =own= over the memo, misses cached: as above.
+2. A fast path for =M_Module::name=: the name index serves it, with facades
+   covered.
+3. =inline-program='s sweep: per-module mutable names.
+4. Carried copies are providers like any module (their constructors and
+   methods are key names, and parity with today's application needs them);
+   =DLinked= ones are not.
+5. Ambiguity: computed from the import notes (=file-notes=, edges and
+   surfaces), not from =bindings=, and raised only at a use
+   (=check-ambiguous=, =check-ambiguous-trait=).
+   =TestFiles/385_ambiguous_imports_allowed.bjo= compiles with names two
+   imports offer and the file never writes; =errors/ambiguous_import_*=
+   are uses. Modifier errors (=import_only_unknown=) are raised by
+   =edge-of=. None reads =Env.bindings=.
+
+** Steps
+
+Each with output identical at 1 and 8 workers (650 tests, self-build):
+
+1. =Names= with no =FileScope=: the fields change type, everything stays
+   in =own=. A refactor; time and allocation measured, which also prices
+   the extra indirection on reads.
+2. =ModuleNames=, the index and =FileScope= built beside the eager
+   application. Checking mode: each lookup's answer compared with the eager
+   map's (=BJOC_CHECK_NAMES=), and at the end of =check-imports= the
+   materialized scope compared with the whole eager map, which also covers
+   names no read reaches.
+3. Apply mode (=BJOC_IMPORT_APPLY=1=): copies with a kept table write no
+   names. Then the sweeps go.
+4. The default; the eager name writes go, with what checking mode compared
+   them against.
+
+** Progress
+
+- Step 1 (uncommitted): =(bjoc names)=, =Names= holding every name in =own=;
+  =bindings=, =resolved=, =fun-metas= and =resolved-fun-metas= are
+  =Names=. Reads and writes go through =names-ref=, =names-has-key?=,
+  =names-set=, =names-remove=, =names->list=, =names-length=. Materialized
+  with =names->map=: =register-type-defs='s transient (to be replaced in
+  step 3), the hole suggestions (=holes=), the LSP's builtin declarations
+  (=hover=). =shield-local= writes the hidden name of a shielded local into
+  =fun-metas= too. Output identical (self-build at 1 and 8 workers, 650
+  tests); one-worker wall 14.86 -> 14.83 s (3 rounds), instructions the
+  same within noise: the wrapper costs nothing measurable.
+
+- Step 2 (uncommitted), =BJOC_CHECK_NAMES=PATH=: while an imported module
+  copy is applied (=check-module-logged=), =Names= logs each write to
+  =bindings= and =fun-metas=; the net writes become the copy's
+  =ModuleNames=, kept per process in =(bjoc import-apply)= by the copy's
+  declarations before normalizing (=eq?=; =set-raw-modules!= pairs each
+  normalized module with its raw one), and the environment keeps the
+  tables as providers over the names before the first copy. At the start of
+  the own module the scope (=names-scope-map=) is compared with the eager
+  map, every name.
+  - =shadowing= logs the removal of a name's meta whether or not there is
+    one, so a table does not depend on the imports before it.
+  - =register-type-defs= collects its constructors and sets them with
+    =names-set-all=, which logs them.
+  - Results: no difference in a self-build (162 files at 1 worker, 161
+    reported at 8), the 650 tests (658 modules) or =TestFiles/errors=
+    (574 modules). Tables taken 8,774 times, made 1,650 (84% shared).
+    Providers per file: median 58, p90 124, max 713 (=compiler-main=), so
+    lookups need the name index, not a walk.
+  - With the variable unset: output identical (self-build at 1 and 8
+    workers, 650 tests), wall the same.
+  - Not yet: =trait-method-names= and =deprecated-names= (still eager
+    maps), tables for modified views (made per file, not shared), the
+    name index, the per-file memo.
+
+- Step 3 (uncommitted), apply mode: a copy whose table is kept writes no
+  names (=names-discarding=) and its table becomes a provider; a made copy
+  is logged and its table kept. The own module reads imported names
+  through the scope.
+  - Lookups: a per-process index from each name to the numbers of the
+    tables that write it, and per scope a rank of its tables, so a lookup
+    takes the writer the scope ranks highest, else the base. Once the own
+    module starts, each scope gets a =SharedMap= memo
+    (=names-memoized=); a memo per copy, made before, cost more than it
+    saved.
+  - Sweeps: =inline-program= looks up only the names that may name a
+    =def/mutable= (=mutable-candidates=: =TDefMutable= and mutable
+    =TExtern= aliases, the imports' kept in =ImportedNames=), not every
+    visible name.
+  - Output identical: self-build at 1 and 8 workers, apply mode on and
+    off; 650 tests on and off.
+  - Speed: apply mode is still slower than step 1's apply mode, by
+    0.3-0.5 s at one worker (~15.0 against ~14.7 s) and 6.40 -> 6.60 s at
+    8; instructions +0.3-1.8% (runs vary by ~1 G). With the flag off,
+    unchanged.
+  - Why: the eager writes dropped cost only ~70-150 samples (~1%), while
+    the own module makes ~4 M scope lookups per self-build, ~1.2 M of
+    them from =shadows-module-level?= under =case-candidates=, each now a
+    memo hit in a =SharedMap= behind =own= and =removed= instead of one
+    map lookup; and each of ~10,400 copies adds a scope (rank insert) and
+    a =Names= record.
+  - So stage 1 pays only once copies are skipped, not just their name
+    writes: the registry effects (=register-type-defs= 148 samples,
+    =add-implementation= ~46) and =check-module*= itself still run for
+    every kept copy.
+
+** Decision, 2026-12-18: option 4 dropped
+
+The gate: step 3 had to break even at 1 and 8 workers and in warm and
+cold single-file compiles of =199_mutable_collections=. The standalone
+wins found on the way were committed on their own (ecab043: the
+=shadows-module-level?=, =case-candidates= and =resolve-aliased-head=
+short-circuits and =inline-program='s mutable candidates, -1.0%
+instructions with the flag off). Step 3 re-timed on top, with a
+=MutableMap= memo:
+
+- 1 worker: 124.3 -> 125.5 G instructions (+1.0%, 3 rounds).
+- 8 workers: 6.36-6.51 -> 6.40-6.72 s.
+- Warm 199: within noise (TC=0 45.0 against 45.3 ms).
+- Cold 199: 2.68-2.69 -> 2.74-2.80 s.
+
+Lazy lookup costs more than the eager name writes it removes (~1%), and
+the larger gain needs whole kept copies skipped, which needs the registry
+stage first. Eager imports are ~4-5% of a one-worker build and nothing
+warm; flat IR (=P2-full=) and single-pass =trait-inline= have more
+headroom on every workload. Steps 1 and 2 stay (committed, no cost); the
+step 3 patch is kept outside the repository.
+
+** Open questions
+
+- Closed values: whether any imported slot holds a type variable the
+  checker's cells bind. Step 2 checks it on every kept table.
+- Poisoned bindings: a declaration that fails in a file is bound to a
+  poison there (=poison-failed=). Such a copy is not kept, as above, but
+  how often it happens is not counted yet.
+- The REPL and the LSP keep an environment across inputs: =own= grows and
+  the scope stays, which fits, but both need their own tests.
+- A file whose imports change while a server runs: its =FileScope= is
+  rebuilt with the import graph, and its tables are checked by =eq?= on
+  the declarations, as the typed entries are.
+
+** Expected gain
+
+About 60% of =check-imports='s 412 write samples (the names), the name
+writes of start-env outside the prelude part, and the HAMT copies of
+=bindings= and =fun-metas=: roughly 2–3% of a one-worker self-build, with
+less allocation. The rest of option 4's 10–14% comes with stages 2 and 3.
+
+* Phase A: tables with cheap inserts
+
+Status: design, 2026-12-17. Before it: 73fbb44 (=check-imported-group=)
+and 9a48689 (the prelude's part per variant) took start-env from about
+1,477 to 1,227 ms. Map inserts are now 66% of =check-imports= and 53% of
+start-env (profile of a one-worker self-build).
+
+** The constraint
+
+Every version of an =Env= stays valid, and the checker reads old ones:
+
+- =DLinked= registers a trait, then puts back the bindings, fun-metas and
+  method names it had before.
+- =recover-with= and =attempt= return the environment from before a
+  failed declaration (=poison-failed=).
+- =speculate= (=check-addendum=) takes back a failed check.
+- A start snapshot and a prelude snapshot are shared by worker threads,
+  and each file extends them.
+
+A hash trie keeps every version by copying the path to each changed leaf.
+=compile-speed-tried.org= found that transients do not help here (the leaf
+is copied on every insert), and that the inserts are single inserts into
+versions that are all observed.
+
+** Options
+
+1. *A flat frozen base plus a persistent overlay.* The imports' tables are
+   frozen into read-only tables at the start-environment boundary; later
+   writes go to a small hash trie on top. Lookups check the overlay, then
+   the base. This does not make the import check's own inserts cheaper,
+   only later ones (the overlay is shallower), unless the import check
+   writes into a builder, which breaks the constraint above.
+2. *A rerooting table (Baker's persistent hash table).* The newest version
+   owns a mutable dictionary; each older version is a diff (key, old
+   value) that points to the next newer one. A write to the newest version
+   mutates the dictionary and leaves one diff node. Reading an old version
+   first reroots: it applies the diffs back to that version, reversing
+   them. Every version stays valid, so the constraint holds by
+   construction, and in-order use costs one dictionary write and one
+   small node per insert.
+   - Shared versions must not reroot from two threads. A version is
+     frozen (copied into a read-only table) before it is shared: the start
+     and prelude snapshots, and anything kept across compilations.
+   - Switching often between two versions costs a reroot each time. The
+     places that keep an old version (=resolved=, the =DLinked= restore,
+     failure paths) read it rarely; measure that.
+   - Iteration follows the dictionary's insertion order, not the trie's
+     hash order. Each site that iterates a table and whose order can reach
+     output either sorts or gets checked.
+3. *Two phases.* The import check writes a journal and the tables are
+   built from it at the end. Reads during the check still need a table, so
+   this is option 2 without old versions; the restore and failure paths
+   would need undo by hand.
+
+Recommended: option 2, in Bjolang (=MutableMap= and records), with no
+change to the runtime.
+
+** Pilot: the implementation tables
+
+=implementations=, =impl-targets=, =impl-origins=, =impls-by-head= and
+=blanket-impls=: about 300,000 inserts per self-build
+(=add-implementation=, 25% of start-env's inserts), and few readers.
+
+- Lookups: registry (=impls-at-head=, =impl-target-of= and the like),
+  lowering, trait-inline, exports, resolve, holes, infer, check-decl.
+- Iteration: =env-read.bjo= (586-598, writing the environment),
+  =exports.bjo= 1106 (the metadata writer), =resolve.bjo= 1346
+  (=impl-class-origins=).
+- Writes: =add-implementation= alone, plus =empty-registry= and
+  =env-read=.
+
+Steps: the table type with its own tests; the five fields moved to it,
+with the iteration sites sorted or checked; byte identity (650 tests,
+the self-build with .bjoi); then timing. If it pays, =Env.bindings=,
+=fun-metas=, =import-aliases= and the type tables follow.
+
+* After this
+
+- Re-profile start-env. If the persistent inserts are still a large share,
+  make the registry's read-mostly tables flat: one read-only table for the
+  prelude, one for the file's imports, and one for the module's own
+  declarations. Three layers, not two: the start environment is shared,
+  and each file adds its own declarations on top.
+- =Env= already keeps local bindings in an overlay (=local-bindings=,
+  =add-local-binding=), so splitting locals out is not needed.
+- Fuse the remaining metadata scans (=iter-children=, raise-graph,
+  effect-lint) into one traversal.
+
+* Open questions
+
+- =binding-lines=: what it reads of imported declarations, and whether the
+  surface is enough.
+- The LSP and docs: whether they read imported declarations (an earlier
+  audit said no; check again).
+- Whether the prelude part should become a contribution like the others,
+  so the snapshot copy (=copy-ctx-into!=) goes too.
+- Whether Ctx cells allocated by =check-imports= (type metas) matter to
+  anything later; contributions hold ground types only.

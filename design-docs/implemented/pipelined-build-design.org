@@ -1,0 +1,362 @@
+#+TITLE: Pipelined graph builds
+
+Status: built, 2026-12-17 (644f75e, 9969e78, d4ad4bf), and on by default.
+=BJOC_GRAPH_PIPELINE=0= turns it off. The text is the design as it was before
+the work.
+
+* Goal
+
+In a graph build, a module may start compiling as soon as each of its
+imports has /checked/, not when each import's =.dll= is written. An import's
+back end (to-ir, spill, emit, the assembly and its record) then runs at the
+same time as its importers' front ends.
+
+The rule must hold for any project built with =--build-graph= (=bjo build=,
+=bjo run=, the test fixtures, the standard library, bjoc itself), not only
+for the bjoc self-build.
+
+* Why: measurements
+
+bjoc self-build, 156 modules, 24 hardware threads, compiler 3ee24ed,
+=BJOC_GRAPH_TRACE=1= (2026-12-16):
+
+| workers     | wall   | busy workers (mean) | sum of module times | longest import chain |
+|-------------+--------+---------------------+---------------------+----------------------|
+| 2           | 8.9 s  | 1.9                 | 15.6 s              | 5.1 s                |
+| 4           | 6.5 s  | 3.3                 | 19.5 s              | 5.8 s                |
+| 8 (default) | 6.4 s  | 4.0                 | 24 s                | 5.7-6.1 s            |
+| 12          | 6.4 s  | 4.4                 | 26 s                | 5.8 s                |
+
+- Wall time is the longest chain of imports. With unlimited workers the
+  chain alone takes as long as the whole build, and each module on it
+  starts within ~5 ms of its last import finishing. More workers do not
+  help.
+- The chain has 25 modules: =compilation= -> =per-compilation= -> =ast= ->
+  =ast-util= -> =loop-desugar= -> =parser= -> =decl-parser= -> =load-dll= ->
+  =typed-imports= -> =type-decl= -> =open-case= -> =check-pattern= -> =infer= ->
+  =trait-inline= -> =resolve= -> =ir-constraints= -> =il-emit= -> =driver= ->
+  =symbols= -> =scope= -> =navigate= -> =hover= -> =rename= -> =server= ->
+  =compiler-main=.
+- Cutting single import edges gains little, using the driver's own cost
+  model (=chain-priorities=). Cutting =load-dll= -> =decl-parser= saves 2%,
+  because a path through =types= -> =registry= -> =unify= -> =trait-decl= is
+  nearly as long. Cutting =compiler-main= -> =lsp server= saves 8%.
+- Whole-build phase totals (=BJOC_PHASES=, 8 workers): to-ir 3.5 s, emit
+  4.0 s, spill 0.25 s, out of ~24 s of module time. About 32% of a module's
+  time comes after the point where its interface can be known (see
+  [[*The interface point][The interface point]]).
+
+Estimate: if each module on the chain hands on its interface at ~68% of its
+time, the chain becomes roughly the sum of its front ends plus the last
+module's back end: about 4.0-4.5 s instead of 5.8 s. The simulation Gemini
+ran over file sizes says 3.9x -> 6.0x speedup at 8 workers, but that is a
+model; the real number has to be measured.
+
+* What an importer needs from an import's =.dll= today
+
+Measured on 2026-12-17. Each imported module's =.dll= was replaced by a
+stub: an assembly with the same name, version and MVID but no types, so
+that any use of its contents fails. Modules that export macros, and
+everything they depend on, kept their real =.dll=. Then each module was run
+through the =checks= stage, which is every phase before =rename= and to-ir,
+and writes nothing.
+
+| corpus                         | =.dll= stubbed                                                | passed |
+|--------------------------------+---------------------------------------------------------------+--------|
+| bjoc's modules                 | all 158 bjoc modules                                          | 159 of 159 |
+| the 650 =TestFiles= programs   | 148 of 235 (27 of 73 std modules, 121 test libraries)         | 648 of 650 |
+
+The two failures: =218_bjodat_forms= imports a file outside the copy the
+test ran in (a setup artifact), and =389_grammar_checks= is the grammar
+check below. Full compiles of the stubbed test programs stopped in to-ir
+(106) or emit (22), as expected: the back end reads imported classes and
+members from the assemblies.
+
+The front end uses an imported module's =.dll= in exactly three ways:
+
+1. *The MVID check.* =read-metadata= (=metadata.bjo=) reads the =.dll='s MVID
+   and compares it with the one in the =.bjoi= header. This is a check that
+   the interface and the assembly belong together, not information the
+   front end uses. It runs for every import.
+2. *Macros.* The expander loads and runs the transformers of the macros an
+   import exports: =MACROS=, =PATTERN-MACROS=, =HASH-MACROS=,
+   =CLAUSE-MACROS=, =ACC-MACROS= and =MACRO-TRAIT-METHODS= in the interface.
+3. *Grammar checks.* A grammar's =#:check= function is called by reflection
+   while the type checker checks a literal (=grammar-check.bjo=). The
+   interface records it only inside the grammar's declaration text, as
+   =#:check host #:module BjoMod...grammar_checked=, and the module named
+   may be another one than the grammar's.
+
+Limits of the measurement:
+- =TestFiles/errors= and the test subdirectories were not run.
+- bjoc's modules have the assembly names of the compiler's own, which are
+  loaded in the compiling process. A lookup by name could have found those
+  in place of a stub. The test programs' modules have names of their own,
+  so that result is clean.
+- =175_inlined_double= failed once in one batch run ("Utf8String has no
+  method GetAwaiter") and passed in three later runs, alone and in the same
+  batch. The run explains it: =175_lib.dll= was a stub, and =175_lib.bjo=
+  was compiled by another batch process running at the same time, which
+  rewrote its =.dll= and =.bjoi= while this batch compiled
+  =175_inlined_double= against them. 180 batches of it under load, with
+  its import built and left alone, all passed (step 5 of the plan).
+
+* Design
+
+** Two kinds of import edge
+
+An edge from an importer to an import is one of:
+
+- *A code edge*: the import runs code in the importer's compile. Its
+  interface exports macros of any kind, macro trait methods, or a grammar
+  with a =#:check=. The importer starts only when the import's whole build
+  is done, as today.
+- *An interface edge*: every other edge to a module built in the same
+  graph. The importer may start once the import's interface is known.
+
+Imports that are not built in this graph (the standard library when it is
+current, NuGet packages, the runtime) are unchanged: they are on disk
+before the build starts.
+
+A code edge is decided from the import's interface, which the scheduler has
+in memory once the import posts it (below). The interface gets a plain flag
+for it, so that the decision does not need to search declaration text for
+=#:check=.
+
+The rule is conservative: an importer waits for the whole build of an
+import that exports a macro even if the importer uses none of its macros.
+That is safe, and it keeps the decision independent of the importer's
+source.
+
+The flag does not cover one case. A grammar's =#:check= function may live
+in another module than the grammar's, one that exports no macros or
+grammars and so has no flag. If =B= imports such a module =A=, declares a
+grammar with =#:check= naming a function of =A=, and has a literal of that
+grammar itself, =B='s own front end calls into =A='s assembly. So
+=grammar-check= waits, before it loads the assembly of a =#:check= module,
+until that module's build is done if it is on the board and still
+running. =A= does not import =B=, so the wait cannot be a cycle. An
+importer of =B= is covered by =B='s flag: it waits for =B='s whole build, and
+=B='s build waited for =A='s at the gate.
+
+** The interface point
+
+Today =compiler-main= runs, for a library: the middle passes, =doubles=,
+=checks=, =rename=, then =to-ir=, =docs=, =metadata=, =serialize=, =spill=,
+=emit=, =write-interface=. The metadata's inputs (=final-reg=, the renamed
+program =result=, the checked bodies in =cx=, the imports' assemblies from
+the import step) are final after =rename=. Nothing after it changes them.
+
+So =docs=, =metadata= and =serialize= move to before =to-ir=. That changes
+when they run, not what they produce: the assembly, the =.bjoi= and the
+record must stay byte-identical. Builds of the same tree with the compiler
+before and after the change show it.
+
+Two things that looked like obstacles are not:
+- *=deps=* comes from =loaded-assemblies=, which the import step sets
+  (=set-loaded-assemblies!=); nothing after it changes it.
+- *The interface digest* includes =emitted-constant-defaults=, which emit
+  produces. Importers only write the digest into their own build record
+  (=interface-of=), at the end of their build. By then the import's build is
+  done (see the gate below), so the digest is computed as today.
+
+** Handing the interface on in memory
+
+The early interface is never written to disk. Disk keeps today's invariant:
+a =.bjoi=, its =.dll= and the =.bjobuild= record are written together, at the
+end of the module's build, and the =.bjoi= carries the =.dll='s MVID. This
+avoids the MVID problem: an interface written before the assembly cannot
+carry the assembly's MVID, because the MVID is derived from the assembly's
+content.
+
+- A process-wide board holds, for each =.dll= path being built in this
+  graph build: the serialized interface bytes, the docs text, whether it is
+  a code edge, and the state of the build (running, done, failed).
+- After =serialize=, the job posts its entry to the board and tells the
+  scheduler that its interface is ready.
+- An importer's loader (=dll-loader=, =decls-of= in =compiler-main=) looks in
+  the board before the disk. A board entry is deserialized with the same
+  code as a =.bjoi= file, without the MVID check, and without the checks
+  that the =.dll= exists (=import-graph='s =load!=).
+- A board entry also carries the module key and a stamp: a number from a
+  process-wide counter, unique to the entry. While a path has an entry on
+  the board, nothing in the front end reads that path on disk. In an
+  incremental build the old =.dll= is still there, with its old write time
+  and name, and a clean build has none.
+- The front end reads a =.dll= on disk in these places, and each must take
+  the board's entry first:
+  - =assembly-key= (=load-dll=) reads the assembly name for the module key;
+    it takes the entry's key.
+  - =decls-of= (=compiler-main=) keeps declarations in =kept-decls= by write
+    time, and =start-key= keys =start-snapshots= by the write times of the
+    imports. Both take the entry's stamp in place of the write time.
+  - =surfaces=, =linked-cache=, =linked-paths= and =plain-edges=
+    (=import-graph=), and the exports in =import-macros=, are keyed by path
+    alone. Within one build today a module's =.dll= is read only after it
+    is built, so they never hold an old entry. With the board, an entry
+    read from the old =.dll= before the build (a compile server's earlier
+    request) could be found. They are keyed by path and stamp, or the
+    board forgets a path's entries in them when it posts.
+  The stub test below catches a front-end read of a =.dll= that this list
+  misses, as a failure, and the incremental test catches a cache that still
+  answers from the old file.
+
+** The gate before to-ir
+
+Every phase before =to-ir= ran against stubs. So an importer that started
+on interface edges runs until just before =module-ir=, then waits until the
+build of each of those imports is done: its =.dll=, =.bjoi=, record and
+(for a release build) ReadyToRun image are written. That is the point
+where the scheduler records the import's outcome today, so the gate opens
+on the import's outcome, not on the =.dll= appearing.
+
+- If an import's build failed or was skipped, the importer stops at the
+  gate and is reported as skipped, exactly as today, when it would not
+  have started. Its own diagnostics are dropped, so the output does not
+  change.
+- A job waiting at the gate holds its worker. A first version counts it as
+  running; whether to start another job in its place is left to
+  measurement.
+
+** The scheduler
+
+=build-on-workers= (=driver.bjo=) today makes a module ready when each of
+its imports in the graph has an outcome. With pipelining:
+
+- A module in =behind= (stale from its own source, or with no =.dll=) is
+  ready when each import in the graph either has an outcome, or has posted
+  its interface and is an interface edge.
+- A module in =stale= but not in =behind= ("more if what they import
+  changes its interface") is ready only when each import has an outcome,
+  as today. Its =settled= calls =module-current?=, which compares the
+  imports' =.dll= files and interface digests on disk. While an import is
+  still running, its old =.dll= is on disk, so the check would see the old
+  interface and could report the module up to date when the import's
+  interface changed. A clean build has every module in =behind=, so all of
+  it pipelines; an incremental build keeps its early cutoff exact.
+- A job reports two events instead of one: "interface ready" and "done".
+  Both reach the scheduler through the channel that =next-done= reads
+  today.
+- Priorities (=chain-priorities=) stay as they are at first. They estimate
+  whole module times; a later version may weight the front-end part.
+- =report= still runs in graph order, after each module's outcome, so the
+  printed output is the same as a build on one thread.
+
+** Where pipelining does not apply
+
+- Worker processes (=BJOC_GRAPH_THREADS=0=, =BJOC_GRAPH_PROCESSES=1=): no
+  shared memory for the board. They keep today's behaviour.
+- A build of one module, and builds where only one module is stale.
+- The REPL and the language server read interfaces from disk as today.
+
+* Verification
+
+- *Byte identity.* Pipelined and unpipelined builds of the bjoc self-build,
+  the standard library and the test fixtures must give identical
+  assemblies and =.bjoi= files, on every run. =check-determinism.py= already
+  compares a one-process build with builds on worker processes and on a
+  compile server; a pipelined build becomes one more variant there.
+- *Tests.* =bjo task test= (=run_tests.py=, =run_bjo_tests.py=, the LSP
+  smoke test).
+- *Failures.* Builds where an import's back end fails after its interface
+  was handed on: its importers must be reported as skipped, with no file
+  of theirs written, and the next build must rebuild them. Same for an
+  import whose front end fails.
+- *Incremental builds.* Builds where an import's exported signature
+  changes while its old =.dll= is on disk: once with the importer in
+  =behind= (it must see the new interface from the board, not the old file),
+  and once with the importer only in =stale= (it must be rebuilt, not
+  reported up to date). Both in one build and through a compile server, and
+  each against an unpipelined build of the same change.
+- *A grammar check across modules.* A module with a literal of its own
+  grammar whose =#:check= function lives in a plain module it imports.
+- *The stub test as a regression test.* The stub experiment above becomes a
+  check: everything before =module-ir= must work with stubs for interface
+  edges. A new front-end use of an imported assembly then shows up there,
+  not as a race in a pipelined build.
+- *Speed.* =BJOC_GRAPH_TRACE= gets an "interface" event per module, and
+  the time each module waits at the gate, so the chain can be measured: self-build wall at 4, 8 and 12 workers, against
+  the numbers in [[*Why: measurements][Why: measurements]].
+
+* Plan
+
+Each step is its own commit, verified before the next.
+
+1. *Interface point.* Move =docs=, =metadata= and =serialize= before =to-ir=.
+   Byte-identical; no behaviour change.
+2. *Code-edge flag.* Add the flag to the interface: set for macros, macro
+   trait methods and grammars with a =#:check=. A new interface version,
+   42. =read-metadata= still reads 39 to 41, and reads their flag as set,
+   so nothing has to be rebuilt.
+3. *The board and the loader.* The board, posting after =serialize=, and the
+   loader and the caches listed above reading from it (key and stamp).
+   Still unused by the scheduler: verified by byte identity.
+4. *The gate.* Wait before =module-ir= for imports reached over interface
+   edges, and the skipped path; the wait in =grammar-check=.
+5. *=175_inlined_double=, time-boxed.* Run the test programs in batches,
+   in parallel, until the failure shows again or a set time runs out, and
+   look first at state shared between compiles (=resolved-inline-impls=,
+   =Deferred='s kept values, the mutable =Wanted= and =TraitRef= fields in
+   =threads-inventory.org=). A race found there is fixed on its own, so it
+   is not blamed on pipelining later.
+6. *The scheduler.* Start importers in =behind= on "interface ready".
+   Measure.
+7. *Trace and tests.* The "interface" and gate-wait trace events, the
+   failure, incremental and grammar tests, the stub regression test.
+   - The trace: =graph T ms interface m.bjo= when a module posts, and
+     =graph T ms gate N ms m.bjo= when it ends, with the time it waited at
+     the gate (=gate!=, the entry's =gate-ms=). The self-build at 8 workers
+     waits 2.4 s in all at gates, at most 249 ms (=decl-parser=).
+   - =run_pipeline_tests= in =run_tests.py=: a back-end failure after the
+     interface (a =yield= in a =try= with a =catch=, rejected only in
+     =ir-iterator=), a front-end failure, a new signature with the importer
+     in =behind= and with the importer only =stale=, byte identity against
+     =BJOC_GRAPH_PIPELINE=0=, and a grammar check.
+   - The grammar test differs from the plan above. A checked production's
+     type must be declared in the grammar's module, and a literal can not
+     be in that module, so "a literal of its own grammar whose check lives
+     in a plain import" can not be written. The test has the check in the
+     grammar's module call a plain module that was handed on early, and
+     the literal in a third module.
+   - =run_stub_tests=: =checks= on every bjoc source, once with the real
+     assemblies and once with stubs (=tools/stubdll.bjo=) for every module
+     with =RUNS-CODE 0=. The outputs must be equal.
+   - Step 6 as committed (9969e78) has no clear of misses after the gate:
+     caches keep no miss of a =BjoMod.= name while a posted module is
+     running (=misses-cacheable?=).
+
+* Not part of this design
+
+These come up in the discussion and stay for later:
+- An interface written earlier than after =rename= (for example right after
+  checking). It would need the metadata not to depend on =inline=,
+  =doubles= and the middle passes.
+- A back end that does not read imported Bjolang assemblies at all (member
+  and type references written from the interface). The importer's back end
+  would then not need the gate.
+- Compiling one module's functions in parallel (to-ir and emit per
+  function). It shortens the long modules on the chain (=il-emit=, =infer=,
+  =compiler-main=) and helps single-module builds.
+- GC settings for parallel builds: =HeapCount= 8 gives 6.0-6.08 s against
+  6.27-6.5 s, and dynamic adaptation with =HeapCount= 10 gives 5.84-5.86 s,
+  at a cost of 15-25 ms per cold compile and 0.6-1.0 GB more memory.
+
+* Questions, as answered in review
+
+1. *The code-edge rule.* Kept as it is: a whole-build wait for any import
+   that exports macros, macro trait methods or grammars with a =#:check=,
+   plus the wait in =grammar-check=.
+2. *Freeing a worker at the gate.* Not in the first version: the job keeps
+   its thread. It cannot deadlock, since a job that posted its interface
+   keeps running on its thread until it is done and never waits behind
+   queued front ends. It can starve: the five short modules after
+   =decl-parser= (=load-dll=, =typed-imports=, =type-decl=, =open-case=,
+   =check-pattern=) may finish their front ends quickly and wait at the
+   gate, each holding a worker. The gate-wait trace shows whether that
+   costs time. If it does, a waiting job parks its thread and the scheduler
+   starts a spare one; the parked thread keeps its =compile-scope=
+   parameters on its stack, so no continuation is needed.
+3. *Worker processes.* They do not pipeline. They stay the unpipelined
+   baseline for =check-determinism.py=.
+4. *=175_inlined_double=.* Investigated first, time-boxed, as step 5 of the
+   plan.

@@ -1,0 +1,333 @@
+#+TITLE: Upstream references without reflection (plan step 2a)
+
+Status: not a go, 2026-12-17. Nothing was built. The gain is about 15% of a
+parallel self-build, and it needs two new analyses that must match today's
+output exactly. See the conclusion at the end. Written for bjoc at 09d53df.
+
+* Goal
+
+to-ir and emit name the types and members of upstream Bjolang modules
+(=BjoMod.*= assemblies) from the upstream module's =.bjoi=, not by loading
+its =.dll= and reflecting over it.
+
+- *Main reason:* step 2b. A module's backend can then run as soon as its
+  imports' =.bjoi= files exist, before their =.dll= files do. That is the
+  multi-core gain (self-build ~5.4 s toward ~3 s at 8-12 workers).
+- *Single-core gain is small:* measured below at ~1 ms per warm compile.
+- *Determinism:* the backend stops depending on which assemblies the
+  process happens to have loaded (=try-resolve-type= searches all of them).
+
+* Constraints
+
+- Output stays byte-identical: the self-build and the IL of all numbered
+  test programs, compared with the previous commit.
+- Compiles stay deterministic: alone, in a batch, in a server.
+- bjoc only; the F# compiler does not change.
+- The =.bjoi= reader is strict about =metadata-version=, so a new section
+  takes two installs, as in =typed-bjoi-design.org=.
+- Macro modules and grammar =#:check= modules still load their assemblies:
+  the expander and the checker run their code.
+- .NET, NuGet, BjolangRuntime and SchemeList types keep reflection.
+
+* Measurements (2026-12-17)
+
+CPU samples of the compiling thread inside reflection, =RuntimeType= and
+the loader (=System.Reflection.Metadata= writing excluded):
+
+| workload                              | reflection | upstream Bjolang part |
+|---------------------------------------+------------+-----------------------|
+| warm compile of 199 (src, TC=0)       | 5.4%, ~2.5 ms | ~1-2%, ~0.5-1 ms   |
+| sequential self-build (ReadyToRun=0)  | 10.7%      | ~1.5%                 |
+
+- Loading assemblies (=LoadFromAssemblyPath=) is 0.14% of the self-build.
+- The rest of the reflection is over .NET and runtime types, which stays.
+- Measured lookups have been overestimated before (resolve-once's census
+  was ~2.5x too high on per-call costs), so the single-core gain is not a
+  reason to do this step.
+
+* What happens today
+
+** How upstream things reach the backend
+
+- =module-ir= passes =(imported-typed)= plus the module's own declarations
+  to =call-context=. An imported module is a =TModule=.
+- Types are already symbolic: =ir-type= gives =IrOwn= for every record,
+  union, trait or dyn type in the registry, upstream or not
+  (=declared-type-name=). =try-clr-type-of= returns =None= for =BjoMod.=
+  keys.
+- Imported functions are =TExtern=s, not =TDefun=s, so =module-parts= makes
+  no =OwnFunction= for them. A module's own functions get one: entry IDs,
+  type parameters, parameter =IrType=s, and the keyword and rest parameters
+  with their constant defaults (=optional-params=).
+
+** Where the backend reflects over upstream assemblies
+
+1. *resolve, at to-ir:*
+   - =imported-function= (via =module-class-type=, =module-statics=,
+     =method-sig=, =bound-method=): every call of an imported function.
+     It also serves as an existence test (=method-at?=, and to-ir's
+     =(some? (resolve-module-call ...))=).
+   - =resolve-module-value= via =clr-member-of=: a =X_Module::v= reference
+     to a noted module's value (field or property).
+   - =declared-class= and =linked-class=: impls and traits of linked,
+     not imported, modules. =linked-class= scans every noted module,
+     because the =.bjoi= does not say which module declares an impl.
+   - =call-params= (keyword defaults from =ParameterInfo=), =method-void?=,
+     to-ir's =call-result=, =returned-type= and =member-read-type=: read
+     the =MethodBase= that the paths above return.
+   - =bare-namespace=: a namespace for =HFallback= names, by scanning loaded
+     and noted assemblies.
+2. *emit* (the largest part):
+   - =resolved=: an =IrOwn= or =IrNested= not declared in this module is
+     found with =try-resolve-type= or =load-type= (loads the =.dll=).
+   - =foreign-member!= / =members-by-id=: turns each upstream =IrOwnMethod=,
+     =IrOwnField= and =IrOwnProperty= into a reflection object by its doc
+     ID: constructors, factories, fields and properties of records and
+     unions, impl =Instance=s, impl and trait methods, module values.
+   - The token writers then read from those objects: =method-recipe=,
+     =field-recipe= (signature, custom modifiers, generic arity),
+     =type-ref= and =assembly-of= (assembly identity), =class-byte=
+     (=IsValueType=), =call-foreign= (static, virtual, abstract,
+     interface, constructor, by-ref return), =emit-read= (literal
+     constants), =implicit-conversion= (=op_Implicit=), =upcast?=
+     (=IsAssignableFrom=, case class to union).
+3. *Other consumers:*
+   - =ir-constraints= =module-bounds=: the .NET generic constraints of
+     upstream generic types and methods (=GenericParameterAttributes=,
+     =GetGenericParameterConstraints=).
+   - =ir-tidy= =effect-free?= and =canonical-member=: doc IDs, read from
+     reflection for =IrField=.
+   - =linked-closure= / =referenced-names=: =GetReferencedAssemblies= of
+     upstream =.dll=s, for an executable's resolver table. Only when an
+     executable is emitted, when all its modules are built.
+   - The bindings log (=bindings.bjo=) calls the same resolve functions.
+- Nothing reads custom attributes or IL bodies of upstream methods.
+- The backend reaches the loaders through =grammar-check='s =assembly-of=,
+  =key-assembly=, =module-dll= and =sibling-dll=. These become front-end
+  only.
+
+* Design
+
+** One source: the export table
+
+When a module writes its =.bjoi=, it also writes an *export table*: the IL
+shape of every public class and member that importers can reference. It is
+computed from the checked module, by the same functions the module's own
+backend uses to define those classes and members.
+
+- *The module defines from it too.* The module's to-ir and emit take
+  their own definitions' signatures from the same computation, so an
+  importer's MemberRef and the definer's MethodDef cannot disagree. While
+  the change is checked, emit also asserts that each MethodDef, FieldDef
+  and TypeDef it writes matches its table entry.
+- *Computed before to-ir.* For 2b the =.bjoi= is written at ~30% of a
+  module's compile, so every entry must be a function of the checked
+  module. =module-parts=, =own-function-id=, =optional-params= and
+  =own-classes= already are. Facts that only lowering decides today are
+  listed under [[*Open questions][Open questions]].
+- *Keyed by doc ID,* as =members-by-id= keys reflection's members today,
+  so emit's lookups keep their shape.
+
+** What the table holds
+
+Types inside it are =IrType=s. An =IrOwn= names a Bjolang type by namespace
+and name. An =IrClr= is written as its assembly-qualified name and resolved
+on read through =clr-reflect=, which reflection over .NET still allows.
+
+- *Assembly:* the module's assembly name. Version 0.0.0.0, no public key,
+  as =emit-assembly= writes today, so an AssemblyRef needs only the name.
+- *Classes:* the module class =X_Module=, records, unions and their cases,
+  impl classes, trait interfaces and =_Dyn= classes. For each:
+  - namespace, name, enclosing class if nested
+  - value type or not
+  - generic parameters: their names and .NET constraints (what
+    =module-bounds= reads from reflection today)
+  - base class and interfaces (for =upcast?=)
+- *Members,* by doc ID:
+  - kind: method, constructor, field, property, literal (with its
+    constant)
+  - static, virtual, abstract
+  - generic parameter names and constraints
+  - parameter types, names and defaults, return type, by-ref flags
+  - custom modifiers (=modreq(IsExternalInit)= on init setters)
+- *Module functions,* as =OwnFunction= holds them: entry IDs (general and
+  keyword-free), type parameters, parameter types, the optional parameters
+  with their constant defaults, the return type, and the async and
+  =__bjo= variants.
+- *Module values:* field or property, and type.
+- *Impl origins:* the declaring module of each impl, so that =linked-class=
+  no longer scans.
+
+** Importer: resolve and to-ir
+
+- =resolve-module-call= finds an imported function in the table and
+  returns =IrOwnMethod= on the module's =IrOwn= class, as it does for an
+  own function. =imported-function=, =module-statics=, =bound-method= and
+  =module-class-type= leave the backend.
+- =call-params=, =method-void?=, =call-result=, =returned-type= and
+  =member-read-type= read the table entry, not a =MethodBase=.
+- =resolve-module-value= returns =IrOwnField= or =IrOwnProperty= from the
+  table.
+- =declared-class= and =linked-class= read the impl origins and the class
+  entries of the origin's table.
+- =bare-namespace= takes the namespace from the table of the module the
+  name comes from.
+
+** Importer: emit
+
+- =resolved= of an upstream =IrOwn=/=IrNested= gives a class entry, not a
+  =ClrType=. =type-ref= writes the TypeRef from the entry's namespace, name
+  and nesting, and the AssemblyRef from the module's assembly name.
+- =foreign-member!= gives a member entry. =method-recipe= and
+  =field-recipe= get a second source: an entry's =IrType=s, encoded with
+  the encoder that writes this module's own MethodDef signatures.
+- =class-byte=, =call-foreign=, =emit-read=, =implicit-conversion= and
+  =upcast?= read the entry's flags, constants, members and bases.
+- =module-bounds= reads the constraints from the entries.
+- =linked-closure= keeps reading =.dll=s: it runs only for executables,
+  when every module is built.
+
+** Lifetimes
+
+- A table is read once per module per process, cached with the module's
+  =.bjoi= stamp, as the driver caches facts (=facts-of=, d78d03f). The
+  cache is a =SharedMap= keyed by strings: no identity hashes.
+- A server that rebuilds an upstream module sees the new stamp and reads
+  the new table.
+
+* Byte identity
+
+- MemberRef, TypeRef and AssemblyRef rows are added when emit first needs
+  them. The lookups stay at the same points in emit, so the row order does
+  not change.
+- A signature encoded from table =IrType=s must equal the one encoded from
+  reflection. Checking mode, =BJOC_CHECK_EXPORTS=PATH=, does both lookups
+  for each upstream reference and appends every difference to PATH:
+  signature bytes, flags, constants, constraints. It runs over the
+  self-build and all test programs until nothing differs, as
+  =BJOC_CHECK_TYPED_IMPORTS= did for typed imports.
+
+* Plan
+
+Each step is a commit with the identity checks and a timing.
+
+1. *Writer.* Compute the export table and write it in a new =.bjoi=
+   section, as a new =metadata-version=. Emit asserts that its own
+   definitions match the table. Rebuild std and bjoc: output is unchanged
+   apart from the =.bjoi= files. Install (the first of two installs).
+2. *Emit reads, checked.* =resolved= and =foreign-member!= use the table
+   for upstream Bjolang classes and members, behind =BJOC_CHECK_EXPORTS=,
+   until no difference remains. Then make it the default.
+3. *Resolve reads.* Imported functions, module values, linked impls and
+   =bare-namespace= use the table. =module-bounds=, =implicit-conversion=
+   and =upcast?= too.
+4. *Cut the loaders.* The backend no longer calls =assembly-of=,
+   =key-assembly=, =load-type= or =try-resolve-type= for =BjoMod.= names.
+   Test: compile a module whose import has a =.bjoi= but no =.dll=, and
+   compare its output with a compile that has the =.dll=. Second install;
+   the reader rejects the old version.
+5. Then 2b: the graph build schedules a module's backend on its imports'
+   =.bjoi= files, not their =.dll= files.
+
+* Relation to resolve-once
+
+- Resolve-once part 3 (signature recipes per member, cc19a11) stays for
+  .NET members. For upstream Bjolang members the recipes come from the
+  table (step 2).
+- Part 1 was dropped and parts 2 and 4 are not planned. This step makes
+  imported calls symbolic, but leaves module calls resolved in to-ir, not
+  recorded by the checker (part 4).
+
+* Open questions
+
+1. *Facts that lowering decides.* Are these a function of the checked
+   module, so that the table can be written before to-ir?
+   - the names and order of a function's IL generic parameters (=T_x=), and
+     whether the scheme's variable order matches =TDefun='s type arguments
+   - the order and types of trait dictionary parameters that lowering adds
+   - the async (=ValueTask=) and =__bjo= variants
+   - the .NET constraints =module-bounds= infers
+   - field or property for a =def= (=include-bytes=)
+   - struct union layout (=struct-union-slots=)
+   - the fields an impl class's =Make= constructor takes, and impl methods
+     with type parameters beyond the trait's signature
+   If one is not, either compute it earlier or keep the reflection path for
+   that member until it is.
+2. *Order with typed .bjoi step 3.* The importer still reads
+   =imported-typed=. The export table does not need step 3, but both bump
+   =metadata-version=. Do them in one migration, or 2a after step 3?
+3. *REPL and LSP.* Do REPL entries reference earlier entries' in-memory
+   assemblies through these paths? They have no =.bjoi= on disk.
+4. *Table size.* How much it adds to each =.bjoi= and to the read time of
+   an import. Measure at step 1.
+
+* Findings, 2026-12-17: go/no-go for 2a + 2b
+
+** What 2b would gain (replay of traced builds)
+
+- =sim.py= replays a traced 8-worker self-build (=BJOC_GRAPH_TRACE=) from
+  each module's measured front-end and back-end times and its =dep= lines.
+  The replay matches the measured builds within 1% (4.83 against 4.79 s,
+  4.67 against 4.69, 4.63 against 4.64; graph time, without process start).
+- Measured gate waits: 1.8-2.1 worker-seconds per build, out of ~37
+  worker-seconds of capacity; ~10 worker-seconds are idle.
+
+| scenario (8 workers unless noted)              | graph time |
+|------------------------------------------------+------------|
+| today: interface at ~67%, gate before to-ir    | ~4.7 s     |
+| no gate, interface at ~67%                     | ~4.6 s     |
+| no gate, interface at 50%                      | ~4.2 s     |
+| no gate, interface at 30%                      | ~4.0 s     |
+| floor: module work / 8                         | ~3.3 s     |
+| unlimited workers, today                       | ~4.3 s     |
+| unlimited workers, interface at 30%            | ~2.45 s    |
+
+- Today the build is bound by the import chain (4.3 s even with
+  unlimited workers). At 30% the chain drops to ~2.45 s, and the build
+  becomes bound by capacity: 8 workers do ~26 s of module work.
+- More workers do not help: a 12-worker self-build takes 5.24-5.48 s,
+  the same as 8 (24 hardware threads). Modules run slower under
+  contention.
+- So 2a + 2b gives ~4.7 -> ~4.0 s (-15%), not ~2.6-3.0 s. Below that
+  needs less work per module (Phase 3), which lowers both the floor and
+  the chain.
+
+** Can the export table be written at ~30%?
+
+Pass order (compiler-main.bjo): check, qualify, *mono*, units/marks/spawn,
+*publish*, inline, fuse, simplify, lower, loops, doubles, checks, rename,
+docs, metadata, serialize, =post-interface!=, gate, to-ir, emit. Mono
+already runs before publish.
+
+| item                              | decided                         | at ~30%? |
+|-----------------------------------+---------------------------------+----------|
+| IL generic parameters             | check; lowering appends associated-type parameters (lowering.bjo:727-742) | with change: run lowering's header computation early |
+| trait dictionary parameters       | lowering.bjo:708-742, from the scheme's constraints | with the same change |
+| async and =__bjo= copies          | =prune-idle-copies= (effect-graph.bjo:487) over the inlined, lowered module | *no* for inferred copies: inlining changes the answer (=175_inlined_double=); a conservative rule changes the output |
+| .NET generic constraints          | =module-bounds= (ir-constraints.bjo:278) over the final IR, including inlined templates | *no*; maybe with a typed-tree port (=infer-bounds=, clr-constraints.bjo:518), unproven to match |
+| field or property of a =def=      | to-ir.bjo:4273, 1081            | yes |
+| struct union slots                | registry only (resolve.bjo:2618) | yes |
+| impl classes                      | check (check-decl.bjo:1870), =own-classes= | yes |
+| entry IDs, constant defaults      | =constant-default?= on post-pass defaults; simplify or inline can fold a default to a literal | with change, plus an assertion |
+
+- The =.bjoi= sections that exist today have the same problem, apart from
+  2a: =double-defs= comes from the pruned registry, and =blocking-defs=,
+  =waiting-defs= and =run-time-type-params= are read from the post-pass
+  tree (exports.bjo:1398, 1457, 1458, 1462). So 2b needs the doubles and
+  bounds questions answered whether or not 2a is done.
+- Correction to the design: the table must cover every module function
+  and value an inline template can reach (=reachable-from-body=), not
+  only the exports.
+
+** Conclusion
+
+Not a go for now. The gain is ~15% of a parallel self-build, and it needs
+two new analyses that must match today's output exactly: copy pruning
+before inline, and .NET bounds before to-ir. Phase 3 lowers per-module
+work, which is what bounds the build once the chain is shorter, and it
+also speeds up single compiles.
+
+Review answers kept for when this resumes: keep 2a separate from typed
+=.bjoi= step 3; store the table as a lazily read section; post REPL
+entries' tables to the in-memory board; read a carried type's class entry
+from its origin module's table, by module key.

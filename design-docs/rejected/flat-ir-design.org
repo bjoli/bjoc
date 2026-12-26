@@ -1,0 +1,621 @@
+#+TITLE: Flat IR (P2-full)
+
+Status: stopped after Step 0, 2026-12-18. Nothing was built. A flat IR alone
+would save 0.1-0.2 s of a 14.7 s build, for a rewrite of about 15,000 lines.
+This was item 3a of =speed-15kloc-plan.org=.
+
+* Step 0 result (2026-12-18): stop before A1
+
+The tree share of =to-ir= is far below the 15% threshold. Measured on
+=ecab043=:
+- the one-worker self-build traced with CPU samples and allocation ticks,
+  both with stacks, R2R and tiering off (scripts in =scratchpad/step0=);
+- warm 199 per phase.
+
+- *=to-ir= allocation.* The IR tree is 146 MB of the 1,083 MB allocated
+  under =module-ir= (13.5%):
+  - =Cons IrExpr= 62 MB, =IrExpr= 52 MB, the =IrNode= cases ~25 MB;
+  - other list cells 231 MB, =IrType= / =IrMember= 136 MB, the rest
+    (=byte[]=, =Utf8String[]=, strings, closures) 569 MB.
+- *=to-ir= CPU* (2,327 samples):
+  - persistent map inserts 25%. 68% of those come from =map-set=
+    through =bind= (from =let-in=, =join-local=, =closure-of=) and from
+    =lower-entry=; 24% come from =clause-env= in =lower-match=. All of
+    them insert into =to-ir='s =Env= =names= map.
+  - =to-ir='s own code 25%;
+  - reflection 18%: =GetGenericArguments= under =canonical-type=,
+    =IsByRef= under =ir-of-clr= from =resolve-operator=;
+  - =resolve= 13%;
+  - =match-tree= 4.7%;
+  - =ir-records= 4.7% inclusive (~90 ms);
+  - =ir-entry= no samples.
+  - No sample is in an =IrExpr= constructor. The tree's cost is its
+    allocation and GC share, estimated at 30-60 ms of =to-ir='s
+    1,922 ms.
+- *=emit-function!= CPU* (1,396 samples). Leaf =Array.Copy= is 38%. It
+  is copying plus GC stops attributed to the allocation site, which an
+  allocation-heavy caller gets either way:
+  - =RuntimeMethodInfo.GetParameters= from =emit-inline-helper=: 179
+    samples. Each call copies the parameter array.
+  - =list->vec= in =tidy= and =share-slots=: 116 samples.
+  - =Dictionary= resizes in =ir-slots= =refer!= / =share-slots= and in
+    =emit-join=: ~155 samples.
+  - =GetGenericArguments= under =canonical-type= from =same-ir-type?=,
+    and =IsByRef= in =method-shape=: ~140 samples.
+  - =emit-node='s own tree walk is 52 samples (3.7%).
+- *Warm 199 per compile* (default tiering, one core): 64.6 ms in all;
+  =to-ir= 9.2, =spill= 0.9, =emit= 12.8, =check= 9.2, =inline= 8.4.
+- Not done: the counts of methods each tree pass changes. The decision
+  above did not need them.
+
+Conclusion:
+- What only a flat IR removes is the tree's allocation, at most
+  ~0.1-0.2 s of a 14.7 s one-worker self-build.
+- The rest of the 0.94 s in the tree passes is in =list->vec=, resizes
+  and per-call reflection. These can be fixed where they are, and the
+  output stays byte-identical.
+- The larger, cheaper targets found:
+  1. the =Env= =names= map in =to-ir= (~25% of =to-ir=);
+  2. =GetParameters= / =GetGenericArguments= / =IsByRef= per call in emit
+     and =canonical-type=;
+  3. pre-sized buffers in =tidy=, =ir-slots= and =emit-join=.
+- Caveat: targets 2 and 3 are the =Array.Copy= / dictionary-resize
+  leaves that EventPipe also charges GC stops to (=compile-speed-tried.org=,
+  pitfalls). Time them before fixing them.
+  - A =perf= instruction profile of the same self-build did not help. With
+    R2R and tiering off, 28% of instructions are the JIT's.
+  - The tree-share conclusion does not depend on leaf samples. It rests on
+    allocation ticks, and on no sample being in tree construction.
+
+Decisions taken on 2026-12-18, kept in case P2-full resumes:
+- Work goes on a =flat-ir= branch. A1 and A2 merge early only if they win
+  or break even on their own. The rest merges when the flag-on path beats
+  HEAD on the full gate.
+- A =ret= or =throw= in operand position drops the waiting values with
+  =pop=. The =pop= instructions go /before/ the operand of the =return= or
+  =throw= is evaluated (=return-begin= / =throw-begin=). Inside a =try=,
+  =leave= empties the stack.
+- A5 (iterators, async handlers) stays on the adapter until phase B
+  proves the main win.
+- A stack value counts as stable only if it is one immutable instruction
+  appended in the same block with no =PLabel= since: =ldc.*=, =ldnull=,
+  =ldstr=, or =ldarg.0= of a reference class. Never an argument the
+  method writes, =this= of a value type, or a value from across a
+  branch.
+- =ir-constraints=: each method's facts (=vt=, =types=, =members=) are
+  collected before its =FlatBody= is reset. The module-level bounds are
+  worked out after the emit loop, as =module-bounds= does now.
+- A1 sizes every branch from the unshrunk long-form offsets, as
+  =relaxed= does, so that A1 stays byte-identical.
+
+* Goal
+
+=to-ir= appends each method's code to flat, reused arrays in the order the
+code runs. The passes after it (spilling, tidying, slot sharing, iterator
+and async lowering, branch sizing and encoding) then read and patch those
+arrays. They no longer rebuild =IrExpr= trees.
+
+This removes:
+- the =IrExpr= / =IrNode= / =List= cells that =to-ir= allocates (1.13 GB
+  per one-worker self-build, all of it in =to-ir='s phase);
+- the tree rebuilds of =spill-module=, =tidy= (run twice),
+  =share-slots=, =lower-iterators= and =lower-async-handlers=;
+- the second =InstructionEncoder= and =ControlFlowBuilder= that =rewritten=
+  builds for every body with a branch, and the =MutableMap= tables of
+  =branch-plan=, =dropped-pairs= and =rewritten=;
+- the =list->vec= and =List IrLocal= copies of locals.
+
+* What it costs today
+
+One-worker self-build of bjoc on =ecab043= (=BJOC_PHASES=1=, plus the
+temporary sub-timers in =scratchpad/emit-timers.patch=), 14.7 s and 10.0 GB
+in all:
+
+| Part                                    |    ms |   MB | Removable?                         |
+|-----------------------------------------+-------+------+------------------------------------|
+| =to-ir=                                 | 1,922 | 1133 | the tree-building share (unknown)  |
+| =spill=                                 |    96 |  155 | mostly                             |
+| =lower-iterators=, =lower-async-handlers= |  ~150 |    - | mostly                             |
+| =tidy=                                  |   235 |    - | mostly (a peephole remains)        |
+| =share-slots=                           |   287 |    - | mostly (one scan remains)          |
+| =emit-body= (=emit-node= and below)     |   874 |    - | the tree walk only                 |
+| =relaxed= (branch sizing, re-encoding)  |   170 |    - | mostly                             |
+| =finish-body=, less =relaxed=           |    49 |    - | no                                 |
+| rest of =emit-module= (metadata, PE)    |   544 |    - | no                                 |
+
+- The backend is 4.6 s of 14.7 s (31%) and 2.8 GB of the 10.0 GB
+  allocated.
+- What stays:
+  - type and member token work (=type-token=, =method-token=, the caches);
+  - =ir-type= and =ir-subst= in =to-ir=;
+  - metadata, PE and PDB writing.
+- Estimated gain:
+  - The tree passes: ~0.94 s down to ~0.2 s.
+  - Tree building in =to-ir= and walking in =emit-body=: an unknown share
+    of 2.8 s. If it is 20-35%, that is 0.55-1.0 s.
+  - Together, 1.2-1.7 s per one-worker self-build (8-11%). Warm compiles
+    should see about the same fraction: the plan's 4-6 ms of ~45 ms.
+- Step 0 replaces the unknown share with a measurement before any code is
+  written.
+
+* Constraints
+
+- *Gate.* The flag-on path passes all of these:
+  - the 650 tests;
+  - =ilverify= with no errors beyond the baseline (see
+    [[*Verification][Verification]]);
+  - =bjo task test=;
+  - a stage-2 / stage-3 self-bootstrap fixed point.
+- *Not byte-identical to today, by design.* Spilling at append time stores
+  operands in a different order from =spill-module=. A tidy on stack code
+  cannot match the tree tidy in every case. (That mismatch is why
+  P2-narrow was ruled out: it had to be byte-identical.)
+- *Byte identity is still used as an oracle where it holds.* Each step
+  below says whether its output must equal the previous step's. The
+  scaffolding exists to keep that oracle alive for as long as possible.
+- *Output is deterministic.* The same input gives the same bytes at 1 and
+  8 workers.
+- *Nothing slower is committed.* This holds even behind a flag (the rule
+  from the option-4 review). So steps that are slower on their own live on
+  a branch: see [[*Open questions][Open questions]].
+- *Thread safety.* Buffers belong to one module's =Em=, which one worker
+  owns. There are no global buffers and no identity hashes.
+- *Bjolang only.* No C#. The encoder uses =System.Reflection.Metadata=
+  through interop, as il-emit does today.
+
+* Representation
+
+One =FlatBody= per method being written. It is reused for the next method:
+resetting it sets the counts to zero. Its arrays double when full and keep
+their size for the next method, so steady state allocates nothing per
+method except new side-table entries, which point to =IrMember= and
+=IrType= objects that already exist.
+
+** Instructions (structure of arrays)
+
+| Array          | Element  | Holds                                                                              |
+|----------------+----------+------------------------------------------------------------------------------------|
+| =op=           | =int=    | a CIL opcode, or a pseudo-op (below)                                               |
+| =a=            | =int=    | the operand: a local, an argument, a label, an =int= literal, a side-table index, a token |
+| =b=            | =int=    | a second operand: the start of a stored value, a branch's form, a pop count        |
+| =vt=           | =IrType= | the type of the value the instruction leaves, or none                              |
+
+- Tokens are resolved when the instruction is appended, as =op-token=
+  does now. So the encoder only copies them, and =ir-constraints= reads
+  members from a side table, not from tokens.
+- =vt= serves three readers:
+  - =ir-constraints=, which today scans the type of every node;
+  - the spill fix-up, which needs the types of the values on the stack;
+  - the dump.
+- A dead instruction is overwritten with =PNop=, which encodes as nothing.
+  So the passes delete in place and never shift the arrays.
+
+** Pseudo-ops (zero bytes unless noted)
+
+- =PNop=: deleted.
+- =PPoint r=: a sequence point at range =ranges[r]= (today's =point!=).
+- =PLabel l=: places label =l=, and starts a block.
+- =PJoin j= / =PBlock j k= / =PJoinEnd j=: a join's start, its block =k=
+  (=-1= for the entry) and its end. =share-slots= needs them.
+- =PCond= / =PCondEnd=: code that may not run each time its block does:
+  an =if= branch, a =try=, a handler, a nested join. These are today's
+  =conditional= frames in =ir-slots=.
+- =PTry=, =PHandler k=, =PFilter=, =PTryEnd=: the region marks. Their
+  indexes go to the region table.
+- =PHoistThis n= (iterator =MoveNext= only): encodes as =ldarg.0= when local
+  =n= is hoisted to a field, else as nothing. It is appended before the
+  value of every store to =n=. See [[*Iterators][Iterators]].
+- =PState= (iterator =MoveNext= only): the state dispatch =switch= at the
+  start, whose targets are filled in at the end.
+
+** Side tables (per method, reused)
+
+- =locals=: type, name, hidden, plus use counters kept up to date on
+  append: reads, writes, address taken, written by a =catch=, read in a
+  filter.
+  - Locals stay dense (=0..n-1=), as =to-ir= numbers them today.
+  - =slot-of= maps each local to its IL slot. =share-slots= writes it and
+    the encoder reads it. No instruction is rewritten.
+  - =refs=: one =int= per reference, chained per local. This is the
+    position list =ir-slots= builds today as =List Ref=.
+- =labels=: position, =try= depth, stack depth, used.
+- =regions=: kind, try start, try end, handler start, handler end, filter
+  start, catch type.
+- =blocks=: the start index of each basic block. A block starts at each
+  =PLabel= and after each branch, =ret=, =throw=, =leave= or =switch=.
+  Each block records whether it is reached and its =try= depth.
+- =ranges= (=SrcRange=), =members= (=IrMember=) and =types= (=IrType=):
+  each is appended in order, without deduplication. Deduplication stays
+  where it is now, in the token caches.
+
+** Basic blocks
+
+The blocks are a by-product of appending: one =int= per block start. No
+pass needs a control-flow graph, and this design builds none. What uses
+the blocks:
+- the reachability flag (today's =b-live=): appends to an unreached block
+  are dropped, and =PLabel= reaches a new block;
+- branch sizing, which computes offsets one block at a time;
+- =share-slots=, whose joins are runs of blocks.
+
+* Construction
+
+Three layers:
+
+| Layer | What it is                                                     | Today                                                             |
+|-------+----------------------------------------------------------------+-------------------------------------------------------------------|
+| L0    | =FlatBody= and the passes on it                                | =Bx='s =InstructionEncoder=, =relaxed=, =ir-slots=, =ir-tidy=       |
+| L1    | typed appends: =emit-call=, =emit-read=, =coerce=, =branch-on!= … | il-emit's node functions, which take =IrExpr= operands            |
+| L2    | the producers: =to-ir=, =ir-entry=, =ir-records=               | they return =IrExpr= trees                                        |
+
+** L1: il-emit's node functions, retargeted
+
+Coercions, operators, inline helpers, constrained calls, cached values,
+=branch-on!= comparisons and array stores already live in il-emit's
+node-level functions. They call a few primitives on =Bx=:
+- =op=, =op-token=, =.LoadArgument=, =.LoadConstantI4=;
+- =local!=, =branch!=, =jump!=, =mark!=;
+- =push!=, =set-depth!=, =point!=, =flow!=, =region!=.
+
+Retargeting those primitives to append to the =FlatBody= keeps every
+node-level decision unchanged. It also makes =emit-node= itself the
+*adapter* from a tree to flat code. That adapter is the scaffolding for
+the incremental migration.
+
+L1 also tracks a *typed operand stack*: for each value on the stack, its
+start index, its =vt= and whether it is stable (a constant, an address,
+=this=). The stack depth and max stack come from it, as =b-depth= and
+=b-max= do now.
+
+** L2 direct: operands appended in order
+
+A producer appending directly cannot hand L1 an =IrExpr= operand. L1 entry
+points are therefore split in two:
+- a prefix, for any instructions before the operands;
+- a suffix, called after the caller has appended the operands with
+  =append-as= (append, then coerce to the parameter type).
+
+A few decisions depend on an operand's form, not just its value. One is a
+value-type receiver taken by address when it is a local. For those the
+caller passes a small descriptor in place of the tree: =OLocal n=,
+=OArg n=, =OThis=, =OConst c= or =OValue=.
+
+Structured code is appended as begin/else/end calls:
+- =if-begin= / =if-else= / =if-end=;
+- =join-begin= / =block= / =join-end=;
+- =try-begin= / =handler= / =try-end=;
+- =array-begin= / =element= / =array-end=.
+
+Each of these does the stack checks that =emit-if=, =emit-join= and
+=emit-try-*= do today.
+
+Two tree shapes that il-emit matches today become explicit L1 calls:
+- =returning= becomes =return-here=, called by the producer in tail
+  position. A =br= to a =ret= is threaded to =ret= in the sizing pass.
+- =cache-shaped?= / =cached-value= becomes =cached-begin= / =cached-end=.
+
+** Spilling at append time
+
+The IL rules =spill-module= serves are unchanged:
+- a =try= starts on an empty stack;
+- code after an unconditional branch starts on an empty stack;
+- =ret= leaves only its value.
+
+L1 handles them when the construct is appended, using the typed operand
+stack. Nothing is looked ahead.
+
+- At =try-begin=, or at a join label reached by a jump, with values on the
+  stack:
+  1. For each value that is not stable, top first, append =stloc tN= to a
+     new hidden local of its =vt=.
+  2. For each stable value, which is a single instruction, overwrite that
+     instruction with =PNop=.
+  3. Remember these values as a spill frame.
+- At the matching end (=try-end=, =join-end=), when the construct leaves a
+  value:
+  1. Store the construct's value in a new local.
+  2. Reload the frame bottom first: =ldloc= or the stable instruction
+     again.
+  3. Load the construct's value.
+- At a =ret= or =throw= in operand position, append =pop= for each value
+  on the stack. The code after it is unreached, so nothing is reloaded.
+  - =spill-module= stores these values in locals instead. =pop= is
+    smaller and needs no local.
+- Unlike =spill-module=, all of this is append-only.
+- Unlike =spill-module=, it stores the values after the last of them is
+  evaluated, not each right after its own evaluation. The order differs,
+  the result does not. This is the main expected byte difference against
+  today.
+
+** Iterators
+
+=to-ir= knows when it writes an iterator's =MoveNext=. =FlatBody= then
+runs in iterator mode:
+
+- Every store to a local appends =PHoistThis n= before its value. Loads,
+  stores and addresses of locals are appended as usual.
+- The yield of =x= appends:
+  1. =ldarg.0=, =x=, =stfld <>2__current=;
+  2. the state store and =ret true=;
+  3. the resume label, recorded for =PState=.
+- At the end of the body, one scan decides which locals stay locals
+  (=staying=), and the encoder then expands what refers to them:
+  - The scan uses the =refs= chains, the yield positions, the label
+    positions and the =PBlock= / =PCond= marks. These are the facts
+    =staying= takes from the tree today.
+  - For a hoisted local, the encoder turns =PHoistThis= into =ldarg.0=,
+    =ldloc n= into =ldarg.0; ldfld f=, =stloc n= into =stfld f=, and so
+    on.
+  - A debug build hoists all locals.
+- A =try= whose body yields is known at =try-end=, because the yield was
+  appended inside it. Its =finally= is then appended to a second
+  =FlatBody= for the method =<>m__FinallyN=, and the =try= becomes the
+  state-based form.
+  - The marks between =try-begin= and the =finally= are rewritten in
+    place: the =try= marks become =PNop=, and the =leave= instructions
+    become calls to the =finally= method and branches. No instruction is
+    inserted.
+  - The calls are emitted as =PHoistThis=-style sites with room reserved
+    for them, so rewriting a site never changes the instruction count.
+- =Dispose= is built from the region table at the end.
+- The checks =lower-iterators= raises on (a yield in a =finally= or in a
+  =try= with a =catch=, an address of a local) become checks at append
+  time.
+
+** Async exception handlers
+
+Here the decision cannot wait until the end. The =try= body has to be
+appended in the moved shape: its =return= and its jumps out of the =try=
+become exit numbers. So the producer decides at =try-begin=, from the
+typed AST: does the =finally= or the =catch= await? The adapter asks the
+same of the tree with =ir-async='s =awaits?=.
+
+L1's =try-begin= then takes a "moved" mode:
+- exits from the body store their number (and the value) and =leave= to
+  the =finally='s code;
+- the handler is appended after the =try= as ordinary code, followed by
+  the exit dispatch;
+- the =catch= becomes a store to a local and a flag, as =ir-async= does it
+  today.
+
+* Passes on the arrays
+
+** tidy
+
+- *Counts.* The use counts are kept up to date on append, so the
+  =uses-of= walk disappears.
+- *Dead store.* A =stloc n= with no reads (and =n= not pinned) whose value
+  is effect-free: that value is the instructions from =b[i]= to =i-1=. The
+  effect-free shapes are the same as =effect-free?='s, now written as
+  instruction patterns:
+  - a constant;
+  - =ldloc=, =ldarg= or =ldarg.0=;
+  - =Unsafe.As= of one of those;
+  - =ldfld= of one of those.
+
+  The value and the store become =PNop=, and the reads of the locals the
+  value read go down by one.
+- *Forward.* A hidden temporary =t= that is written once and read once,
+  where =stloc t= is followed, apart from =PPoint=:
+  - by =ldloc t= directly: both become =PNop=. This also covers
+    =dropped-pairs= today.
+  - by a run of loads that =forward= looks past (constants, =ldarg=,
+    =ldloc= of another local, =ldarg.0=), then =ldloc t=: the value moves
+    past the run. The value, the =stloc=, the run and the =ldloc= are one
+    contiguous slice, so the move is an in-place rotation of that slice.
+    Movable values have no labels or regions (=movable?=), so no position
+    table changes.
+- *Two passes.* Today =tidy= runs twice. Here, a store that becomes dead
+  lowers the reads of what its value read, and those locals are re-checked
+  from a small worklist. It finishes in one pass.
+- *Expected differences.* Tree =forward= looks through the first operand
+  of the next statement. On flat code this is "what runs next", which is
+  the same thing apart from the order =ISeq= and =PPoint= are written in.
+  Phase A measures how many methods differ (see [[*Plan][Plan]]).
+
+** share-slots
+
+One forward scan over =op=. It keeps a frame stack from =PJoin=,
+=PBlock=, =PCond= and their ends, as =walk!= does over the tree.
+
+- A reference's position is its instruction index. =ir-slots= counts
+  positions in the order the emitter writes code, which is the order of
+  the indexes, so =live-range= and =fresh-in?= give the same ranges.
+- =renumberer= writes =slot-of=. Nothing is rebuilt.
+- These are left alone, as today:
+  - a method with an =ILabel= (iterators);
+  - locals that a =catch= filter reads or writes.
+- This should be byte-identical to tree =share-slots= given the same
+  code, and it is checked as such.
+
+** Branch sizing and encoding
+
+- *Sizes.* The size of each instruction comes from =op=. Branches and
+  =leave= start in their long form.
+- *Offsets.* One pass computes offsets from the sizes. A second pass
+  applies =branch-size='s rule, the rule =rewritten= uses today:
+  - a =br= to the next instruction takes 0 bytes;
+  - a branch that fits a signed byte takes the short form;
+  - anything else keeps the long form.
+
+  Shrinking only shortens distances, so one pass decides each branch
+  as it is written. That is why the result matches today's.
+- *Threading.* A =br= to a =ret= becomes =ret=. This replaces the effect
+  of =returning= pushing =ret= into branches.
+- *Encoding.* The final pass writes the bytes into a pooled =byte[]=.
+  - =MethodBodyStreamEncoder.AddMethodBody(codeSize, maxStack,
+    regionCount, smallRegions?, localSig, attrs)= gives the method body's
+    =Instructions= blob and =ExceptionRegions= encoder. The bytes are
+    copied once.
+  - There is no =InstructionEncoder= or =ControlFlowBuilder= at all.
+  - Sequence points come from =PPoint= and the final offsets. =moved-points=
+    goes away.
+- *Local signature.* It is written from =locals= through =slot-of=.
+
+** ir-constraints
+
+=scan-function= becomes a loop over the method's =vt= and =types= arrays
+and its =members= table. The constrained-call rule needs the receiver's
+type at a =callvirt= of an interface method. L1 knows that type on the
+operand stack, so it records it as a flag in =b= of the =callvirt=.
+
+* Plan
+
+Every step uses the gate in [[*Verification][Verification]]. Each step
+also says which byte comparison it must pass:
+- *same as before*: the step's output equals the previous step's output
+  for the 650 tests and the self-build (=ident.sh= and the self-build
+  hashes, at 1 and 8 workers);
+- *diff classified*: the outputs differ, every difference is put in a
+  class, and none is a bug.
+
+A flag, =BJOC_FLAT_IR=1=, picks the new path until step D.
+
+** Step 0: measure
+
+- Count the =IrExpr= nodes and =List= cells =to-ir= allocates per
+  self-build, and their bytes.
+- Measure =to-ir='s share of tree building: =perf= instruction counts per
+  function with =DOTNET_ReadyToRun=0= and =PerfMapEnabled=, ranked; not
+  EventPipe, whose leaf frames include GC stops.
+- Count the methods that each of =spill=, =tidy=, =share-slots=,
+  =lower-iterators= and =lower-async-handlers= changes.
+- Measure warm 199 per phase.
+- Fills in the "unknown" rows above. If the tree-building share is under
+  ~15%, stop and report before step A1.
+
+** Phase A: flat back half, tree producers, adapter (=emit-node=)
+
+- *A1. L0 buffer and encoder* (same as before).
+  - =Bx='s primitives append to a =FlatBody=. The new encoder (sizing,
+    threading off, =AddMethodBody= direct) replaces =relaxed= / =rewritten=.
+  - =dropped-pairs= is ported as it stands.
+  - Tree tidy and tree =share-slots= still run before emit.
+- *A2. share-slots on L0* (same as before). Tree =share-slots= is off on
+  the flag.
+- *A3. tidy on L0* (diff classified). Tree =tidy= is off on the flag.
+  - Classify each differing method. The expected classes are: forwarded
+    on flat code but not on the tree, and the reverse.
+  - The reverse class is a regression unless it is explained.
+- *A4. Spilling at append time* (diff classified). =spill-module= is off
+  on the flag, for methods other than =MoveNext= and those that await in a
+  handler.
+- *A5. Iterators and async handlers on L0* (diff classified).
+  =lower-iterators= and =lower-async-handlers= are off on the flag.
+- *Timing* is measured after each step (see Verification). A1 and A2 are
+  expected to be faster on their own.
+
+** Phase B: =to-ir= appends directly
+
+- =to-ir= is converted top down, one typed-AST form at a time, starting at
+  the method body and statement forms. A converted form appends its code
+  and returns its =vt=.
+- A form not converted yet is built as a tree, as today, and appended
+  through the adapter (=emit-node=). Every form therefore works at every
+  step.
+  - The reverse never happens: a converted form is never called from
+    tree-building code. Hence the top-down order.
+- *Oracle* (same as before at every sub-step): converting a form moves
+  its appends from the adapter into =to-ir= but must produce the same
+  instructions. Byte identity with the previous sub-step is the check.
+  - This is the strongest check in the plan, and it costs nothing to
+    keep.
+- *Progress* is measured as the number of nodes still appended through
+  the adapter per self-build, which goes to 0.
+- =to-ir='s =Fx= gains the =FlatBody=. =new-local= and =new-label= append
+  to its tables in place of =List IrLocal= and the counter.
+
+** Phase C: the other producers
+
+- =ir-records= (54 functions) and =ir-entry= (one class): port them to L1
+  direct if step 0 shows them warm. Otherwise they keep the adapter,
+  since a tree here costs little.
+- =ir-constraints= reads the flat tables (above) on the flag.
+- The =ir= report stage prints a dump of the =FlatBody=. The tests do not
+  read it (=run_tests.py= uses =--report= for diagnostics only).
+
+** Phase D: remove the tree path
+
+Only after the full gate passes with the flag on, including the fixed
+point:
+- the flag goes;
+- these go: =ir-spill.bjo=, the tree parts of =ir-tidy.bjo= and
+  =ir-slots.bjo=, =relaxed= / =rewritten= / =branch-plan=, and the tree
+  lowering in =ir-iterator.bjo= and =ir-async.bjo=;
+- =IrExpr= stays only as the adapter's input, if =ir-records= or
+  =ir-entry= still use it.
+
+* Verification
+
+Set up on 2026-12-18, at =ecab043=:
+
+- *ilverify* (=dotnet tool install -g dotnet-ilverify=, 11.0.1).
+  - Run per file with =-s System.Private.CoreLib=, the framework directory,
+    and a directory of links that name each referenced DLL by its assembly
+    name (=scratchpad/ilv/refdir.sh=: =TestFiles=, =lib=, =runtime=,
+    =bjo=).
+  - =scratchpad/ilv/verify.sh REFS LOG FILES...= writes =LOG.errors=,
+    sorted, without directories, to diff against a baseline.
+- *Baseline* at =ecab043=:
+  - The 650 test outputs: 632 clean.
+  - 18 have 97 errors, all of three kinds that =ilverify= also reports on
+    Roslyn's output of the same IL. This was checked with a C# library: a
+    =constrained.= =call= of a static abstract member (=Constrained=,
+    =CallAbstract=), and a method returning a =Span= (=ReturnPtrToStack=).
+  - The self-build: 162 of 162 DLLs clean.
+- *Gate per step:*
+  1. =bjo task build=.
+  2. The 650 tests, compiled with old and new bundles (=ident.sh=, which
+     now rejects anything but two bundle directories and fewer than 600
+     outputs). The byte comparison the step requires.
+  3. =ilverify= of the 650 new outputs and of the self-build DLLs.
+     =LOG.errors= must equal the baseline (it may lose lines, not gain
+     them).
+  4. =bjo task test=.
+  5. Self-build at 1 and 8 workers: the same hashes from run to run, and
+     between the two worker counts.
+- *Timing per step:*
+  - one-worker instructions (=perf stat=, ±1 G noise);
+  - 8-worker wall;
+  - warm and cold 199 (=bench.sh=);
+  - =BJOC_PHASES= for =to-ir= / =spill= / =emit=.
+- *Fixed point* (phase B end, and D):
+  1. The installed compiler builds =src= with the flag: stage 2.
+  2. Stage 2 builds =src= with the flag: stage 3.
+  3. Stage 3 builds =src= with the flag: stage 4.
+  4. Stage 3's DLLs must equal stage 4's byte for byte. Stage 2's may
+     differ from them, since it was built by the old backend. Then the 650
+     tests, =ilverify= and =bjo task test= run with stage 3.
+
+* Risks
+
+- *L1 split.* The prefix/suffix split of il-emit's node functions is the
+  largest edit outside =to-ir=. Some functions read an operand's form
+  deep inside, for example =emit-receiver= and =load-wide!=. Each needs a
+  descriptor, or must stay on the adapter until it is rewritten. Phase B
+  surfaces them one at a time.
+- *Evaluation order in =to-ir=.* Some of =to-ir= builds operands out of
+  order, or wraps an expression after building it (=ISeq= of stores
+  before a value). Direct appends need the natural order. Where a form
+  cannot be reordered cheaply, it keeps the adapter, and the progress
+  count shows it.
+- *Iterator rewriting in place.* Room must be reserved at sites that may
+  become =finally= calls. A body whose =try= turns out to yield after
+  many plain =leave=s pays a few =PNop=s.
+- *Debug builds* skip =tidy= and =share-slots= today (=optimizing?=). The
+  flat path keeps that switch.
+- *Phase A3 is where P2-narrow failed.* Here it does not need byte
+  identity, but a class of "tree forwarded, flat did not" may cost code
+  size. That is measured, not assumed.
+
+* Open questions
+
+1. *Where do the steps live?* The rule is not to commit slower code, even
+   behind a flag. A3-A5 and the start of phase B may be slower than today
+   until the trees are gone. Proposal: a =flat-ir= branch, rebased on
+   main. Steps that are not slower on their own go to main (likely A1,
+   A2). The rest merge when phase B's flag-on path beats today's.
+2. *=pop= or locals for a =ret= in operand position?* =pop= is proposed;
+   locals would match =spill-module='s bytes in more methods during A4.
+3. *Keep the =IrExpr= adapter for =ir-records= and =ir-entry=, or port
+   them?* Step 0 decides by cost.
