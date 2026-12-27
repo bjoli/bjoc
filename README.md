@@ -57,7 +57,7 @@ Nothing, really. Things have gotten faster. The compiler is faster. The repl is 
 The old compiler did about 1500loc/s. These are the numbers for bjoc on a ryzen9 5900x, for clean builds, counting all lines (including comments and blank lines):
 
 - Compiling itself (138k lines): 10.1s with 1 worker (13.6kloc/s), and 3.1s with the default 8 workers (44kloc/s).
-- Best case: 24kloc/s with 1 worker, 97kloc/s with 8 and 102kloc/s with 12. This is a synthetic best-case project of 840k lines, where the modules import only the standard library and never have to wait for each other.
+- Best case: 25kloc/s with 1 worker, 113kloc/s with 8 and 120kloc/s with 12. This is a synthetic best-case project of 840k lines, where the modules import only the standard library and never have to wait for each other.
 
 To put this in perspective, fsc compiles the old compiler (89k lines of F#) at 4.1kloc/s without parallel compilation, and at 6.3kloc/s with it.
 
