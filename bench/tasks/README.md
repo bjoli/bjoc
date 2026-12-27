@@ -1,8 +1,8 @@
 # Small tasks in Bjolang and F#
 
-Each task is written four times: in Bjolang and in F#, as one would normally
-write it, and as fast as it gets without SIMD. All four use the same algorithm,
-and take the input text and return the answer.
+Each task is written in Bjolang and in F#, as one would normally write it. The
+first nine are also written in both as fast as it gets without SIMD. All versions
+of a task use the same algorithm, and take the input text and return the answer.
 
 - **Normal is slower than fast by more than in F#:** something for the optimizer.
 - **Fast is slower than the fast F#:** something for the code generator or the runtime.
@@ -24,3 +24,13 @@ and take the input text and return the answer.
 | paths | AoC 2025 day 11 | maps with string keys, memoised recursion |
 | instructions | AoC 2024 day 3 | a regular expression with groups; `scan` is the same with `(std scan)` |
 | updates | AoC 2024 day 5 | a set of pairs, sorting by a function |
+| words | - | counting strings, sorting by two keys |
+| orders | - | records, grouping and summing |
+| formulas | - | a union: parsing, rewriting and evaluating a tree |
+| life | - | sets of tuples, counting neighbours |
+| route | AoC 2021 day 15 | a priority queue; `persistent` is the same with a persistent queue and set |
+| machine | AoC 2016 day 12 | a record made anew at each step, a small map |
+| clusters | - | records of doubles, the nearest of a few, grouping |
+| queens | - | recursion over short lists |
+| collatz | - | lazy sequences |
+| spelling | - | edit distance: a fold that makes a row from a row |

@@ -16,7 +16,17 @@ let solvers =
            "columns normal", Columns.normal; "columns fast", Columns.fast
            "paths normal", Paths.normal; "paths fast", Paths.fast
            "instructions normal", Instructions.normal; "instructions fast", Instructions.fast
-           "updates normal", Updates.normal; "updates fast", Updates.fast ]
+           "updates normal", Updates.normal; "updates fast", Updates.fast
+           "words normal", Words.normal
+           "orders normal", Orders.normal
+           "formulas normal", Formulas.normal
+           "life normal", Life.normal
+           "route normal", Route.normal
+           "machine normal", Machine.normal
+           "clusters normal", Clusters.normal
+           "queens normal", Queens.normal
+           "collatz normal", Collatz.normal
+           "spelling normal", Spelling.normal ]
 
 [<EntryPoint>]
 let main args =

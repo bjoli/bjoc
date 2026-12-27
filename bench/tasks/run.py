@@ -14,9 +14,14 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TASKS = ["grid", "ranges", "circuits", "calculator",
-         "digits", "columns", "paths", "instructions", "updates"]
+         "digits", "columns", "paths", "instructions", "updates",
+         "words", "orders", "formulas", "life", "route",
+         "machine", "clusters", "queens", "collatz", "spelling"]
+# Tasks that are only written as one normally would.
+NORMAL_ONLY = {"words", "orders", "formulas", "life", "route",
+               "machine", "clusters", "queens", "collatz", "spelling"}
 # Versions that only Bjolang has.
-EXTRA = {"instructions": ["scan"]}
+EXTRA = {"instructions": ["scan"], "route": ["persistent"]}
 COMPILER = os.path.join(HERE, "..", "..", "bin", "main.exe")
 PROGRAMS = {"bjolang": os.path.join(HERE, "bjolang", "main.exe"),
             "f#": os.path.join(HERE, "fsharp", "out", "tasks.dll")}
@@ -36,7 +41,7 @@ def main():
     print(f"{'':20}" + f"{'bjolang':>9}{'f#':>9}" + f"{'ratio':>8}" + f"{'bjolang':>9}{'f#':>9}" * 2)
     for task in args.tasks:
         answers = set()
-        for version in ["normal", *EXTRA.get(task, []), "fast"]:
+        for version in ["normal", *EXTRA.get(task, []), *([] if task in NORMAL_ONLY else ["fast"])]:
             programs = {name: program for name, program in PROGRAMS.items()
                         if name == "bjolang" or version not in EXTRA.get(task, [])}
             got = {name: [] for name in programs}
