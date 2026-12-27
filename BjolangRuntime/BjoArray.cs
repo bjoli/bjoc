@@ -19,7 +19,8 @@ using System.Runtime.Intrinsics;
 namespace Bjolang.Runtime;
 
 /// <summary>
-/// Whole-array kernels over numbers, for <c>(std array)</c>.
+/// Whole-array kernels over numbers, for <c>(std array)</c>. The ones that take
+/// spans also do each block of a <c>Vec</c>, for <c>(std vec)</c> (<see cref="BjoVec"/>).
 /// </summary>
 ///
 /// <remarks>
@@ -65,12 +66,14 @@ public static class BjoArray {
     }
 
     /// <summary>The sum of the elements. Zero for an empty array.</summary>
-    public static T Sum<T>(T[] a) where T : INumber<T> {
+    public static T Sum<T>(T[] a) where T : INumber<T> => SumBlock<T>(a);
+
+    internal static T SumBlock<T>(ReadOnlySpan<T> a) where T : INumber<T> {
         T acc = T.Zero;
         int i = 0;
         if (Vectorised<T>(a.Length)) {
             int w = Vector<T>.Count;
-            ref T r = ref MemoryArrayRef(a);
+            ref T r = ref MemoryMarshal.GetReference(a);
             // Four accumulators, so that one addition does not wait for the
             // one before it to finish.
             var s0 = Vector<T>.Zero;
@@ -95,12 +98,16 @@ public static class BjoArray {
     /// <summary>The sum of the products of the elements at the same index.</summary>
     public static T Dot<T>(T[] a, T[] b) where T : INumber<T> {
         CheckSameLength("array-dot", a, b);
+        return DotBlock<T>(a, b);
+    }
+
+    internal static T DotBlock<T>(ReadOnlySpan<T> a, ReadOnlySpan<T> b) where T : INumber<T> {
         T acc = T.Zero;
         int i = 0;
         if (Vectorised<T>(a.Length)) {
             int w = Vector<T>.Count;
-            ref T ra = ref MemoryArrayRef(a);
-            ref T rb = ref MemoryArrayRef(b);
+            ref T ra = ref MemoryMarshal.GetReference(a);
+            ref T rb = ref MemoryMarshal.GetReference(b);
             var s0 = Vector<T>.Zero;
             var s1 = Vector<T>.Zero;
             var s2 = Vector<T>.Zero;
@@ -123,11 +130,16 @@ public static class BjoArray {
     /// <summary>The least element, by <c>T.Min</c>. Throws for an empty array.</summary>
     public static T Min<T>(T[] a) where T : INumber<T> {
         CheckNotEmpty("array-min", a);
+        return MinBlock<T>(a);
+    }
+
+    // `a` is not empty.
+    internal static T MinBlock<T>(ReadOnlySpan<T> a) where T : INumber<T> {
         T acc = a[0];
         int i = 1;
         if (Vectorised<T>(a.Length)) {
             int w = Vector<T>.Count;
-            ref T r = ref MemoryArrayRef(a);
+            ref T r = ref MemoryMarshal.GetReference(a);
             var m = Vector.LoadUnsafe(ref r);
             for (i = w; i <= a.Length - w; i += w)
                 m = Vector.Min(m, Vector.LoadUnsafe(ref r, (nuint)i));
@@ -143,11 +155,16 @@ public static class BjoArray {
     /// <summary>The greatest element, by <c>T.Max</c>. Throws for an empty array.</summary>
     public static T Max<T>(T[] a) where T : INumber<T> {
         CheckNotEmpty("array-max", a);
+        return MaxBlock<T>(a);
+    }
+
+    // `a` is not empty.
+    internal static T MaxBlock<T>(ReadOnlySpan<T> a) where T : INumber<T> {
         T acc = a[0];
         int i = 1;
         if (Vectorised<T>(a.Length)) {
             int w = Vector<T>.Count;
-            ref T r = ref MemoryArrayRef(a);
+            ref T r = ref MemoryMarshal.GetReference(a);
             var m = Vector.LoadUnsafe(ref r);
             for (i = w; i <= a.Length - w; i += w)
                 m = Vector.Max(m, Vector.LoadUnsafe(ref r, (nuint)i));
@@ -164,39 +181,51 @@ public static class BjoArray {
     /// <paramref name="dst"/> at the same index.</summary>
     public static void AddInPlace<T>(T[] dst, T[] src) where T : INumber<T> {
         CheckSameLength("array-add!", dst, src);
-        int i = 0;
-        if (Vectorised<T>(dst.Length)) {
-            int w = Vector<T>.Count;
-            ref T rd = ref MemoryArrayRef(dst);
-            ref T rs = ref MemoryArrayRef(src);
-            for (; i <= dst.Length - w; i += w)
-                (Vector.LoadUnsafe(ref rd, (nuint)i) + Vector.LoadUnsafe(ref rs, (nuint)i)).StoreUnsafe(ref rd, (nuint)i);
-        }
-        for (; i < dst.Length; i++)
-            dst[i] += src[i];
+        AddBlock<T>(dst, src, dst);
     }
 
-    /// <summary>Multiplies each element by <paramref name="k"/>.</summary>
-    public static void ScaleInPlace<T>(T[] a, T k) where T : INumber<T> {
+    // `dst` is one of the others, or apart from both.
+    internal static void AddBlock<T>(ReadOnlySpan<T> a, ReadOnlySpan<T> b, Span<T> dst) where T : INumber<T> {
         int i = 0;
         if (Vectorised<T>(a.Length)) {
             int w = Vector<T>.Count;
-            ref T r = ref MemoryArrayRef(a);
-            var vk = new Vector<T>(k);
+            ref T ra = ref MemoryMarshal.GetReference(a);
+            ref T rb = ref MemoryMarshal.GetReference(b);
+            ref T rd = ref MemoryMarshal.GetReference(dst);
             for (; i <= a.Length - w; i += w)
-                (Vector.LoadUnsafe(ref r, (nuint)i) * vk).StoreUnsafe(ref r, (nuint)i);
+                (Vector.LoadUnsafe(ref ra, (nuint)i) + Vector.LoadUnsafe(ref rb, (nuint)i)).StoreUnsafe(ref rd, (nuint)i);
         }
         for (; i < a.Length; i++)
-            a[i] *= k;
+            dst[i] = a[i] + b[i];
+    }
+
+    /// <summary>Multiplies each element by <paramref name="k"/>.</summary>
+    public static void ScaleInPlace<T>(T[] a, T k) where T : INumber<T> => ScaleBlock<T>(a, k, a);
+
+    // `dst` is `a`, or apart from it.
+    internal static void ScaleBlock<T>(ReadOnlySpan<T> a, T k, Span<T> dst) where T : INumber<T> {
+        int i = 0;
+        if (Vectorised<T>(a.Length)) {
+            int w = Vector<T>.Count;
+            ref T r = ref MemoryMarshal.GetReference(a);
+            ref T rd = ref MemoryMarshal.GetReference(dst);
+            var vk = new Vector<T>(k);
+            for (; i <= a.Length - w; i += w)
+                (Vector.LoadUnsafe(ref r, (nuint)i) * vk).StoreUnsafe(ref rd, (nuint)i);
+        }
+        for (; i < a.Length; i++)
+            dst[i] = a[i] * k;
     }
 
     /// <summary>How many elements are <c>==</c> to <paramref name="x"/>.</summary>
-    public static int Count<T>(T[] a, T x) where T : INumber<T> {
+    public static int Count<T>(T[] a, T x) where T : INumber<T> => CountBlock<T>(a, x);
+
+    internal static int CountBlock<T>(ReadOnlySpan<T> a, T x) where T : INumber<T> {
         int n = 0;
         int i = 0;
         if (Vectorised<T>(a.Length)) {
             int w = Vector<T>.Count;
-            ref T r = ref MemoryArrayRef(a);
+            ref T r = ref MemoryMarshal.GetReference(a);
             var vx = new Vector<T>(x);
             for (; i <= a.Length - w; i += w) {
                 var eq = Vector.Equals(Vector.LoadUnsafe(ref r, (nuint)i), vx);
@@ -213,11 +242,13 @@ public static class BjoArray {
 
     /// <summary>The index of the first element <c>==</c> to <paramref name="x"/>,
     /// or -1.</summary>
-    public static int IndexOf<T>(T[] a, T x) where T : INumber<T> {
+    public static int IndexOf<T>(T[] a, T x) where T : INumber<T> => IndexOfBlock<T>(a, x);
+
+    internal static int IndexOfBlock<T>(ReadOnlySpan<T> a, T x) where T : INumber<T> {
         int i = 0;
         if (Vectorised<T>(a.Length)) {
             int w = Vector<T>.Count;
-            ref T r = ref MemoryArrayRef(a);
+            ref T r = ref MemoryMarshal.GetReference(a);
             var vx = new Vector<T>(x);
             for (; i <= a.Length - w; i += w) {
                 var eq = Vector.Equals(Vector.LoadUnsafe(ref r, (nuint)i), vx);
@@ -249,7 +280,4 @@ public static class BjoArray {
         if (Vector<byte>.Count == 32) return v.AsVector256().ExtractMostSignificantBits();
         return v.AsVector128().ExtractMostSignificantBits();
     }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    static ref T MemoryArrayRef<T>(T[] a) => ref MemoryMarshal.GetArrayDataReference(a);
 }
