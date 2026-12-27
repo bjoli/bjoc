@@ -118,6 +118,8 @@
 ;; - `collector`: prologue binding holding the collector value.
 ;; - `name`: user-supplied name, or a generated name for `:final` or an
 ;;   unnamed `:acc` (`named` is #f).
+;; - `limited`: whether the collector has a `#:length`, so that it can be full
+;;   before the first round.
 ;; - `hidden`: #t for `:final`'s internal slot (excluded from the finish block).
 ;; - `level`: index of the level whose body steps this accumulator.
 (type (: AccSlot (Record (: collector Symbol)
@@ -125,6 +127,7 @@
                          (: collector-expr Expr)
                          (: step-form Syntax)
                          (: modifier (Option Syntax))
+                         (: limited bool)
                          (: hidden bool)
                          (: named bool)
                          (: level int)
@@ -989,9 +992,10 @@
 ;; Splits a collector form into its collector expression and step form.
 ;; - The last positional argument is the step; preceding positional and
 ;;   keyword arguments construct the collector.
-;; - `#:into seed` wraps the collector in `(collector-into collector seed)`.
-;; - Raises on a non-call form, a keyword with no value, duplicate `#:into`,
-;;   or a missing step expression.
+;; - `#:into seed` wraps the collector in `(collector-into collector seed)`,
+;;   and `#:length n` in `(collector-length collector n)`.
+;; - Raises on a non-call form, a keyword with no value, a second `#:into` or
+;;   `#:length`, both of them, or a missing step expression.
 (: (-> ParseFns Syntax (Tuple Expr Syntax)))
 (defun (split-collector fns s)
   (def parse (record-ref fns expr))
@@ -1000,25 +1004,25 @@
      (def head (option-ref (ident h)))
      (def r (.-Range s))
      (def (Tuple positional all-keywords) (collector-args args r))
-     (: (-> (Tuple Syntax Syntax) bool))
-     (defun (into? kv)
-       (match kv
-         ((Tuple k _) (key? k "into"))))
-     (def into
-       (match (loop (:for kv all-keywords)
-                    (:when (into? kv))
-                    (:acc out (listing kv))
+     ;; The value of the keyword `name`, which the loop reads itself.
+     (: (-> string string (Option Syntax)))
+     (defun (own-keyword name why-once)
+       (match (loop (:for (Tuple k value) all-keywords)
+                    (:when (key? k name))
+                    (:acc out (listing value))
                 => out)
          (Nil None)
-         ((List (Tuple _ seed)) (Some seed))
-         (_
-          (fail (string-append/3 "Collector at "
-                                 (format-pos r)
-                                 " has #:into twice. It starts from one collection.")))))
+         ((List value) (Some value))
+         (_ (fail (str "Collector at " (format-pos r) " has #:" name " twice. " why-once)))))
+     (def into (own-keyword "into" "It starts from one collection."))
+     (def length (own-keyword "length" "It takes one number of values."))
+     (when (and (some? into) (some? length))
+       (fail (str "Collector at " (format-pos r)
+                  " has both #:into and #:length. It takes one of them.")))
      (def keywords
-       (loop (:for kv all-keywords)
-             (:when (not (into? kv)))
-             (:acc out (listing kv))
+       (loop (:for (Tuple k value) all-keywords)
+             (:when (not (or (key? k "into") (key? k "length"))))
+             (:acc out (listing (Tuple k value)))
          => out))
      (match (list-reverse positional)
        (Nil
@@ -1045,9 +1049,10 @@
                                    kw-args)
                       r))))
         (def seeded
-          (match into
-            ((Some seed) (EApp (EIdent 'collector-into r) (list collector (parse seed)) r))
-            (None collector)))
+          (match (Tuple into length)
+            ((Tuple (Some seed) _) (EApp (EIdent 'collector-into r) (list collector (parse seed)) r))
+            ((Tuple _ (Some n)) (EApp (EIdent 'collector-length r) (list collector (parse n)) r))
+            (_ collector)))
         (Tuple seeded step-form))))
     (_
      (fail (string-append/3 "Expected a collector at "
@@ -1117,7 +1122,8 @@
          (guard-name cursor "looplivseq")
          (guard-name cursor "looplivcur")))
 
-;; Returns the AST node count of `expr`, excluding loop-guard scaffolding.
+;; Returns the AST node count of `expr`, excluding loop-guard scaffolding and
+;; the tests of whether an accumulator is full.
 ;; Used for inlining size limits.
 (: (-> Expr int))
 (defun (expr-guard-free-size expr)
@@ -1127,6 +1133,9 @@
        ((ETryFinally inner _ _) (expr-guard-free-size inner))
        (_ (expr-guard-free-size body))))
     ((ELet '_ _ _ _ (ESet n _ _) rest _) #:when (guard-cell? n) (expr-guard-free-size rest))
+    ;; Whether an accumulator is full: `#f` for nearly every collector, and
+    ;; then simplified away with its exit.
+    ((EIf (EApp (EResolved 'collector-done? _) _ _) _ rest _) (expr-guard-free-size rest))
     (_
      (loop (:for c (expr-children expr))
            (:acc n (folding 1 (+ n (expr-guard-free-size c))))
@@ -1440,12 +1449,13 @@
     (_ c)))
 
 ;; Where a comprehension's clauses start: the index of the first item that
-;; opens them, skipping `#:into value`.
+;; opens them, skipping `#:into value` and `#:length value`.
 (: (-> int (List Syntax) (Option int)))
 (defun (first-clause i forms)
   (match forms
     (Nil None)
-    ((Cons k (Cons value rest)) #:when (and (key? k "into") (not (opens-clauses? value)))
+    ((Cons k (Cons value rest)) #:when (and (or (key? k "into") (key? k "length"))
+                                            (not (opens-clauses? value)))
      (first-clause (+ i 2) rest))
     ((Cons f rest) (if (opens-clauses? f) (Some i) (first-clause (+ i 1) rest)))))
 
@@ -1758,6 +1768,16 @@
          (with-names with-names)
          (member member)))
 
+;; Whether the form `s` has `#:name` among its parts.
+(: (-> Syntax string bool))
+(defun (has-keyword? s name)
+  (match s
+    ((SList parts)
+     (loop (:for p parts)
+           (:finish (key? p name) #t)
+       => #f))
+    (_ #f)))
+
 ;; The accumulator slots of a group, in clause order across every level.
 ;; `:final` has one of its own: a `folding` seeded with #f, whose step is
 ;; the test.
@@ -1777,6 +1797,7 @@
                                              (collector-expr collector-expr)
                                              (step-form step-form)
                                              (modifier modifier)
+                                             (limited (has-keyword? collector "length"))
                                              (hidden #f)
                                              (named (some? name))
                                              (level level)
@@ -1789,6 +1810,7 @@
                                              (collector-expr (call 'folding (list (EBool #f cr)) cr))
                                              (step-form cond)
                                              (modifier None)
+                                             (limited #f)
                                              (hidden #t)
                                              (named #f)
                                              (level level)
@@ -2269,6 +2291,13 @@
         (None stepped)
         ((Some cond) (EIf (parse cond) stepped (EIdent (record-ref slot name) cr) cr))))
     (ELet (record-ref slot name) #f Nil None value rest cr))
+  ;; Whether the accumulator of `slot` takes no more values.
+  (: (-> AccSlot Expr))
+  (defun (acc-done slot)
+    (def cr (record-ref slot range))
+    (call 'collector-done?
+          (list (EIdent (record-ref slot collector) cr) (EIdent (record-ref slot name) cr))
+          cr))
   (def exit-member
     (Tuple exit-name
            #t
@@ -2553,9 +2582,14 @@
        (match accs-left
          ((Cons slot rest-acc) (step-acc slot (build-clauses level tl rest-acc locals)))
          (Nil (fail "internal error: :final without its accumulator"))))
-      ((Cons (LAcc _ _ _ _) tl)
+      ;; An accumulator that takes no more values ends its group: the loop, or
+      ;; the `:subloop` form it is in.
+      ((Cons (LAcc _ _ _ cr) tl)
        (match accs-left
-         ((Cons slot rest-acc) (step-acc slot (build-clauses level tl rest-acc locals)))
+         ((Cons slot rest-acc)
+          (def rest (build-clauses level tl rest-acc locals))
+          (step-acc slot
+                    (EIf (acc-done slot) (ending (group-cursors level) cr (own-finish cr)) rest cr)))
          (Nil (fail "internal error: accumulator clause without its info"))))
       (_ (fail "internal error: clause should have been rejected"))))
   ;; The tail positions of a named loop's final `:do`: a call of the loop is
@@ -2725,11 +2759,21 @@
                             iteration
                             (EIf (EIdent (record-ref slot name) sr) (finish-block i sr) rest sr)))
             => rest))
+        ;; A `#:length` can be 0, which ends the group before its first round.
+        (def checked
+          (loop (:for slot (list-reverse acc-info))
+                (:when (and (= i 0) (record-ref slot limited)))
+                (:let sr (record-ref slot range))
+                (:acc rest
+                      (folding
+                       headed
+                       (EIf (acc-done slot) (ending (group-cursors i) sr (own-finish sr)) rest sr)))
+            => rest))
         ;; The level's cursors are live from here, for the guard.
         (def live
           (loop (:for (Tuple sn cn) (list-reverse (level-cursors i)))
                 (:let value (call 'Some (list (ETuple (list (EIdent sn r) (EIdent cn r)) r)) r))
-                (:acc acc (folding headed (seq-let (ESet (cell-of cn) value r) acc r)))
+                (:acc acc (folding checked (seq-let (ESet (cell-of cn) value r) acc r)))
             => acc))
         (def withs-bound (bind-withs i live))
         ;; A member that yields gets a local `loopends` binding to end its live

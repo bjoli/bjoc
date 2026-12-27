@@ -11,6 +11,8 @@
  * availability requirements or notice obligations of Section 3 of the MPL 2.0.
  */
 
+using System.Runtime.CompilerServices;
+
 namespace Bjolang.Runtime;
 
 /// <summary>
@@ -68,6 +70,82 @@ public sealed class ArrayBuilder<T>
         _count = 0;
         return result;
     }
+}
+
+/// <summary>
+/// An array of at most a given number of elements, and the number in it: the
+/// accumulator of <c>(arraying x #:length n)</c>.
+/// </summary>
+/// <remarks>
+/// - The array is made at its full length, up to <c>FirstRoom</c> elements. A
+///   longer one grows, so that a great length for a short loop takes no room.
+/// - A struct that each step returns anew, so that the loop keeps the array and
+///   the count in registers. Only the last one returned is to be used.
+/// </remarks>
+[NonUserCode]
+public readonly struct ArrayLengthAccumulator<T>
+{
+    private const int FirstRoom = 1 << 20;
+
+    private readonly T[] _items;
+    private readonly int _count;
+    private readonly int _length;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private ArrayLengthAccumulator(T[] items, int count, int length)
+    {
+        _items = items;
+        _count = count;
+        _length = length;
+    }
+
+    internal static ArrayLengthAccumulator<T> Make(int length)
+    {
+        length = Math.Max(length, 0);
+        return new ArrayLengthAccumulator<T>(length == 0 ? [] : new T[Math.Min(length, FirstRoom)], 0, length);
+    }
+
+    internal bool IsFull
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _count >= _length;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal ArrayLengthAccumulator<T> Add(T x)
+    {
+        var items = _items;
+        var count = _count;
+        if ((uint)count >= (uint)items.Length) items = Grown(items, _length);
+        items[count] = x;
+        return new ArrayLengthAccumulator<T>(items, count + 1, _length);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static T[] Grown(T[] items, int length)
+    {
+        if (items.Length >= length) throw new InvalidOperationException("The array is full.");
+        System.Array.Resize(ref items, (int)Math.Min(items.Length * 2L, length));
+        return items;
+    }
+
+    // The accumulator's own array when it is full, and a copy when it is not.
+    internal T[] ToArray() => _count == _items.Length ? _items : _items.AsSpan(0, _count).ToArray();
+}
+
+/// <summary>The operations of <see cref="ArrayLengthAccumulator{T}"/>, for the prelude.</summary>
+[NonUserCode]
+public static class ArrayLengthModule
+{
+    public static ArrayLengthAccumulator<T> Make<T>(int length) => ArrayLengthAccumulator<T>.Make(length);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static ArrayLengthAccumulator<T> Add<T>(ArrayLengthAccumulator<T> acc, T x) => acc.Add(x);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool IsFull<T>(ArrayLengthAccumulator<T> acc) => acc.IsFull;
+
+    public static T[] ToArray<T>(ArrayLengthAccumulator<T> acc) => acc.ToArray();
 }
 
 /// <summary>The operations of <see cref="ArrayBuilder{T}"/>, for the prelude.</summary>
