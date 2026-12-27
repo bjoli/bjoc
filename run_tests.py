@@ -2216,6 +2216,29 @@ def run_staleness():
         res3 = subprocess.run(["dotnet", COMPILER_DLL, str(STALE_DIR / "app.bjo")], capture_output=True, text=True)
         stale_check("a build with nothing changed rebuilds nothing", 0, res3.stdout.count("Building imported module"))
 
+        # An import added to a program that was built before: the module it
+        # names is built first, though the program's record does not have it.
+        app = STALE_DIR / "app.bjo"
+        (STALE_DIR / "added.bjo").write_text("(export extra)\n(import (std prelude))\n(: extra (-> string))\n(defun (extra) \"with cream\")\n")
+        app.write_text(app.read_text().replace('(import "middle.bjo")', '(import "middle.bjo")\n(import "added.bjo")')
+                       .replace("(println (describe))", '(println (string-append/3 (describe) " " (extra)))'))
+
+        def build_app():
+            built = subprocess.run(["dotnet", COMPILER_DLL, str(app)], capture_output=True, text=True)
+            if built.returncode != 0:
+                return "it did not compile: " + built.stdout[-300:]
+            return subprocess.run(["dotnet", str(STALE_DIR / "app.exe")], capture_output=True, text=True).stdout
+
+        stale_check("an added import of a module never built is built", "a cloudberry with cream\n", build_app())
+
+        # The same when that module was built, and has changed since.
+        (STALE_DIR / "sauce.bjo").write_text("(export sauce)\n(import (std prelude))\n(: sauce (-> string))\n(defun (sauce) \"jam\")\n")
+        subprocess.run(["dotnet", COMPILER_DLL, str(STALE_DIR / "sauce.bjo")], capture_output=True, text=True)
+        (STALE_DIR / "sauce.bjo").write_text((STALE_DIR / "sauce.bjo").read_text().replace('"jam"', '"syrup"'))
+        app.write_text(app.read_text().replace('(import "added.bjo")', '(import "added.bjo")\n(import "sauce.bjo")')
+                       .replace("(extra)))", "(sauce)))"))
+        stale_check("an added import of a module changed since it was built is rebuilt", "a cloudberry syrup\n", build_app())
+
         # A library without its interface file cannot be imported, so it is
         # out of date: the next build rebuilds it, and only it.
         (STALE_DIR / "leaf.bjoi").unlink()
