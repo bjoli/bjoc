@@ -523,6 +523,34 @@ public static partial class BjolangRuntime {
     // `str`'s rest array, in one allocation.
     public static Utf8String StringConcat(Utf8String[] parts) => Utf8String.Concat(parts);
 
+    // `str` of a few parts, which the compiler calls where the parts are written
+    // out: no array is made for them. From five on they are a span on the stack.
+    public static Utf8String StringConcatOf(Utf8String a, Utf8String b) => Utf8String.Concat(a, b);
+    public static Utf8String StringConcatOf(Utf8String a, Utf8String b, Utf8String c) => Utf8String.Concat(a, b, c);
+    public static Utf8String StringConcatOf(Utf8String a, Utf8String b, Utf8String c, Utf8String d) =>
+        Utf8String.Concat(a, b, c, d);
+    public static Utf8String StringConcatOf(Utf8String a, Utf8String b, Utf8String c, Utf8String d, Utf8String e) =>
+        Utf8String.Concat([a, b, c, d, e]);
+    public static Utf8String StringConcatOf(Utf8String a, Utf8String b, Utf8String c, Utf8String d, Utf8String e,
+        Utf8String f) => Utf8String.Concat([a, b, c, d, e, f]);
+    public static Utf8String StringConcatOf(Utf8String a, Utf8String b, Utf8String c, Utf8String d, Utf8String e,
+        Utf8String f, Utf8String g) => Utf8String.Concat([a, b, c, d, e, f, g]);
+
+    /// `s` with `count` times `c` before it, or after it: `s` itself when
+    /// `count` is not positive.
+    public static Utf8String PadString(Utf8String s, Bjolang.Runtime.BjoChar c, int count, bool before) {
+        if (count <= 0) return s;
+        Span<byte> one = stackalloc byte[4];
+        one = one[..c.ToRune().EncodeToUtf8(one)];
+        int pad = checked(count * one.Length);
+        var bytes = GC.AllocateUninitializedArray<byte>(checked(pad + s.ByteLength));
+        var room = bytes.AsSpan(before ? 0 : s.ByteLength, pad);
+        if (one.Length == 1) room.Fill(one[0]);
+        else for (int i = 0; i < pad; i += one.Length) one.CopyTo(room[i..]);
+        s.AsSpan().CopyTo(bytes.AsSpan(before ? pad : 0));
+        return new Utf8String(bytes);
+    }
+
     // The explicit conversions to and from .NET's string, for one nested in
     // another type. A .NET member that takes or returns one directly is
     // converted by the helpers below, which the compiler writes at the call.

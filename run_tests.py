@@ -2625,20 +2625,23 @@ def run_machine_code_tests():
     failures = []
     modes = ("dense", "joined", "short")
     for mode in modes:
-        listing.unlink(missing_ok=True)
-        ran = subprocess.run(["dotnet", str(SOURCE.with_suffix(".exe")), mode], capture_output=True, text=True, env=env)
-        if ran.returncode != 0 or not listing.exists():
-            failures.append(f"float_sums.exe {mode} ended with {ran.returncode}: {ran.stderr[-500:]}")
-            continue
-        seen, wrong = float_sum_failures(listing.read_text())
-        failures += [f"{mode}: {f}" for f in wrong]
-        if seen != wanted:
-            failures.append(f"{mode}: the machine code of {seen} functions was printed, not of {wanted}")
-        if lanes_wanted:
-            seen, wrong = vector_loop_failures(listing.read_text())
-            failures += [f"{mode}: {f}" for f in wrong]
-            if seen != lanes_wanted:
-                failures.append(f"{mode}: the machine code of {seen} vector loops was printed, not of {lanes_wanted}")
+        # On a busy machine .NET may not have optimized every function when the
+        # program ends, so one that is missing gets two more runs.
+        for attempt in range(3):
+            listing.unlink(missing_ok=True)
+            ran = subprocess.run(["dotnet", str(SOURCE.with_suffix(".exe")), mode], capture_output=True, text=True, env=env)
+            if ran.returncode != 0 or not listing.exists():
+                found = [f"float_sums.exe {mode} ended with {ran.returncode}: {ran.stderr[-500:]}"]
+                break
+            text = listing.read_text()
+            seen, found = float_sum_failures(text)
+            lanes_seen, lanes_found = vector_loop_failures(text) if lanes_wanted else (0, [])
+            found = [f"{mode}: {f}" for f in found + lanes_found]
+            if found or (seen, lanes_seen) == (wanted, lanes_wanted):
+                break
+            found = [f"{mode}: the machine code of {seen} sums and {lanes_seen} vector loops was printed, "
+                     f"not of {wanted} and {lanes_wanted}"]
+        failures += found
     remove_artifacts(SOURCE)
     return "machine", len(modes) * (wanted + lanes_wanted), len(failures), failures
 

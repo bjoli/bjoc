@@ -575,6 +575,31 @@ public static class SchemeList
     }
 
     /// <summary>
+    /// The elements of <paramref name="first"/> and then <paramref name="second"/>, whose cells the result shares.
+    /// Makes one cell for each element of <paramref name="first"/>.
+    /// </summary>
+    public static SchemeList<T> Append<T>(SchemeList<T> first, SchemeList<T> second)
+    {
+        ArgumentNullException.ThrowIfNull(first);
+        ArgumentNullException.ThrowIfNull(second);
+        if (second.IsEmpty) return first;
+        if (first.IsEmpty) return second;
+
+        // As the builder does: each cell gets its cdr when the next is made, and
+        // none is seen outside before the last has its own.
+        var head = new Cons<T>(first.Car);
+        var last = head;
+        for (var rest = first.Cdr; !rest.IsEmpty; rest = rest.Cdr)
+        {
+            var cell = new Cons<T>(rest.Car);
+            last._cdr = cell;
+            last = cell;
+        }
+        last._cdr = second;
+        return head;
+    }
+
+    /// <summary>
     /// Collection builder method supporting C# 12 collection expressions: `SchemeList&lt;int&gt; list = [1, 2, 3];`
     /// </summary>
     public static SchemeList<T> Create<T>(ReadOnlySpan<T> items)
