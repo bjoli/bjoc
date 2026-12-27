@@ -11,6 +11,7 @@
  * availability requirements or notice obligations of Section 3 of the MPL 2.0.
  */
 
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 // `Rune` for the character operations, which classify by codepoint rather than
 // by UTF-16 code unit, and `StringBuilder` for the `Stringing` accumulator.
@@ -806,8 +807,12 @@ public static partial class BjolangRuntime {
         private readonly long _span;
         /// The list, or a `TreePath` of it once the walk is in a relaxed tree.
         private readonly object _list;
-        /// `NextIndex` in the low half, `Stop` in the high half.
+        /// `NextIndex` in the low half, `Stop` in the high half. The top bit of
+        /// the low half, which no index has, is set when `_list` is a
+        /// `TreePath` (`OnPath`).
         private readonly long _rest;
+
+        private const uint OnPath = 0x8000_0000;
 
         /// One step: one more to `I`, and one more to `I - End`.
         private const long Step = 0x1_0000_0001L;
@@ -819,7 +824,7 @@ public static partial class BjolangRuntime {
 
         private int NextIndex {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get => (int)_rest;
+            get => (int)((uint)_rest & ~OnPath);
         }
 
         private int Stop {
@@ -842,8 +847,8 @@ public static partial class BjolangRuntime {
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private VecCursor(T[] items, int i, int end, object list, int nextIndex, int stop)
-            : this(items, Pair(i, i - end), list, Pair(nextIndex, stop)) { }
+        private VecCursor(T[] items, int i, int end, object list, int nextIndex, int stop, uint onPath)
+            : this(items, Pair(i, i - end), list, Pair(nextIndex, stop) | onPath) { }
 
         /// The walk of `count` elements from `from`.
         ///
@@ -851,14 +856,22 @@ public static partial class BjolangRuntime {
         /// `TreePath` here, before the loop: made at the first new leaf, it
         /// was an allocation in the loop, and so a call.
         public static VecCursor<T> Start(Bjolang.Runtime.Rrb.RrbList<T> list, int from, int count) {
-            if (from < 0 || count < 0 || from > list.Count - count)
-                throw new ArgumentOutOfRangeException(nameof(count), $"{from} and {count} are not a run of a vec of {list.Count}.");
-            if (count == 0) return new VecCursor<T>(Array.Empty<T>(), 0, 0, list, from, from);
+            if (from < 0 || count < 0 || from > list.Count - count) NotARun(from, count, list.Count);
+            if (count == 0) return new VecCursor<T>(Array.Empty<T>(), 0, 0, list, from, from, 0);
             var items = list.LeafAt(from, out var position, out var length);
             var take = Math.Min(length - position, count);
-            object owner = take < count && list.TreeIsRelaxed ? PathOf(list) : list;
-            return new VecCursor<T>(items, position, position + take, owner, from + take, from + count);
+            var byPath = take < count && list.TreeIsRelaxed;
+            object owner = byPath ? PathOf(list) : list;
+            return new VecCursor<T>(items, position, position + take, owner, from + take, from + count,
+                byPath ? OnPath : 0);
         }
+
+        // Apart from `Start`: where that is inlined, the code that makes the
+        // message was in the caller's loop, and its calls kept float sums in
+        // memory. Not NoInlining, as in `VecBackCursor`.
+        [DoesNotReturn]
+        private static void NotARun(int from, int count, int length) =>
+            throw new ArgumentOutOfRangeException(nameof(count), $"{from} and {count} are not a run of a vec of {length}.");
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static Bjolang.Runtime.Rrb.TreePath<T> PathOf(Bjolang.Runtime.Rrb.RrbList<T> list) => new(list);
@@ -880,11 +893,11 @@ public static partial class BjolangRuntime {
         public VecCursor<T> Next() {
             var span = _span + Step;
             if (span < 0 || NextIndex >= Stop) return new VecCursor<T>(_items, span, _list, _rest);
-            return NextLeaf(_list, NextIndex, Stop);
+            return NextLeaf(_list, _rest);
         }
 
-        /// The cursor on element `index`, the first of a leaf, with the part
-        /// of the leaf that the walk up to `stop` takes.
+        /// The cursor on element `NextIndex` of `rest`, the first of a leaf,
+        /// with the part of the leaf that the walk up to `Stop` takes.
         ///
         /// - Inlined, with no call on any path: on Linux .NET keeps no float
         ///   register across a call, and a call here, even once a leaf, kept a
@@ -892,20 +905,29 @@ public static partial class BjolangRuntime {
         ///   0.65 over an array).
         /// - A relaxed tree's leaves come from the walk's `TreePath`, which
         ///   `Start` made; the head and the tail from the list.
+        /// - A bit of the cursor says which of the two it holds. It was a cast
+        ///   (`owner as TreePath<T>`). .NET compiles a cast as a call where its
+        ///   profile says the code is not run, as it does when the first walks
+        ///   are of short vecs. A later sum of many doubles was then four
+        ///   times as slow as over an array.
         /// - Every other leaf comes from `RrbList.LeafInWalk`, whose descent of
         ///   the tree is shifts and `Unsafe.As`.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static VecCursor<T> NextLeaf(object owner, int index, int stop) {
+        private static VecCursor<T> NextLeaf(object owner, long rest) {
+            var index = (int)((uint)rest & ~OnPath);
+            var stop = (int)(rest >> 32);
+            var onPath = (int)rest < 0;
             T[] items;
             int position, length;
-            var path = owner as Bjolang.Runtime.Rrb.TreePath<T>;
-            var list = path != null ? path.List : Unsafe.As<Bjolang.Runtime.Rrb.RrbList<T>>(owner);
-            if (path != null && list.InTree(index))
+            var path = Unsafe.As<Bjolang.Runtime.Rrb.TreePath<T>>(owner);
+            var list = onPath ? path.List : Unsafe.As<Bjolang.Runtime.Rrb.RrbList<T>>(owner);
+            if (onPath && list.InTree(index))
                 items = path.LeafFrom(index, out position, out length);
             else
                 items = list.LeafInWalk(index, out position, out length);
             var take = Math.Min(length - position, stop - index);
-            return new VecCursor<T>(items, position, position + take, owner, index + take, stop);
+            // `rest` moves on by `take`: the end and the bit stay as they are.
+            return new VecCursor<T>(items, Pair(position, -take), owner, rest + take);
         }
     }
 

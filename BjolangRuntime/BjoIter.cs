@@ -37,6 +37,7 @@ public readonly struct VecBackCursor<T> {
     private readonly int _nextIndex;
     private readonly int _stop;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private VecBackCursor(T[] items, int i, int floor, RrbList<T> list, int nextIndex, int stop) {
         _items = items;
         _i = i;
@@ -71,7 +72,7 @@ public readonly struct VecBackCursor<T> {
     public VecBackCursor<T> Next() {
         var i = _i - 1;
         if (i >= _floor || _nextIndex <= _stop) return new VecBackCursor<T>(_items, i, _floor, _list, _nextIndex, _stop);
-        return AtLeaf(_list, _nextIndex, _stop);
+        return NextLeaf(_list, _nextIndex, _stop);
     }
 
     // Apart from `Start`, so that the message does not make `Start` too large
@@ -84,8 +85,7 @@ public readonly struct VecBackCursor<T> {
 
     /// The cursor on element `index`, with the part of its leaf the walk down
     /// to above `stop` takes. Inlined where a walk starts, so that the walk of
-    /// a vec that is all tail makes no call. `AtLeaf` is the same out of line,
-    /// for the next leaf of a walk.
+    /// a vec that is all tail makes no call.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static VecBackCursor<T> Enter(RrbList<T> list, int index, int stop) {
         var items = list.LeafAt(index, out var position, out _);
@@ -93,8 +93,15 @@ public readonly struct VecBackCursor<T> {
         return new VecBackCursor<T>(items, position, position - take + 1, list, index - take, stop);
     }
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static VecBackCursor<T> AtLeaf(RrbList<T> list, int index, int stop) => Enter(list, index, stop);
+    /// The same for the next leaf of a walk. Inlined, and with no call on any
+    /// path, as in `BjolangRuntime.VecCursor`, so that a loop's float sums stay
+    /// in registers.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static VecBackCursor<T> NextLeaf(RrbList<T> list, int index, int stop) {
+        var items = list.LeafInWalk(index, out var position, out _);
+        var take = Math.Min(position + 1, index - stop);
+        return new VecBackCursor<T>(items, position, position - take + 1, list, index - take, stop);
+    }
 }
 
 [NonUserCode]

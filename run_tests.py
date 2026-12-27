@@ -2566,6 +2566,56 @@ def run_read_conformance():
     failures = [l.strip() for l in lines if l.startswith("DIFFERS: ")]
     return "read", total, total - same, failures
 
+def float_sum_failures(listing):
+    # What is wrong with the machine code .NET printed (`DOTNET_JitDisasm`), one
+    # line for each loop: an addition of doubles with an operand on the stack.
+    # Only a method's last listing by the optimizing tier counts.
+    last = {}
+    for text in listing.split("; Assembly listing for method ")[1:]:
+        title = text.split("\n", 1)[0]
+        name = re.search(r":(sumsub\w+)[(\[]", title)
+        if name and "(Tier1)" in title:
+            last[name.group(1)] = text
+    failures = []
+    for name, text in sorted(last.items()):
+        if re.search(r"\bv?addsd\b.*\[r[bs]p", text):
+            calls = {c.split("(")[0] for c in re.findall(r"\bcall\s+(\S.*)", text)}
+            failures.append(f"{name.replace('sub', '-')} keeps its sum in memory; its calls: {', '.join(sorted(calls))[:600]}")
+    return len(last), failures
+
+
+def run_machine_code_tests():
+    # That a loop keeps a sum of doubles in a register. A runtime or a .NET
+    # that puts a call in the step of a walk makes such loops four times as
+    # slow, and changes no answer. See `TestFiles/machine/float_sums.bjo`.
+    SOURCE = Path("TestFiles/machine/float_sums.bjo")
+    if os.name == "nt" or os.uname().machine != "x86_64" or not SOURCE.exists():
+        return "machine", 0, 0, []
+    wanted = SOURCE.read_text().count("(defun (sum-")
+    built = subprocess.run(["dotnet", COMPILER_DLL, str(SOURCE)], capture_output=True, text=True)
+    if built.returncode != 0:
+        return "machine", 1, 1, ["float_sums.bjo does not build: " + built.stdout[-500:]]
+    listing = LOG_DIR / "float_sums.asm"
+    # With tiers and profiles, as a program runs: the optimizer lays out and
+    # inlines by the profile, and has made calls that it does not without one.
+    env = {**os.environ, "DOTNET_TC_CallCountingDelayMs": "0", "DOTNET_JitDisasm": "sumsub*",
+           "DOTNET_JitStdOutFile": str(listing.resolve())}
+    failures = []
+    modes = ("dense", "joined", "short")
+    for mode in modes:
+        listing.unlink(missing_ok=True)
+        ran = subprocess.run(["dotnet", str(SOURCE.with_suffix(".exe")), mode], capture_output=True, text=True, env=env)
+        if ran.returncode != 0 or not listing.exists():
+            failures.append(f"float_sums.exe {mode} ended with {ran.returncode}: {ran.stderr[-500:]}")
+            continue
+        seen, wrong = float_sum_failures(listing.read_text())
+        failures += [f"{mode}: {f}" for f in wrong]
+        if seen != wanted:
+            failures.append(f"{mode}: the machine code of {seen} functions was printed, not of {wanted}")
+    remove_artifacts(SOURCE)
+    return "machine", len(modes) * wanted, len(failures), failures
+
+
 def run_signal_tests():
     # How a program ends when it is signalled, or fails while fibers still run.
     # `TestFiles/signals/exit.bjo` has a mode for each case. It writes "ready"
@@ -2875,6 +2925,7 @@ if not PROGRAMS_ONLY:
     start_phase("Checking --check...", run_check_tests)
     start_phase("Checking debug symbols...", run_pdb_tests)
     start_phase("Checking how a program ends on a signal...", run_signal_tests)
+    start_phase("Checking the machine code of float loops...", run_machine_code_tests)
     start_phase("Checking (std read) against the compiler's reader...", run_read_conformance)
 
 # Paketproven startas här, samtidigt som testgrupperna, eftersom de är ett
@@ -2997,6 +3048,8 @@ check_total = check_failed = 0
 pdb_total = pdb_failed = 0
 pdb_failures = []
 signal_total = signal_failed = 0
+machine_total = machine_failed = 0
+machine_failures = []
 signal_failures = []
 read_total = read_failed = 0
 read_failures = []
@@ -3071,6 +3124,13 @@ for future in as_completed(phases):
         else:
             for f in pdb_failures:
                 print(f"  [{RED}FAIL{NC}] {f}")
+    elif name == "machine":
+        machine_total, machine_failed, machine_failures = total, failed, failures
+        if failed == 0:
+            print(f"  [{GREEN}PASS{NC}] float loops keep their sums in registers")
+        else:
+            for f in machine_failures:
+                print(f"  [{RED}FAIL{NC}] {f}")
     elif name == "signals":
         signal_total, signal_failed, signal_failures = total, failed, failures
         if failed == 0:
@@ -3138,6 +3198,8 @@ if pdb_total > 0:
     print(f"Debug symbols:      {pdb_total - pdb_failed}/{pdb_total} as a debugger should see them")
 if signal_total > 0:
     print(f"Signals:            {signal_total - signal_failed}/{signal_total} ended as they should")
+if machine_total > 0:
+    print(f"Float loops:        {machine_total - machine_failed}/{machine_total} keep their sums in registers")
 if read_total > 0:
     print(f"(std read):         {read_total - read_failed}/{read_total} files read as the compiler reads them")
 if package_total > 0:
@@ -3166,11 +3228,12 @@ print_failures("Staleness Failures", stale_failures)
 print_failures("--check Failures", check_failures)
 print_failures("Debug Symbol Failures", pdb_failures)
 print_failures("Signal Failures", signal_failures)
+print_failures("Machine Code Failures", machine_failures)
 print_failures("(std read) Failures", read_failures)
 print_failures("Package Failures", package_failures)
 print_failures("Graph Build Failures", graph_failures)
 
-if (error_failed or repl_failed or units_failed or repro_failed or batchsame_failed or serversame_failed or stale_failed or warning_failed or raises_failed or check_failed or pdb_failed or signal_failed or read_failed or package_failed or graph_failed) and not compiled_failed and not run_failed:
+if (error_failed or repl_failed or units_failed or repro_failed or batchsame_failed or serversame_failed or stale_failed or warning_failed or raises_failed or check_failed or pdb_failed or signal_failed or machine_failed or read_failed or package_failed or graph_failed) and not compiled_failed and not run_failed:
     sys.exit(1)
     
 if compiled_failed or run_failed:

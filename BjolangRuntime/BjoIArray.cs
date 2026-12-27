@@ -58,8 +58,14 @@ public readonly struct IArray<T> : IEquatable<IArray<T>>, IReadOnlyList<T>
     /// Throws when the index is out of range.
     public T this[int index]
     {
+        // Not by `Items`: the JIT left it as a call at each element.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        get => Items[index];
+        get
+        {
+            var items = ImmutableCollectionsMarshal.AsArray(_items);
+            if (items == null || (uint)index >= (uint)items.Length) IArrayModule.OutOfRange();
+            return items[index];
+        }
     }
 
     /// A copy of `count` elements from `start`: the `rest` of an
@@ -104,6 +110,9 @@ public readonly struct IArray<T> : IEquatable<IArray<T>>, IReadOnlyList<T>
 // The functions the prelude imports.
 [NonUserCode]
 public static class IArrayModule {
+    [DoesNotReturn]
+    internal static void OutOfRange() => throw new IndexOutOfRangeException();
+
     public static IArray<T> Empty<T>() => IArray<T>.Empty;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
