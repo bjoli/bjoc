@@ -10,6 +10,7 @@
  */
 
 using System.Text;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 
 namespace Bjolang.Runtime.Rrb;
@@ -199,6 +200,11 @@ public sealed partial class RrbList<T>
     }
 
 
+    // Apart, so that the indexer is small enough to inline in a loop that also
+    // walks a vec.
+    [DoesNotReturn]
+    private static void OutOfRange() => throw new IndexOutOfRangeException();
+
     /**
      * <summary>
      *     Gets the element at the specified index.
@@ -212,7 +218,7 @@ public sealed partial class RrbList<T>
     {
         get
         {
-            if ((uint)index >= (uint)Count) throw new IndexOutOfRangeException();
+            if ((uint)index >= (uint)Count) OutOfRange();
 
             var tailOffset = Count - TailLen;
             // Direct array access
@@ -225,10 +231,7 @@ public sealed partial class RrbList<T>
             var node = Root!;
             var shift = Shift;
 
-            if (shift == 0)
-                return RrbAlgorithm.AsLeaf(node).Items[index];
-
-            while (node.IsRelaxed())
+            while (shift > 0 && node.IsRelaxed())
             {
                 var internalNode = RrbAlgorithm.AsInternal(node);
                 var (childIndex, relativeIndex) = RrbAlgorithm.GetRelaxedIndex(internalNode, index, shift);
