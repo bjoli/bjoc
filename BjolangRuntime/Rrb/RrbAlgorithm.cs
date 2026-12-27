@@ -1,5 +1,6 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 
@@ -8,41 +9,100 @@ namespace Bjolang.Runtime.Rrb;
 [NonUserCode]
 internal static class RrbAlgorithm
 {
-    public static Node<T> Update<T>(Node<T> root, int index, T value, int shift, OwnerId token)
+    // `root` with the item at `index` replaced. Both walks go down in a loop and
+    // put a node's copy in the slot it was reached through, `slot`.
+    public static Node<T> Update<T>(Node<T> root, int index, T value, int shift, OwnerId token) =>
+        token.IsNone ? UpdateCopy(root, index, value, shift) : UpdateOwned(root, index, value, shift, token);
+
+    // The child of `node` that holds `index`, which becomes the index in it.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int StepInto<T>(InternalNode<T> node, ref int index, int shift)
     {
-        // Tree is not a tree.
-        if (shift == 0)
+        var table = node.SizeTable;
+        if (table != null) return StepIntoRelaxed(table, node.Len, ref index, shift);
+        var child = (index >> shift) & Constants.RRB_MASK;
+        index -= child << shift;
+        return child;
+    }
+
+    // As GetRelaxedIndex. Not generic and not inlined, so that it is compiled
+    // once, for what relaxed nodes do, whatever the nodes above it are like.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int StepIntoRelaxed(int[] table, int len, ref int index, int shift)
+    {
+        var at = index;
+        var last = len - 1;
+        var i = at >> shift;
+        if (Vector256.IsHardwareAccelerated && len >= 8)
         {
-            var leaf = (LeafNode<T>)root;
-
-            // Direct CloneAndSet for persistent
-            if (token.IsNone)
-                return leaf.CloneAndSet(index & Constants.RRB_MASK, value);
-
-            // Transient path
-            leaf = leaf.EnsureEditable(token);
-            leaf.Items[index & Constants.RRB_MASK] = value;
-            return leaf;
+            var start = Math.Min(i, len - 8);
+            var window = Vector256.LoadUnsafe(ref table[start]);
+            var before = Vector256.LessThanOrEqual(window, Vector256.Create(at)).ExtractMostSignificantBits();
+            i = start + BitOperations.PopCount(before);
         }
 
-        var internalNode = (InternalNode<T>)root;
-
-        var (childIndex, subIndex) = GetChildIndexAvx(internalNode, index, shift);
-
-        if (childIndex >= internalNode.Len) throw new IndexOutOfRangeException();
-
-        var child = internalNode.Children[childIndex]!;
-        var newChild = Update(child, subIndex, value, shift - Constants.RRB_BITS, token);
-
-        if (token.IsNone)
-            // Cone your way back up
-            return internalNode.CloneAndSetChild(childIndex, newChild);
-
-        internalNode = internalNode.EnsureEditable(token);
-        internalNode.Children[childIndex] = newChild;
-        return internalNode;
+        if (i > last) i = last;
+        while (i < last && table[i] <= at) i++;
+        if (i > 0) index = at - table[i - 1];
+        return i;
     }
-    
+
+    // Every node on the path is copied.
+    private static Node<T> UpdateCopy<T>(Node<T> root, int index, T value, int shift)
+    {
+        var node = root;
+        ref Node<T>? slot = ref root!;
+        for (; shift > 0; shift -= Constants.RRB_BITS)
+        {
+            var parent = AsInternal(node);
+            var child = StepInto(parent, ref index, shift);
+            if (child >= parent.Len) throw new IndexOutOfRangeException();
+
+            var children = parent.Children.AsSpan(0, parent.Len).ToArray();
+            slot = new InternalNode<T>(children, parent.SizeTable, parent.Len, OwnerId.None);
+            slot = ref MemoryMarshal.GetArrayDataReference(children);
+            slot = ref Unsafe.Add(ref slot, child);
+            node = slot!;
+        }
+
+        slot = AsLeaf(node).CloneAndSet(index & Constants.RRB_MASK, value);
+        return root;
+    }
+
+    // A node `token` does not own is copied for it. The others change in place,
+    // and the links to them stay as they are.
+    private static Node<T> UpdateOwned<T>(Node<T> root, int index, T value, int shift, OwnerId token)
+    {
+        var node = root;
+        ref Node<T>? slot = ref root!;
+        for (; shift > 0; shift -= Constants.RRB_BITS)
+        {
+            var parent = AsInternal(node);
+            var child = StepInto(parent, ref index, shift);
+            if (child >= parent.Len) throw new IndexOutOfRangeException();
+
+            if (parent.Owner != token)
+            {
+                parent = parent.EnsureEditable(token);
+                slot = parent;
+            }
+
+            slot = ref MemoryMarshal.GetArrayDataReference(parent.Children);
+            slot = ref Unsafe.Add(ref slot, child);
+            node = slot!;
+        }
+
+        var leaf = AsLeaf(node);
+        if (leaf.Owner != token)
+        {
+            leaf = leaf.EnsureEditable(token);
+            slot = leaf;
+        }
+
+        leaf.Items[index & Constants.RRB_MASK] = value;
+        return root;
+    }
+
         // This is the hairy part compared to clojure's balanced tries. 
     // It alculates a redistribution plan for a set of nodes to restore the RRB tree invariants.
     // This method implements the "Search and Redistribute" algorithm found in the original C implementation.
