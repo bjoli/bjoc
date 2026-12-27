@@ -1,0 +1,221 @@
+#+TITLE: Cheaper import writes
+
+Status: open, 2026-12-27. Nothing is built. The numbers are from d16ea12.
+
+* Goal
+
+A self-build allocates less while it sets up each module's imports. The goal
+behind it is a self-build that allocates about 5 GB (decided 2026-12-27). It
+was 6,478 MB at e10028f, and is 5,672 MB at d16ea12.
+
+Import setup is 989 MB, 17% of what is left. This design takes about 300-400
+MB of it, to about 5.3 GB. [[*What is left after this][What is left after this]] has the rest.
+
+* The proposal in short
+
+- Each file still applies all its imports, in the same order, through the
+  same functions.
+- What changes is the cost of a write. Today one imported name or type can
+  copy a 448-byte =Registry=, add three or four objects to a =Table=, or copy
+  a path of a hash trie. While the imports are applied, nobody reads the
+  versions in between, so they can be written in place.
+- Work that gives the same result in every file is kept per process.
+- Imports are not shared between files. That was tried and dropped
+  ([[file:rejected/shared-imports-design.org][shared-imports-design.org]]), and most of what it would save goes away here.
+
+* What import setup allocates
+
+One-worker self-build, 177 modules, from an allocation trace (53,214 samples
+of about 100 KB). By phase:
+
+| part                                           |  MB |
+|------------------------------------------------+-----|
+| start environment (=cached-start-env=)         | 565 |
+| import graph (=load-imports=)                  | 185 |
+| imported names (=imported-names-of=)           | 103 |
+| macros (=import-macros=)                       |  72 |
+| =call-context=                                 |  64 |
+
+The same 989 MB by cause:
+
+| cause                                                      |  MB | step |
+|------------------------------------------------------------+-----+------|
+| facts merged, and put in the registry                      | 113 |    1 |
+| a name split into a =Vec= of characters to find a dot      |  45 |    1 |
+| =Table= writes: a node, a diff, a version and a cell each  |  72 |    2 |
+| =Table= dictionaries growing                               |  43 |    2 |
+| =Registry= copies                                          |  62 |    2 |
+| hash trie paths, and =Names= wrappers                      | 108 |    3 |
+| imported names, by name and by qualified name              |  97 |    3 |
+| =spellings-of=                                             |  50 |    4 |
+| =import-macros=                                            |  72 |    4 |
+| =call-context=                                             |  62 |    - |
+| decoding =.bjoi= files, once per process                   |  33 |    - |
+| =Env= copies, and the rest, spread thin                    | 232 |    - |
+
+* Why not share the imports
+
+The overlap is large, and still hard to use:
+
+| measured over the 177 modules                            |         |
+|----------------------------------------------------------+---------|
+| linked modules per module, median and most               | 34, 210 |
+| modules whose whole linked set another had before        |      33 |
+| links covered by the largest linked set already built    |     89% |
+| modules that at least 90% of the others link             |      10 |
+
+- *Whole sets* repeat for 33 of 177 modules, and the sets leave out the
+  modifiers, which differ too. The start cache hits 6 times of 34.
+- *A record per module, replayed*, was prototyped on 2026-12-18 and gave
+  identical output. It saved 2.6% of the time and about 370 MB, before the
+  cost of recording. A replay repeats the writes, and the writes are the
+  cost.
+- *Starting from the largest subset already built* is new. It would skip
+  about 89% of the links, but it has three problems:
+  - The result depends on the order of the imports: the last writer of a
+    name wins, and =impls-by-head=, =case-spellings=, =record-fields= and the
+    units are lists in the order they were added.
+  - What a file registers depends on which types its own imports carry, not
+    only on which modules it links. A subset can hold a type that this file
+    should not see.
+  - Which subsets exist depends on the order modules are built in, which
+    differs between runs with 8 workers. Any mistake in the two points above
+    then shows up as output that changes from run to run.
+
+After steps 1-3 the writes that sharing would skip are cheap. The case for it
+can be measured again then, but it is not expected to hold.
+
+* Steps
+
+Each step is a commit of its own.
+
+** Step 1: work with the same result in every file
+
+About 100 MB, small and independent changes.
+
+- =apply-typed-split= merges the prelude's facts and builds the prelude part's
+  registry for each file. Both seem to depend only on the prelude's assembly,
+  so they belong in =typed-prelude-snapshots=, beside the environment made
+  from them. *To check first:* that nothing in =own= comes from the file, and
+  that =facts-within?= still compares with the file's own facts.
+- =last-dot= and =last-index-of= in =naming.bjo= make a =Vec= of the whole
+  name to look for one character from the end. They can search the string.
+  They return an index in characters, which their callers use, so either the
+  index is counted without the =Vec=, or the callers take a cursor.
+
+** Step 2: tables written in place
+
+About 130 MB.
+
+- *A batch on a =Table=.* =table-write= keeps every older version readable: it
+  turns the old root into a diff and makes a new node. While imports are
+  applied no older version is read (a self-build makes no reroots there). A
+  batch owns its dictionary, writes to it directly, and gives a =Table= back at
+  the end. It starts by copying the changes of the version it was opened on,
+  so that version still reads as it did.
+- *Room from the start.* The import graph knows how many types and
+  implementations it will add, so the dictionaries can be made that large.
+- *One =Registry= per import, not per type.* =register-typed-type-def= and
+  =add-spelling= collect their tables as =ImplTables= does for the
+  implementations since e10028f. The two can be one record of batches.
+
+=Registry= itself stays immutable. The checker's caches are keyed by its
+identity (=ensure-ground-cache!=, =lowering-caches-for!=), so a registry that
+changed in place would leave wrong answers in them.
+
+** Step 3: names written in place
+
+About 95 MB.
+
+- =bindings= and =fun-metas= are written through a transient from =env-copy= to
+  =finished-env=. A transient copies each trie node once, not once per name.
+  Reads in between go through it as well: =drop-shadowed!= looks a name up
+  before it removes it.
+- =by-qualified-name= makes the qualified name of each import again in every
+  file, though =apply-typed-module= has just made it. It is passed on, or kept
+  per process by module and name.
+- *A choice:* the table by qualified name is only read by =qualified-origin=.
+  If few files look up few names, build it on first use instead. Count first.
+
+** Step 4: the import graph and macros
+
+About 60 MB, and the least certain.
+
+- =spellings-of= makes a string for each name only to find repeats. A tuple of
+  symbols as the key does the same, and an edge without modifiers has no
+  repeats to find.
+- =import-macros= builds and joins lists for each edge. Look at it again after
+  the other steps.
+
+* Expected gain
+
+| after    |      MB | saved |
+|----------+---------+-------|
+| d16ea12  |   5,672 |       |
+| step 1   |  ~5,570 |   100 |
+| step 2   |  ~5,440 |   130 |
+| step 3   |  ~5,345 |    95 |
+| step 4   |  ~5,285 |    60 |
+
+These are estimates from the table of causes, not measurements. The two rounds
+before this one saved 494 and 312 MB, and made a build 2.4% and 1.8% faster. A
+similar share here is about 2% of the time. That is within the noise of a
+short comparison, so allocation is what each step is judged by.
+
+* Checks
+
+For each step:
+
+- Self-build at 1 and 8 workers, byte-identical to the commit before it.
+- The errors of small wrong programs the same as before, with imports that
+  collide, hide, rename and re-export names. A self-build only has imports
+  that work.
+- =install.sh= in a fresh clone, with both suites.
+- Allocation from =BJOC_PHASES=1=, and time over at least four paired runs.
+
+Two rules:
+
+- *Stop* a step that saves less than half of its estimate, or that is slower.
+- A step that changes =Table= or =Names= is also run with the language server's
+  tests (=tests/lsp/smoke.py=) and the REPL's, which keep an environment across
+  inputs and do read older versions.
+
+* Risks
+
+- *A version in between that is read after all.* The batches must be private
+  until they are finished. =(Unique ...)= can check that for the hand-over, as
+  =finished-env= does. The functions that write take =(Lent ...)=, which does
+  not stop a caller from writing to a finished value.
+- *Errors part way.* If applying an import raises, the half-written batch must
+  not reach =recover-with= or the next file.
+- *Order.* =table->map= and the hash tries give the order that reaches the
+  output. Larger dictionaries do not change it, as nothing may iterate a
+  dictionary directly into the output. The 8-worker comparison checks this.
+
+* What is left after this
+
+About 5.3 GB, and 0.3 GB to the goal. Four phases hold 2,981 MB together:
+
+| phase       |  MB |
+|-------------+-----|
+| =check=     | 830 |
+| =emit=      | 810 |
+| =to-ir=     | 798 |
+| =inline=    | 543 |
+
+They are spread thin: earlier traces found no call site above 2.5% of a build.
+The last 0.3 GB is a tenth of them, which more single causes may give.
+
+The goal was first half of e10028f, 3,240 MB. These four would have to shrink
+by about 70% for that, which takes another way of working, such as fewer passes
+over the tree. An IR in flat arrays has been designed and dropped before
+([[file:rejected/flat-ir-design.org][flat-ir-design.org]]). It was given up because allocation has bought little
+speed: 12% less gave builds about 4% faster.
+
+* Open questions
+
+1. Is step 2's batch worth a type of its own in =reroot-table.bjo=, or should
+   the few import tables be plain =MutableMap=s until they are frozen?
+2. =call-context= (62 MB) is left out. Its caches miss because each file has
+   new declaration objects. A key by content could make them hit, but that has
+   not been looked at.
