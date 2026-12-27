@@ -2584,6 +2584,27 @@ def float_sum_failures(listing):
     return len(last), failures
 
 
+def vector_loop_failures(listing):
+    # The `lanes-` functions whose machine code has no 256-bit addition or
+    # comparison.
+    last = {}
+    for text in listing.split("; Assembly listing for method ")[1:]:
+        title = text.split("\n", 1)[0]
+        name = re.search(r":(lanessub\w+)[(\[]", title)
+        if name and "(Tier1)" in title:
+            last[name.group(1)] = text
+    return len(last), [f"{name.replace('sub', '-')} is not made of vector instructions"
+                       for name, text in sorted(last.items())
+                       if not re.search(r"\bv(padd|pcmpgt|cmp\w*pd)\w*\b.*\bymm", text)]
+
+
+def has_avx2():
+    try:
+        return "avx2" in Path("/proc/cpuinfo").read_text()
+    except OSError:
+        return False
+
+
 def run_machine_code_tests():
     # That a loop keeps a sum of doubles in a register. A runtime or a .NET
     # that puts a call in the step of a walk makes such loops four times as
@@ -2592,13 +2613,14 @@ def run_machine_code_tests():
     if os.name == "nt" or os.uname().machine != "x86_64" or not SOURCE.exists():
         return "machine", 0, 0, []
     wanted = SOURCE.read_text().count("(defun (sum-")
+    lanes_wanted = SOURCE.read_text().count("(defun (lanes-") if has_avx2() else 0
     built = subprocess.run(["dotnet", COMPILER_DLL, str(SOURCE)], capture_output=True, text=True)
     if built.returncode != 0:
         return "machine", 1, 1, ["float_sums.bjo does not build: " + built.stdout[-500:]]
     listing = LOG_DIR / "float_sums.asm"
     # With tiers and profiles, as a program runs: the optimizer lays out and
     # inlines by the profile, and has made calls that it does not without one.
-    env = {**os.environ, "DOTNET_TC_CallCountingDelayMs": "0", "DOTNET_JitDisasm": "sumsub*",
+    env = {**os.environ, "DOTNET_TC_CallCountingDelayMs": "0", "DOTNET_JitDisasm": "sumsub* lanessub*",
            "DOTNET_JitStdOutFile": str(listing.resolve())}
     failures = []
     modes = ("dense", "joined", "short")
@@ -2612,8 +2634,13 @@ def run_machine_code_tests():
         failures += [f"{mode}: {f}" for f in wrong]
         if seen != wanted:
             failures.append(f"{mode}: the machine code of {seen} functions was printed, not of {wanted}")
+        if lanes_wanted:
+            seen, wrong = vector_loop_failures(listing.read_text())
+            failures += [f"{mode}: {f}" for f in wrong]
+            if seen != lanes_wanted:
+                failures.append(f"{mode}: the machine code of {seen} vector loops was printed, not of {lanes_wanted}")
     remove_artifacts(SOURCE)
-    return "machine", len(modes) * wanted, len(failures), failures
+    return "machine", len(modes) * (wanted + lanes_wanted), len(failures), failures
 
 
 def run_signal_tests():

@@ -8283,6 +8283,19 @@
     (needed-generic "System.ReadOnlySpan`1" (list (irt fx (record-ref d value)))))
   (def valid-type (needed-generic "System.ReadOnlySpan`1" (list byte-t)))
   (def values {listing (fresh "vvalues" (values-type d)) (:for d drivers)})
+  ;; The driver that walks a `Vec` in blocks, if the loop has one. It is then
+  ;; the only driver. Its values are the block's, and `element` is the vector
+  ;; of them that the body reads.
+  (def blocks
+    (match drivers
+      ((Cons d Nil) #:when (none? (record-ref d dictionary)) (Some d))
+      (_ None)))
+  (def element
+    (match blocks
+      ((Some d)
+       (def vt (vector-of (irt fx (record-ref d value))))
+       (Tuple (fresh "vblock" vt) vt))
+      (None (Tuple 0 int-t))))
   (def valid {listing (fresh "vvalid" valid-type) (:for _ drivers)})
   (def bits {listing (fresh "vbits" int-t) (:for _ drivers)})
   (: (-> int IrExpr))
@@ -8299,7 +8312,8 @@
                 (iarray-empty))))
      (list-append
       {listing (op2 "op_GreaterThanOrEqual" int-t bool-t (cursor slot) (int-lit 0))
-               (:for (Tuple slot _) (record-ref lp cursors))}
+               (:for (Tuple slot _) (record-ref lp cursors))
+               (:when (none? blocks))}
       (list-append
        {listing (match cursors
                   ((Some (Tuple a b))
@@ -8311,21 +8325,22 @@
                   (None different))
                 (:for (Tuple read out cursors) (record-ref lp alias-checks))
                 (:let different (op2 "op_Inequality" obj-t bool-t (lowered read) (lowered out)))}
-       {listing
-        (dict-call (record-ref d dictionary) "contiguous?" (list (lowered (record-ref d seq))) bool-t)
-        (:for d drivers)}))))
+       {listing (dict-call dictionary "contiguous?" (list (lowered (record-ref d seq))) bool-t)
+                (:for d drivers)
+                (:when-let (Some dictionary) (record-ref d dictionary))}))))
   (def spans
     (loop (:for d drivers)
           (:with i 0 (+ i 1))
+          (:when-let (Some dictionary) (record-ref d dictionary))
           (:subloop)
           (:for x (Cons (set-local (list-ref values i)
-                                   (dict-call (record-ref d dictionary)
+                                   (dict-call dictionary
                                               "contiguous-values"
                                               (list (lowered (record-ref d seq)))
                                               (values-type d)))
                         (if (list-contains? masked i)
                             (list (set-local (list-ref valid i)
-                                             (dict-call (record-ref d dictionary)
+                                             (dict-call dictionary
                                                         "contiguous-valid"
                                                         (list (lowered (record-ref d seq)))
                                                         valid-type)))
@@ -8399,6 +8414,9 @@
     (def vt (vector-of elt))
     (match v
       ((VLoad a slot) (load elt (array-start elt (lowered a)) (iadd (cursor slot) at-k)))
+      ((VLoadSpan _ _) #:when (some? blocks)
+       (def (Tuple x xt) element)
+       (local x xt))
       ((VLoadSpan i slot)
        (load elt (span-start "ReadOnlySpan`1" elt (values-of i)) (iadd (cursor slot) at-k)))
       ((VSplat s)
@@ -8687,9 +8705,16 @@
                   (list-append (list (flush) (give-back pool-t at-buffer))
                                (if (some? present) (list (give-back bool-pool-t at-none)) '())))
                 (Tuple body after))))))))
-  (def reduction-body
+  ;; The statements that add one vector to the reductions: its lanes in
+  ;; `only`, or all.
+  (: (-> (Option IrExpr) (List IrExpr)))
+  (defun (reduce only)
     {listing
-     (match (Tuple sum m)
+     (match (Tuple sum
+                   (match (Tuple m only)
+                     ((Tuple (Some a) (Some b)) (Some (op2 "op_BitwiseAnd" int-t int-t a b)))
+                     ((Tuple None b) b)
+                     ((Tuple a None) a)))
        ((Tuple None None)
         (set-local (slot-local slot)
                    (op2 "op_Addition" t t (local (slot-local slot) t) (number t count))))
@@ -8744,7 +8769,7 @@
              (:for (Tuple slot sum _) reductions)
              (:when-let (Some (Tuple s _ tt)) sum)
              (:let t (slot-type slot))})
-  (def body (list-append lane-bits (list-append sink-body reduction-body)))
+  (def body (list-append lane-bits (list-append sink-body (reduce None))))
   (def vectors
     (list-append
      (list (set-local finished
@@ -8759,18 +8784,77 @@
                                 (list-append sink-after reduction-after)
                                 {listing (set-local (slot-local slot) (iadd (cursor slot) done))
                                          (:for (Tuple slot _) (record-ref lp cursors))})))))
+  ;; The loop over the blocks of a `Vec`: for each, its whole vectors, and
+  ;; then what is left of it as the last lanes of one vector. The walk is done
+  ;; after it, so the scalar loop only ends.
+  ;; - A walk shorter than one vector is left to the scalar loop.
+  (: (-> VectorDriver IrExpr))
+  (defun (block-loop d)
+    (def elt (irt fx (record-ref d value)))
+    (def slot (record-ref d cursor))
+    (def ct (slot-type slot))
+    (def walk (local (slot-local slot) ct))
+    (def block (values-of 0))
+    (def (Tuple x xt) element)
+    (def at-n (local n int-t))
+    (: (-> string (List string) IrType (List IrExpr) IrExpr))
+    (defun (helper name params t args)
+      (call t
+            r
+            (needed (resolve-static-method "Bjolang.Runtime.BjoVectors" name params (list elt)))
+            (list->iarray args)))
+    (def left (op2 "op_Subtraction" int-t int-t at-n done))
+    (def last-bits (fresh "vlast" int-t))
+    (def done?
+      (mk bool-t
+          r
+          (ICall (needed (resolve-static-method "BjolangRuntime"
+                                                "vecsubcursorsubdone_QMARK"
+                                                (list "VecCursor`1")
+                                                (list elt)))
+                 (iarray-1 walk))))
+    (def each
+      (list (set-local (list-ref values 0)
+                       (helper "Block" (list "VecCursor`1") (values-type d) (list walk)))
+            (set-local n (span-length (values-type d) block))
+            (set-local finished
+                       (op2 "op_Subtraction"
+                            int-t
+                            int-t
+                            at-n
+                            (op2 "op_BitwiseAnd" int-t int-t at-n (int-lit (- count 1)))))
+            (counted k
+                     done
+                     count
+                     (Cons (set-local x (load elt (span-start "ReadOnlySpan`1" elt block) at-k))
+                           (reduce None)))
+            (when-do
+             (op2 "op_GreaterThan" int-t bool-t at-n done)
+             (Cons (set-local x (helper "Last" (list "ReadOnlySpan`1" "Int32") xt (list block left)))
+                   (Cons (set-local last-bits (helper "LastBits" (list "Int32") int-t (list left)))
+                         (reduce (Some (local last-bits int-t))))))
+            (set-local (slot-local slot) (helper "NextBlock" (list "VecCursor`1") ct (list walk)))))
+    (def blocks-done
+      (while-do
+       (mk bool-t r (IIf done? (mk bool-t r (ILit (CBool #f))) (mk bool-t r (ILit (CBool #t)))))
+       each))
+    (when-do (helper "HasVectors" (list "VecCursor`1") bool-t (list walk))
+             (list-append (list-reverse (box-ref pre)) (Cons blocks-done reduction-after))))
   (when-do (all-of tests)
-           (list-append spans
-                        (list-append (list (set-local n (int-lit 2147483647)))
-                                     (list-append bounds
-                                                  (list-append
-                                                   bitmap-checks
-                                                   (list (when-do (op2 "op_GreaterThanOrEqual"
-                                                                       int-t
-                                                                       bool-t
-                                                                       (local n int-t)
-                                                                       (int-lit count))
-                                                                  vectors))))))))
+           (match blocks
+             ((Some d) (list (block-loop d)))
+             (None
+              (list-append spans
+                           (list-append (list (set-local n (int-lit 2147483647)))
+                                        (list-append bounds
+                                                     (list-append
+                                                      bitmap-checks
+                                                      (list (when-do (op2 "op_GreaterThanOrEqual"
+                                                                          int-t
+                                                                          bool-t
+                                                                          (local n int-t)
+                                                                          (int-lit count))
+                                                                     vectors))))))))))
 
 ;; The module `key` of the program `decls`: its values' fields and static
 ;; constructor, its functions lowered, and a line per declaration not

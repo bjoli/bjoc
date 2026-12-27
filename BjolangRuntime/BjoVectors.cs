@@ -12,6 +12,7 @@
  */
 
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 
 namespace Bjolang.Runtime;
@@ -63,5 +64,60 @@ public static class BjoVectors
             var lanes = Vector256.Create(1, 2, 4, 8, 16, 32, 64, 128);
             return Vector256.Equals(Vector256.Create(bits) & lanes, lanes).As<int, T>();
         }
+    }
+
+    // A vector loop over a `Vec` goes block by block: the whole vectors of the
+    // block, then the elements that are left of it as the last lanes of one
+    // more vector, under a mask. Everything is inlined, with no call: a call
+    // would put the sums in memory.
+
+    /// <summary>
+    /// The elements from the cursor to the end of its leaf. Empty only when the
+    /// walk is done.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static ReadOnlySpan<T> Block<T>(global::BjolangRuntime.VecCursor<T> cursor) => cursor.Block;
+
+    /// <summary>
+    /// Whether the walk has a whole vector ahead, or more than one leaf. For
+    /// a vec of a few elements the scalar loop is faster: setting up the
+    /// vectors took 5 to 9 ns.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool HasVectors<T>(global::BjolangRuntime.VecCursor<T> cursor) =>
+        cursor.Block.Length >= Vector256<T>.Count || cursor.HasMoreBlocks;
+
+    /// <summary>The cursor on the first element after <see cref="Block"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static global::BjolangRuntime.VecCursor<T> NextBlock<T>(global::BjolangRuntime.VecCursor<T> cursor) =>
+        cursor.NextBlock();
+
+    /// <summary>
+    /// The last <paramref name="count"/> elements of <paramref name="block"/>
+    /// in the last lanes. The other lanes are unspecified.
+    /// </summary>
+    /// <remarks>
+    /// <paramref name="count"/> is less than a vector's, and it is all of the
+    /// block when the block is shorter than a vector.
+    /// </remarks>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Vector256<T> Last<T>(ReadOnlySpan<T> block, int count)
+    {
+        ref T start = ref MemoryMarshal.GetReference(block);
+        if (block.Length >= Vector256<T>.Count)
+            return Vector256.LoadUnsafe(ref start, (nuint)(block.Length - Vector256<T>.Count));
+        Vector256<T> lanes = default;
+        ref T to = ref Unsafe.Add(ref Unsafe.As<Vector256<T>, T>(ref lanes), Vector256<T>.Count - count);
+        for (int i = 0; i < count; i++) Unsafe.Add(ref to, i) = Unsafe.Add(ref start, i);
+        return lanes;
+    }
+
+    /// <summary>The bits of the last <paramref name="count"/> lanes, as
+    /// <see cref="Lanes"/> takes them.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int LastBits<T>(int count)
+    {
+        int lanes = Vector256<T>.Count;
+        return ((1 << count) - 1) << (lanes - count);
     }
 }

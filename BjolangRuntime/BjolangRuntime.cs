@@ -896,6 +896,27 @@ public static partial class BjolangRuntime {
             return NextLeaf(_list, _rest);
         }
 
+        /// The elements from this one to the last that the walk takes of the
+        /// leaf. Empty only when the walk is done.
+        public ReadOnlySpan<T> Block {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => new(_items, I, -(int)(_span >> 32));
+        }
+
+        /// Whether the walk goes on after `Block`.
+        public bool HasMoreBlocks {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => NextIndex < Stop;
+        }
+
+        /// The cursor after `Block`, for a vector loop.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public VecCursor<T> NextBlock() {
+            if (NextIndex < Stop) return NextLeaf(_list, _rest);
+            var end = I - (int)(_span >> 32);
+            return new VecCursor<T>(_items, Pair(end, 0), _list, _rest);
+        }
+
         /// The cursor on element `NextIndex` of `rest`, the first of a leaf,
         /// with the part of the leaf that the walk up to `Stop` takes.
         ///
