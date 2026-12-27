@@ -227,6 +227,12 @@ internal sealed class Branch31<T> : Node<T> { public T[] Data = null!; public Ch
 [StructLayout(LayoutKind.Sequential), NonUserCode]
 internal sealed class Branch32<T> : Node<T> { public T[] Data = null!; public Children32<T> Children; }
 
+// The allocations are split by size. A method that is compiled loads every class
+// it names, and there is a set of them for each T: one switch over all 32 sizes
+// took over 1 ms of a program's first use of a map, for each type of entry.
+// - The first compilation of a method inlines nothing, so a group's classes are
+//   loaded when a node of its size is made.
+// - The optimized one, on another thread, inlines the groups: no call is added.
 [NonUserCode]
 internal static class Alloc<T>
 {
@@ -240,10 +246,24 @@ internal static class Alloc<T>
         2 => new Leaf2<T> { Meta = meta, Map = map },
         3 => new Leaf3<T> { Meta = meta, Map = map },
         4 => new Leaf4<T> { Meta = meta, Map = map },
+        <= 8 => Leaf5To8(size, meta, map),
+        <= 16 => Leaf9To16(size, meta, map),
+        _ => Leaf17To32(size, meta, map)
+    };
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Node<T> Leaf5To8(int size, ulong meta, ulong map) => size switch
+    {
         5 => new Leaf5<T> { Meta = meta, Map = map },
         6 => new Leaf6<T> { Meta = meta, Map = map },
         7 => new Leaf7<T> { Meta = meta, Map = map },
         8 => new Leaf8<T> { Meta = meta, Map = map },
+        _ => throw new ArgumentOutOfRangeException(nameof(size))
+    };
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Node<T> Leaf9To16(int size, ulong meta, ulong map) => size switch
+    {
         9 => new Leaf9<T> { Meta = meta, Map = map },
         10 => new Leaf10<T> { Meta = meta, Map = map },
         11 => new Leaf11<T> { Meta = meta, Map = map },
@@ -252,6 +272,12 @@ internal static class Alloc<T>
         14 => new Leaf14<T> { Meta = meta, Map = map },
         15 => new Leaf15<T> { Meta = meta, Map = map },
         16 => new Leaf16<T> { Meta = meta, Map = map },
+        _ => throw new ArgumentOutOfRangeException(nameof(size))
+    };
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Node<T> Leaf17To32(int size, ulong meta, ulong map) => size switch
+    {
         17 => new Leaf17<T> { Meta = meta, Map = map },
         18 => new Leaf18<T> { Meta = meta, Map = map },
         19 => new Leaf19<T> { Meta = meta, Map = map },
@@ -277,10 +303,24 @@ internal static class Alloc<T>
         2 => new Branch2<T> { Meta = meta, Map = map },
         3 => new Branch3<T> { Meta = meta, Map = map },
         4 => new Branch4<T> { Meta = meta, Map = map },
+        <= 8 => Branch5To8(size, meta, map),
+        <= 16 => Branch9To16(size, meta, map),
+        _ => Branch17To32(size, meta, map)
+    };
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Node<T> Branch5To8(int size, ulong meta, ulong map) => size switch
+    {
         5 => new Branch5<T> { Meta = meta, Map = map },
         6 => new Branch6<T> { Meta = meta, Map = map },
         7 => new Branch7<T> { Meta = meta, Map = map },
         8 => new Branch8<T> { Meta = meta, Map = map },
+        _ => throw new ArgumentOutOfRangeException(nameof(size))
+    };
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Node<T> Branch9To16(int size, ulong meta, ulong map) => size switch
+    {
         9 => new Branch9<T> { Meta = meta, Map = map },
         10 => new Branch10<T> { Meta = meta, Map = map },
         11 => new Branch11<T> { Meta = meta, Map = map },
@@ -289,6 +329,12 @@ internal static class Alloc<T>
         14 => new Branch14<T> { Meta = meta, Map = map },
         15 => new Branch15<T> { Meta = meta, Map = map },
         16 => new Branch16<T> { Meta = meta, Map = map },
+        _ => throw new ArgumentOutOfRangeException(nameof(size))
+    };
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Node<T> Branch17To32(int size, ulong meta, ulong map) => size switch
+    {
         17 => new Branch17<T> { Meta = meta, Map = map },
         18 => new Branch18<T> { Meta = meta, Map = map },
         19 => new Branch19<T> { Meta = meta, Map = map },
