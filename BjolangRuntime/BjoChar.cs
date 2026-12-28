@@ -33,10 +33,19 @@ public readonly record struct BjoChar : IComparable<BjoChar>, IComparisonOperato
     {
         if (!Rune.IsValid(codePoint))
         {
-            throw new ArgumentOutOfRangeException(nameof(codePoint), $"Invalid Unicode scalar value: 0x{codePoint:X}");
+            throw Invalid(codePoint);
         }
         Value = codePoint;
     }
+
+    /// <summary>The exception of a code point that is not a scalar value.</summary>
+    /// <remarks>
+    /// Made here and not in the constructor, which is inlined into loops: the
+    /// message there took stack space that each round had to clear.
+    /// </remarks>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static ArgumentOutOfRangeException Invalid(uint codePoint) =>
+        new(nameof(codePoint), $"Invalid Unicode scalar value: 0x{codePoint:X}");
 
     /// <summary>The scalar that BjoString's operations return.</summary>
     /// <remarks>
