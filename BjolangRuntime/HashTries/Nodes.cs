@@ -32,6 +32,7 @@ internal static class Kinds
     public const byte Leaf = 0;
     public const byte Branch = 1;
     public const byte Collision = 2;
+    public const byte Small = 3;
 }
 
 [NonUserCode]

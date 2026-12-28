@@ -273,6 +273,29 @@ public static class StringTests
         var unchanged = U("abc");
         Check.True(ReferenceEquals(unchanged.Bytes, unchanged.Replace(U("z"), U("y")).Bytes), "no hit, no copy");
         Check.Equal("bb", U("aaaa").Replace(U("aa"), U("b")).ToString(), "non-overlapping");
+
+        // Boundary lengths across scalar, Vector128, Vector256, short/long cutoff (128), and GrowInts (> 256 matches).
+        int[] lengths = [1, 2, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 400, 600];
+        var sepComma = U(",");
+        foreach (int len in lengths)
+        {
+            string allSep = new(',', len);
+            Check.SequenceEqual(allSep.Split(','), U(allSep).Split(sepComma).Select(p => p.ToString()), $"all-sep len={len}");
+            string noSep = new('a', len);
+            var noSepU = U(noSep);
+            var noSepRes = noSepU.Split(sepComma);
+            Check.Equal(1, noSepRes.Length, $"no-sep count len={len}");
+            Check.True(ReferenceEquals(noSepU.Bytes, noSepRes[0].Bytes), $"no-sep returns self len={len}");
+
+            // Alternating 1-byte ASCII and varying field lengths across every SIMD/stack boundary.
+            var sb = new StringBuilder(len);
+            for (int k = 0; k < len; k++)
+            {
+                sb.Append((k % 5 == 0 || k == len - 1 || k == 0) ? ',' : (char)('a' + (k % 26)));
+            }
+            string mixed = sb.ToString();
+            Check.SequenceEqual(mixed.Split(','), U(mixed).Split(sepComma).Select(p => p.ToString()), $"mixed len={len}");
+        }
     }
 
     [Test]
@@ -316,6 +339,20 @@ public static class StringTests
         Check.Equal("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ",
                     U("abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz").ToUpperInvariant().ToString(),
                     "long ASCII");
+
+        // Width-changing scalars: Ⱥ (2B -> 3B ⱥ), İ (2B -> 1B i), ı (2B -> 1B I), astral Deseret (4B), and unchanged long non-ASCII.
+        string expand = new('Ⱥ', 120);
+        Check.Equal(Runes(expand.EnumerateRunes().Select(Rune.ToLowerInvariant)), U(expand).ToLowerInvariant().ToString(), "expanding 2B->3B");
+        string shrink = new string('İ', 80) + " " + new string('ı', 80);
+        Check.Equal(Runes(shrink.EnumerateRunes().Select(Rune.ToLowerInvariant)), U(shrink).ToLowerInvariant().ToString(), "shrinking lower");
+        Check.Equal(Runes(shrink.EnumerateRunes().Select(Rune.ToUpperInvariant)), U(shrink).ToUpperInvariant().ToString(), "shrinking upper");
+        var unchangedNonAscii = U(string.Concat(Enumerable.Repeat("αθήνα привет 東京 😀 ", 40)));
+        Check.True(ReferenceEquals(unchangedNonAscii.Bytes, unchangedNonAscii.ToLowerInvariant().Bytes), "unchanged non-ascii returns self");
+        string lateChange = string.Concat(Enumerable.Repeat("αθήνα привет 東京 ", 30)) + "HELLO world " + "ПРИВЕТ";
+        Check.Equal(Runes(lateChange.EnumerateRunes().Select(Rune.ToLowerInvariant)), U(lateChange).ToLowerInvariant().ToString(), "late change mixed");
+        string astralCase = "𐐀𐐨😀𐐁";
+        Check.Equal(Runes(astralCase.EnumerateRunes().Select(Rune.ToLowerInvariant)), U(astralCase).ToLowerInvariant().ToString(), "astral lower");
+        Check.Equal(Runes(astralCase.EnumerateRunes().Select(Rune.ToUpperInvariant)), U(astralCase).ToUpperInvariant().ToString(), "astral upper");
     }
 
     [Test]

@@ -134,8 +134,82 @@ def spelling(r):
     return " ".join(known) + "\n" + " ".join(misspelled(r.choice(known)) for _ in range(20))
 
 
+def orderbook(r):
+    lines = []
+    next_id = 1
+    mid = 1000
+    for step in range(15000):
+        if step % 20 == 0:
+            mid = max(950, min(1050, mid + r.choice((-1, 0, 1))))
+        if next_id > 50 and r.random() < 0.24:
+            lo = max(1, next_id - 400)
+            lines.append(f"C {r.randrange(lo, next_id)}")
+        elif r.random() < 0.5:
+            price = mid + r.randrange(-15, 4)
+            lines.append(f"B {next_id} {price} {r.randrange(1, 51)}")
+            next_id += 1
+        else:
+            price = mid + r.randrange(-3, 16)
+            lines.append(f"S {next_id} {price} {r.randrange(1, 51)}")
+            next_id += 1
+    return "\n".join(lines)
+
+
+def interp(r):
+    return "\n".join([
+        "(begin",
+        "  (def fib (fn (n) (if (<= n 1) n (+ (fib (- n 1)) (fib (- n 2))))))",
+        "  (def range (fn (lo hi) (if (>= lo hi) nil (cons lo (range (+ lo 1) hi)))))",
+        "  (def map (fn (f xs) (if (null? xs) nil (cons (f (car xs)) (map f (cdr xs))))))",
+        "  (def filter (fn (p xs)",
+        "    (if (null? xs) nil",
+        "      (if (p (car xs))",
+        "        (cons (car xs) (filter p (cdr xs)))",
+        "        (filter p (cdr xs))))))",
+        "  (def foldl (fn (f acc xs)",
+        "    (if (null? xs) acc (foldl f (f acc (car xs)) (cdr xs)))))",
+        "  (def make-adder (fn (k) (fn (x) (+ x k))))",
+        "  (def compose (fn (f g) (fn (x) (f (g x)))))",
+        "  (def make-tree (fn (d v)",
+        "    (if (= d 0) v (cons (make-tree (- d 1) (+ (* v 2) 1)) (make-tree (- d 1) (+ (* v 2) 2))))))",
+        "  (def sum-tree (fn (t)",
+        "    (if (pair? t) (+ (sum-tree (car t)) (sum-tree (cdr t))) t)))",
+        "  (def add7 (make-adder 7))",
+        "  (def transform (compose add7 (fn (x) (* x 3))))",
+        "  (def xs (range 1 301))",
+        "  (def evens (filter (fn (x) (= (* (/ x 2) 2) x)) xs))",
+        "  (def total (foldl (fn (a b) (+ a b)) 0 (map transform evens)))",
+        "  (+ (+ (fib 16) total) (sum-tree (make-tree 11 1))))",
+    ])
+
+
+def unicode(r):
+    # Mix of Latin with diacritics & combining marks, Greek, Cyrillic, CJK, and emoji.
+    latin = ["smörgås", "ångström", "överflöd", "kärlek", "blåbär", "äpple", "sjö", "trädgård",
+             "café", "naïve", "résumé", "über", "schön", "a\u030anga", "o\u0308ra", "e\u0301cole"]
+    greek = ["αθήνα", "λόγος", "κόσμος", "ψυχή", "φιλοσοφία", "σοφία", "θάλασσα", "ουρανός",
+             "ημέρα", "νύχτα", "χρόνος", "μύθος"]
+    cyrillic = ["привет", "москва", "книга", "звезда", "время", "дорога", "солнце", "город",
+                "река", "лес", "зима", "весна"]
+    cjk = ["東京", "京都", "大阪", "日本語", "図書館", "新幹線", "さくら", "花火", "山川", "青空"]
+    emoji = ["😀", "🚀", "🇸🇪", "👨\u200d👩\u200d👧\u200d👦", "👍🏽", "🎉🔥", "☕️"]
+    stems = latin + greek + cyrillic + cjk + emoji
+    vocab = list(stems)
+    while len(vocab) < 250:
+        a, b = r.choice(latin + greek + cyrillic), r.choice(latin + cjk + emoji)
+        vocab.append(a + "-" + b)
+    words_out = []
+    for w in r.choices(vocab, weights=[1 / (k + 1) for k in range(len(vocab))], k=8000):
+        # Uppercase some words so case-lowering works across Latin, Greek, and Cyrillic.
+        if r.random() < 0.25:
+            w = w.upper()
+        words_out.append(w)
+    return " ".join(words_out)
+
+
 os.makedirs(OUT, exist_ok=True)
 for make in (grid, ranges, circuits, calculator, digits, columns, paths, instructions, updates,
-             words, orders, formulas, life, route, machine, clusters, queens, collatz, spelling):
+             words, orders, formulas, life, route, machine, clusters, queens, collatz, spelling,
+             orderbook, interp, unicode):
     with open(os.path.join(OUT, make.__name__ + ".txt"), "w") as f:
         f.write(make(random.Random(2025)) + "\n")

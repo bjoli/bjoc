@@ -12,8 +12,10 @@
  */
 
 using System.Buffers;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Text;
 
 namespace BjoString;
@@ -281,29 +283,182 @@ public readonly partial struct Utf8String
     /// </summary>
     public Utf8String[] Split(Utf8String separator)
     {
-        var sep = separator.AsSpan();
-        if (sep.IsEmpty) return [this];
-        var text = AsSpan();
-        if (text.IsEmpty) return [default];
+        byte[]? sepBytes = separator._bytes;
+        if (sepBytes is null) return [this];
+        byte[]? bytes = _bytes;
+        if (bytes is null) return [default];
+        if (sepBytes.Length != 1) return SplitMulti(bytes, sepBytes);
 
+        byte sb = sepBytes[0];
+        int len = bytes.Length;
+        if (len > 128) return SplitByteLong(bytes, sb);
+
+        // Short single-byte split (<= 128 bytes): all match offsets fit in a
+        // 128-byte stack buffer, avoiding ArrayPool and try/finally overhead.
+        ref byte src = ref MemoryMarshal.GetArrayDataReference(bytes);
+        Span<byte> posBuf = stackalloc byte[128];
+        ref byte posRef = ref MemoryMarshal.GetReference(posBuf);
+        int count = 0;
+        int i = 0;
+
+        if (Vector256.IsHardwareAccelerated && len >= Vector256<byte>.Count)
+        {
+            var vsep = Vector256.Create(sb);
+            int limit = len - Vector256<byte>.Count;
+            for (; i <= limit; i += Vector256<byte>.Count)
+            {
+                uint mask = Vector256.Equals(Vector256.LoadUnsafe(ref src, (nuint)i), vsep).ExtractMostSignificantBits();
+                while (mask != 0)
+                {
+                    Unsafe.Add(ref posRef, count++) = (byte)(i + BitOperations.TrailingZeroCount(mask));
+                    mask &= mask - 1;
+                }
+            }
+        }
+        if (Vector128.IsHardwareAccelerated && len - i >= Vector128<byte>.Count)
+        {
+            var vsep = Vector128.Create(sb);
+            int limit = len - Vector128<byte>.Count;
+            for (; i <= limit; i += Vector128<byte>.Count)
+            {
+                uint mask = Vector128.Equals(Vector128.LoadUnsafe(ref src, (nuint)i), vsep).ExtractMostSignificantBits();
+                while (mask != 0)
+                {
+                    Unsafe.Add(ref posRef, count++) = (byte)(i + BitOperations.TrailingZeroCount(mask));
+                    mask &= mask - 1;
+                }
+            }
+        }
+        for (; i < len; i++)
+        {
+            if (Unsafe.Add(ref src, (nint)(uint)i) == sb)
+            {
+                Unsafe.Add(ref posRef, count++) = (byte)i;
+            }
+        }
+
+        if (count == 0) return [this];
+        var fields = new Utf8String[count + 1];
+        ref Utf8String dstFields = ref MemoryMarshal.GetArrayDataReference(fields);
+        int start = 0;
+        for (int n = 0; n < count; n++)
+        {
+            int end = Unsafe.Add(ref posRef, n);
+            int flen = end - start;
+            if (flen > 0)
+            {
+                Unsafe.Add(ref dstFields, n) = CopyFieldShort(ref src, start, flen);
+            }
+            start = end + 1;
+        }
+        int tail = len - start;
+        if (tail > 0)
+        {
+            Unsafe.Add(ref dstFields, count) = CopyFieldShort(ref src, start, tail);
+        }
+        return fields;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private Utf8String[] SplitByteLong(byte[] bytes, byte sep)
+    {
+        Span<int> stackIdx = stackalloc int[256];
+        int[]? rented = null;
+        Span<int> positions = stackIdx;
+        int count = 0;
+        int len = bytes.Length;
+        ref byte src = ref MemoryMarshal.GetArrayDataReference(bytes);
+        int i = 0;
+
+        try
+        {
+            if (Vector256.IsHardwareAccelerated)
+            {
+                var vsep = Vector256.Create(sep);
+                int limit = len - Vector256<byte>.Count;
+                for (; i <= limit; i += Vector256<byte>.Count)
+                {
+                    uint mask = Vector256.Equals(Vector256.LoadUnsafe(ref src, (nuint)i), vsep).ExtractMostSignificantBits();
+                    if (mask != 0)
+                    {
+                        if (count + 32 > positions.Length) positions = Utf8Ops.GrowInts(positions, ref rented);
+                        ref int posRef = ref MemoryMarshal.GetReference(positions);
+                        do
+                        {
+                            Unsafe.Add(ref posRef, count++) = i + BitOperations.TrailingZeroCount(mask);
+                            mask &= mask - 1;
+                        } while (mask != 0);
+                    }
+                }
+            }
+            else if (Vector128.IsHardwareAccelerated)
+            {
+                var vsep = Vector128.Create(sep);
+                int limit = len - Vector128<byte>.Count;
+                for (; i <= limit; i += Vector128<byte>.Count)
+                {
+                    uint mask = Vector128.Equals(Vector128.LoadUnsafe(ref src, (nuint)i), vsep).ExtractMostSignificantBits();
+                    if (mask != 0)
+                    {
+                        if (count + 16 > positions.Length) positions = Utf8Ops.GrowInts(positions, ref rented);
+                        ref int posRef = ref MemoryMarshal.GetReference(positions);
+                        do
+                        {
+                            Unsafe.Add(ref posRef, count++) = i + BitOperations.TrailingZeroCount(mask);
+                            mask &= mask - 1;
+                        } while (mask != 0);
+                    }
+                }
+            }
+            for (; i < len; i++)
+            {
+                if (Unsafe.Add(ref src, (nint)(uint)i) == sep)
+                {
+                    if (count == positions.Length) positions = Utf8Ops.GrowInts(positions, ref rented);
+                    positions[count++] = i;
+                }
+            }
+
+            if (count == 0) return [this];
+            var fields = new Utf8String[count + 1];
+            ref Utf8String dstFields = ref MemoryMarshal.GetArrayDataReference(fields);
+            ref int pRef = ref MemoryMarshal.GetReference(positions);
+            int start = 0;
+            for (int n = 0; n < count; n++)
+            {
+                int end = Unsafe.Add(ref pRef, n);
+                int flen = end - start;
+                if (flen > 0)
+                {
+                    Unsafe.Add(ref dstFields, n) = CopyField(ref src, start, flen);
+                }
+                start = end + 1;
+            }
+            int tail = len - start;
+            if (tail > 0)
+            {
+                Unsafe.Add(ref dstFields, count) = CopyField(ref src, start, tail);
+            }
+            return fields;
+        }
+        finally
+        {
+            if (rented is not null) ArrayPool<int>.Shared.Return(rented);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private Utf8String[] SplitMulti(byte[] bytes, byte[] sepBytes)
+    {
+        ReadOnlySpan<byte> text = bytes;
+        ReadOnlySpan<byte> sep = sepBytes;
         Span<int> stackIdx = stackalloc int[128];
         int[]? rented = null;
         Span<int> positions = stackIdx;
         int count = 0;
         int pos = 0;
-        if (sep.Length == 1)
-        {
-            byte sb = sep[0];
-            while (true)
-            {
-                int k = text[pos..].IndexOf(sb);
-                if (k < 0) break;
-                if (count == positions.Length) positions = Utf8Ops.GrowInts(positions, ref rented);
-                positions[count++] = pos + k;
-                pos += k + 1;
-            }
-        }
-        else
+
+        try
         {
             while (true)
             {
@@ -313,38 +468,92 @@ public readonly partial struct Utf8String
                 positions[count++] = pos + k;
                 pos += k + sep.Length;
             }
-        }
 
-        try
-        {
             if (count == 0) return [this];
             var fields = new Utf8String[count + 1];
-            ref byte src = ref MemoryMarshal.GetArrayDataReference(_bytes!);
+            ref byte src = ref MemoryMarshal.GetArrayDataReference(bytes);
+            ref Utf8String dstFields = ref MemoryMarshal.GetArrayDataReference(fields);
+            ref int pRef = ref MemoryMarshal.GetReference(positions);
             int start = 0;
             for (int n = 0; n < count; n++)
             {
-                int end = positions[n];
+                int end = Unsafe.Add(ref pRef, n);
                 int flen = end - start;
                 if (flen > 0)
                 {
-                    var arr = Utf8Ops.AllocBytes(flen);
-                    Unsafe.CopyBlockUnaligned(ref MemoryMarshal.GetArrayDataReference(arr), ref Unsafe.Add(ref src, (nint)(uint)start), (uint)flen);
-                    fields[n] = new(arr);
+                    Unsafe.Add(ref dstFields, n) = CopyField(ref src, start, flen);
                 }
                 start = end + sep.Length;
             }
             int tail = text.Length - start;
             if (tail > 0)
             {
-                var arr = Utf8Ops.AllocBytes(tail);
-                Unsafe.CopyBlockUnaligned(ref MemoryMarshal.GetArrayDataReference(arr), ref Unsafe.Add(ref src, (nint)(uint)start), (uint)tail);
-                fields[count] = new(arr);
+                Unsafe.Add(ref dstFields, count) = CopyField(ref src, start, tail);
             }
             return fields;
         }
         finally
         {
             if (rented is not null) ArrayPool<int>.Shared.Return(rented);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Utf8String CopyFieldShort(ref byte src, int start, int flen)
+    {
+        ref byte s = ref Unsafe.Add(ref src, (nint)(uint)start);
+        if (flen == 1)
+        {
+            byte b = s;
+            if (b < 128) return new(AsciiSingletons[b]);
+        }
+        var arr = new byte[flen];
+        CopySmallOrBlock(ref MemoryMarshal.GetArrayDataReference(arr), ref s, flen);
+        return new(arr);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Utf8String CopyField(ref byte src, int start, int flen)
+    {
+        ref byte s = ref Unsafe.Add(ref src, (nint)(uint)start);
+        if (flen == 1)
+        {
+            byte b = s;
+            if (b < 128) return new(AsciiSingletons[b]);
+        }
+        var arr = Utf8Ops.AllocBytes(flen);
+        CopySmallOrBlock(ref MemoryMarshal.GetArrayDataReference(arr), ref s, flen);
+        return new(arr);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void CopySmallOrBlock(ref byte dst, ref byte s, int flen)
+    {
+        if (flen <= 16)
+        {
+            if (flen >= 8)
+            {
+                Unsafe.WriteUnaligned(ref dst, Unsafe.ReadUnaligned<ulong>(ref s));
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, flen - 8), Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref s, flen - 8)));
+            }
+            else if (flen >= 4)
+            {
+                Unsafe.WriteUnaligned(ref dst, Unsafe.ReadUnaligned<uint>(ref s));
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, flen - 4), Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref s, flen - 4)));
+            }
+            else if (flen >= 2)
+            {
+                Unsafe.WriteUnaligned(ref dst, Unsafe.ReadUnaligned<ushort>(ref s));
+                Unsafe.Add(ref dst, flen - 1) = Unsafe.Add(ref s, flen - 1);
+            }
+            else
+            {
+                dst = s;
+            }
+        }
+        else
+        {
+            Unsafe.CopyBlockUnaligned(ref dst, ref s, (uint)flen);
         }
     }
 

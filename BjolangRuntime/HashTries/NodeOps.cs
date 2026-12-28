@@ -51,9 +51,33 @@ public static class NodeOps
         MemoryMarshal.CreateSpan(ref Unsafe.As<Children1<T>, Node<T>>(ref Unsafe.As<Branch1<T>>(n).Children),
             SizeOf(n));
 
+    private const int SmallCopyLimit = 8;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsInlineLeaf(byte kind) => kind == Kinds.Leaf || kind == Kinds.Small;
+
+    /// <summary>
+    ///     Copies elements with an inline loop when small so the JIT emits inline
+    ///     write barriers instead of calling Buffer.BulkMoveWithWriteBarrier.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void CopyElements<T>(ReadOnlySpan<T> src, Span<T> dst)
+    {
+        var len = src.Length;
+        if (len <= SmallCopyLimit)
+        {
+            ref var s = ref MemoryMarshal.GetReference(src);
+            ref var d = ref MemoryMarshal.GetReference(dst);
+            for (var i = 0; i < len; i++)
+                Unsafe.Add(ref d, i) = Unsafe.Add(ref s, i);
+            return;
+        }
+        src.CopyTo(dst);
+    }
+
     private static Span<T> ElementSpan<T>(Node<T> n) => KindOf(n) switch
     {
-        Kinds.Leaf => LeafElements(n),
+        Kinds.Leaf or Kinds.Small => LeafElements(n),
         Kinds.Branch => BranchElements(n),
         _ => Unsafe.As<CollisionNode<T>>(n).Data
     };
@@ -61,9 +85,9 @@ public static class NodeOps
     private static T[] Inserted<T>(ReadOnlySpan<T> xs, int i, T x)
     {
         var r = new T[xs.Length + 1];
-        xs[..i].CopyTo(r);
+        CopyElements<T>(xs[..i], r);
         r[i] = x;
-        xs[i..].CopyTo(r.AsSpan(i + 1));
+        CopyElements<T>(xs[i..], r.AsSpan(i + 1));
         return r;
     }
 
@@ -71,8 +95,8 @@ public static class NodeOps
     {
         if (xs.Length == 1) return [];
         var r = new T[xs.Length - 1];
-        xs[..i].CopyTo(r);
-        xs[(i + 1)..].CopyTo(r.AsSpan(i));
+        CopyElements<T>(xs[..i], r);
+        CopyElements<T>(xs[(i + 1)..], r.AsSpan(i));
         return r;
     }
 
@@ -81,7 +105,7 @@ public static class NodeOps
     {
         if (xs.Length == 0) return Alloc<T>.Empty;
         var leaf = Alloc<T>.Leaf(xs.Length, MetaOf(xs.Length, Kinds.Leaf, owner), map);
-        xs.CopyTo(LeafElements(leaf));
+        CopyElements<T>(xs, LeafElements(leaf));
         return leaf;
     }
 
@@ -105,19 +129,21 @@ public static class NodeOps
     public static int Kind<T>(Node<T> n) => KindOf(n);
 
     /// <summary>The number of elements in the node itself.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int Size<T>(Node<T> n) => KindOf(n) switch
     {
-        Kinds.Leaf => SizeOf(n),
+        Kinds.Leaf or Kinds.Small => SizeOf(n),
         Kinds.Branch => BranchElements(n).Length,
         _ => Unsafe.As<CollisionNode<T>>(n).Data.Length
     };
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int ChildCount<T>(Node<T> n) => KindOf(n) == Kinds.Branch ? SizeOf(n) : 0;
 
     /// <summary>The node's element `i`.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static T Element<T>(Node<T> n, int i) =>
-        KindOf(n) == Kinds.Leaf ? LeafElements(n)[i] : ArrayOf(n)[i];
+        IsInlineLeaf(KindOf(n)) ? LeafElements(n)[i] : ArrayOf(n)[i];
 
     private static T[] ArrayOf<T>(Node<T> n) =>
         KindOf(n) == Kinds.Branch ? BranchElements(n) : Unsafe.As<CollisionNode<T>>(n).Data;
@@ -219,7 +245,10 @@ public static class NodeOps
             var y = kind == Kinds.Leaf
                 ? Unsafe.Add(ref Unsafe.As<Elements1<(TK, TV)>, (TK, TV)>(ref Unsafe.As<Leaf1<(TK, TV)>>(n).Data), i)
                 : Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(BranchElements(n)), i);
-            return comparer.Equals(y.Item1, key) ? -4 - i : Clash;
+            var eq = ReferenceEquals(comparer, EqualityComparer<TK>.Default)
+                ? EqualityComparer<TK>.Default.Equals(y.Item1, key)
+                : comparer.Equals(y.Item1, key);
+            return eq ? -4 - i : Clash;
         }
 
         var children = (uint)(map >> 32);
@@ -235,11 +264,78 @@ public static class NodeOps
     {
         var i = -4 - code;
         var kind = KindOf(n);
-        if (kind == Kinds.Leaf)
+        if (IsInlineLeaf(kind))
             return Unsafe.Add(ref Unsafe.As<Elements1<(TK, TV)>, (TK, TV)>(ref Unsafe.As<Leaf1<(TK, TV)>>(n).Data), i)
                 .Item2;
         var data = kind == Kinds.Branch ? BranchElements(n) : Unsafe.As<CollisionNode<(TK, TV)>>(n).Data;
         return Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(data), i).Item2;
+    }
+
+    // ---------------------------------------------------------------------------
+    // Small flat map nodes (1..8 entries, linear scan, no hashing)
+    // ---------------------------------------------------------------------------
+
+    /// <summary>Index of `key` in a Small node, or -1 if absent. Does not hash `key`.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int SmallFindKey<TK, TV>(Node<(TK, TV)> n, TK key, IEqualityComparer<TK> comparer)
+    {
+        var len = SizeOf(n);
+        ref var first = ref Unsafe.As<Elements1<(TK, TV)>, (TK, TV)>(ref Unsafe.As<Leaf1<(TK, TV)>>(n).Data);
+        if (ReferenceEquals(comparer, EqualityComparer<TK>.Default))
+        {
+            for (var i = 0; i < len; i++)
+                if (EqualityComparer<TK>.Default.Equals(Unsafe.Add(ref first, i).Item1, key))
+                    return i;
+            return -1;
+        }
+        for (var i = 0; i < len; i++)
+            if (comparer.Equals(Unsafe.Add(ref first, i).Item1, key))
+                return i;
+        return -1;
+    }
+
+    /// <summary>A Small node of one element.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Node<T> SmallSingle<T>(T x, long owner)
+    {
+        var leaf = Alloc<T>.Leaf(1, MetaOf(1, Kinds.Small, owner), 0);
+        LeafElements(leaf)[0] = x;
+        return leaf;
+    }
+
+    /// <summary>A Small node of the first `count` elements of `elements` (or Empty if 0).</summary>
+    public static Node<T> SmallOf<T>(T[] elements, int count, long owner)
+    {
+        if (count == 0) return Alloc<T>.Empty;
+        var leaf = Alloc<T>.Leaf(count, MetaOf(count, Kinds.Small, owner), 0);
+        CopyElements<T>(elements.AsSpan(0, count), LeafElements(leaf));
+        return leaf;
+    }
+
+    /// <summary>A Small node with `x` appended (requires current size &lt; 32).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Node<T> SmallWithElement<T>(Node<T> n, T x, long owner)
+    {
+        var old = LeafElements(n);
+        var size = old.Length + 1;
+        var leaf = Alloc<T>.Leaf(size, MetaOf(size, Kinds.Small, owner), 0);
+        var dst = LeafElements(leaf);
+        CopyElements<T>(old, dst);
+        dst[old.Length] = x;
+        return leaf;
+    }
+
+    /// <summary>A Small node without element `i` (or Empty if size was 1).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Node<T> SmallWithoutElementAt<T>(Node<T> n, int i, long owner)
+    {
+        var old = LeafElements(n);
+        if (old.Length == 1) return Alloc<T>.Empty;
+        var leaf = Alloc<T>.Leaf(old.Length - 1, MetaOf(old.Length - 1, Kinds.Small, owner), 0);
+        var dst = LeafElements(leaf);
+        CopyElements<T>(old[..i], dst);
+        CopyElements<T>(old[(i + 1)..], dst[i..]);
+        return leaf;
     }
 
     /// <summary>Whether `a` and `b` are equal by .NET's default equality, as a map compares a value it replaces.</summary>
@@ -278,9 +374,9 @@ public static class NodeOps
             var size = old.Length + 1;
             var leaf = Alloc<T>.Leaf(size, MetaOf(size, Kinds.Leaf, owner), n.Map | bit);
             var dst = LeafElements(leaf);
-            old[..i].CopyTo(dst);
+            CopyElements<T>(old[..i], dst);
             dst[i] = x;
-            old[i..].CopyTo(dst[(i + 1)..]);
+            CopyElements<T>(old[i..], dst[(i + 1)..]);
             return leaf;
         }
 
@@ -293,7 +389,7 @@ public static class NodeOps
         }
 
         var b = BranchOf(SizeOf(n), n.Map | bit, elements, owner);
-        ChildSpan(n).CopyTo(ChildSpan(b));
+        CopyElements<Node<T>>(ChildSpan(n), ChildSpan(b));
         return b;
     }
 
@@ -320,9 +416,9 @@ public static class NodeOps
         }
 
         var src = ChildSpan(n);
-        src[..j].CopyTo(dst);
+        CopyElements<Node<T>>(src[..j], dst);
         dst[j] = sub;
-        src[j..].CopyTo(dst[(j + 1)..]);
+        CopyElements<Node<T>>(src[j..], dst[(j + 1)..]);
         return b;
     }
 
@@ -337,7 +433,7 @@ public static class NodeOps
 
         var b = BranchOf(SizeOf(n), n.Map, BranchElements(n), owner);
         var dst = ChildSpan(b);
-        ChildSpan(n).CopyTo(dst);
+        CopyElements<Node<T>>(ChildSpan(n), dst);
         dst[i] = child;
         return b;
     }
@@ -389,7 +485,7 @@ public static class NodeOps
     public static Node<T> WithElementAt<T>(Node<T> n, int i, T x, long owner)
     {
         var kind = KindOf(n);
-        if (kind == Kinds.Leaf)
+        if (IsInlineLeaf(kind))
         {
             if (Editable(n, owner))
             {
@@ -398,16 +494,16 @@ public static class NodeOps
             }
 
             var old = LeafElements(n);
-            var leaf = Alloc<T>.Leaf(old.Length, MetaOf(old.Length, Kinds.Leaf, owner), n.Map);
+            var leaf = Alloc<T>.Leaf(old.Length, MetaOf(old.Length, kind, owner), n.Map);
             var dst = LeafElements(leaf);
-            old.CopyTo(dst);
+            CopyElements<T>(old, dst);
             dst[i] = x;
             return leaf;
         }
 
         var src = ArrayOf(n);
         var data = new T[src.Length];
-        src.AsSpan().CopyTo(data);
+        CopyElements<T>(src, data);
         data[i] = x;
         if (kind == Kinds.Collision)
         {
@@ -428,7 +524,7 @@ public static class NodeOps
         }
 
         var b = BranchOf(SizeOf(n), n.Map, data, owner);
-        ChildSpan(n).CopyTo(ChildSpan(b));
+        CopyElements<Node<T>>(ChildSpan(n), ChildSpan(b));
         return b;
     }
 
@@ -466,8 +562,8 @@ public static class NodeOps
             if (old.Length == 1) return Alloc<T>.Empty;
             var leaf = Alloc<T>.Leaf(old.Length - 1, MetaOf(old.Length - 1, Kinds.Leaf, owner), map);
             var dst = LeafElements(leaf);
-            old[..i].CopyTo(dst);
-            old[(i + 1)..].CopyTo(dst[i..]);
+            CopyElements<T>(old[..i], dst);
+            CopyElements<T>(old[(i + 1)..], dst[i..]);
             return leaf;
         }
 
@@ -480,7 +576,7 @@ public static class NodeOps
         }
 
         var b = BranchOf(SizeOf(n), map, elements, owner);
-        ChildSpan(n).CopyTo(ChildSpan(b));
+        CopyElements<Node<T>>(ChildSpan(n), ChildSpan(b));
         return b;
     }
 
@@ -519,8 +615,8 @@ public static class NodeOps
             if (old.Length == 1) return Alloc<T>.Empty;
             var leaf = Alloc<T>.Leaf(old.Length - 1, MetaOf(old.Length - 1, Kinds.Leaf, owner), map);
             var dst = LeafElements(leaf);
-            old[..i].CopyTo(dst);
-            old[(i + 1)..].CopyTo(dst[i..]);
+            CopyElements<T>(old[..i], dst);
+            CopyElements<T>(old[(i + 1)..], dst[i..]);
             return leaf;
         }
 
@@ -533,7 +629,7 @@ public static class NodeOps
         }
 
         var b = BranchOf(SizeOf(n), map, elements, owner);
-        ChildSpan(n).CopyTo(ChildSpan(b));
+        CopyElements<Node<T>>(ChildSpan(n), ChildSpan(b));
         return b;
     }
 
@@ -546,8 +642,8 @@ public static class NodeOps
         var b = BranchOf(size - 1, map, BranchElements(n), owner);
         var src = ChildSpan(n);
         var dst = ChildSpan(b);
-        src[..i].CopyTo(dst);
-        src[(i + 1)..].CopyTo(dst[i..]);
+        CopyElements<Node<T>>(src[..i], dst);
+        CopyElements<Node<T>>(src[(i + 1)..], dst[i..]);
         return b;
     }
 
@@ -565,8 +661,8 @@ public static class NodeOps
         var b = BranchOf(size - 1, map, elements, owner);
         var src = ChildSpan(n);
         var dst = ChildSpan(b);
-        src[..i].CopyTo(dst);
-        src[(i + 1)..].CopyTo(dst[i..]);
+        CopyElements<Node<T>>(src[..i], dst);
+        CopyElements<Node<T>>(src[(i + 1)..], dst[i..]);
         return b;
     }
 

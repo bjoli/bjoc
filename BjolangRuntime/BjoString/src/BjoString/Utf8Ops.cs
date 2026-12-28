@@ -427,75 +427,201 @@ internal static class Utf8Ops
     /// <summary>
     /// Upper- or lowercases every scalar in the invariant culture; returns null when
     /// nothing changes so the caller can reuse the original string.
+    /// <summary>
+    /// Case-maps <paramref name="s"/> in the invariant culture.
+    /// Returns <see langword="null"/> when no scalar changes (zero allocation).
     /// </summary>
     public static byte[]? MapCase(ReadOnlySpan<byte> s, bool upper)
     {
+        int len = s.Length;
         int firstNonAscii = s.IndexOfAnyExceptInRange((byte)0, (byte)0x7F);
         byte lo = upper ? (byte)'a' : (byte)'A';
-        byte hi = (byte)(lo + 25);
         if (firstNonAscii < 0)
         {
-            if (s.IndexOfAnyInRange(lo, hi) < 0) return null;
-            var all = AllocBytes(s.Length);
+            if (s.IndexOfAnyInRange(lo, (byte)(lo + 25)) < 0) return null;
+            var all = AllocBytes(len);
             MapAscii(s, all, upper);
             return all;
         }
 
-        // Case mapping can change UTF-8 byte width (e.g. 'ı' -> 'I'), so write
-        // into a growable buffer: bulk-map ASCII runs and map non-ASCII per scalar.
-        var buf = new ByteBuffer(stackalloc byte[256]);
-        try
+        // Phase 1: find the first scalar whose case changes without allocating.
+        ref byte src = ref MemoryMarshal.GetReference(s);
+        int i = 0;
+        if (firstNonAscii > 0)
         {
-            bool changed = false;
-            int i = 0;
-            if (firstNonAscii > 0)
+            int hit = s[..firstNonAscii].IndexOfAnyInRange(lo, (byte)(lo + 25));
+            if (hit >= 0)
             {
-                var head = s[..firstNonAscii];
-                if (head.IndexOfAnyInRange(lo, hi) >= 0)
-                {
-                    changed = true;
-                    MapAscii(head, buf.Reserve(firstNonAscii), upper);
-                }
-                else
-                {
-                    head.CopyTo(buf.Reserve(firstNonAscii));
-                }
-                buf.Advance(firstNonAscii);
-                i = firstNonAscii;
+                return MapCaseFrom(s, hit, upper, lo);
             }
+            i = firstNonAscii;
+        }
 
-            while (i < s.Length)
+        while (i < len)
+        {
+            byte b0 = Unsafe.Add(ref src, (nint)(uint)i);
+            if (b0 < 0x80)
             {
-                Rune r = Decode(s, i, out int w);
-                Rune mapped = upper ? Rune.ToUpperInvariant(r) : Rune.ToLowerInvariant(r);
-                if (mapped != r) changed = true;
-                buf.Append(mapped);
-                i += w;
-
-                int run = s[i..].IndexOfAnyExceptInRange((byte)0, (byte)0x7F);
-                if (run != 0)
+                if ((uint)(b0 - lo) <= 25u) return MapCaseFrom(s, i, upper, lo);
+                i++;
+                if (i < len && Unsafe.Add(ref src, (nint)(uint)i) < 0x80)
                 {
-                    if (run < 0) run = s.Length - i;
-                    var slice = s.Slice(i, run);
-                    if (slice.IndexOfAnyInRange(lo, hi) >= 0)
-                    {
-                        changed = true;
-                        MapAscii(slice, buf.Reserve(run), upper);
-                    }
-                    else
-                    {
-                        slice.CopyTo(buf.Reserve(run));
-                    }
-                    buf.Advance(run);
+                    int run = s[i..].IndexOfAnyExceptInRange((byte)0, (byte)0x7F);
+                    if (run < 0) run = len - i;
+                    int hit = s.Slice(i, run).IndexOfAnyInRange(lo, (byte)(lo + 25));
+                    if (hit >= 0) return MapCaseFrom(s, i + hit, upper, lo);
                     i += run;
                 }
             }
-            return changed ? buf.ToArray() : null;
+            else
+            {
+                Rune r = DecodeNonAscii(ref src, i, out int w);
+                Rune mapped = upper ? Rune.ToUpperInvariant(r) : Rune.ToLowerInvariant(r);
+                if (mapped != r) return MapCaseFrom(s, i, upper, lo);
+                i += w;
+            }
         }
-        finally
+        return null;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static byte[] MapCaseFrom(ReadOnlySpan<byte> s, int firstChange, bool upper, byte lo)
+    {
+        int len = s.Length;
+        byte[] dst = AllocBytes(len);
+        if (firstChange > 0)
         {
-            buf.Dispose();
+            s[..firstChange].CopyTo(dst);
         }
+
+        ref byte src = ref MemoryMarshal.GetReference(s);
+        ref byte dstRef = ref MemoryMarshal.GetArrayDataReference(dst);
+        int i = firstChange;
+        int outPos = firstChange;
+
+        while (i < len)
+        {
+            byte b0 = Unsafe.Add(ref src, (nint)(uint)i);
+            if (b0 < 0x80)
+            {
+                if (outPos >= dst.Length)
+                {
+                    dst = GrowCaseBuffer(dst, outPos, len - i);
+                    dstRef = ref MemoryMarshal.GetArrayDataReference(dst);
+                }
+                Unsafe.Add(ref dstRef, (nint)(uint)outPos++) = (uint)(b0 - lo) <= 25u ? (byte)(b0 ^ 0x20) : b0;
+                i++;
+
+                // Bulk-map long ASCII runs; keep short ASCII runs (spaces, punctuation) inline.
+                if (i + 15 < len && Unsafe.Add(ref src, (nint)(uint)i) < 0x80 && Unsafe.Add(ref src, (nint)(uint)(i + 1)) < 0x80)
+                {
+                    int run = s[i..].IndexOfAnyExceptInRange((byte)0, (byte)0x7F);
+                    if (run < 0) run = len - i;
+                    if (run >= 16)
+                    {
+                        if (outPos + run > dst.Length)
+                        {
+                            dst = GrowCaseBuffer(dst, outPos, run);
+                            dstRef = ref MemoryMarshal.GetArrayDataReference(dst);
+                        }
+                        MapAscii(s.Slice(i, run), dst.AsSpan(outPos, run), upper);
+                        outPos += run;
+                        i += run;
+                    }
+                }
+            }
+            else
+            {
+                Rune r = DecodeNonAscii(ref src, i, out int w);
+                Rune mapped = upper ? Rune.ToUpperInvariant(r) : Rune.ToLowerInvariant(r);
+                if (mapped == r)
+                {
+                    if (outPos + w > dst.Length)
+                    {
+                        dst = GrowCaseBuffer(dst, outPos, len - i);
+                        dstRef = ref MemoryMarshal.GetArrayDataReference(dst);
+                    }
+                    ref byte sp = ref Unsafe.Add(ref src, (nint)(uint)i);
+                    ref byte dp = ref Unsafe.Add(ref dstRef, (nint)(uint)outPos);
+                    dp = sp;
+                    Unsafe.Add(ref dp, 1) = Unsafe.Add(ref sp, 1);
+                    if (w >= 3)
+                    {
+                        Unsafe.Add(ref dp, 2) = Unsafe.Add(ref sp, 2);
+                        if (w == 4) Unsafe.Add(ref dp, 3) = Unsafe.Add(ref sp, 3);
+                    }
+                    outPos += w;
+                }
+                else
+                {
+                    uint v = (uint)mapped.Value;
+                    int mw = v < 0x80 ? 1 : v < 0x800 ? 2 : v < 0x10000 ? 3 : 4;
+                    if (outPos + mw > dst.Length)
+                    {
+                        dst = GrowCaseBuffer(dst, outPos, Math.Max(mw, len - i));
+                        dstRef = ref MemoryMarshal.GetArrayDataReference(dst);
+                    }
+                    ref byte dp = ref Unsafe.Add(ref dstRef, (nint)(uint)outPos);
+                    if (mw == 1)
+                    {
+                        dp = (byte)v;
+                    }
+                    else if (mw == 2)
+                    {
+                        dp = (byte)(0xC0 | (v >> 6));
+                        Unsafe.Add(ref dp, 1) = (byte)(0x80 | (v & 0x3F));
+                    }
+                    else if (mw == 3)
+                    {
+                        dp = (byte)(0xE0 | (v >> 12));
+                        Unsafe.Add(ref dp, 1) = (byte)(0x80 | ((v >> 6) & 0x3F));
+                        Unsafe.Add(ref dp, 2) = (byte)(0x80 | (v & 0x3F));
+                    }
+                    else
+                    {
+                        dp = (byte)(0xF0 | (v >> 18));
+                        Unsafe.Add(ref dp, 1) = (byte)(0x80 | ((v >> 12) & 0x3F));
+                        Unsafe.Add(ref dp, 2) = (byte)(0x80 | ((v >> 6) & 0x3F));
+                        Unsafe.Add(ref dp, 3) = (byte)(0x80 | (v & 0x3F));
+                    }
+                    outPos += mw;
+                }
+                i += w;
+            }
+        }
+
+        if (outPos == dst.Length) return dst;
+        var exact = AllocBytes(outPos);
+        dst.AsSpan(0, outPos).CopyTo(exact);
+        return exact;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static byte[] GrowCaseBuffer(byte[] current, int used, int remaining)
+    {
+        int nextLen = checked(Math.Max(current.Length + 64, used + remaining + 32));
+        var bigger = AllocBytes(nextLen);
+        current.AsSpan(0, used).CopyTo(bigger);
+        return bigger;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Rune DecodeNonAscii(ref byte src, int i, out int width)
+    {
+        ref byte p = ref Unsafe.Add(ref src, (nint)(uint)i);
+        uint b0 = p;
+        if (b0 < 0xE0)
+        {
+            width = 2;
+            return Unsafe.BitCast<uint, Rune>(((b0 & 0x1Fu) << 6) | (Unsafe.Add(ref p, 1) & 0x3Fu));
+        }
+        if (b0 < 0xF0)
+        {
+            width = 3;
+            return Unsafe.BitCast<uint, Rune>(((b0 & 0x0Fu) << 12) | ((Unsafe.Add(ref p, 1) & 0x3Fu) << 6) | (Unsafe.Add(ref p, 2) & 0x3Fu));
+        }
+        width = 4;
+        return Unsafe.BitCast<uint, Rune>(((b0 & 0x07u) << 18) | ((Unsafe.Add(ref p, 1) & 0x3Fu) << 12) | ((Unsafe.Add(ref p, 2) & 0x3Fu) << 6) | (Unsafe.Add(ref p, 3) & 0x3Fu));
     }
 
     private static void MapAscii(ReadOnlySpan<byte> src, Span<byte> dst, bool upper)

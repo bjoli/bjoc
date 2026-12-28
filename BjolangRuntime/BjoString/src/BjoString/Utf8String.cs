@@ -190,8 +190,15 @@ public readonly partial struct Utf8String :
     public Utf8String Copy() => this;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool Equals(Utf8String other) =>
-        ReferenceEquals(_bytes, other._bytes) || ((ReadOnlySpan<byte>)_bytes).SequenceEqual(other._bytes);
+    public bool Equals(Utf8String other)
+    {
+        byte[]? a = _bytes, b = other._bytes;
+        if (ReferenceEquals(a, b)) return true;
+        if (a is null || b is null || a.Length != b.Length) return false;
+        if (a.Length == 0) return true;
+        if (MemoryMarshal.GetArrayDataReference(a) != MemoryMarshal.GetArrayDataReference(b)) return false;
+        return a.Length == 1 || ((ReadOnlySpan<byte>)a).SequenceEqual(b);
+    }
 
     /// <summary>Checks whether this string equals raw UTF-8 bytes without allocating.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

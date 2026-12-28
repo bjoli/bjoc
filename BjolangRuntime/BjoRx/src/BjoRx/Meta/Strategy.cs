@@ -133,13 +133,30 @@ internal sealed class Core : Strategy
     public Prefilter? Pre { get; }
     public PikeVM PikeVM { get; }
     public HybridRegex? Hybrid { get; }
+    public OnePass? OnePass { get; }
+    public BoundedBacktracker? Backtracker { get; }
+    private readonly bool _usePrefilterOnePass;
 
-    private Core(RegexInfo info, Prefilter? pre, PikeVM pikeVM, HybridRegex? hybrid)
+    private Core(
+        RegexInfo info,
+        Prefilter? pre,
+        PikeVM pikeVM,
+        HybridRegex? hybrid,
+        OnePass? onePass,
+        BoundedBacktracker? backtracker)
     {
         Info = info;
         Pre = pre;
         PikeVM = pikeVM;
         Hybrid = hybrid;
+        OnePass = onePass;
+        Backtracker = backtracker;
+        // Bounded-length one-pass patterns with a fast start prefilter confirm
+        // candidates in O(1) bytes per hit, skipping both lazy DFAs while staying O(n).
+        _usePrefilterOnePass = onePass is not null
+            && pre is { IsFast: true }
+            && !onePass.Nfa.HasEmpty
+            && info.Props.MaximumLength is <= 64;
     }
 
     public static Core Create(RegexInfo info, Prefilter? pre, Hir hir)
@@ -181,14 +198,20 @@ internal sealed class Core : Strategy
                 // The cache capacity is too small for this NFA.
             }
         }
-        return new Core(info, pre, new PikeVM(nfa), hybrid);
+        OnePass? onePass = config.OnePass && (nfa.GroupInfo.GroupLength > 1 || info.IsAlwaysAnchoredStart)
+            ? OnePass.TryBuild(nfa, config.OnePassSizeLimit)
+            : null;
+        BoundedBacktracker? backtracker = config.Backtracker
+            ? new BoundedBacktracker(nfa, config.BacktrackerVisitedCapacity)
+            : null;
+        return new Core(info, pre, new PikeVM(nfa), hybrid, onePass, backtracker);
     }
 
     public override string Name => Hybrid is null ? "core (PikeVM)" : "core";
 
     public override GroupInfo GroupInfo => PikeVM.Nfa.GroupInfo;
 
-    public override Cache CreateCache() => new(PikeVM.CreateCache(), Hybrid?.CreateCache());
+    public override Cache CreateCache() => new(PikeVM.CreateCache(), Hybrid?.CreateCache(), Backtracker?.CreateCache());
 
     public override Match? Search(Cache cache, in Input input)
     {
@@ -222,18 +245,62 @@ internal sealed class Core : Strategy
             CopyMatchToSlots(found, slots);
             return true;
         }
+        // Anchored one-pass search finds the match and all groups in a single pass.
+        if (OnePass is not null && (input.Anchored == Anchored.Yes || Info.IsAlwaysAnchoredStart))
+        {
+            return OnePass.SearchSlots(input, slots);
+        }
+        // Fast prefilter + bounded-length OnePass: skip forward + reverse lazy DFAs.
+        if (_usePrefilterOnePass)
+        {
+            var haystack = input.Haystack.Span;
+            int at = input.Start;
+            int end = input.End;
+            while (at < end && Pre!.Find(haystack, at, end) is { } cand)
+            {
+                if (OnePass!.TrySearchSlotsAnchored(input with { Start = cand.Start, Anchored = Anchored.Yes }, slots))
+                {
+                    int tailStart = 2 + Math.Min(OnePass.Nfa.GroupInfo.SlotLength - 2, slots.Length - 2);
+                    if (tailStart < slots.Length) slots[tailStart..].Fill(-1);
+                    return true;
+                }
+                at = cand.Start + 1;
+            }
+            slots.Fill(-1);
+            return false;
+        }
         if (Hybrid is null || !Hybrid.TrySearch(cache.Hybrid!, input, out var m))
         {
+            if (Backtracker is not null && Backtracker.TrySearchSlots(cache.Backtracker!, input, slots, out bool matched))
+            {
+                return matched;
+            }
             return PikeVM.SearchSlots(cache.PikeVM!, input, slots);
         }
         if (m is not { } match) return false;
         return SearchSlotsInMatch(cache, input, match.Start, match.End, slots);
     }
 
-    /// <summary>The groups of a match already found, by the PikeVM on its span alone.</summary>
+    /// <summary>The groups of a match already found, trying OnePass, BoundedBacktracker, then PikeVM.</summary>
     public bool SearchSlotsInMatch(Cache cache, in Input input, int start, int end, Span<int> slots)
     {
         var span = input with { Start = start, End = end, Anchored = Anchored.Yes };
+        if (OnePass is not null)
+        {
+            if (!OnePass.SearchSlots(span, slots))
+            {
+                throw new InvalidOperationException("the OnePass DFA must match where the lazy DFA did");
+            }
+            return true;
+        }
+        if (Backtracker is not null && Backtracker.TrySearchSlots(cache.Backtracker!, span, slots, out bool matched))
+        {
+            if (!matched)
+            {
+                throw new InvalidOperationException("the BoundedBacktracker must match where the lazy DFA did");
+            }
+            return true;
+        }
         if (!PikeVM.SearchSlots(cache.PikeVM!, span, slots))
         {
             throw new InvalidOperationException("the PikeVM must match where the lazy DFA did");
@@ -478,7 +545,7 @@ internal sealed class ReverseInner : Strategy
     public override GroupInfo GroupInfo => _core.GroupInfo;
 
     public override Cache CreateCache() =>
-        new(_core.PikeVM.CreateCache(), _core.Hybrid!.CreateCache(), _prefixRev.CreateCache());
+        new(_core.PikeVM.CreateCache(), _core.Hybrid!.CreateCache(), _core.Backtracker?.CreateCache(), _prefixRev.CreateCache());
 
     /// <summary>
     /// The first match: at each literal candidate, a reverse search for the

@@ -26,7 +26,10 @@ let solvers =
            "clusters normal", Clusters.normal
            "queens normal", Queens.normal
            "collatz normal", Collatz.normal
-           "spelling normal", Spelling.normal ]
+           "spelling normal", Spelling.normal
+           "orderbook normal", Orderbook.normal
+           "interp normal", Interp.normal
+           "unicode normal", Unicode.normal ]
 
 [<EntryPoint>]
 let main args =

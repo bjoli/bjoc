@@ -16,10 +16,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TASKS = ["grid", "ranges", "circuits", "calculator",
          "digits", "columns", "paths", "instructions", "updates",
          "words", "orders", "formulas", "life", "route",
-         "machine", "clusters", "queens", "collatz", "spelling"]
+         "machine", "clusters", "queens", "collatz", "spelling",
+         "orderbook", "interp", "unicode"]
 # Tasks that are only written as one normally would.
 NORMAL_ONLY = {"words", "orders", "formulas", "life", "route",
-               "machine", "clusters", "queens", "collatz", "spelling"}
+               "machine", "clusters", "queens", "collatz", "spelling",
+               "orderbook", "interp", "unicode"}
 # Versions that only Bjolang has.
 EXTRA = {"instructions": ["scan"], "route": ["persistent"]}
 COMPILER = os.path.join(HERE, "..", "..", "bin", "main.exe")

@@ -32,7 +32,8 @@
 
 (export
   scan-lit scan-byte scan-lit8 scan-ws scan-int scan-long scan-double scan-char scan-word
-  scan-rest scan-chars scan-until scan-until-byte scan-slice scan-end? scan-fail scan-message)
+  scan-rest scan-chars scan-until scan-until-byte scan-slice scan-end? scan-fail scan-message
+  scan-count-sep scan-remaining scan-make-array scan-grow-array scan-finish-array)
 
 ;; ---------------------------------------------------------------------------
 ;; The steps
@@ -68,6 +69,8 @@
   (bytes-part  (: Bjolang.Runtime.Spans.Slice (-> (RoSpan byte) int int (RoSpan byte)) #:no-raise))
   (bytes-start-with? (: System.MemoryExtensions.StartsWith (-> (RoSpan byte) (RoSpan byte) bool) #:no-raise))
   (bytes-find  (: System.MemoryExtensions.IndexOf (-> (RoSpan byte) byte int) #:no-raise))
+  (bytes-count (: System.MemoryExtensions.Count   (-> (RoSpan byte) byte int) #:no-raise))
+  (adopt-iarray (: Bjolang.Runtime.IArrayModule.Adopt (-> (Array %a) (IArray %a)) #:no-raise))
   (bytes-long  (: System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian (-> (RoSpan byte) long) #:no-raise))
   (bytes-double
    (: System.Buffers.Text.Utf8Parser.TryParse
@@ -363,6 +366,48 @@
 (: (-> string int bool) #:inline)
 (defun (scan-end? s pos)
   (= pos (line-length s)))
+
+;; Initial capacity for a repetition separated by byte `code` starting at `pos`:
+;; 0 at the end of the line, else occurrences of `code` from `pos` plus 1.
+(: (-> string int int int) #:inline)
+(defun (scan-count-sep s pos code)
+  (def span (line-bytes s))
+  (def n (ro-span-length span))
+  (if (>= pos n)
+      0
+      (+ (bytes-count (bytes-part span pos n) (cast byte code)) 1)))
+
+;; Remaining byte count from `pos` to the end of `s`.
+(: (-> string int int) #:inline)
+(defun (scan-remaining s pos)
+  (def n (line-length s))
+  (if (>= pos n)
+      0
+      (- n pos)))
+
+;; Allocates a repetition buffer of `cap` elements (non-unique so `join` local
+;; functions in nested patterns may capture it; owned solely by the expansion).
+(: (-> int (Array %a)) #:inline)
+(defun (scan-make-array cap)
+  (make-array cap))
+
+;; Allocates a larger array and copies `count` elements from `old`.
+(: (-> (Array %a) int (Array %a)))
+(defun (scan-grow-array old count)
+  (def cap (if (< count 4) 4 (* count 2)))
+  (def next (make-array cap))
+  (loop (:for i (range 0 count))
+        (:do (array-set! next i (array-ref old i))))
+  next)
+
+;; Converts a repetition buffer into an exact-sized `IArray`.
+;; Adopts the buffer without copying when `count` equals its length.
+(: (-> (Array %a) int (IArray %a)) #:inline)
+(defun (scan-finish-array arr count)
+  (cond
+    ((= count 0) (iarray-empty))
+    ((= count (array-length arr)) (adopt-iarray arr))
+    (else (subarray->iarray arr 0 count))))
 
 ;; Why the line does not match: what was expected, at which column, and the
 ;; line. The column counts characters from 1.
@@ -880,10 +925,23 @@
                                      (Nil (fail p (describe whole)))
                                      ((Cons a rest) (gen ctx a p k (fun (_ _) (next rest)))))))))
 
-;; `item ...` and `item ... #:sep sep`: the items as a vec, as many as match,
-;; none included. A separator not followed by an item is not read. The loop
-;; is a named let, so it runs as a loop however many items there are. Where
-;; the value is not kept, the loop only moves past the items.
+;; A byte whose occurrences from `pos` estimate a repetition's element count
+;; (`count + 1`). Used to pre-size the output `Array` once.
+(: (-> Item (Option int)))
+(defun (sep-hint-code item)
+  (match item
+    (IWs (Some 32))
+    ((ILit t)
+     (if (> (line-length t) 0)
+         (Some (cast int (ro-span-ref (line-bytes t) 0)))
+         None))
+    ((IGroup (Cons first _)) (sep-hint-code first))
+    (_ None)))
+
+;; `item ...` and `item ... #:sep sep`: the items as an `IArray`, as many as
+;; match, none included. A separator not followed by an item is not read. The
+;; loop is a named let, so it runs as a loop however many items there are.
+;; Where the value is not kept, the loop only moves past the items.
 (: (-> Ctx Item (Option Item) Syntax OnValue Syntax))
 (defun (gen-rep ctx inner sep p ok)
   ;; The loop reads an item at `at`, and stops at `back` when the item does
@@ -891,23 +949,55 @@
   ;; separator not followed by an item is not read. The item and the
   ;; separator are each written once, so nested repetitions grow with the
   ;; pattern.
+  ;;
+  ;; When `keep` is true, the buffer is pre-sized from a separator-byte count
+  ;; (or remaining byte length for `char ...`) and adopted directly as an
+  ;; `IArray` without copying when the count matches; if the estimate is short,
+  ;; `scan-grow-array` doubles it, and if long, `subarray->iarray` trims it.
   (def* (keep (.keep ctx))
+        (s (.line ctx))
         (acc (fresh ctx "acc"))
+        (acc2 (fresh ctx "acc2"))
+        (cnt (fresh ctx "cnt"))
         (back (fresh ctx "back"))
         (at (fresh ctx "at"))
         (more (fresh ctx "more")))
+  (def init-cap
+    (match sep
+      ((Some sep-item)
+       (match (sep-hint-code sep-item)
+         ((Some code) #'(scan-count-sep ,s ,p ,(int-literal code)))
+         (None #'4)))
+      (None
+       (match inner
+         ((IRead "char" _) #'(scan-remaining ,s ,p))
+         (_ #'4)))))
   (join ctx keep ok (fun (k)
                       (defun (stop pos)
                         (k (if keep
-                               (Some #'(vecbuilder->vec ,acc))
+                               (Some #'(scan-finish-array ,acc ,cnt))
                                None)
                            pos))
                       ;; After the separator at `q`, or none: round again, or stop at `q`.
-                      (defun (next q)
+                      (defun (next q next-acc next-cnt)
                         (match sep
-                          (None #'(,more ,q ,q))
+                          (None
+                           (if keep
+                               #'(,more ,q ,q ,next-acc ,next-cnt)
+                               #'(,more ,q ,q)))
                           ((Some sep-item)
-                           (gen ctx sep-item q (fun (_ sq) #'(,more ,q ,sq)) (fun (_ _) (stop q))))))
+                           (gen ctx
+                                sep-item
+                                q
+                                (fun (_ sq)
+                                  (if keep
+                                      #'(,more ,q ,sq ,next-acc ,next-cnt)
+                                      #'(,more ,q ,sq)))
+                                (fun (_ _)
+                                  (k (if keep
+                                         (Some #'(scan-finish-array ,next-acc ,next-cnt))
+                                         None)
+                                     q))))))
                       ;; After an item: add its value and go on from `q`. A round that
                       ;; reads no text, as `rest` at the end does, ends the repetition
                       ;; without its value, because it would match forever.
@@ -915,18 +1005,21 @@
                         #'(if (= ,q ,back)
                               ,(stop back)
                               ,(if keep
-                                   #'(let ()
-                                       (vecbuilder-add! ,acc ,(option-ref v))
-                                       ,(next q))
-                                   (next q))))
-                      (def loop
-                        #'(let ,more ((,back ,p)
-                                      (,at ,p))
-                            ,(gen ctx inner at add (fun (_ _) (stop back)))))
+                                   #'(let ((,acc2 (if (= ,cnt (array-length ,acc))
+                                                      (scan-grow-array ,acc ,cnt)
+                                                      ,acc)))
+                                       (array-set! ,acc2 ,cnt ,(option-ref v))
+                                       ,(next q acc2 #'(+ ,cnt 1)))
+                                   (next q acc cnt))))
                       (if keep
-                          #'(let ((,acc (vecbuilder-empty/small)))
-                              ,loop)
-                          loop))))
+                          #'(let ,more ((,back ,p)
+                                        (,at ,p)
+                                        (,acc (scan-make-array ,init-cap))
+                                        (,cnt 0))
+                              ,(gen ctx inner at add (fun (_ _) (stop back))))
+                          #'(let ,more ((,back ,p)
+                                        (,at ,p))
+                              ,(gen ctx inner at add (fun (_ _) (stop back))))))))
 
 ;; The whole expansion: the items from position 0, then the end of the line.
 (: (-> Syntax Syntax Syntax bool Syntax))

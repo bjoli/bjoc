@@ -34,3 +34,6 @@ of a task use the same algorithm, and take the input text and return the answer.
 | queens | - | recursion over short lists |
 | collatz | - | lazy sequences |
 | spelling | - | edit distance: a fold that makes a row from a row |
+| orderbook | - | limit order book: ordered maps (min/max/update/remove) and FIFO price levels |
+| interp | - | small functional interpreter: S-expressions, closures, environments, ADTs |
+| unicode | - | multilingual UTF-8: case-lowering, scalar & grapheme counting, word tallying |

@@ -18,6 +18,18 @@ public sealed record RegexConfig
     /// <summary>Use the lazy DFA. Off, the PikeVM does everything.</summary>
     public bool Hybrid { get; init; } = true;
 
+    /// <summary>Use the one-pass DFA for capture extraction on one-pass patterns.</summary>
+    public bool OnePass { get; init; } = true;
+
+    /// <summary>Maximum approximate byte size of the one-pass DFA transition table.</summary>
+    public int OnePassSizeLimit { get; init; } = 2 * (1 << 20);
+
+    /// <summary>Use the bounded backtracker for capture extraction before falling back to the PikeVM.</summary>
+    public bool Backtracker { get; init; } = true;
+
+    /// <summary>Maximum visited-bitset size in bytes for the bounded backtracker.</summary>
+    public int BacktrackerVisitedCapacity { get; init; } = BoundedBacktracker.DefaultVisitedCapacityBytes;
+
     /// <summary>The lazy DFA cache capacity, for each direction, in approximate bytes.</summary>
     public long HybridCacheCapacity { get; init; } = 2 * (1 << 20);
 
@@ -66,13 +78,19 @@ public sealed class Cache
 {
     internal readonly PikeVM.Cache? PikeVM;
     internal readonly HybridRegex.Cache? Hybrid;
+    internal readonly BoundedBacktracker.Cache? Backtracker;
     // ReverseInner's reverse DFA for the part before the inner literal.
     internal readonly Hybrid.DFA.Cache? RevInner;
 
-    internal Cache(PikeVM.Cache? pikeVM, HybridRegex.Cache? hybrid, Hybrid.DFA.Cache? revInner = null)
+    internal Cache(
+        PikeVM.Cache? pikeVM,
+        HybridRegex.Cache? hybrid,
+        BoundedBacktracker.Cache? backtracker = null,
+        Hybrid.DFA.Cache? revInner = null)
     {
         PikeVM = pikeVM;
         Hybrid = hybrid;
+        Backtracker = backtracker;
         RevInner = revInner;
     }
 }
