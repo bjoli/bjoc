@@ -27,6 +27,7 @@ path as the URL, so the suite is the same with the network unplugged — which
 is also test 12.
 """
 
+import fcntl
 import hashlib
 import os
 import platform
@@ -36,7 +37,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -2148,24 +2149,52 @@ def test_builds_at_once(work, c):
     apps = [app_with(work / f"app{n}", depends, name=f"app{n}", uses="shared")
             for n in range(3)]
 
-    waits = 0
-    for n in range(3):
+    def change(text):
         make_package(shared, "shared", "0.1.0",
                      body=f'(import (std prelude))\n(export hello)\n'
-                          f'(: hello (-> string))\n(defun (hello) "round {n}")\n')
-        with ThreadPoolExecutor(max_workers=len(apps)) as pool:
-            results = list(pool.map(lambda app: run_bjo(app, "run"), apps))
-        waits += sum(said(r).count("Waiting for another build") for r in results)
-        c.that(f"round {n}: three programs built at once all run",
+                          f'(: hello (-> string))\n(defun (hello) "{text}")\n')
+
+    def check_built(text, results):
+        c.that(f"{text}: three programs built at once all run",
                all(r.returncode == 0 for r in results),
                " | ".join(said(r)[-300:] for r in results if r.returncode != 0))
-        c.that(f"round {n}: and all three have the new module",
-               all(f"round {n}" in said(r) for r in results),
+        c.that(f"{text}: and all three have the new module",
+               all(text in said(r) for r in results),
                " | ".join(said(r)[-200:] for r in results))
 
-    # Measured: in each round two of the three builds wait. Over three rounds,
-    # none at all would mean that the builds no longer meet at the lock.
-    c.that("builds waited for another's lock on the shared module", waits > 0)
+    for n in range(3):
+        change(f"round {n}")
+        with ThreadPoolExecutor(max_workers=len(apps)) as pool:
+            results = list(pool.map(lambda app: run_bjo(app, "run"), apps))
+        check_built(f"round {n}", results)
+
+    # The rounds need not overlap, so here the test takes the module's lock
+    # itself (`with-module-lock` in src/driver.bjo), as another build would.
+    # - No build may end while the lock is held.
+    # - A build says that it waited only when it ends. If none did, none had
+    #   reached the lock yet, so the test holds it for longer.
+    source = os.path.realpath(shared / "src" / "core.bjo")
+    locks = Path(tempfile.gettempdir()) / "bjolang-locks"
+    locks.mkdir(exist_ok=True)
+    lock = locks / (hashlib.sha256(source.encode()).hexdigest()[:32].upper() + ".lock")
+    hold = 1
+    while True:
+        change(f"held {hold} s")
+        with ThreadPoolExecutor(max_workers=len(apps)) as pool:
+            with open(lock, "a") as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                builds = [pool.submit(run_bjo, app, "run") for app in apps]
+                early, _ = wait(builds, timeout=hold, return_when=FIRST_COMPLETED)
+            results = [b.result() for b in builds]
+        waited = any("Waiting for another build" in said(r) for r in results)
+        if early or waited or hold >= 32:
+            break
+        hold *= 2
+    c.that("no build ends while another has the shared module's lock", not early,
+           f"{lock}: " + " | ".join(said(b.result())[-300:] for b in early))
+    c.that("a build waits for another's lock on the shared module", waited,
+           " | ".join(said(r)[-300:] for r in results))
+    check_built(f"held {hold} s", results)
 
     leftovers = [str(p) for p in work.rglob("*.tmp")]
     c.that("no temporary file is left", not leftovers, ", ".join(leftovers))
