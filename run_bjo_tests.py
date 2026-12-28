@@ -1540,6 +1540,42 @@ def glue_app(directory, feed, cs=GLUE_CS, main=GLUE_MAIN, name="glueapp", extra=
     return directory
 
 
+# Imports that leave out optional parameters of a generic method, and of a
+# member of a generic type: the defaults are what the C# declares.
+DEFAULTS_CS = '''namespace GlueTest;
+
+public static class Defaults {
+    public static string Describe<T>(T x, int n = -1, string s = "none",
+        System.DayOfWeek d = System.DayOfWeek.Friday, bool b = true, double z = 1.5, long l = 7) =>
+        System.FormattableString.Invariant($"{x} {n} {s} {d} {b} {z} {l}");
+}
+
+public sealed class Holder<T> {
+    public static Holder<T> Make(T value) => new Holder<T> { Value = value };
+    public T Value = default!;
+    public bool Same(int unused, T other = default!) =>
+        System.Collections.Generic.EqualityComparer<T>.Default.Equals(Value, other);
+}
+'''
+
+DEFAULTS_MAIN = '''(import (std prelude))
+
+(import/class ((Holder %a) (: GlueTest.Holder)))
+(import/extern
+  (describe (: GlueTest.Defaults.Describe (-> %a string)))
+  (describe-2 (: GlueTest.Defaults.Describe (-> %a int string string)))
+  (make-holder (: GlueTest.Holder.Make (-> %a (Holder %a))))
+  (same? (: GlueTest.Holder.Same (-> (Holder %a) int bool))))
+
+(defun (main)
+  (println (describe 42))
+  (println (describe-2 #t 3 "some"))
+  (println (written (same? (make-holder 0) 1)))
+  (println (written (same? (make-holder 5) 1)))
+  0)
+'''
+
+
 @test("csharp glue")
 def test_csharp_glue(work, c):
     if not shutil.which("dotnet"):
@@ -1559,6 +1595,11 @@ def test_csharp_glue(work, c):
         text = (root / listed).read_text() if (root / listed).exists() else ""
         c.that(f"{listed} names the glue's assembly", "BjoGlue.glueapp.dll" in text, text)
         c.that(f"and not the runtime's", "BjolangRuntime.dll" not in text, text)
+
+    defaults = run_bjo(glue_app(work / "defaults", feed, cs=DEFAULTS_CS, main=DEFAULTS_MAIN), "run", env=env)
+    c.says("a call passes the defaults of a generic method", defaults, "42 -1 none Friday True 1.5 7")
+    c.says("and those after the arguments it has", defaults, "True 3 some Friday True 1.5 7")
+    c.says("a default of the type's own parameter", defaults, "#t\n#f")
 
     # 2. Nothing changed: no restore, and no build of the glue.
     restored = restore_mark(app)
