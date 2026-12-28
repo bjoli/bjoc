@@ -10,6 +10,11 @@
 ;; - Entries start in `running` and transition to `built` or `failed` via
 ;;   `finish-posted!`. Back ends call `await-built` (or `gate!`) before reading
 ;;   imported assemblies from disk.
+;; - A graph build first names every module it may build (`expect-builds!`). Until
+;;   such a module is built or found current (`found-current!`), its `.dll` is of
+;;   an earlier build and is not loaded (`assembly-written?`): an assembly that is
+;;   loaded stays loaded, with the ones it references, and later modules would be
+;;   compiled against it.
 ;; - `watch-posts!` registers callbacks fired when a module posts its interface.
 ;; - `remove-posted!` cleans up entries when a graph build ends, marking any still-running
 ;;   entry as failed so waiters never deadlock.
@@ -20,6 +25,8 @@
   posting?
   post-interface!
   board-entry
+  expect-builds!
+  found-current!
   finish-posted!
   await-built
   gate!
@@ -74,6 +81,14 @@
 ;; Active board entries, keyed by the full path of the module's `.dll`.
 (: (SharedMap string BoardEntry))
 (def board (shared-map))
+
+;; The `.dll`s that the graph build may still write, by full path.
+(: (SharedMap string bool))
+(def expected (shared-map))
+
+;; How many there are: asked at each miss (`misses-cacheable?`).
+(: (Atomic int))
+(def expected-count (make-atomic 0))
 
 ;; Cached on-disk write times (`module-stamp`), by full path. Cleared on
 ;; request start and invalidated whenever a module is posted or written.
@@ -149,10 +164,30 @@
 (defun (board-entry dll)
   (shared-map-try-ref board (full-path dll)))
 
+;; Records that the graph build that starts may write `dlls`.
+(: (-> (List string) void))
+(defun (expect-builds! dlls)
+  (loop (:for dll dlls)
+        (:let full (full-path dll))
+        (:when (not (shared-map-contains? expected full)))
+        (:do (shared-map-set! expected full #t)
+             (ignore (atomic-increment! expected-count)))))
+
+;; Records that `dll`, which was expected to be built, is current as it is.
+;; - Only the thread that coordinates the graph build changes `expected`.
+(: (-> string void))
+(defun (found-current! dll)
+  (def full (full-path dll))
+  (when (shared-map-contains? expected full)
+    (shared-map-remove! expected full)
+    (ignore (atomic-decrement! expected-count))))
+
 ;; Records the final outcome (`built` or `failed`) for `dll` if it is on the board
 ;; and wakes any waiters.
 (: (-> string bool void))
 (defun (finish-posted! dll ok?)
+  (when ok?
+    (found-current! dll))
   (ignore (shared-map-remove! stamp-cache (full-path dll)))
   (match (board-entry dll)
     ((Some e) (finish! e (if ok? built failed)))
@@ -166,11 +201,12 @@
     (event-set! (record-ref e finished))))
 
 ;; Returns true if a negative lookup for type/assembly `name` may be cached.
-;; Misses for `BjoMod.` names are not cacheable while any board entry is running,
-;; because the module's assembly may be loaded later in the build.
+;; Misses for `BjoMod.` names are not cacheable while any board entry is running
+;; or any module is expected, because its assembly may be loaded later in the build.
 (: (-> string bool))
 (defun (misses-cacheable? name)
-  (or (= (atomic-ref running-count) 0) (not (string-contains? name "BjoMod."))))
+  (or (not (string-contains? name "BjoMod."))
+      (and (= (atomic-ref running-count) 0) (= (atomic-ref expected-count) 0))))
 
 ;; Blocks until every module in `dlls` that is on the board has finished.
 ;; Returns the first failed `.dll` path, or `None` if all succeeded (or were already on disk).
@@ -201,7 +237,7 @@
      (Some (atomic-ref (record-ref e gate-ms))))
     (_ None)))
 
-;; Removes board entries, stamp cache entries, and watchers for `dlls`.
+;; Removes board entries, stamp cache entries, watchers and expectations for `dlls`.
 ;; Any entry still in `running` is marked failed so waiters are woken.
 (: (-> (List string) void))
 (defun (remove-posted! dlls)
@@ -209,6 +245,7 @@
         (:let full (full-path dll))
         (:do (ignore (shared-map-remove! stamp-cache full))
              (ignore (shared-map-remove! watchers full))
+             (found-current! dll)
              (match (shared-map-try-ref board full)
                ((Some e)
                 (finish! e failed)
@@ -235,10 +272,10 @@
 (defun (module-there? dll)
   (or (some? (board-entry dll)) (file-exists? dll)))
 
-;; Returns true if `dll`'s assembly is ready on disk (either not on the board,
-;; or its board entry is `built`).
+;; Returns true if `dll`'s assembly is ready on disk: its board entry is `built`,
+;; or it is not on the board and this build will not write it (`expect-builds!`).
 (: (-> string bool))
 (defun (assembly-written? dll)
   (match (board-entry dll)
     ((Some e) (= (atomic-ref (record-ref e state)) built))
-    (None #t)))
+    (None (not (shared-map-contains? expected (full-path dll))))))

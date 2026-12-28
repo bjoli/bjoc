@@ -1690,6 +1690,50 @@ def run_cutoff_tests():
     return "cutoff", c_total, c_failed, c_failures
 
 
+def run_stale_library_tests():
+    """A program compiled when modules of the library have changed: a module that
+    is not rebuilt yet must not be loaded, for the ones built after it would be
+    compiled against it (`expect-builds!` in src/board.bjo).
+
+    In a copy of the library, `core` is changed, so that it is compiled while
+    the old `prelude` is still there, and `bytestring` gets a function that
+    `path` calls through an inlined one."""
+    home = (LOG_DIR / "stale-library").resolve()
+    shutil.rmtree(home, ignore_errors=True)
+    for part in ("lib", "runtime"):
+        shutil.copytree(Path(os.environ["BJOLANG_HOME"]) / part, home / part)
+
+    def edit(name, old, new, more=""):
+        path = home / "lib" / "std" / "prelude" / f"{name}.bjo"
+        text = path.read_text()
+        assert text.count(old) == 1
+        path.write_text(text.replace(old, new) + more)
+
+    app = home / "app.bjo"
+    app.write_text('(defun (main) (println "it runs") 0)\n')
+
+    def compiled():
+        return subprocess.run(["dotnet", str(COMPILER_DLL), str(app)], capture_output=True, text=True,
+                              env={**os.environ, "BJOLANG_HOME": str(home), "BJOLANG_SERVE": "0"})
+
+    failures = []
+    before = compiled()
+    edit("core", ";; First, and before the includes.", ";; Changed. First, and before the includes.")
+    edit("bytestring", "(raise (bad-index who b i))", "(raise (other-index who b i))",
+         "\n(: (-> string ByteString int Exception) #:no-inline)\n"
+         "(defun (other-index who b i) (bad-index who b i))\n")
+    after = compiled()
+    for label, res in (("a program compiles against a copy of the library", before),
+                       ("and again when modules of the library have changed", after)):
+        if res.returncode != 0:
+            failures.append(f"{label}: {(res.stdout + res.stderr)[-600:]}")
+    ran = subprocess.run(["dotnet", str(app.with_suffix(".exe"))], capture_output=True, text=True)
+    if ran.stdout != "it runs\n":
+        failures.append(f"and the program runs: {(ran.stdout + ran.stderr)[-400:]}")
+    shutil.rmtree(home, ignore_errors=True)
+    return "stale library", 3, len(failures), failures
+
+
 # --- Error tests ---
 # Must be rejected, by Bjolang, and for the reason the file states.
 
@@ -2964,14 +3008,16 @@ if not PROGRAMS_ONLY:
 packages_executor = ThreadPoolExecutor(max_workers=1)
 packages_future = None if PROGRAMS_ONLY else packages_executor.submit(run_package_tests)
 
-# Grafproven, avbrytningsproven, pipelineproven och stubbproven likaså: fyra
+# Grafproven, avbrytningsproven, pipelineproven och stubbproven likaså, och
+# provet med ett ändrat bibliotek, som arbetar i en egen kopia av det: fem
 # följder av kompileringar, i var sitt träd under `.test-logs`, som bara
 # läser standardbiblioteket. Startade efter de andra var de sviten sista fas.
-graph_executor = ThreadPoolExecutor(max_workers=4)
+graph_executor = ThreadPoolExecutor(max_workers=5)
 graph_future = None if PROGRAMS_ONLY else graph_executor.submit(run_graph_tests)
 cutoff_future = None if PROGRAMS_ONLY else graph_executor.submit(run_cutoff_tests)
 pipeline_future = None if PROGRAMS_ONLY else graph_executor.submit(run_pipeline_tests)
 stub_future = None if PROGRAMS_ONLY else graph_executor.submit(run_stub_tests)
+stale_future = None if PROGRAMS_ONLY else graph_executor.submit(run_stale_library_tests)
 
 print_color(BLUE, f"Running tests in parallel (max {MAX_JOBS} concurrent jobs)...")
 print("-" * 50)
@@ -3041,7 +3087,7 @@ with ThreadPoolExecutor(max_workers=MAX_JOBS) as executor:
 if not PROGRAMS_ONLY:
     print("-" * 50)
     print_color(BLUE, "Checking packages and roots, and graph builds...")
-    phases += [packages_future, graph_future, cutoff_future, pipeline_future, stub_future]
+    phases += [packages_future, graph_future, cutoff_future, pipeline_future, stub_future, stale_future]
 
 print("-" * 50)
 print_color(BLUE, "Waiting for the other phases...")
@@ -3182,13 +3228,13 @@ for future in as_completed(phases):
         else:
             for f in package_failures:
                 print(f"  [{RED}FAIL{NC}] {f}")
-    elif name in ("graph", "cutoff", "pipeline", "stubs"):
+    elif name in ("graph", "cutoff", "pipeline", "stubs", "stale library"):
         graph_total += total
         graph_failed += failed
         graph_failures += failures
         if failed == 0:
             label = {"graph": "graph builds", "cutoff": "early cutoff", "pipeline": "pipelined graph builds",
-                     "stubs": "front ends with stubbed imports"}[name]
+                     "stale library": "a changed library", "stubs": "front ends with stubbed imports"}[name]
             print(f"  [{GREEN}PASS{NC}] {label}")
         else:
             for f in failures:
