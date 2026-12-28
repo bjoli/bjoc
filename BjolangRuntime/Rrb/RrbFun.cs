@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 
 namespace Bjolang.Runtime.Rrb;
 
@@ -34,6 +35,24 @@ public static class RrbFun
 
     // --- Higher-order functions ---
     public static RrbList<TResult> Map<T, TResult>(RrbList<T> list, Func<T, TResult> mapper) => list.Map(mapper);
+
+    /// <summary>
+    ///     Returns the array of the block (the head, a leaf or the tail) whose first element is
+    ///     <paramref name="at"/>. The list owns the array: the caller must not change it. It may be longer
+    ///     than the block.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static T[] BlockItems<T>(RrbList<T> list, int at) => list.LeafAt(at, out _, out _);
+
+    /// <summary>The length of the block whose array <see cref="BlockItems"/> gave for <paramref name="at"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int BlockLength<T>(RrbList<T> list, int at) => list.BlockLength(at);
+
+    /// <summary>Room for the new arrays of all blocks but the last. See <see cref="RrbList{T}.OfBlocks"/>.</summary>
+    public static TResult[][] BlockRoom<T, TResult>(RrbList<T> list) => list.BlockRoom<TResult>();
+
+    public static RrbList<TResult> OfBlocks<T, TResult>(RrbList<T> list, TResult[][] blocks, TResult[] last) =>
+        list.OfBlocks(blocks, last);
 
     public static RrbList<TResult> MapShape<T, TResult>(RrbList<T> list, TResult[] items) => list.MapShape(items);
 

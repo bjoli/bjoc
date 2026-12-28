@@ -436,6 +436,67 @@ public sealed partial class RrbList<T>
         return new RrbList<TResult>(newRoot, newTail, Count, Shift, TailLen, newHead, HeadLen, Gap);
     }
 
+    // In a dense tree each leaf is whole, but the last.
+    internal int BlockLength(int at)
+    {
+        var tailOffset = Count - TailLen;
+        if (at >= tailOffset) return TailLen;
+        if (at < HeadLen) return HeadLen;
+        if (!Root!.IsRelaxed()) return Math.Min(Constants.RRB_BRANCHING, tailOffset - at);
+        LeafAt(at, out _, out var length);
+        return length;
+    }
+
+    // Returns room for one array per block (the head, each leaf, the tail) except
+    // the last. Returns an empty array for a list of one block, so that mapping a
+    // short vec allocates nothing for it.
+    internal TResult[][] BlockRoom<TResult>()
+    {
+        var blocks = (HeadLen > 0 ? 1 : 0) + (Root == null ? 0 : LeafCount(Root, Shift)) + (TailLen > 0 ? 1 : 0);
+        return blocks <= 1 ? Array.Empty<TResult[]>() : new TResult[blocks - 1][];
+    }
+
+    private static int LeafCount(Node<T> node, int shift)
+    {
+        if (node.IsPhantom()) return 0;
+        if (shift == 0) return 1;
+        var children = RrbAlgorithm.AsInternal(node);
+        var count = 0;
+        for (var i = 0; i < children.Len; i++) count += LeafCount(children.Children[i]!, shift - Constants.RRB_BITS);
+        return count;
+    }
+
+    /// <summary>
+    ///     Returns a list of the same shape as this one, made of the given arrays: one per block, in
+    ///     traversal order, each as long as its block. The arrays are used, not copied.
+    /// </summary>
+    internal RrbList<TResult> OfBlocks<TResult>(TResult[][] blocks, TResult[] last)
+    {
+        if (Count == 0) return RrbList<TResult>.Empty;
+        if (blocks.Length == 0 && TailLen == Count)
+            return new RrbList<TResult>(null, last, Count, Shift, TailLen, Array.Empty<TResult>(), 0, Gap);
+        return OfManyBlocks(blocks, last);
+    }
+
+    // Kept separate from `OfBlocks`, which would otherwise allocate the closure for a short list too.
+    private RrbList<TResult> OfManyBlocks<TResult>(TResult[][] blocks, TResult[] last)
+    {
+        var at = 0;
+        [NonUserCode]
+        TResult[] Take(int n)
+        {
+            if (n == 0) return Array.Empty<TResult>();
+            var block = at < blocks.Length ? blocks[at] : last;
+            at++;
+            return block;
+        }
+
+        var head = Take(HeadLen);
+        var root = Root == null ? null : ShapeNode(Root, Shift, Take);
+        var tail = Take(TailLen);
+        return new RrbList<TResult>(root, tail, Count, Shift, TailLen, head, HeadLen, Gap);
+    }
+
     // The node with each leaf's items taken in order from `take`.
     private static Node<TResult> ShapeNode<TResult>(Node<T> node, int shift, Func<int, TResult[]> take)
     {
