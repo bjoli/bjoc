@@ -21,6 +21,7 @@ import subprocess
 import glob
 import re
 import hashlib
+import tempfile
 import itertools
 import random
 import argparse
@@ -2219,6 +2220,59 @@ def run_server_matches_alone():
         s_failed += 1
         s_failures.append(f"two projects in turn: the server said {served_turns!r}, builds alone said {alone_turns!r}")
     shutil.rmtree(turns, ignore_errors=True)
+
+    # A library that another process replaces while the server compiles, after
+    # the server has loaded it. The server must notice, and not compile the
+    # next program against the one it holds.
+    # - The test holds the lock of `c` (`with-module-lock` in src/driver.bjo),
+    #   so the compile waits there, with `a` loaded for `b`.
+    # - The modules are under BJOLANG_HOME: the server loads others anew for
+    #   each compile.
+    home = (work / "replaced").resolve()
+    library = home / "lib" / "swap"
+    library.mkdir(parents=True)
+    for part in ("runtime", "lib/std"):
+        (home / part).symlink_to(Path(os.environ["BJOLANG_HOME"]).resolve() / part)
+    server = dict(os.environ, BJOLANG_HOME=str(home), BJOLANG_SERVE="wait", BJOLANG_SERVE_IDLE="5",
+                  BJOLANG_TEST_SERVER=str(os.getpid()))
+
+    def number(name, value):
+        return f"(: {name} (-> int))\n(defun ({name}) {value})\n"
+
+    def compiled(name, env):
+        return subprocess.run(["dotnet", str(COMPILER_DLL), str(home / name)], env=env, capture_output=True, text=True)
+
+    (library / "a.bjo").write_text("(export one two)\n" + number("one", 1) + number("two", 2))
+    (home / "use.bjo").write_text('(import "lib/swap/a.bjo")\n(defun (main) (println (int->string (two))) 0)\n')
+    (home / "app.bjo").write_text('(import "lib/swap/c.bjo")\n(defun (main) (println (int->string (c))) 0)\n')
+    lock = Path(tempfile.gettempdir()) / "bjolang-locks" / (
+        hashlib.sha256(str(library / "c.bjo").encode()).hexdigest()[:32].upper() + ".lock")
+    COMPILER_SLOTS.acquire(1)
+    try:
+        first = compiled("use.bjo", dict(server, BJOLANG_SERVE="0"))
+        shutil.move(library, home / "later")
+        library.mkdir()
+        (library / "a.bjo").write_text("(export one)\n" + number("one", 1))
+        (library / "b.bjo").write_text('(import "a.bjo")\n(export b)\n' + number("b", "(one)"))
+        (library / "c.bjo").write_text('(import "b.bjo")\n(export c)\n' + number("c", "(b)"))
+        with ThreadPoolExecutor(max_workers=1) as pool, open(lock, "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            during = pool.submit(compiled, "app.bjo", server)
+            limit = time.time() + 60
+            while not (library / "b.dll").exists() and not during.done() and time.time() < limit:
+                time.sleep(0.02)
+            for f in (home / "later").iterdir():
+                os.replace(f, library / f.name)
+        (home / "use.exe").unlink(missing_ok=True)
+        after = compiled("use.bjo", server)
+    finally:
+        COMPILER_SLOTS.release()
+    s_total += 1
+    if first.returncode != 0 or during.result().returncode != 0 or after.returncode != 0:
+        s_failed += 1
+        s_failures.append("a library replaced during a compile: " + " | ".join(
+            f"exit {r.returncode}: {(r.stdout + r.stderr)[-300:]!r}" for r in (first, during.result(), after)))
+    shutil.rmtree(home, ignore_errors=True)
 
     return "serversame", s_total, s_failed, s_failures
 
