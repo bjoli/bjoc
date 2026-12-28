@@ -1,0 +1,423 @@
+;; (bjoc ir-back-edges) — gives a loop one place where it goes back to its start.
+;;
+;; A loop is a block of an `IJoin` that jumps to itself. A loop with `:when`
+;; clauses, or a named `let` with several calls, has a jump for each path
+;; through its body (a back edge). Each one stores the loop's next values.
+;;
+;; For a block `L` with two or more back edges:
+;; - The stores that all back edges have in common move to a new block, which
+;;   then jumps to `L`. The back edges jump to the new block.
+;; - Where such a store reads a temporary that nothing else reads, such as the
+;;   next index computed before the body, the temporary's value is computed in
+;;   the new block instead (`sinkable?`).
+;; - The loop is left as it is unless the new block computes such a temporary,
+;;   or counts by one (`counts-by-one?`).
+;;
+;; RyuJIT then sees a single induction variable, changed once, at the end of
+;; the loop. It keeps one register for it rather than two, and can make a copy
+;; of the loop without bounds checks.
+;;
+;; Runs on a method's final IR, after the vector passes, which match the loops
+;; as they were lowered. A method with an `ILabel` is left as it is: it resumes
+;; in the middle of a loop, with the locals that were live when it was split.
+
+(export share-back-edges)
+
+(import (std prelude))
+(import (std mutable map))
+(import (bjoc ir))
+(import (only (bjoc resolve) clr-named))
+
+;; A store of a value into a local, in the order it is written.
+(type (: Store (Record (: local int)
+                       (: value IrExpr))))
+
+(: (-> IrExpr IrNode IrExpr))
+(defun (with-node e n)
+  (IrExpr (type (record-ref e type)) (range (record-ref e range)) (node n)))
+
+(: (-> (-> IrExpr bool) IrExpr bool))
+(defun (exists-node? hit? e)
+  (or (hit? e)
+      (let ()
+        (def/mutable found #f)
+        (iter-ir-children (fun (x)
+                            (unless found
+                              (set! found (exists-node? hit? x))))
+                          e)
+        found)))
+
+;; ---------------------------------------------------------------------------
+;; Values
+;; ---------------------------------------------------------------------------
+
+;; Operators that neither raise nor read memory.
+(: (-> string bool))
+(defun (plain-operator? name)
+  (match name
+    ((or "op_Addition" "op_Subtraction" "op_Multiply" "op_BitwiseAnd" "op_BitwiseOr" "op_ExclusiveOr")
+     #t)
+    (_ #f)))
+
+;; The runtime's functions that step a cursor, a struct over immutable data.
+(: (-> IrMember bool))
+(defun (cursor-step? m)
+  (match m
+    ((IrMethod mb _ _)
+     (match (.-Name mb)
+       ("vecsubcursorsubnext" #t)
+       ("Next" (= (.-FullName (.-DeclaringType mb)) "Bjolang.Runtime.StringWalks"))
+       (_ #f)))
+    (_ #f)))
+
+;; Whether `e` can be computed at another place, as long as the locals and the
+;; arguments it reads are the same there: it has no effect, does not raise and
+;; reads no memory that can change.
+(: (-> IrExpr bool))
+(defun (steady? e)
+  (match (record-ref e node)
+    ((or (ILit _) (ILocal _) (IArg _)) #t)
+    ((ICall (IrOperator name _) xs) #:when (plain-operator? name) (all? steady? xs))
+    ((ICall m xs) #:when (cursor-step? m) (all? steady? xs))
+    (_ #f)))
+
+;; Whether `a` and `b`, both `steady?`, are the same expression.
+(: (-> IrExpr IrExpr bool))
+(defun (same-value? a b)
+  (match (Tuple (record-ref a node) (record-ref b node))
+    ((Tuple (ILocal m) (ILocal n)) (= m n))
+    ((Tuple (IArg m) (IArg n)) (= m n))
+    ((Tuple (ILit _) (ILit _))
+     (and (= (ir-text "" a) (ir-text "" b)) (same-ir-type? (record-ref a type) (record-ref b type))))
+    ((Tuple (ICall f xs) (ICall g ys))
+     (and (= (iarray-length xs) (iarray-length ys))
+          (= (canonical-member f) (canonical-member g))
+          (loop (:for x xs)
+                (:for y ys)
+                (:finish (not (same-value? x y)) #f)
+            => #t)))
+    (_ #f)))
+
+(: (-> IrExpr int bool))
+(defun (reads-local? e n)
+  (exists-node? (fun (x)
+                  (match (record-ref x node)
+                    ((ILocal k) (= k n))
+                    (_ #f)))
+                e))
+
+;; ---------------------------------------------------------------------------
+;; Back edges
+;; ---------------------------------------------------------------------------
+
+;; Splits the items of a sequence that ends in a jump to `label` into the items
+;; before the stores that stand right before the jump, and those stores.
+(: (-> (IArray IrExpr) int (Option (Tuple int (List Store)))))
+(defun (edge-of xs label)
+  (def n (iarray-length xs))
+  (if (= n 0)
+      None
+      (match (record-ref (iarray-ref xs (- n 1)) node)
+        ((IGoto l) #:when (= l label)
+         (let back ((i (- n 1)) (stores '()))
+           (if (= i 0)
+               (Some (Tuple 0 stores))
+               (match (record-ref (iarray-ref xs (- i 1)) node)
+                 ((ISetLocal k v) (back (- i 1) (Cons (Store (local k) (value v)) stores)))
+                 (_ (Some (Tuple i stores)))))))
+        (_ None))))
+
+;; The stores of each back edge to `label` in `body`; `None` when a jump to it
+;; has no stores of its own, or when a switch goes to it.
+(: (-> IrExpr int (Option (List (List Store)))))
+(defun (back-edges body label)
+  (def edges (listbuilder-empty))
+  (def/mutable plain #f)
+  (: (-> IrExpr Unit))
+  (defun (visit e)
+    (match (record-ref e node)
+      ((IGoto l)
+       (when (= l label)
+         (set! plain #t)))
+      ((ISwitch v ls)
+       (when (list-contains? ls label)
+         (set! plain #t))
+       (visit v))
+      ((ISeq xs)
+       (match (edge-of xs label)
+         ((Some (Tuple _ stores))
+          (listbuilder-add! edges stores)
+          (loop (:for i (range 0 (- (iarray-length xs) 1)))
+                (:do (visit (iarray-ref xs i)))))
+         (None (iter-ir-children visit e))))
+      (_ (iter-ir-children visit e))))
+  (visit body)
+  (if plain None (Some (listbuilder->list edges))))
+
+;; Whether the store of `s` can be the last of `edge`'s: no other store of the
+;; edge writes a local its value reads, and none after it reads its local.
+(: (-> Store (List Store) bool))
+(defun (can-be-last? s edge)
+  (def k (.local s))
+  (let go ((rest edge) (after? #f))
+    (match rest
+      (Nil #t)
+      ((Cons o more)
+       (cond
+         ((= (.local o) k) (and (not after?) (go more #t)))
+         ((reads-local? (.value s) (.local o)) #f)
+         ((and after? (reads-local? (.value o) k)) #f)
+         (else (go more after?)))))))
+
+(: (-> (List Store) int (Option Store)))
+(defun (store-of edge k)
+  (find (fun (s) (= (.local s) k)) edge))
+
+;; Whether `s` counts its local up or down by one.
+;; - A back edge that computes its own step has no temporary to remove. Sharing
+;;   it then only helps .NET recognize a counted loop, and costs a jump: a loop
+;;   that steps by three over a text got 7% slower.
+(: (-> Store bool))
+(defun (counts-by-one? s)
+  (match (record-ref (.value s) node)
+    ((ICall (IrOperator (or "op_Addition" "op_Subtraction") _) #i[x y])
+     (match (Tuple (record-ref x node) (record-ref y node))
+       ((Tuple (ILocal k) (ILit (CNumber "1" _))) (= k (.local s)))
+       (_ #f)))
+    (_ #f)))
+
+;; The stores that every one of `edges` has, and can have last.
+(: (-> (List (List Store)) (List Store)))
+(defun (common-stores edges)
+  (match edges
+    ((Cons first others)
+     {listing s
+              (:for s first)
+              (:when (and (steady? (.value s))
+                          (can-be-last? s first)
+                          (all? (fun (edge)
+                                  (match (store-of edge (.local s))
+                                    ((Some o)
+                                     (and (steady? (.value o))
+                                          (same-value? (.value s) (.value o))
+                                          (can-be-last? o edge)))
+                                    (None #f)))
+                                others)))})
+    (Nil '())))
+
+;; ---------------------------------------------------------------------------
+;; Counts
+;; ---------------------------------------------------------------------------
+
+;; How often each local is read and written in an expression, which locals have
+;; their address taken, and the value of the last store of each.
+(type (: Counts (Record (: reads (Array int))
+                        (: writes (Array int))
+                        (: pinned (Array bool))
+                        (: args (MutableMap int bool))
+                        (: values (Array (Option IrExpr))))))
+
+(: (-> int IrExpr Counts))
+(defun (counts-of n body)
+  (def c
+    (Counts (reads (make-array n #:fill 0))
+            (writes (make-array n #:fill 0))
+            (pinned (make-array n #:fill #f))
+            (args (mutablemap))
+            (values (make-array n #:fill None))))
+  (: (-> (Array int) int Unit))
+  (defun (bump! counts k) (array-set! counts k (+ 1 (array-ref counts k))))
+  (: (-> IrExpr Unit))
+  (defun (visit e)
+    (match (record-ref e node)
+      ((ILocal k) (bump! (.reads c) k))
+      ((ISetLocal k v)
+       (bump! (.writes c) k)
+       (array-set! (.values c) k (Some v)))
+      ((IAddrLocal k) (array-set! (.pinned c) k #t))
+      ((ITryCatch _ k _ _) (array-set! (.pinned c) k #t))
+      ((ISetArg k _) (mutablemap-set! (.args c) k #t))
+      (_ unit))
+    (iter-ir-children visit e))
+  (visit body)
+  c)
+
+;; Whether the temporary `t`, which `x` is set to at each of `edges` back edges
+;; of a loop, can be computed after them. `all` counts the method, and `in`
+;; the loop.
+;; - The method stores `t` once, in the loop, and only the back edges read it.
+;; - Its value reads no local or argument that the loop changes, but `x`, which
+;;   only the back edges change.
+(: (-> Counts Counts int int int bool))
+(defun (sinkable? all in t x edges)
+  (: (-> IrExpr bool))
+  (defun (changes? e)
+    (match (record-ref e node)
+      ((ILocal k)
+       (or (array-ref (.pinned all) k) (and (not (= k x)) (> (array-ref (.writes in) k) 0))))
+      ((IArg k) (some? (mutablemap-try-ref (.args in) k)))
+      (_ #f)))
+  (and (= (array-ref (.writes all) t) 1)
+       (= (array-ref (.writes in) t) 1)
+       (= (array-ref (.reads all) t) edges)
+       (= (array-ref (.writes in) x) edges)
+       (not (array-ref (.pinned all) t))
+       (match (array-ref (.values in) t)
+         ((Some v)
+          (and (steady? v)
+               (match (record-ref v node)
+                 ((ILocal _) #f)
+                 (_ #t))
+               (not (exists-node? changes? v))))
+         (None #f))))
+
+;; ---------------------------------------------------------------------------
+;; The pass
+;; ---------------------------------------------------------------------------
+
+;; `body`, the block `label`, with its back edges jumping to `shared` and
+;; without the stores of the locals in `moved`, and without the stores of the
+;; temporaries in `sunk`.
+(: (-> IrExpr int int (List int) (List int) IrExpr))
+(defun (redirected body label shared moved sunk)
+  (: (-> IrExpr IrExpr))
+  (defun (go e)
+    (match (record-ref e node)
+      ((ISeq xs)
+       (match (edge-of xs label)
+         ((Some (Tuple from _))
+          (def out (listbuilder-empty))
+          (def last (- (iarray-length xs) 1))
+          (loop (:for i (range 0 last))
+                (:do (def x (iarray-ref xs i))
+                     (match (record-ref x node)
+                       ((ISetLocal k _) #:when (and (>= i from) (list-contains? moved k)) unit)
+                       (_ (listbuilder-add! out (go x))))))
+          (listbuilder-add! out (with-node (iarray-ref xs last) (IGoto shared)))
+          (with-node e (ISeq (list->iarray (listbuilder->list out)))))
+         (None (map-children go e))))
+      ((ISetLocal t _) #:when (list-contains? sunk t) (with-node e (ISeq (iarray-empty))))
+      (_ (map-children go e))))
+  (go body))
+
+;; The labels of the blocks of `body` with two or more jumps to them from
+;; inside; none for a method with an `ILabel`.
+;; - One traversal: most methods have no such block, and end here.
+(: (-> IrExpr (List int)))
+(defun (looping-labels body)
+  (def once (: (mutablemap) (MutableMap int bool)))
+  (def/mutable labels (: '() (List int)))
+  (def/mutable resumes? #f)
+  ;; `inside`: the labels of the blocks around the expression.
+  (def/mutable inside (: '() (List int)))
+  (: (-> IrExpr Unit))
+  (defun (visit e)
+    (match (record-ref e node)
+      ((IGoto l)
+       (when (list-contains? inside l)
+         (if (none? (mutablemap-try-ref once l))
+             (mutablemap-set! once l #t)
+             (unless (list-contains? labels l)
+               (set! labels (Cons l labels))))))
+      ((ILabel _) (set! resumes? #t))
+      ((IJoin entry blocks)
+       (visit entry)
+       (def around inside)
+       (loop (:for (Tuple l b) blocks)
+             (:do (set! inside (Cons l around))
+                  (visit b)))
+       (set! inside around))
+      (_ (iter-ir-children visit e))))
+  (visit body)
+  (if resumes? '() labels))
+
+;; The largest label of a block in `body`.
+(: (-> IrExpr int))
+(defun (largest-label body)
+  (def/mutable top 0)
+  (: (-> IrExpr Unit))
+  (defun (visit e)
+    (match (record-ref e node)
+      ((IJoin _ blocks)
+       (loop (:for (Tuple l _) blocks)
+             (:do (set! top (max top l)))))
+      (_ unit))
+    (iter-ir-children visit e))
+  (visit body)
+  top)
+
+;; `f` with one back edge for each loop whose back edges have stores in common.
+(: (-> IrFunction IrFunction))
+(defun (share-back-edges f)
+  (def body (record-ref f body))
+  (def n (list-length (record-ref f locals)))
+  (def loops (if (= n 0) '() (looping-labels body)))
+  (def/mutable all (: None (Option Counts)))
+  (def/mutable next-label 0)
+  (: (-> Counts))
+  (defun (counts)
+    (match all
+      ((Some c) c)
+      (None
+       (def c (counts-of n body))
+       (set! all (Some c))
+       (set! next-label (+ (largest-label body) 1))
+       c)))
+  ;; The block and, where it is a loop whose back edges share stores, the block
+  ;; they jump to.
+  (: (-> int IrExpr (List (Tuple int IrExpr))))
+  (defun (blocks-for label block)
+    (match (if (list-contains? loops label) (back-edges block label) None)
+      ((Some edges)
+       (def common (common-stores edges))
+       (if (list-empty? common)
+           (list (Tuple label block))
+           (let ()
+             (def method (counts))
+             (def in (counts-of n block))
+             (def edge-count (list-length edges))
+             (def moved {listing (.local s) (:for s common)})
+             (def sunk
+               {listing t
+                        (:for s common)
+                        (:when-let (Some t) (match (record-ref (.value s) node)
+                                              ((ILocal t) (Some t))
+                                              (_ None)))
+                        (:when (sinkable? method in t (.local s) edge-count))})
+             ;; Without a step to compute, one back edge gains nothing: a list's
+             ;; loop, whose next cell is read before the body, got 4% slower.
+             (def steps? (or (not (list-empty? sunk)) (any? counts-by-one? common)))
+             (def shared next-label)
+             (set! next-label (+ next-label 1))
+             (: (-> Store IrExpr))
+             (defun (stored s)
+               (def v (.value s))
+               (def value
+                 (match (record-ref v node)
+                   ((ILocal t) #:when (list-contains? sunk t) (option-ref (array-ref (.values in) t)))
+                   (_ v)))
+               (IrExpr (type (clr-named "System.Void"))
+                       (range (record-ref v range))
+                       (node (ISetLocal (.local s) value))))
+             (def tail
+               (list-append {listing (stored s) (:for s common)}
+                            (list (with-node block (IGoto label)))))
+             (if steps?
+                 (list (Tuple label (redirected block label shared moved sunk))
+                       (Tuple shared (with-node block (ISeq (list->iarray tail)))))
+                 (list (Tuple label block))))))
+      (_ (list (Tuple label block)))))
+  (: (-> IrExpr IrExpr))
+  (defun (go e)
+    (def inner (map-children go e))
+    (match (record-ref inner node)
+      ((IJoin entry blocks)
+       (def blocks* {listing b (:for (Tuple l x) blocks) (:subloop) (:for b (blocks-for l x))})
+       (if (= (list-length blocks*) (list-length blocks))
+           inner
+           (with-node inner (IJoin entry blocks*))))
+      (_ inner)))
+  (if (list-empty? loops)
+      f
+      (let ((body* (go body)))
+        (if (eq? body* body) f (record-set f (body body*))))))
