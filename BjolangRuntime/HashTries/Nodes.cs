@@ -252,6 +252,25 @@ internal static class Alloc<T>
         _ => Leaf17To32(size, meta, map)
     };
 
+    /// <summary>A copy of the leaf `n` of `size` elements, 1 to 8, with `meta`.</summary>
+    /// <remarks>
+    /// The elements are one assignment, which the JIT copies as a block with a
+    /// single write barrier for all of it. One at a time, each element that
+    /// holds a reference has a barrier of its own.
+    /// </remarks>
+    public static Node<T> CopyOf(Node<T> n, int size, ulong meta) => size switch
+    {
+        1 => new Leaf1<T> { Meta = meta, Map = n.Map, Data = Unsafe.As<Leaf1<T>>(n).Data },
+        2 => new Leaf2<T> { Meta = meta, Map = n.Map, Data = Unsafe.As<Leaf2<T>>(n).Data },
+        3 => new Leaf3<T> { Meta = meta, Map = n.Map, Data = Unsafe.As<Leaf3<T>>(n).Data },
+        4 => new Leaf4<T> { Meta = meta, Map = n.Map, Data = Unsafe.As<Leaf4<T>>(n).Data },
+        5 => new Leaf5<T> { Meta = meta, Map = n.Map, Data = Unsafe.As<Leaf5<T>>(n).Data },
+        6 => new Leaf6<T> { Meta = meta, Map = n.Map, Data = Unsafe.As<Leaf6<T>>(n).Data },
+        7 => new Leaf7<T> { Meta = meta, Map = n.Map, Data = Unsafe.As<Leaf7<T>>(n).Data },
+        8 => new Leaf8<T> { Meta = meta, Map = n.Map, Data = Unsafe.As<Leaf8<T>>(n).Data },
+        _ => throw new ArgumentOutOfRangeException(nameof(size))
+    };
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Node<T> Leaf5To8(int size, ulong meta, ulong map) => size switch
     {

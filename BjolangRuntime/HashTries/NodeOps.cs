@@ -493,11 +493,19 @@ public static class NodeOps
                 return n;
             }
 
-            var old = LeafElements(n);
-            var leaf = Alloc<T>.Leaf(old.Length, MetaOf(old.Length, kind, owner), n.Map);
-            var dst = LeafElements(leaf);
-            CopyElements<T>(old, dst);
-            dst[i] = x;
+            var size = SizeOf(n);
+            Node<T> leaf;
+            if (size <= SmallCopyLimit)
+            {
+                leaf = Alloc<T>.CopyOf(n, size, MetaOf(size, kind, owner));
+            }
+            else
+            {
+                leaf = Alloc<T>.Leaf(size, MetaOf(size, kind, owner), n.Map);
+                CopyElements<T>(LeafElements(n), LeafElements(leaf));
+            }
+
+            LeafElements(leaf)[i] = x;
             return leaf;
         }
 
