@@ -68,6 +68,7 @@
               clr-field-key))
 (import (only (bjoc resolve)
               ir-subst
+              module-member-name
               clr-named
               resolve-constructor
               resolve-static-method
@@ -427,6 +428,9 @@
                     (: class-plans (MutableMap string ClassPlan))
                     (: own-properties (MutableMap string (Tuple (Option string) (Option string))))
                     (: own-methods (MutableMap string OwnMethod))
+                    ;; The IDs of the module's functions that never
+                    ;; return (`find-stoppers!`).
+                    (: stoppers (MutableMap string bool))
                     (: own-fields (MutableMap string OwnField))
                     (: literal-fields (MutableMap string int))
                     (: literal-order (List (Tuple int LiteralValue IrType)) #:mutable)
@@ -1907,6 +1911,9 @@
                     (: b-depth int #:mutable)
                     (: b-max int #:mutable)
                     (: b-live bool #:mutable)
+                    ;; Whether the code from here on follows a call that
+                    ;; never returns, and no jump reaches it.
+                    (: b-dead bool #:mutable)
                     (: b-labels (MutableMap int Lab))
                     (: b-locals (MutableVec IrType))
                     (: b-local-count int #:mutable)
@@ -2048,6 +2055,8 @@
        (record-set! l (l-used #t) (l-depth (record-ref bx b-depth)))))
     ((record-ref l l-used) (record-set! bx (b-depth (record-ref l l-depth)) (b-live #t)))
     (else (ignore 0)))
+  (when (record-ref l l-used)
+    (record-set! bx (b-dead #f)))
   (flow! bx (f-mark (.-Offset (record-ref bx b-il)) (label-id l)))
   (.MarkLabel (record-ref bx b-il) (record-ref l l-handle)))
 
@@ -2056,7 +2065,7 @@
 (defun (mark-region! bx l depth)
   (flow! bx (f-mark (.-Offset (record-ref bx b-il)) (label-id l)))
   (.MarkLabel (record-ref bx b-il) (record-ref l l-handle))
-  (record-set! bx (b-live #t))
+  (record-set! bx (b-live #t) (b-dead #f))
   (set-depth! bx depth))
 
 (: (-> Bx IrType int))
@@ -2131,21 +2140,57 @@
 (defun (runtime-static? m)
   (and (.-IsStatic m) (clr-string=? (clr-type-name (.-DeclaringType m)) runtime-class-name)))
 
-;; Whether `m` is one of the runtime's methods that never return, though .NET
-;; can not tell: `raise`, and the panic of a `def`.
+;; The runtime's methods that never return, and the name of `panic!`.
+(def never-returning (list "raise" "_u25_defsubpanic" "_u25_defsubpanicsubwith" "Panic"))
+(def panic-method (module-member-name "panic!"))
+
+;; Whether `m` is a method that never returns, though .NET can not tell:
+;; `raise`, a panic, or a function of this module that ends in one.
 ;; - A `throw` that is never reached is written after such a call. RyuJIT then
 ;;   takes the path for one that is rarely run and ends there. Otherwise the
 ;;   variables of a loop with a check in it are kept across the call, on the
 ;;   stack in every round.
-;; - The code after it is written as if it were reached, so that the method and
-;;   the `try` blocks around it still end as they must.
-(: (-> IrMember bool))
-(defun (never-returns? m)
+;; - The code after it is written as if it were reached, so that the `try`
+;;   blocks around it still end as they must. The method ends with a `throw`
+;;   there and not a `ret`: RyuJIT takes a method with no `ret` for one that
+;;   never returns, also when another assembly calls it.
+(: (-> Em IrMember bool))
+(defun (never-returns? em m)
   (match m
     ((IrMethod mb _ _)
-     (and (runtime-static? mb)
-          (list-contains? (list "raise" "_u25_defsubpanic" "_u25_defsubpanicsubwith") (.-Name mb))))
+     (if (runtime-static? mb)
+         (list-contains? never-returning (.-Name mb))
+         (and (= (.-Name mb) panic-method) (= (.-Name (.-DeclaringType mb)) "core_Module"))))
+    ((IrOwnMethod _ _ id _) (mutablemap-contains? (record-ref em stoppers) id))
     (_ #f)))
+
+;; Whether `e`, a function's body, ends in a call that never returns, on every
+;; path. A body of another shape is taken for one that returns.
+(: (-> Em IrExpr bool))
+(defun (never-ends? em e)
+  (match (record-ref e node)
+    ((ICall m _) (never-returns? em m))
+    ((ISeq xs)
+     (def n (iarray-length xs))
+     (and (> n 0) (never-ends? em (iarray-ref xs (- n 1)))))
+    ((IIf _ a b) (and (never-ends? em a) (never-ends? em b)))
+    ((IReturn x) (never-ends? em x))
+    (_ #f)))
+
+;; Fills in `stoppers` from the functions and their IDs. One may end in a call
+;; of another, so it goes on until a round finds no more.
+(: (-> Em (List (Tuple string IrFunction)) Unit))
+(defun (find-stoppers! em functions)
+  (def found
+    {listing id
+             (:for (Tuple id f) functions)
+             (:when (not (record-ref f async)))
+             (:when (not (mutablemap-contains? (record-ref em stoppers) id)))
+             (:when (never-ends? em (record-ref f body)))})
+  (loop (:for id found)
+        (:do (mutablemap-set! (record-ref em stoppers) id #t)))
+  (unless (list-empty? found)
+    (find-stoppers! em functions)))
 
 ;; Inline lowering for `BjolangRuntime` wrapper methods:
 ;; - `InstanceMember NAME ARGS`: the method `NAME`, with `ARGS` parameters,
@@ -3505,6 +3550,12 @@
                       (label-id after)
                       (entity-handle (type-ref em (clr-type "System.Exception"))))))))
 
+;; Ends the method here: a `ret`, or a `throw` where nothing reaches it (see
+;; `never-returns?`).
+(: (-> Bx Unit))
+(defun (end-method! bx)
+  (op bx (if (record-ref bx b-dead) ILOpCode.Throw ILOpCode.Ret)))
+
 (: (-> Em Bx IrExpr Unit))
 (defun (emit-return em bx v)
   (def il (record-ref bx b-il))
@@ -3531,7 +3582,7 @@
             (local! bx LStore slot))
           (set-depth! bx 0)
           (branch! bx ILOpCode.Leave l))))
-      (else (op bx ILOpCode.Ret)))
+      (else (end-method! bx)))
     (record-set! bx (b-live #f))))
 
 (: (-> Em Bx IrExpr IrExpr (List (Tuple int IrExpr)) Unit))
@@ -3823,11 +3874,17 @@
                     (emit-as em bx x (if (= (+ i 1) n) t (clr-named-type "System.Void")))))))
     ((ICall m xs)
      (emit-call em bx e m xs)
-     (when (and (record-ref bx b-live) (never-returns? m))
+     ;; A tail call (`b-tail`) must have its `ret` after it.
+     (when (and (record-ref bx b-live)
+                (match (record-ref bx b-tail)
+                  (None #t)
+                  (_ #f))
+                (never-returns? em m))
        (push! bx 1)
        (op bx ILOpCode.Ldnull)
        (op bx ILOpCode.Throw)
-       (push! bx -1)))
+       (push! bx -1)
+       (record-set! bx (b-dead #t))))
     ((INew m xs) (emit-new em bx e m xs))
     ((INewArray et xs)
      (def tok (type-token em et))
@@ -3860,6 +3917,8 @@
      (when (and (record-ref bx b-live) (> (record-ref bx b-depth) 0))
        (fail! (string-append/3 "the label " (int->string n) " with values on the stack")))
      (mark! bx l)
+     ;; A jump written later can reach it.
+     (record-set! bx (b-dead #f))
      (when (not (record-ref bx b-live))
        (record-set! bx (b-live #t) (b-depth 0))))
     ((IYield _) (fail! "a yield outside an iterator's MoveNext"))
@@ -3965,6 +4024,7 @@
       (b-depth 0)
       (b-max 0)
       (b-live #t)
+      (b-dead #f)
       (b-labels labels-map)
       (b-locals local-vec)
       (b-local-count (mutablevec-length local-vec))
@@ -4858,7 +4918,7 @@
              (None (returning (record-ref f body))))
            res)
   (when (record-ref bx b-live)
-    (op bx ILOpCode.Ret))
+    (end-method! bx))
   (match (record-ref bx b-return)
     ((Some (Tuple l slot))
      (record-set! bx (b-live #f))
@@ -5888,6 +5948,7 @@
         (class-plans (mutablemap))
         (own-properties (mutablemap))
         (own-methods (mutablemap))
+        (stoppers (mutablemap))
         (own-fields (mutablemap))
         (literal-fields (mutablemap))
         (literal-order '())
@@ -6000,6 +6061,7 @@
                           (if (record-ref f readonly) 54 22))))
   (def getters
     {listing g (:for pd (record-ref m properties)) (:when-let (Some g) (record-ref pd getter))})
+  (def/mutable function-ids (: '() (List (Tuple string IrFunction))))
   (loop (:for f (record-ref m functions))
         (:do (set! module-method (+ module-method 1))
              (def id
@@ -6008,6 +6070,7 @@
                                   (record-ref f name)
                                   (record-ref f type-params)
                                   {listing pt (:for (Tuple _ pt) (record-ref f params))}))
+             (set! function-ids (Cons (Tuple id f) function-ids))
              (plan-method! em
                            module-method
                            id
@@ -6021,6 +6084,7 @@
                                   (* 8 65536)
                                   0))
                            #f)))
+  (find-stoppers! em function-ids)
   (loop (:for pd (record-ref m properties))
         (:do (mutablemap-set! (record-ref em own-properties)
                               (string-append/4 "P:" class-name "." (record-ref pd name))
