@@ -53,6 +53,9 @@ public static class NodeOps
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static LeafNode<TK, TV> NewLeaf<TK, TV>(OwnerId owner) => new(owner);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static LeafNode<TK, TV> NewLeafWithCapacity<TK, TV>(OwnerId owner, int minCapacity) => new(owner, minCapacity);
+
     /// A node known to be a leaf, as one. No check.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static LeafNode<TK, TV> AsLeaf<TK, TV>(Node<TK> node) => node.AsLeaf<TV>();
@@ -106,11 +109,8 @@ public static class NodeOps
     /// The slot of <paramref name="key"/> in a leaf if it is there, and
     /// otherwise <c>-(slot + 1)</c> for the slot it would go in.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int LeafFind<TK, TV>(LeafNode<TK, TV> leaf, TK key, IComparer<TK> comparer)
-    {
-        var i = BTreeFunctions.FindIndex(leaf, key, comparer);
-        return i < leaf.Header.Count && comparer.Compare(leaf.Keys![i], key) == 0 ? i : -(i + 1);
-    }
+    public static int LeafFind<TK, TV>(LeafNode<TK, TV> leaf, TK key, IComparer<TK> comparer) =>
+        BTreeFunctions.LeafFind(leaf, key, comparer);
 
     /// The child of an internal node that <paramref name="key"/> belongs in:
     /// the number of keys not greater than it.
@@ -181,7 +181,9 @@ public static class NodeOps
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void LeafSet<TK, TV>(LeafNode<TK, TV> leaf, int i, TK key, TV value)
     {
-        leaf.Keys![i] = key;
+        if ((uint)i >= (uint)leaf.Keys!.Length)
+            leaf.EnsureCapacity(i + 1);
+        leaf.Keys[i] = key;
         leaf.Values[i] = value;
     }
 
@@ -200,6 +202,8 @@ public static class NodeOps
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void LeafMove<TK, TV>(LeafNode<TK, TV> source, int from, LeafNode<TK, TV> target, int to, int n)
     {
+        if (to + n > target.Keys!.Length)
+            target.EnsureCapacity(to + n);
         source.Keys.AsSpan(from, n).CopyTo(target.Keys.AsSpan(to));
         source.Values.AsSpan(from, n).CopyTo(target.Values.AsSpan(to));
     }

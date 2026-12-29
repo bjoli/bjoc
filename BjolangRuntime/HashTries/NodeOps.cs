@@ -125,8 +125,23 @@ public static class NodeOps
     /// <summary>The empty leaf, the root of an empty set.</summary>
     public static Node<T> Empty<T>() => Alloc<T>.Empty;
 
-    /// <summary>0 for a leaf, 1 for a branch, 2 for a collision node.</summary>
+    /// <summary>0 for a leaf, 1 for a branch, 2 for a collision node, 3 for a small root.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int Kind<T>(Node<T> n) => KindOf(n);
+
+    /// <summary>Inline size byte from Meta: element count for leaf/small, child count for branch.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int LeafSize<T>(Node<T> n) => SizeOf(n);
+
+    /// <summary>Unchecked inline element `i` of a leaf or small node.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static T LeafElement<T>(Node<T> n, int i) =>
+        Unsafe.Add(ref Unsafe.As<Elements1<T>, T>(ref Unsafe.As<Leaf1<T>>(n).Data), i);
+
+    /// <summary>The backing element array of a branch or collision node.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static T[] NodeArray<T>(Node<T> n) =>
+        KindOf(n) == Kinds.Branch ? BranchElements(n) : Unsafe.As<CollisionNode<T>>(n).Data;
 
     /// <summary>The number of elements in the node itself.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -140,11 +155,14 @@ public static class NodeOps
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int ChildCount<T>(Node<T> n) => KindOf(n) == Kinds.Branch ? SizeOf(n) : 0;
 
-    /// <summary>The node's element `i`.</summary>
+    /// <summary>The node's element `i` (unchecked: callers guard `i &lt; Size(n)`).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static T Element<T>(Node<T> n, int i) =>
-        IsInlineLeaf(KindOf(n)) ? LeafElements(n)[i] : ArrayOf(n)[i];
+        IsInlineLeaf(KindOf(n))
+            ? Unsafe.Add(ref Unsafe.As<Elements1<T>, T>(ref Unsafe.As<Leaf1<T>>(n).Data), i)
+            : Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(ArrayOf(n)), i);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static T[] ArrayOf<T>(Node<T> n) =>
         KindOf(n) == Kinds.Branch ? BranchElements(n) : Unsafe.As<CollisionNode<T>>(n).Data;
 

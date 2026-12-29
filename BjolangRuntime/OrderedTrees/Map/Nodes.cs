@@ -101,28 +101,73 @@ public abstract class Node<TK>
 public sealed class LeafNode<TK, TV> : Node<TK>
 {
     public const int Capacity = 64;
+    public const int InitialCapacity = 8;
     public const int MergeThreshold = 8;
-    
+
     public TK[]? Keys;
     public TV[] Values;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int NextCapacity(int needed)
+    {
+        if (needed <= 8) return 8;
+        if (needed <= 16) return 16;
+        if (needed <= 32) return 32;
+        return Capacity;
+    }
+
     public LeafNode(OwnerId owner) : base(owner, NodeFlags.IsLeaf)
     {
-        Keys = new TK[Capacity];
-        Values = new TV[Capacity];
+        Keys = Array.Empty<TK>();
+        Values = Array.Empty<TV>();
+    }
+
+    public LeafNode(OwnerId owner, int minCapacity) : base(owner, NodeFlags.IsLeaf)
+    {
+        if (minCapacity <= 0)
+        {
+            Keys = Array.Empty<TK>();
+            Values = Array.Empty<TV>();
+        }
+        else
+        {
+            int cap = NextCapacity(minCapacity);
+            Keys = new TK[cap];
+            Values = new TV[cap];
+        }
     }
 
     // Copy Constructor for CoW
     private LeafNode(LeafNode<TK, TV> original, OwnerId newOwner)
         : base(newOwner, original.Header.Flags)
     {
-        Keys = new TK[Capacity];
-        Values = new TV[Capacity];
-        Header.Count = original.Header.Count;
+        int count = original.Header.Count;
+        int cap = NextCapacity(count + 1);
+        Keys = new TK[cap];
+        Values = new TV[cap];
+        Header.Count = (byte)count;
 
-        // Copy data
-        Array.Copy(original.Keys!, Keys, original.Header.Count);
-        Array.Copy(original.Values, Values, original.Header.Count);
+        if (count > 0)
+        {
+            Array.Copy(original.Keys!, Keys, count);
+            Array.Copy(original.Values, Values, count);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public void EnsureCapacity(int minCapacity)
+    {
+        int cap = NextCapacity(minCapacity);
+        var newKeys = new TK[cap];
+        var newValues = new TV[cap];
+        int count = Header.Count;
+        if (count > 0)
+        {
+            Array.Copy(Keys!, newKeys, count);
+            Array.Copy(Values, newValues, count);
+        }
+        Keys = newKeys;
+        Values = newValues;
     }
 
     public override Node<TK> EnsureEditable(OwnerId transactionId)

@@ -1,8 +1,8 @@
 using System;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
-using System.Runtime.Intrinsics.X86;
 
 namespace Bjolang.Runtime.OrderedTrees;
 
@@ -13,121 +13,133 @@ public static class Scanners
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int LinearScanGreaterOrEqual<T>(ReadOnlySpan<T> keys, T target) where T : unmanaged, IComparisonOperators<T, T, bool>
     {
-        for (var i = 0; i < keys.Length; i++)
+        ref T first = ref MemoryMarshal.GetReference(keys);
+        int len = keys.Length;
+        for (var i = 0; i < len; i++)
         {
-            if (keys[i] >= target) return i;
+            if (Unsafe.Add(ref first, i) >= target) return i;
         }
-        return keys.Length;
+        return len;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int LinearScanGreater<T>(ReadOnlySpan<T> keys, T target) where T : unmanaged, IComparisonOperators<T, T, bool>
     {
-        for (var i = 0; i < keys.Length; i++)
+        ref T first = ref MemoryMarshal.GetReference(keys);
+        int len = keys.Length;
+        for (var i = 0; i < len; i++)
         {
-            if (keys[i] > target) return i;
+            if (Unsafe.Add(ref first, i) > target) return i;
         }
-        return keys.Length;
+        return len;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe int ScanAvx2GreaterOrEqual<T>(ReadOnlySpan<T> keys, T target) where T : unmanaged, IComparisonOperators<T, T, bool>
+    private static int ScanAvx2GreaterOrEqual<T>(ReadOnlySpan<T> keys, T target) where T : unmanaged, IComparisonOperators<T, T, bool>
     {
         var vTarget = Vector256.Create(target);
+        ref T first = ref MemoryMarshal.GetReference(keys);
         var i = 0;
         var len = keys.Length;
         int step = Vector256<T>.Count;
 
         for (; i <= len - step; i += step)
         {
-            fixed (T* ptr = keys)
-            {
-                var vData = Vector256.Load(ptr + i);
-                var mask = Vector256.GreaterThanOrEqual(vData, vTarget);
-                uint m = mask.ExtractMostSignificantBits();
+            var vData = Vector256.LoadUnsafe(ref first, (nuint)i);
+            var mask = Vector256.GreaterThanOrEqual(vData, vTarget);
+            uint m = mask.ExtractMostSignificantBits();
 
-                if (m != 0)
-                {
-                    return i + BitOperations.TrailingZeroCount(m);
-                }
+            if (m != 0)
+            {
+                return i + BitOperations.TrailingZeroCount(m);
             }
         }
-        return LinearScanGreaterOrEqual(keys.Slice(i), target) + i;
+        for (; i < len; i++)
+        {
+            if (Unsafe.Add(ref first, i) >= target) return i;
+        }
+        return len;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe int ScanAvx512GreaterOrEqual<T>(ReadOnlySpan<T> keys, T target) where T : unmanaged, IComparisonOperators<T, T, bool>
+    private static int ScanAvx512GreaterOrEqual<T>(ReadOnlySpan<T> keys, T target) where T : unmanaged, IComparisonOperators<T, T, bool>
     {
         var vTarget = Vector512.Create(target);
+        ref T first = ref MemoryMarshal.GetReference(keys);
         var i = 0;
         var len = keys.Length;
         int step = Vector512<T>.Count;
 
         for (; i <= len - step; i += step)
         {
-            fixed (T* ptr = keys)
-            {
-                var vData = Vector512.Load(ptr + i);
-                var mask = Vector512.GreaterThanOrEqual(vData, vTarget);
+            var vData = Vector512.LoadUnsafe(ref first, (nuint)i);
+            var mask = Vector512.GreaterThanOrEqual(vData, vTarget);
 
-                if (mask != Vector512<T>.Zero)
-                {
-                    uint m = (uint)mask.ExtractMostSignificantBits();
-                    return i + BitOperations.TrailingZeroCount(m);
-                }
+            if (mask != Vector512<T>.Zero)
+            {
+                uint m = (uint)mask.ExtractMostSignificantBits();
+                return i + BitOperations.TrailingZeroCount(m);
             }
         }
-        return LinearScanGreaterOrEqual(keys.Slice(i), target) + i;
+        for (; i < len; i++)
+        {
+            if (Unsafe.Add(ref first, i) >= target) return i;
+        }
+        return len;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe int ScanAvx2Greater<T>(ReadOnlySpan<T> keys, T target) where T : unmanaged, IComparisonOperators<T, T, bool>
+    private static int ScanAvx2Greater<T>(ReadOnlySpan<T> keys, T target) where T : unmanaged, IComparisonOperators<T, T, bool>
     {
         var vTarget = Vector256.Create(target);
+        ref T first = ref MemoryMarshal.GetReference(keys);
         var i = 0;
         var len = keys.Length;
         int step = Vector256<T>.Count;
 
         for (; i <= len - step; i += step)
         {
-            fixed (T* ptr = keys)
-            {
-                var vData = Vector256.Load(ptr + i);
-                var mask = Vector256.GreaterThan(vData, vTarget);
-                uint m = mask.ExtractMostSignificantBits();
+            var vData = Vector256.LoadUnsafe(ref first, (nuint)i);
+            var mask = Vector256.GreaterThan(vData, vTarget);
+            uint m = mask.ExtractMostSignificantBits();
 
-                if (m != 0)
-                {
-                    return i + BitOperations.TrailingZeroCount(m);
-                }
+            if (m != 0)
+            {
+                return i + BitOperations.TrailingZeroCount(m);
             }
         }
-        return LinearScanGreater(keys.Slice(i), target) + i;
+        for (; i < len; i++)
+        {
+            if (Unsafe.Add(ref first, i) > target) return i;
+        }
+        return len;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe int ScanAvx512Greater<T>(ReadOnlySpan<T> keys, T target) where T : unmanaged, IComparisonOperators<T, T, bool>
+    private static int ScanAvx512Greater<T>(ReadOnlySpan<T> keys, T target) where T : unmanaged, IComparisonOperators<T, T, bool>
     {
         var vTarget = Vector512.Create(target);
+        ref T first = ref MemoryMarshal.GetReference(keys);
         var i = 0;
         var len = keys.Length;
         int step = Vector512<T>.Count;
 
         for (; i <= len - step; i += step)
         {
-            fixed (T* ptr = keys)
-            {
-                var vData = Vector512.Load(ptr + i);
-                var mask = Vector512.GreaterThan(vData, vTarget);
+            var vData = Vector512.LoadUnsafe(ref first, (nuint)i);
+            var mask = Vector512.GreaterThan(vData, vTarget);
 
-                if (mask != Vector512<T>.Zero)
-                {
-                    uint m = (uint)mask.ExtractMostSignificantBits();
-                    return i + BitOperations.TrailingZeroCount(m);
-                }
+            if (mask != Vector512<T>.Zero)
+            {
+                uint m = (uint)mask.ExtractMostSignificantBits();
+                return i + BitOperations.TrailingZeroCount(m);
             }
         }
-        return LinearScanGreater(keys.Slice(i), target) + i;
+        for (; i < len; i++)
+        {
+            if (Unsafe.Add(ref first, i) > target) return i;
+        }
+        return len;
     }
 
     // Public API for Integer types

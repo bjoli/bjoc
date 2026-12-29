@@ -101,24 +101,52 @@ public abstract class Node<T>
 public sealed class LeafNode<T> : Node<T>
 {
     public const int Capacity = 64;
+    public const int InitialCapacity = 8;
     public const int MergeThreshold = 8;
-    
+
     public T[]? Keys;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int NextCapacity(int needed)
+    {
+        if (needed <= 8) return 8;
+        if (needed <= 16) return 16;
+        if (needed <= 32) return 32;
+        return Capacity;
+    }
 
     public LeafNode(OwnerId owner) : base(owner, NodeFlags.IsLeaf)
     {
-        Keys = new T[Capacity];
+        Keys = Array.Empty<T>();
+    }
+
+    public LeafNode(OwnerId owner, int minCapacity) : base(owner, NodeFlags.IsLeaf)
+    {
+        Keys = minCapacity <= 0 ? Array.Empty<T>() : new T[NextCapacity(minCapacity)];
     }
 
     // Copy Constructor for CoW
     private LeafNode(LeafNode<T> original, OwnerId newOwner)
         : base(newOwner, original.Header.Flags)
     {
-        Keys = new T[Capacity];
-        Header.Count = original.Header.Count;
+        int count = original.Header.Count;
+        int cap = NextCapacity(count + 1);
+        Keys = new T[cap];
+        Header.Count = (byte)count;
 
-        // Copy data
-        Array.Copy(original.Keys!, Keys, original.Header.Count);
+        if (count > 0)
+            Array.Copy(original.Keys!, Keys, count);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public void EnsureCapacity(int minCapacity)
+    {
+        int cap = NextCapacity(minCapacity);
+        var newKeys = new T[cap];
+        int count = Header.Count;
+        if (count > 0)
+            Array.Copy(Keys!, newKeys, count);
+        Keys = newKeys;
     }
 
     public override Node<T> EnsureEditable(OwnerId transactionId)

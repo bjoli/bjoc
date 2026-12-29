@@ -54,6 +54,9 @@ public static class NodeOps
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static LeafNode<TK> NewLeaf<TK>(OwnerId owner) => new(owner);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static LeafNode<TK> NewLeafWithCapacity<TK>(OwnerId owner, int minCapacity) => new(owner, minCapacity);
+
     /// A node known to be a leaf, as one. No check.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static LeafNode<TK> AsLeaf<TK>(Node<TK> node) => node.AsLeaf();
@@ -100,11 +103,8 @@ public static class NodeOps
     /// The slot of <paramref name="key"/> in a leaf if it is there, and
     /// otherwise <c>-(slot + 1)</c> for the slot it would go in.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int LeafFind<TK>(LeafNode<TK> leaf, TK key, IComparer<TK> comparer)
-    {
-        var i = BTreeFunctions.FindIndex(leaf, key, comparer);
-        return i < leaf.Header.Count && comparer.Compare(leaf.Keys![i], key) == 0 ? i : -(i + 1);
-    }
+    public static int LeafFind<TK>(LeafNode<TK> leaf, TK key, IComparer<TK> comparer) =>
+        BTreeFunctions.LeafFind(leaf, key, comparer);
 
     /// The child of an internal node that <paramref name="key"/> belongs in:
     /// the number of keys not greater than it.
@@ -163,7 +163,12 @@ public static class NodeOps
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void LeafSet<TK>(LeafNode<TK> leaf, int i, TK key) => leaf.Keys![i] = key;
+    public static void LeafSet<TK>(LeafNode<TK> leaf, int i, TK key)
+    {
+        if ((uint)i >= (uint)leaf.Keys!.Length)
+            leaf.EnsureCapacity(i + 1);
+        leaf.Keys[i] = key;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void SetKey<TK>(Node<TK> node, int i, TK key) => node.AsInternal().Keys[i] = key;
@@ -177,6 +182,8 @@ public static class NodeOps
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void LeafMove<TK>(LeafNode<TK> source, int from, LeafNode<TK> target, int to, int n)
     {
+        if (to + n > target.Keys!.Length)
+            target.EnsureCapacity(to + n);
         source.Keys.AsSpan(from, n).CopyTo(target.Keys.AsSpan(to));
     }
 

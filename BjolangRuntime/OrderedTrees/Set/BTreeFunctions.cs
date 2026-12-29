@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using BjoString;
 
 namespace Bjolang.Runtime.OrderedTrees.SetNodes
 {
@@ -10,204 +11,237 @@ namespace Bjolang.Runtime.OrderedTrees.SetNodes
     {
         // The vector scans order NaN below every other key, as the comparer does, but cannot
         // find NaN itself: no comparison with NaN is true. A NaN key goes through the comparer.
+        // Returns the slot index if found, or -(insertIndex + 1) if absent.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static int FindIndex<T>(LeafNode<T> node, T key, IComparer<T> comparer)
+        internal static int LeafFind<T>(LeafNode<T> node, T key, IComparer<T> comparer)
         {
-            // The vector scans order keys as the default comparer does, so another comparer
-            // goes through the binary search.
+            int count = node.Header.Count;
+            if (count == 0) return -1;
+            ReadOnlySpan<T> keys = new(node.Keys!, 0, count);
+
+            // The fast paths order keys as the default comparer does, so another comparer
+            // goes through the generic binary search.
             if (typeof(T).IsValueType && !ReferenceEquals(comparer, Comparer<T>.Default))
-                return BinarySearchKeys(node.GetKeys(), key, comparer);
+                return BinaryFindKeys(keys, key, comparer);
+
             if (typeof(T) == typeof(int))
             {
-                Span<T> keys = node.GetKeys();
-                ref T firstKeyRef = ref MemoryMarshal.GetReference(keys);
-                ref int firstIntRef = ref Unsafe.As<T, int>(ref firstKeyRef);
-                ReadOnlySpan<int> intKeys = MemoryMarshal.CreateReadOnlySpan(ref firstIntRef, keys.Length);
-                int intKey = Unsafe.As<T, int>(ref key);
-                return Scanners.FindFirstGreaterOrEqualInt(intKeys, intKey);
+                ReadOnlySpan<int> typed = MemoryMarshal.CreateReadOnlySpan(
+                    ref Unsafe.As<T, int>(ref MemoryMarshal.GetReference(keys)), count);
+                int target = Unsafe.As<T, int>(ref key);
+                int i = Scanners.FindFirstGreaterOrEqualInt(typed, target);
+                return i < count && typed[i] == target ? i : -(i + 1);
             }
             if (typeof(T) == typeof(uint))
             {
-                Span<T> keys = node.GetKeys();
-                ref T firstKeyRef = ref MemoryMarshal.GetReference(keys);
-                ref uint firstIntRef = ref Unsafe.As<T, uint>(ref firstKeyRef);
-                ReadOnlySpan<uint> intKeys = MemoryMarshal.CreateReadOnlySpan(ref firstIntRef, keys.Length);
-                uint intKey = Unsafe.As<T, uint>(ref key);
-                return Scanners.FindFirstGreaterOrEqualInt(intKeys, intKey);
+                ReadOnlySpan<uint> typed = MemoryMarshal.CreateReadOnlySpan(
+                    ref Unsafe.As<T, uint>(ref MemoryMarshal.GetReference(keys)), count);
+                uint target = Unsafe.As<T, uint>(ref key);
+                int i = Scanners.FindFirstGreaterOrEqualInt(typed, target);
+                return i < count && typed[i] == target ? i : -(i + 1);
             }
             if (typeof(T) == typeof(long))
             {
-                Span<T> keys = node.GetKeys();
-                ref T firstKeyRef = ref MemoryMarshal.GetReference(keys);
-                ref long firstIntRef = ref Unsafe.As<T, long>(ref firstKeyRef);
-                ReadOnlySpan<long> intKeys = MemoryMarshal.CreateReadOnlySpan(ref firstIntRef, keys.Length);
-                long intKey = Unsafe.As<T, long>(ref key);
-                return Scanners.FindFirstGreaterOrEqualInt(intKeys, intKey);
+                ReadOnlySpan<long> typed = MemoryMarshal.CreateReadOnlySpan(
+                    ref Unsafe.As<T, long>(ref MemoryMarshal.GetReference(keys)), count);
+                long target = Unsafe.As<T, long>(ref key);
+                int i = Scanners.FindFirstGreaterOrEqualInt(typed, target);
+                return i < count && typed[i] == target ? i : -(i + 1);
             }
             if (typeof(T) == typeof(ulong))
             {
-                Span<T> keys = node.GetKeys();
-                ref T firstKeyRef = ref MemoryMarshal.GetReference(keys);
-                ref ulong firstIntRef = ref Unsafe.As<T, ulong>(ref firstKeyRef);
-                ReadOnlySpan<ulong> intKeys = MemoryMarshal.CreateReadOnlySpan(ref firstIntRef, keys.Length);
-                ulong intKey = Unsafe.As<T, ulong>(ref key);
-                return Scanners.FindFirstGreaterOrEqualInt(intKeys, intKey);
+                ReadOnlySpan<ulong> typed = MemoryMarshal.CreateReadOnlySpan(
+                    ref Unsafe.As<T, ulong>(ref MemoryMarshal.GetReference(keys)), count);
+                ulong target = Unsafe.As<T, ulong>(ref key);
+                int i = Scanners.FindFirstGreaterOrEqualInt(typed, target);
+                return i < count && typed[i] == target ? i : -(i + 1);
             }
             if (typeof(T) == typeof(short))
             {
-                Span<T> keys = node.GetKeys();
-                ref T firstKeyRef = ref MemoryMarshal.GetReference(keys);
-                ref short firstIntRef = ref Unsafe.As<T, short>(ref firstKeyRef);
-                ReadOnlySpan<short> intKeys = MemoryMarshal.CreateReadOnlySpan(ref firstIntRef, keys.Length);
-                short intKey = Unsafe.As<T, short>(ref key);
-                return Scanners.FindFirstGreaterOrEqualInt(intKeys, intKey);
+                ReadOnlySpan<short> typed = MemoryMarshal.CreateReadOnlySpan(
+                    ref Unsafe.As<T, short>(ref MemoryMarshal.GetReference(keys)), count);
+                short target = Unsafe.As<T, short>(ref key);
+                int i = Scanners.FindFirstGreaterOrEqualInt(typed, target);
+                return i < count && typed[i] == target ? i : -(i + 1);
             }
             if (typeof(T) == typeof(ushort))
             {
-                Span<T> keys = node.GetKeys();
-                ref T firstKeyRef = ref MemoryMarshal.GetReference(keys);
-                ref ushort firstIntRef = ref Unsafe.As<T, ushort>(ref firstKeyRef);
-                ReadOnlySpan<ushort> intKeys = MemoryMarshal.CreateReadOnlySpan(ref firstIntRef, keys.Length);
-                ushort intKey = Unsafe.As<T, ushort>(ref key);
-                return Scanners.FindFirstGreaterOrEqualInt(intKeys, intKey);
+                ReadOnlySpan<ushort> typed = MemoryMarshal.CreateReadOnlySpan(
+                    ref Unsafe.As<T, ushort>(ref MemoryMarshal.GetReference(keys)), count);
+                ushort target = Unsafe.As<T, ushort>(ref key);
+                int i = Scanners.FindFirstGreaterOrEqualInt(typed, target);
+                return i < count && typed[i] == target ? i : -(i + 1);
             }
             if (typeof(T) == typeof(float) && !float.IsNaN(Unsafe.As<T, float>(ref key)))
             {
-                Span<T> keys = node.GetKeys();
-                ref T firstKeyRef = ref MemoryMarshal.GetReference(keys);
-                ref float firstIntRef = ref Unsafe.As<T, float>(ref firstKeyRef);
-                ReadOnlySpan<float> intKeys = MemoryMarshal.CreateReadOnlySpan(ref firstIntRef, keys.Length);
-                float intKey = Unsafe.As<T, float>(ref key);
-                return Scanners.FindFirstGreaterOrEqualFloat(intKeys, intKey);
+                ReadOnlySpan<float> typed = MemoryMarshal.CreateReadOnlySpan(
+                    ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(keys)), count);
+                float target = Unsafe.As<T, float>(ref key);
+                int i = Scanners.FindFirstGreaterOrEqualFloat(typed, target);
+                return i < count && typed[i] == target ? i : -(i + 1);
             }
             if (typeof(T) == typeof(double) && !double.IsNaN(Unsafe.As<T, double>(ref key)))
             {
-                Span<T> keys = node.GetKeys();
-                ref T firstKeyRef = ref MemoryMarshal.GetReference(keys);
-                ref double firstIntRef = ref Unsafe.As<T, double>(ref firstKeyRef);
-                ReadOnlySpan<double> intKeys = MemoryMarshal.CreateReadOnlySpan(ref firstIntRef, keys.Length);
-                double intKey = Unsafe.As<T, double>(ref key);
-                return Scanners.FindFirstGreaterOrEqualFloat(intKeys, intKey);
+                ReadOnlySpan<double> typed = MemoryMarshal.CreateReadOnlySpan(
+                    ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(keys)), count);
+                double target = Unsafe.As<T, double>(ref key);
+                int i = Scanners.FindFirstGreaterOrEqualFloat(typed, target);
+                return i < count && typed[i] == target ? i : -(i + 1);
+            }
+            if (typeof(T) == typeof(Utf8String))
+            {
+                ref Utf8String keysRef = ref Unsafe.As<T, Utf8String>(ref MemoryMarshal.GetReference(keys));
+                Utf8String target = Unsafe.As<T, Utf8String>(ref key);
+                return BinaryFindUtf8(ref keysRef, count, target);
             }
 
-            return BinarySearchKeys(node.GetKeys(), key, comparer);
+            return BinaryFindKeys(keys, key, comparer);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static int FindRoutingIndex<T>(InternalNode<T> node, T key, IComparer<T> comparer)
         {
-            // As in FindIndex.
+            int count = node.Header.Count;
+            ReadOnlySpan<T> keys = MemoryMarshal.CreateReadOnlySpan(ref node.Keys[0], count);
+
+            // As in LeafFind.
             if (typeof(T).IsValueType && !ReferenceEquals(comparer, Comparer<T>.Default))
-                return BinaryRoutingKeys(node.GetKeys(), key, comparer);
+                return BinaryRoutingKeys(keys, key, comparer);
+
             if (typeof(T) == typeof(int))
             {
-                Span<T> keys = node.GetKeys();
-                ref T firstKeyRef = ref MemoryMarshal.GetReference(keys);
-                ref int firstIntRef = ref Unsafe.As<T, int>(ref firstKeyRef);
-                ReadOnlySpan<int> intKeys = MemoryMarshal.CreateReadOnlySpan(ref firstIntRef, keys.Length);
-                int intKey = Unsafe.As<T, int>(ref key);
-                return Scanners.FindFirstGreaterInt(intKeys, intKey);
+                ReadOnlySpan<int> typed = MemoryMarshal.CreateReadOnlySpan(
+                    ref Unsafe.As<T, int>(ref MemoryMarshal.GetReference(keys)), count);
+                int target = Unsafe.As<T, int>(ref key);
+                return Scanners.FindFirstGreaterInt(typed, target);
             }
             if (typeof(T) == typeof(uint))
             {
-                Span<T> keys = node.GetKeys();
-                ref T firstKeyRef = ref MemoryMarshal.GetReference(keys);
-                ref uint firstIntRef = ref Unsafe.As<T, uint>(ref firstKeyRef);
-                ReadOnlySpan<uint> intKeys = MemoryMarshal.CreateReadOnlySpan(ref firstIntRef, keys.Length);
-                uint intKey = Unsafe.As<T, uint>(ref key);
-                return Scanners.FindFirstGreaterInt(intKeys, intKey);
+                ReadOnlySpan<uint> typed = MemoryMarshal.CreateReadOnlySpan(
+                    ref Unsafe.As<T, uint>(ref MemoryMarshal.GetReference(keys)), count);
+                uint target = Unsafe.As<T, uint>(ref key);
+                return Scanners.FindFirstGreaterInt(typed, target);
             }
             if (typeof(T) == typeof(long))
             {
-                Span<T> keys = node.GetKeys();
-                ref T firstKeyRef = ref MemoryMarshal.GetReference(keys);
-                ref long firstIntRef = ref Unsafe.As<T, long>(ref firstKeyRef);
-                ReadOnlySpan<long> intKeys = MemoryMarshal.CreateReadOnlySpan(ref firstIntRef, keys.Length);
-                long intKey = Unsafe.As<T, long>(ref key);
-                return Scanners.FindFirstGreaterInt(intKeys, intKey);
+                ReadOnlySpan<long> typed = MemoryMarshal.CreateReadOnlySpan(
+                    ref Unsafe.As<T, long>(ref MemoryMarshal.GetReference(keys)), count);
+                long target = Unsafe.As<T, long>(ref key);
+                return Scanners.FindFirstGreaterInt(typed, target);
             }
             if (typeof(T) == typeof(ulong))
             {
-                Span<T> keys = node.GetKeys();
-                ref T firstKeyRef = ref MemoryMarshal.GetReference(keys);
-                ref ulong firstIntRef = ref Unsafe.As<T, ulong>(ref firstKeyRef);
-                ReadOnlySpan<ulong> intKeys = MemoryMarshal.CreateReadOnlySpan(ref firstIntRef, keys.Length);
-                ulong intKey = Unsafe.As<T, ulong>(ref key);
-                return Scanners.FindFirstGreaterInt(intKeys, intKey);
+                ReadOnlySpan<ulong> typed = MemoryMarshal.CreateReadOnlySpan(
+                    ref Unsafe.As<T, ulong>(ref MemoryMarshal.GetReference(keys)), count);
+                ulong target = Unsafe.As<T, ulong>(ref key);
+                return Scanners.FindFirstGreaterInt(typed, target);
             }
             if (typeof(T) == typeof(short))
             {
-                Span<T> keys = node.GetKeys();
-                ref T firstKeyRef = ref MemoryMarshal.GetReference(keys);
-                ref short firstIntRef = ref Unsafe.As<T, short>(ref firstKeyRef);
-                ReadOnlySpan<short> intKeys = MemoryMarshal.CreateReadOnlySpan(ref firstIntRef, keys.Length);
-                short intKey = Unsafe.As<T, short>(ref key);
-                return Scanners.FindFirstGreaterInt(intKeys, intKey);
+                ReadOnlySpan<short> typed = MemoryMarshal.CreateReadOnlySpan(
+                    ref Unsafe.As<T, short>(ref MemoryMarshal.GetReference(keys)), count);
+                short target = Unsafe.As<T, short>(ref key);
+                return Scanners.FindFirstGreaterInt(typed, target);
             }
             if (typeof(T) == typeof(ushort))
             {
-                Span<T> keys = node.GetKeys();
-                ref T firstKeyRef = ref MemoryMarshal.GetReference(keys);
-                ref ushort firstIntRef = ref Unsafe.As<T, ushort>(ref firstKeyRef);
-                ReadOnlySpan<ushort> intKeys = MemoryMarshal.CreateReadOnlySpan(ref firstIntRef, keys.Length);
-                ushort intKey = Unsafe.As<T, ushort>(ref key);
-                return Scanners.FindFirstGreaterInt(intKeys, intKey);
+                ReadOnlySpan<ushort> typed = MemoryMarshal.CreateReadOnlySpan(
+                    ref Unsafe.As<T, ushort>(ref MemoryMarshal.GetReference(keys)), count);
+                ushort target = Unsafe.As<T, ushort>(ref key);
+                return Scanners.FindFirstGreaterInt(typed, target);
             }
             if (typeof(T) == typeof(float) && !float.IsNaN(Unsafe.As<T, float>(ref key)))
             {
-                Span<T> keys = node.GetKeys();
-                ref T firstKeyRef = ref MemoryMarshal.GetReference(keys);
-                ref float firstIntRef = ref Unsafe.As<T, float>(ref firstKeyRef);
-                ReadOnlySpan<float> intKeys = MemoryMarshal.CreateReadOnlySpan(ref firstIntRef, keys.Length);
-                float intKey = Unsafe.As<T, float>(ref key);
-                return Scanners.FindFirstGreaterFloat(intKeys, intKey);
+                ReadOnlySpan<float> typed = MemoryMarshal.CreateReadOnlySpan(
+                    ref Unsafe.As<T, float>(ref MemoryMarshal.GetReference(keys)), count);
+                float target = Unsafe.As<T, float>(ref key);
+                return Scanners.FindFirstGreaterFloat(typed, target);
             }
             if (typeof(T) == typeof(double) && !double.IsNaN(Unsafe.As<T, double>(ref key)))
             {
-                Span<T> keys = node.GetKeys();
-                ref T firstKeyRef = ref MemoryMarshal.GetReference(keys);
-                ref double firstIntRef = ref Unsafe.As<T, double>(ref firstKeyRef);
-                ReadOnlySpan<double> intKeys = MemoryMarshal.CreateReadOnlySpan(ref firstIntRef, keys.Length);
-                double intKey = Unsafe.As<T, double>(ref key);
-                return Scanners.FindFirstGreaterFloat(intKeys, intKey);
+                ReadOnlySpan<double> typed = MemoryMarshal.CreateReadOnlySpan(
+                    ref Unsafe.As<T, double>(ref MemoryMarshal.GetReference(keys)), count);
+                double target = Unsafe.As<T, double>(ref key);
+                return Scanners.FindFirstGreaterFloat(typed, target);
+            }
+            if (typeof(T) == typeof(Utf8String))
+            {
+                ref Utf8String keysRef = ref Unsafe.As<T, Utf8String>(ref MemoryMarshal.GetReference(keys));
+                Utf8String target = Unsafe.As<T, Utf8String>(ref key);
+                return BinaryRoutingUtf8(ref keysRef, count, target);
             }
 
-            return BinaryRoutingKeys(node.GetKeys(), key, comparer);
+            return BinaryRoutingKeys(keys, key, comparer);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static int BinarySearchKeys<T>(ReadOnlySpan<T> keys, T key, IComparer<T> comparer)
+        private static int BinaryFindUtf8(ref Utf8String keysRef, int count, Utf8String key)
         {
             int low = 0;
-            int high = keys.Length - 1;
-            ref T keysRef = ref MemoryMarshal.GetReference(keys);
+            int high = count - 1;
 
             while (low <= high)
             {
                 int mid = low + ((high - low) >> 1);
-                T midKey = Unsafe.Add(ref keysRef, mid);
-                int cmp = comparer.Compare(midKey, key);
-        
+                int cmp = Unsafe.Add(ref keysRef, mid).CompareTo(key);
+
                 if (cmp == 0) return mid;
                 if (cmp < 0) low = mid + 1;
+                else high = mid - 1;
+            }
+            return -(low + 1);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static int BinaryRoutingUtf8(ref Utf8String keysRef, int count, Utf8String key)
+        {
+            int low = 0;
+            int high = count - 1;
+
+            while (low <= high)
+            {
+                int mid = low + ((high - low) >> 1);
+                int cmp = Unsafe.Add(ref keysRef, mid).CompareTo(key);
+
+                if (cmp <= 0) low = mid + 1;
                 else high = mid - 1;
             }
             return low;
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static int BinaryRoutingKeys<T>(ReadOnlySpan<T> keys, T key, IComparer<T> comparer)
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static int BinaryFindKeys<T>(ReadOnlySpan<T> keys, T key, IComparer<T> comparer)
         {
             int low = 0;
             int high = keys.Length - 1;
             ref T keysRef = ref MemoryMarshal.GetReference(keys);
-            
+
             while (low <= high)
             {
                 int mid = low + ((high - low) >> 1);
                 T midKey = Unsafe.Add(ref keysRef, mid);
                 int cmp = comparer.Compare(midKey, key);
-                
+
+                if (cmp == 0) return mid;
+                if (cmp < 0) low = mid + 1;
+                else high = mid - 1;
+            }
+            return -(low + 1);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static int BinaryRoutingKeys<T>(ReadOnlySpan<T> keys, T key, IComparer<T> comparer)
+        {
+            int low = 0;
+            int high = keys.Length - 1;
+            ref T keysRef = ref MemoryMarshal.GetReference(keys);
+
+            while (low <= high)
+            {
+                int mid = low + ((high - low) >> 1);
+                T midKey = Unsafe.Add(ref keysRef, mid);
+                int cmp = comparer.Compare(midKey, key);
+
                 if (cmp <= 0) low = mid + 1;
                 else high = mid - 1;
             }
