@@ -66,6 +66,53 @@ public static class BjoVectors
         }
     }
 
+    // The lanes that each set of 8 bits keeps: 8 lane numbers for each, those
+    // of the bits that are set first, in order, and then 0.
+    private static readonly int[] KeptLanes = MakeKept(8, 1);
+
+    // The same for 4 lanes of 8 bytes, each as its two halves of 4 bytes.
+    private static readonly int[] KeptWideLanes = MakeKept(4, 2);
+
+    private static int[] MakeKept(int lanes, int parts)
+    {
+        var table = new int[(1 << lanes) * 8];
+        for (int bits = 0; bits < 1 << lanes; bits++)
+        {
+            int at = bits * 8;
+            for (int lane = 0; lane < lanes; lane++)
+                if ((bits >> lane & 1) != 0)
+                    for (int part = 0; part < parts; part++) table[at++] = lane * parts + part;
+        }
+        return table;
+    }
+
+    /// <summary>
+    /// The lanes of <paramref name="v"/> whose bit is set in
+    /// <paramref name="bits"/>, next to each other from lane 0, in order. The
+    /// lanes after them are unspecified.
+    /// </summary>
+    /// <remarks>
+    /// <paramref name="bits"/> has no bit set beyond the number of lanes.
+    /// </remarks>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Vector256<T> KeptFirst<T>(Vector256<T> v, int bits)
+    {
+        ref int table = ref MemoryMarshal.GetArrayDataReference(
+            Vector256<T>.Count == 4 ? KeptWideLanes : KeptLanes);
+        var lanes = Vector256.LoadUnsafe(ref table, (nuint)(uint)bits * 8);
+        return Vector256.ShuffleNative(v.AsInt32(), lanes).As<int, T>();
+    }
+
+    /// <summary>
+    /// The numbers <c>start + i</c> of the bits <c>i</c> that are set in
+    /// <paramref name="bits"/>, at most 8 of them, in order from lane 0. The
+    /// lanes after them are unspecified.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Vector256<int> KeptNumbers(int start, int bits) =>
+        Vector256.Create(start) +
+        Vector256.LoadUnsafe(ref MemoryMarshal.GetArrayDataReference(KeptLanes), (nuint)(uint)bits * 8);
+
     // A vector loop over a `Vec` goes block by block: the whole vectors of the
     // block, then the elements that are left of it as the last lanes of one
     // more vector, under a mask. Everything is inlined, with no call: a call
