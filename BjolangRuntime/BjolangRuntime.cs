@@ -878,6 +878,22 @@ public static partial class BjolangRuntime {
         private VecCursor(T[] items, int i, int end, object list, int nextIndex, int stop, uint onPath)
             : this(items, Pair(i, i - end), list, Pair(nextIndex, stop) | onPath) { }
 
+        /// The walk of the whole list.
+        ///
+        /// A list of up to 32 elements most often has them all in its tail,
+        /// and then there is no leaf to look for. Inlined, so that a loop over a
+        /// short list starts without a call.
+        ///
+        /// `Start` is not marked NoInlining: as a call, it made a loop over two
+        /// long lists 9% slower.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static VecCursor<T> StartWhole(Bjolang.Runtime.Rrb.RrbList<T> list) {
+            var count = list.Count;
+            return count == list.TailLen
+                ? new VecCursor<T>(list.Tail, Pair(0, -count), list, Pair(count, count))
+                : Start(list, 0, count);
+        }
+
         /// The walk of `count` elements from `from`.
         ///
         /// A walk of a relaxed tree that leaves its first leaf gets its
@@ -982,7 +998,7 @@ public static partial class BjolangRuntime {
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static VecCursor<T> vecsubcursor<T>(Bjolang.Runtime.Rrb.RrbList<T> list) where T : notnull =>
-        VecCursor<T>.Start(list, 0, list.Count);
+        VecCursor<T>.StartWhole(list);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static VecCursor<T> vecsubcursorsubslice<T>(Bjolang.Runtime.Rrb.RrbList<T> list, int from, int count) where T : notnull =>
