@@ -17,11 +17,14 @@
 ;; the loop. It keeps one register for it rather than two, and can make a copy
 ;; of the loop without bounds checks.
 ;;
-;; Runs on a method's final IR, after the vector passes, which match the loops
+;; `lift-lengths` asks for the length of an `IArray` once before a loop that
+;; compares with it in each round.
+;;
+;; Both run on a method's final IR, after the vector passes, which match the loops
 ;; as they were lowered. A method with an `ILabel` is left as it is: it resumes
 ;; in the middle of a loop, with the locals that were live when it was split.
 
-(export share-back-edges)
+(export share-back-edges lift-lengths)
 
 (import (std prelude))
 (import (std mutable map))
@@ -345,6 +348,165 @@
     (iter-ir-children visit e))
   (visit body)
   top)
+
+;; The `IArray` that `e` asks the length of, when `e` is a call of
+;; `iarray-length` on a local or an argument.
+(: (-> IrExpr (Option IrExpr)))
+(defun (length-of-iarray e)
+  (match (record-ref e node)
+    ((ICall (IrMethod mb _ _) #i[x]) #:when (and (= (.-Name mb) "Count")
+                                                 (= (.-FullName (.-DeclaringType mb))
+                                                    "Bjolang.Runtime.IArrayModule"))
+     (match (record-ref x node)
+       ((or (ILocal _) (IArg _)) (Some x))
+       (_ None)))
+    (_ None)))
+
+;; `f` with the length of an `IArray` that the test of a loop asks for read
+;; once, into a new local, before the loop.
+;; - An `IArray` does not change, so its length is the same in every round when
+;;   no store in the loop changes the local or argument that holds it.
+;; - The runtime tests for a null array before it reads the length. RyuJIT does
+;;   not move that test out of a loop, and then neither removes the bounds
+;;   check nor puts the loop's test at its end.
+;; - A loop is a block that the entry of its `IJoin` ends with a jump to, and
+;;   that jumps to itself.
+(: (-> IrFunction IrFunction))
+(defun (lift-lengths f)
+  (def body (record-ref f body))
+  (def n (list-length (record-ref f locals)))
+  (def added (listbuilder-empty))
+  (def/mutable next n)
+  (: (-> IrExpr bool))
+  (defun (asks? e) (some? (length-of-iarray e)))
+  (: (-> IrExpr bool))
+  (defun (label? e)
+    (match (record-ref e node)
+      ((ILabel _) #t)
+      (_ #f)))
+  ;; The lengths that the tests of `block` ask for, of arrays that none of
+  ;; `all`, the blocks of its join, changes. The tests of a loop inside it are
+  ;; among them.
+  (: (-> IrExpr (List IrExpr) (List IrExpr)))
+  (defun (lengths-in block all)
+    (def/mutable found (: '() (List IrExpr)))
+    (: (-> IrExpr Unit))
+    (defun (in-test e)
+      (match (length-of-iarray e)
+        ((Some x)
+         (unless (or (any? (fun (y) (same-value? e y)) found) (any? (fun (b) (changed-in? x b)) all))
+           (set! found (Cons e found))))
+        (None unit))
+      (iter-ir-children in-test e))
+    (: (-> IrExpr Unit))
+    (defun (visit e)
+      (match (record-ref e node)
+        ((IIf test _ _) (in-test test))
+        (_ unit))
+      (iter-ir-children visit e))
+    (visit block)
+    (list-reverse found))
+  (: (-> IrExpr IrExpr))
+  (defun (go e)
+    (match (record-ref e node)
+      ((IJoin entry (Cons (Tuple label block) others)) #:when (and (jumps-to? block label)
+                                                                   (ends-with-jump? entry label)
+                                                                   (only-jump? entry others label))
+       (def lengths (lengths-in block (Cons block {listing b (:for (Tuple _ b) others)})))
+       (def slots {listing (Tuple k x) (:for x lengths) (:for k (up-from next))})
+       (set! next (+ next (list-length lengths)))
+       (loop (:for x lengths)
+             (:do (listbuilder-add!
+                   added
+                   (IrLocal (name "length") (type (record-ref x type)) (hidden #t)))))
+       (: (-> IrExpr IrExpr))
+       (defun (reading e)
+         (match (find (fun (s) (same-value? (snd s) e)) slots)
+           ((Some (Tuple k _)) (with-node e (ILocal k)))
+           (None (map-children reading e))))
+       (def stores
+         {listing (IrExpr (type (clr-named "System.Void"))
+                          (range (record-ref x range))
+                          (node (ISetLocal k x)))
+                  (:for (Tuple k x) slots)})
+       (map-children go
+                     (if (list-empty? slots)
+                         e
+                         (with-node e
+                           (IJoin (before-jump entry stores)
+                                  (Cons (Tuple label (reading block)) others))))))
+      (_ (map-children go e))))
+  (if (and (exists-node? asks? body) (not (exists-node? label? body)))
+      (let ((body* (go body)))
+        (if (= next n)
+            f
+            (record-set f (body body*)
+                          (locals (list-append (record-ref f locals) (listbuilder->list added))))))
+      f))
+
+(: (-> IrExpr int bool))
+(defun (jumps-to? e label)
+  (exists-node? (fun (x)
+                  (match (record-ref x node)
+                    ((IGoto l) (= l label))
+                    ((ISwitch _ ls) (list-contains? ls label))
+                    (_ #f)))
+                e))
+
+;; Whether something in `block` can change `x`, a local or an argument.
+(: (-> IrExpr IrExpr bool))
+(defun (changed-in? x block)
+  (exists-node? (fun (e)
+                  (match (Tuple (record-ref x node) (record-ref e node))
+                    ((Tuple (ILocal k) (ISetLocal n _)) (= k n))
+                    ((Tuple (ILocal k) (IAddrLocal n)) (= k n))
+                    ((Tuple (ILocal k) (ITryCatch _ n _ _)) (= k n))
+                    ((Tuple (IArg k) (ISetArg n _)) (= k n))
+                    (_ #f)))
+                block))
+
+;; Whether `e` ends with a jump to `label`.
+(: (-> IrExpr int bool))
+(defun (ends-with-jump? e label)
+  (match (record-ref e node)
+    ((IGoto l) (= l label))
+    ((ISeq xs)
+     (def n (iarray-length xs))
+     (and (> n 0) (ends-with-jump? (iarray-ref xs (- n 1)) label)))
+    (_ #f)))
+
+;; Whether `entry`, which ends with a jump to `label`, has no other jump to it
+;; or to one of `others`, the other blocks of its join.
+(: (-> IrExpr (List (Tuple int IrExpr)) int bool))
+(defun (only-jump? entry others label)
+  (def/mutable jumps 0)
+  (: (-> int Unit))
+  (defun (jump! l)
+    (when (or (= l label) (any? (fun (o) (= (fst o) l)) others))
+      (set! jumps (+ jumps 1))))
+  (: (-> IrExpr Unit))
+  (defun (visit e)
+    (match (record-ref e node)
+      ((IGoto l) (jump! l))
+      ((ISwitch _ ls)
+       (loop (:for l ls)
+             (:do (jump! l))))
+      (_ unit))
+    (iter-ir-children visit e))
+  (visit entry)
+  (= jumps 1))
+
+;; `entry`, which ends with a jump, with `stores` right before the jump.
+(: (-> IrExpr (List IrExpr) IrExpr))
+(defun (before-jump entry stores)
+  (match (record-ref entry node)
+    ((ISeq xs)
+     (def last (- (iarray-length xs) 1))
+     (with-node entry
+       (ISeq (freeze {arraying (if (= i last) (before-jump x stores) x)
+                               (:for i (range 0 (+ last 1)))
+                               (:for x xs)}))))
+    (_ (with-node entry (ISeq (list->iarray (list-append stores (list entry))))))))
 
 ;; `f` with one back edge for each loop whose back edges have stores in common.
 (: (-> IrFunction IrFunction))
