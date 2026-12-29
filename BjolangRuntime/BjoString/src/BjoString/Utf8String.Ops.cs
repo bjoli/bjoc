@@ -122,11 +122,14 @@ public readonly partial struct Utf8String
         if (lo == 0 && hi == _bytes.Length) return this;
         int len = hi - lo;
         if (len == 0) return default;
+        ref byte src = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_bytes), (nint)(uint)lo);
+        if (len == 1)
+        {
+            byte b = src;
+            if (b < 128) return new(AsciiSingletons[b]);
+        }
         var r = Utf8Ops.AllocBytes(len);
-        Unsafe.CopyBlockUnaligned(
-            ref MemoryMarshal.GetArrayDataReference(r),
-            ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_bytes), (nint)(uint)lo),
-            (uint)len);
+        CopySmallOrBlock(ref MemoryMarshal.GetArrayDataReference(r), ref src, len);
         return new(r);
     }
 
@@ -138,8 +141,8 @@ public readonly partial struct Utf8String
         int la = ba.Length, lb = bb.Length;
         var r = Utf8Ops.AllocBytes(checked(la + lb));
         ref byte dst = ref MemoryMarshal.GetArrayDataReference(r);
-        Unsafe.CopyBlockUnaligned(ref dst, ref MemoryMarshal.GetArrayDataReference(ba), (uint)la);
-        Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref dst, (nint)(uint)la), ref MemoryMarshal.GetArrayDataReference(bb), (uint)lb);
+        CopySmallOrBlock(ref dst, ref MemoryMarshal.GetArrayDataReference(ba), la);
+        CopySmallOrBlock(ref Unsafe.Add(ref dst, (nint)(uint)la), ref MemoryMarshal.GetArrayDataReference(bb), lb);
         return new(r);
     }
 
@@ -152,9 +155,9 @@ public readonly partial struct Utf8String
         int la = ba.Length, lb = bb.Length, lc = bc.Length;
         var r = Utf8Ops.AllocBytes(checked(la + lb + lc));
         ref byte dst = ref MemoryMarshal.GetArrayDataReference(r);
-        Unsafe.CopyBlockUnaligned(ref dst, ref MemoryMarshal.GetArrayDataReference(ba), (uint)la);
-        Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref dst, (nint)(uint)la), ref MemoryMarshal.GetArrayDataReference(bb), (uint)lb);
-        Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref dst, (nint)(uint)(la + lb)), ref MemoryMarshal.GetArrayDataReference(bc), (uint)lc);
+        CopySmallOrBlock(ref dst, ref MemoryMarshal.GetArrayDataReference(ba), la);
+        CopySmallOrBlock(ref Unsafe.Add(ref dst, (nint)(uint)la), ref MemoryMarshal.GetArrayDataReference(bb), lb);
+        CopySmallOrBlock(ref Unsafe.Add(ref dst, (nint)(uint)(la + lb)), ref MemoryMarshal.GetArrayDataReference(bc), lc);
         return new(r);
     }
 
@@ -168,10 +171,10 @@ public readonly partial struct Utf8String
         int la = ba.Length, lb = bb.Length, lc = bc.Length, ld = bd.Length;
         var r = Utf8Ops.AllocBytes(checked(la + lb + lc + ld));
         ref byte dst = ref MemoryMarshal.GetArrayDataReference(r);
-        Unsafe.CopyBlockUnaligned(ref dst, ref MemoryMarshal.GetArrayDataReference(ba), (uint)la);
-        Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref dst, (nint)(uint)la), ref MemoryMarshal.GetArrayDataReference(bb), (uint)lb);
-        Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref dst, (nint)(uint)(la + lb)), ref MemoryMarshal.GetArrayDataReference(bc), (uint)lc);
-        Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref dst, (nint)(uint)(la + lb + lc)), ref MemoryMarshal.GetArrayDataReference(bd), (uint)ld);
+        CopySmallOrBlock(ref dst, ref MemoryMarshal.GetArrayDataReference(ba), la);
+        CopySmallOrBlock(ref Unsafe.Add(ref dst, (nint)(uint)la), ref MemoryMarshal.GetArrayDataReference(bb), lb);
+        CopySmallOrBlock(ref Unsafe.Add(ref dst, (nint)(uint)(la + lb)), ref MemoryMarshal.GetArrayDataReference(bc), lc);
+        CopySmallOrBlock(ref Unsafe.Add(ref dst, (nint)(uint)(la + lb + lc)), ref MemoryMarshal.GetArrayDataReference(bd), ld);
         return new(r);
     }
 

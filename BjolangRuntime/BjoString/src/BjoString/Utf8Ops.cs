@@ -381,15 +381,18 @@ internal static class Utf8Ops
     private static bool IsAsciiWhiteSpace(byte b) => b == (byte)' ' || (uint)(b - '\t') <= '\r' - '\t';
 
     /// <summary>The bytes left after trimming white space (as <see cref="Rune.IsWhiteSpace"/> says).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static (int Start, int End) TrimBounds(ReadOnlySpan<byte> s, bool start, bool end)
     {
         int lo = 0;
         int hi = s.Length;
+        if (hi == 0) return (0, 0);
+        ref byte p = ref MemoryMarshal.GetReference(s);
         if (start)
         {
             while (lo < hi)
             {
-                byte b = s[lo];
+                byte b = Unsafe.Add(ref p, (nint)(uint)lo);
                 if (b < 0x80)
                 {
                     if (!IsAsciiWhiteSpace(b)) break;
@@ -407,7 +410,7 @@ internal static class Utf8Ops
         {
             while (hi > lo)
             {
-                byte b = s[hi - 1];
+                byte b = Unsafe.Add(ref p, (nint)(uint)(hi - 1));
                 if (b < 0x80)
                 {
                     if (!IsAsciiWhiteSpace(b)) break;
@@ -651,11 +654,11 @@ internal static class Utf8Ops
         int i = 0;
         while (i < len)
         {
-            byte b0 = Unsafe.Add(ref p, i);
+            byte b0 = Unsafe.Add(ref p, (nint)(uint)i);
             if (b0 < 0x80)
             {
                 i++;
-                if (i < len && Unsafe.Add(ref p, i) < 0x80)
+                if (i < len && Unsafe.Add(ref p, (nint)(uint)i) < 0x80)
                 {
                     int skip = d[i..].IndexOfAnyExceptInRange((byte)0, (byte)0x7F);
                     if (skip < 0) break;
@@ -665,31 +668,49 @@ internal static class Utf8Ops
                 {
                     continue;
                 }
-                b0 = Unsafe.Add(ref p, i);
+                b0 = Unsafe.Add(ref p, (nint)(uint)i);
             }
-            byte b1 = Unsafe.Add(ref p, i + 1);
+
+            // SWAR fast path for 4 consecutive reversed 2-byte UTF-8 scalars (8 bytes):
+            // even bytes are continuations (& 0xC0 == 0x80), odd bytes are 2-byte leads (& 0xE0 == 0xC0).
+            if (BitConverter.IsLittleEndian)
+            {
+                while (i + 8 <= len)
+                {
+                    ulong w = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p, (nint)(uint)i));
+                    if ((w & 0xE0C0_E0C0_E0C0_E0C0UL) != 0xC080_C080_C080_C080UL) break;
+                    ulong swapped = ((w & 0x00FF_00FF_00FF_00FFUL) << 8) | ((w >> 8) & 0x00FF_00FF_00FF_00FFUL);
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref p, (nint)(uint)i), swapped);
+                    i += 8;
+                }
+            }
+            if (i >= len) break;
+            b0 = Unsafe.Add(ref p, (nint)(uint)i);
+            if (b0 < 0x80) continue;
+
+            byte b1 = Unsafe.Add(ref p, (nint)(uint)(i + 1));
             if ((b1 & 0xC0) != 0x80)
             {
-                Unsafe.Add(ref p, i) = b1;
-                Unsafe.Add(ref p, i + 1) = b0;
+                Unsafe.Add(ref p, (nint)(uint)i) = b1;
+                Unsafe.Add(ref p, (nint)(uint)(i + 1)) = b0;
                 i += 2;
             }
             else
             {
-                byte b2 = Unsafe.Add(ref p, i + 2);
+                byte b2 = Unsafe.Add(ref p, (nint)(uint)(i + 2));
                 if ((b2 & 0xC0) != 0x80)
                 {
-                    Unsafe.Add(ref p, i) = b2;
-                    Unsafe.Add(ref p, i + 2) = b0;
+                    Unsafe.Add(ref p, (nint)(uint)i) = b2;
+                    Unsafe.Add(ref p, (nint)(uint)(i + 2)) = b0;
                     i += 3;
                 }
                 else
                 {
-                    byte b3 = Unsafe.Add(ref p, i + 3);
-                    Unsafe.Add(ref p, i) = b3;
-                    Unsafe.Add(ref p, i + 1) = b2;
-                    Unsafe.Add(ref p, i + 2) = b1;
-                    Unsafe.Add(ref p, i + 3) = b0;
+                    byte b3 = Unsafe.Add(ref p, (nint)(uint)(i + 3));
+                    Unsafe.Add(ref p, (nint)(uint)i) = b3;
+                    Unsafe.Add(ref p, (nint)(uint)(i + 1)) = b2;
+                    Unsafe.Add(ref p, (nint)(uint)(i + 2)) = b1;
+                    Unsafe.Add(ref p, (nint)(uint)(i + 3)) = b0;
                     i += 4;
                 }
             }

@@ -369,6 +369,18 @@ public static class StringTests
 
             Check.Equal(Runes(s.EnumerateRunes().Reverse()), u.Reverse().ToString(), "reverse");
         }
+        // Long reverse across SIMD 16/32-byte boundaries: pure Cyrillic, pure ASCII, CJK, emoji, and mixed.
+        string[] longRevs =
+        [
+            string.Concat(Enumerable.Repeat("приветмир", 20)),
+            string.Concat(Enumerable.Repeat("abcdef1234567890", 10)),
+            string.Concat(Enumerable.Repeat("東京日本語😀", 15)),
+            "a" + string.Concat(Enumerable.Repeat("αβγδεζηθικλμνξοπ", 8)) + "😀" + string.Concat(Enumerable.Repeat("привет", 8)) + "z",
+        ];
+        foreach (var lr in longRevs)
+        {
+            Check.Equal(Runes(lr.EnumerateRunes().Reverse()), U(lr).Reverse().ToString(), "long reverse");
+        }
     }
 
     [Test]
