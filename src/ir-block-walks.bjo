@@ -1,0 +1,379 @@
+;; (bjoc ir-block-walks) — makes a loop over a `Vec` two loops: one over the
+;; blocks of the vec, and inside it one over the elements of a block.
+;;
+;; A `Vec` holds its elements in arrays of up to 32. Its `VecCursor` is an array
+;; and a place in it, and each step tests whether the next element is in another
+;; array. The loop
+;;
+;;     L: if done?(c)  exit
+;;        x = current(c);  t = next(c)
+;;        ...              c = t;  goto L
+;;
+;; becomes
+;;
+;;     L: if done?(c)   exit
+;;        b = Block(c);  n = b.Length;  i = 0
+;;     K: if i >= n     c = NextBlock(c);  goto L
+;;        x = b[i];  t = i + 1
+;;        ...              i = t;  goto K
+;;
+;; - The inner loop counts from 0 to a length, as a loop over an array does, so
+;;   RyuJIT keeps few values in registers for it.
+;; - Where the first walks of a program are of empty vecs, RyuJIT compiled the
+;;   body of the one loop as code that is rarely run, and later walks took twice
+;;   the time. The two loops are not affected.
+;; - A loop that tests something else first, as an index beside the vec, tests
+;;   the cursor after `NextBlock` instead, so that the tests stay in order.
+;; - The cursor of the loop's first test on a `Vec` is the one replaced. A
+;;   second `Vec` beside it keeps its cursor.
+;;
+;; Runs on a method's final IR, after the vector passes, which match the loops
+;; as they were lowered. The block is a span, which can not be kept while a
+;; bjoroutine or a sequence waits: a method that is async, or has an `ILabel`,
+;; is left as it is.
+
+(export walk-by-blocks)
+
+(import (std prelude))
+(import (bjoc ir))
+(import (only (bjoc ir-back-edges)
+              Store
+              Counts
+              with-node
+              exists-node?
+              has-type-named?
+              back-edges
+              counts-of
+              largest-label))
+(import (only (bjoc resolve) clr-named resolve-static-method))
+(import (only (bjoc clr-reflect) try-resolve-type))
+
+;; ---------------------------------------------------------------------------
+;; What the runtime's functions on a cursor look like
+;; ---------------------------------------------------------------------------
+
+;; The local that holds the cursor, and the type of the elements, where `e` is a
+;; call of the runtime's function `name` on a local.
+(: (-> string IrExpr (Option (Tuple int IrType))))
+(defun (cursor-call name e)
+  (match (record-ref e node)
+    ((ICall (IrMethod mb _ (Cons elt Nil)) #i[x]) #:when (= (.-Name mb) name)
+     (match (record-ref x node)
+       ((ILocal c) (Some (Tuple c elt)))
+       (_ None)))
+    (_ None)))
+
+(def done-name "vecsubcursorsubdone_QMARK")
+(def current-name "vecsubcursorsubcurrent")
+(def next-name "vecsubcursorsubnext")
+
+(: (-> string int IrExpr bool))
+(defun (call-on? name c e)
+  (match (cursor-call name e)
+    ((Some (Tuple k _)) (= k c))
+    (None #f)))
+
+;; ---------------------------------------------------------------------------
+;; The test
+;; ---------------------------------------------------------------------------
+
+(def repeatable-calls (list done-name current-name next-name "arraysubref" "arraysublength"))
+
+;; Whether `e` can be computed twice in a row with the same result: it has no
+;; effect. It may read an array, since nothing runs in between.
+(: (-> IrExpr bool))
+(defun (repeatable? e)
+  (match (record-ref e node)
+    ((or (ILit _) (ILocal _) (IArg _)) #t)
+    ((ICall (IrOperator _ _) xs) (all? repeatable? xs))
+    ((ICall (IrMethod mb _ _) xs)
+     (and (list-contains? repeatable-calls (.-Name mb)) (all? repeatable? xs)))
+    ((IRead (or (IrField _ _) (IrOwnField _ _)) xs) (all? repeatable? xs))
+    ((IIf c a b) (and (repeatable? c) (repeatable? a) (repeatable? b)))
+    (_ #f)))
+
+;; The first test in `e`, the block of a loop, of whether a `Vec` cursor is
+;; done: the cursor, and the type of the elements. `None` where something
+;; before the test can not be run once more, as it is for each block.
+;; - `once?`: whether a local is set at one place in the method. A temporary
+;;   set before the test then gets the same value again.
+(: (-> (-> int bool) IrExpr (Option (Tuple int IrType))))
+(defun (first-test once? e)
+  (match (record-ref e node)
+    ((IIf test exit rest)
+     (match (cursor-call done-name test)
+       ((Some it) (Some it))
+       (None (if (repeatable? test) (first-test once? rest) None))))
+    ((ISeq xs)
+     (def last (- (iarray-length xs) 1))
+     (if (and (>= last 0)
+              (loop (:for i (range 0 last))
+                    (:finish (match (record-ref (iarray-ref xs i) node)
+                               ((ISetLocal t v) (not (and (once? t) (repeatable? v))))
+                               (_ #t)) #f)
+                => #t))
+         (first-test once? (iarray-ref xs last))
+         None))
+    (_ None)))
+
+;; ---------------------------------------------------------------------------
+;; Whether the cursor can be replaced
+;; ---------------------------------------------------------------------------
+
+;; The locals that hold the next cursor of `c` until the back edge, or `None`
+;; when something in the method uses `c` or one of them in another way. `edges`
+;; are the stores of each jump back to the start of `block`.
+;; - In `block`, `c` is only tested once, read, and stepped.
+;; - Only the back edges store it, and a store after that in the same edge does
+;;   not read it.
+;; - Before the loop it is stored once, and after it nothing reads it.
+(: (-> int IrExpr (List (List Store)) Counts Counts (Option (List int))))
+(defun (steps-of c block edges all in)
+  (def/mutable tests 0)
+  (def/mutable uses 0)
+  (def/mutable temps (: '() (List int)))
+  (: (-> IrExpr Unit))
+  (defun (visit e)
+    (when (call-on? done-name c e)
+      (set! tests (+ tests 1))
+      (set! uses (+ uses 1)))
+    (when (or (call-on? current-name c e) (call-on? next-name c e))
+      (set! uses (+ uses 1)))
+    (match (record-ref e node)
+      ((ISetLocal t v) #:when (and (not (= t c)) (call-on? next-name c v))
+       (set! temps (Cons t temps)))
+      (_ unit))
+    (iter-ir-children visit e))
+  (visit block)
+  (: (-> IrExpr bool))
+  (defun (reads-cursor? e)
+    (exists-node? (fun (x)
+                    (match (record-ref x node)
+                      ((ILocal k) (= k c))
+                      (_ #f)))
+                  e))
+  ;; The value the edge stores in `c`; `None` when it stores none, or reads `c`
+  ;; after it.
+  (: (-> (List Store) (Option (Option IrExpr))))
+  (defun (stored edge)
+    (match edge
+      (Nil (Some None))
+      ((Cons s rest)
+       (cond
+         ((not (= (.local s) c)) (stored rest))
+         ((any? (fun (o) (or (= (.local o) c) (reads-cursor? (.value o)))) rest) None)
+         (else (Some (Some (.value s))))))))
+  (def values {listing (stored e) (:for e edges)})
+  (def stores {listing v (:for x values) (:when-let (Some (Some v)) x)})
+  ;; Steps written in an edge's own store, and reads of a temporary there.
+  (def direct (list-length {listing v (:for v stores) (:when (call-on? next-name c v))}))
+  (: (-> int int))
+  (defun (reads-of t)
+    (list-length {listing v
+                          (:for v stores)
+                          (:when (match (record-ref v node)
+                                   ((ILocal k) (= k t))
+                                   (_ #f)))}))
+  (def through
+    (loop (:for t temps)
+          (:acc n (summing (reads-of t)))
+      => n))
+  (def ok?
+    (and (= tests 1)
+         (all? some? values)
+         (= (array-ref (.reads all) c) uses)
+         (= (array-ref (.writes all) c) (+ 1 (list-length stores)))
+         (= (array-ref (.writes in) c) (list-length stores))
+         (not (array-ref (.pinned all) c))
+         (= (+ direct through) (list-length stores))
+         (all? (fun (t)
+                 (and (= (array-ref (.writes all) t) 1)
+                      (= (array-ref (.reads all) t) (reads-of t))
+                      (not (array-ref (.pinned all) t))))
+               temps)))
+  (if ok? (Some temps) None))
+
+(: (-> IrExpr int bool))
+(defun (jumps-to? e label)
+  (exists-node? (fun (x)
+                  (match (record-ref x node)
+                    ((IGoto l) (= l label))
+                    ((ISwitch _ ls) (list-contains? ls label))
+                    (_ #f)))
+                e))
+
+;; ---------------------------------------------------------------------------
+;; The pass
+;; ---------------------------------------------------------------------------
+
+(: (-> string string (List string) IrType IrMember))
+(defun (runtime-method class name params elt)
+  (match (resolve-static-method class name params (list elt))
+    ((Ok m) m)
+    ((Err why) (panic! (string-append "ir-block-walks: " why)))))
+
+;; `f` with its loops over a `Vec` going block by block.
+(: (-> IrFunction IrFunction))
+(defun (walk-by-blocks f)
+  (def body (record-ref f body))
+  (def n (list-length (record-ref f locals)))
+  (def int-t (clr-named "System.Int32"))
+  (def void-t (clr-named "System.Void"))
+  (def bool-t (clr-named "System.Boolean"))
+  (def added (listbuilder-empty))
+  (def/mutable next-local n)
+  (def/mutable next-label 0)
+  ;; The temporaries that hold a place now, and not a cursor.
+  (def/mutable places (: '() (List int)))
+  (: (-> string IrType int))
+  (defun (fresh name type)
+    (listbuilder-add! added (IrLocal (name name) (type type) (hidden #t)))
+    (set! next-local (+ next-local 1))
+    (- next-local 1))
+  (: (-> Counts IrExpr IrExpr))
+  (defun (go all e)
+    (: (-> IrExpr IrExpr))
+    (defun (inside e)
+      (map-children (fun (x) (go all x)) e))
+    (match (record-ref e node)
+      ((IJoin entry (Cons (Tuple label block) others))
+       (match (replaced all entry label block others)
+         ((Some block*)
+          (with-node e
+            (IJoin (go all entry)
+                   (Cons (Tuple label (inside-loop all block*))
+                         {listing (Tuple l (go all b)) (:for (Tuple l b) others)}))))
+         (None (inside e))))
+      (_ (inside e))))
+  ;; `block`, made by `replaced`: its inner loop is not looked at again, but what
+  ;; is inside that is.
+  (: (-> Counts IrExpr IrExpr))
+  (defun (inside-loop all block)
+    (match (record-ref block node)
+      ((IJoin entry (Cons (Tuple k inner) Nil))
+       (with-node block
+         (IJoin entry (list (Tuple k (map-children (fun (x) (go all x)) inner))))))
+      (_ (map-children (fun (x) (inside-loop all x)) block))))
+  (: (-> Counts IrExpr int IrExpr (List (Tuple int IrExpr)) (Option IrExpr)))
+  (defun (replaced all entry label block others)
+    (: (-> int bool))
+    ;; `all` counts the locals the method had, not those added.
+    (defun (once? t) (and (< t n) (= (array-ref (.writes all) t) 1)))
+    (match (if (any? (fun (o) (jumps-to? (snd o) label)) others)
+               None
+               (first-test once? block))
+      ((Some (Tuple c elt))
+       (match (back-edges block label)
+         ((Some (Cons edge edges))
+          (match (steps-of c block (Cons edge edges) all (counts-of next-local block))
+            ((Some temps) (Some (by-blocks c elt temps label block)))
+            (None None)))
+         (_ None)))
+      (None None)))
+  (: (-> int IrType (List int) int IrExpr IrExpr))
+  (defun (by-blocks c elt temps label block)
+    (def span-t
+      (match (try-resolve-type "System.ReadOnlySpan`1")
+        ((Some d) (IrClr d (list elt)))
+        (None (panic! "ir-block-walks: no .NET type System.ReadOnlySpan`1"))))
+    (def cursor-t (record-ref (list-ref (record-ref f locals) c) type))
+    (def items (fresh "block" span-t))
+    (def length (fresh "length" int-t))
+    (def at (fresh "at" int-t))
+    (def inner next-label)
+    (set! next-label (+ next-label 1))
+    (set! places (list-append temps places))
+    (def r (record-ref block range))
+    (: (-> IrType IrNode IrExpr))
+    (defun (mk type node) (IrExpr (type type) (range r) (node node)))
+    (: (-> int IrExpr IrExpr))
+    (defun (store k v) (mk void-t (ISetLocal k v)))
+    (def cursor (mk cursor-t (ILocal c)))
+    ;; Whether the loop starts with the test of the cursor. The test then goes
+    ;; before the block is read, and the inner loop is never entered for an
+    ;; empty vec.
+    (def first?
+      (match (record-ref block node)
+        ((IIf test exit _)
+         (and (call-on? done-name c test)
+              (not (jumps-to? exit label))
+              (not (exists-node? (fun (x)
+                                   (match (record-ref x node)
+                                     ((ILocal k) (or (= k c) (list-contains? temps k)))
+                                     (_ #f)))
+                                 exit))))
+        (_ #f)))
+    (def place (mk int-t (ILocal at)))
+    (: (-> string IrType IrExpr))
+    (defun (on-cursor name type)
+      (mk type
+          (ICall (runtime-method "Bjolang.Runtime.BjoVectors" name (list "VecCursor`1") elt)
+                 [cursor])))
+    (: (-> IrExpr IrExpr))
+    (defun (go e)
+      (match (record-ref e node)
+        ((IIf test exit rest) #:when (call-on? done-name c test)
+         (with-node e
+           (IIf (mk bool-t
+                    (ICall (IrOperator "op_GreaterThanOrEqual" int-t)
+                           [place (mk int-t (ILocal length))]))
+                (with-node e
+                  (ISeq [(store c (on-cursor "NextBlock" cursor-t))
+                         (if first?
+                             (mk void-t (IGoto label))
+                             (with-node e (IIf test (go exit) (mk void-t (IGoto label)))))]))
+                (go rest))))
+        ((IGoto l) #:when (= l label) (with-node e (IGoto inner)))
+        ((ISetLocal k v) #:when (= k c) (with-node e (ISetLocal at (go v))))
+        ((ILocal t) #:when (list-contains? temps t) (mk int-t (ILocal t)))
+        (_
+         (cond
+           ((call-on? current-name c e)
+            (with-node e
+              (ICall
+               (runtime-method "Bjolang.Runtime.Spans" "Ref" (list "ReadOnlySpan`1" "Int32") elt)
+               [(mk span-t (ILocal items)) place])))
+           ((call-on? next-name c e)
+            (mk int-t
+                (ICall (IrOperator "op_Addition" int-t)
+                       [place (mk int-t (ILit (CNumber "1" int-t)))])))
+           (else (map-children go e))))))
+    (def by-block
+      (with-node block
+        (ISeq
+         [(store items (on-cursor "Block" span-t))
+          (store length
+                 (mk int-t
+                     (ICall
+                      (runtime-method "Bjolang.Runtime.Spans" "Length" (list "ReadOnlySpan`1") elt)
+                      [(mk span-t (ILocal items))])))
+          (store at (mk int-t (ILit (CNumber "0" int-t))))
+          (with-node block
+            (IJoin (mk void-t (IGoto inner)) (list (Tuple inner (go block)))))])))
+    (match (record-ref block node)
+      ((IIf test exit _) #:when first? (with-node block (IIf test exit by-block)))
+      (_ by-block)))
+  (: (-> IrExpr bool))
+  (defun (tests? e) (some? (cursor-call done-name e)))
+  (: (-> IrExpr bool))
+  (defun (label? e)
+    (match (record-ref e node)
+      ((ILabel _) #t)
+      (_ #f)))
+  (if (and (not (record-ref f async))
+           (has-type-named? f "VecCursor`1")
+           (exists-node? tests? body)
+           (not (exists-node? label? body)))
+      (let ()
+        (set! next-label (+ (largest-label body) 1))
+        (def body* (go (counts-of n body) body))
+        (if (= next-local n)
+            f
+            (record-set f (body body*)
+                          (locals (list-append {listing (if (list-contains? places i)
+                                                            (record-set l (type int-t))
+                                                            l)
+                                                        (:for l (record-ref f locals))
+                                                        (:for i (range 0 n))}
+                                               (listbuilder->list added))))))
+      f))
