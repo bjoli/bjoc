@@ -1,0 +1,406 @@
+;; (bjoc ir-extremes) — `maximizing` and `minimizing` over whole numbers without
+;; a test for `None` in each round.
+;;
+;; The accumulator of both is an `Option`: `None`, then the best value so far.
+;; Each step tests which it is. For a whole number, this pass keeps two locals
+;; in place of the `Option`: `best`, which starts as the least number of the
+;; type (the greatest for `minimizing`), and `any`, whether there is a value.
+;;
+;;     m' = if m.IsSome  (if x > m.Value  Some(x)  else m)  else Some(x)
+;;
+;; becomes
+;;
+;;     best' = if x > best  x  else best;   any' = true
+;;
+;; - The first value is greater than the least number, or equal to it, so the
+;;   comparison alone gives the right `best`.
+;; - `best` is the start value whenever `any` is false.
+;; - Not for floating point: `compare` puts `NaN` below every number, so no
+;;   number is the least value.
+;; - What else reads the `Option` gets one made from the two locals.
+;;
+;; Runs on a method's final IR, before the passes on loops.
+
+(export split-extremes)
+
+(import (std prelude))
+(import (std mutable map))
+(import (bjoc ir))
+(import (only (bjoc ir-back-edges) Counts with-node exists-node? has-type-named? counts-of))
+(import (only (bjoc resolve) clr-named))
+
+;; A step of the accumulator `m`: the number it compares, twice, the call that
+;; compares it, and the members `Some` is made with.
+(type (: Step (Record (: value IrExpr)
+                      (: compare IrMember)
+                      (: dictionaries (List IrExpr))
+                      (: greater bool)
+                      (: some IrMember))))
+
+;; The least and the greatest number of the .NET type `t`.
+(: (-> IrType (Option (Tuple string string))))
+(defun (ends-of t)
+  (match t
+    ((IrClr d Nil)
+     (case (.-FullName d)
+       ("System.Int32" (Some (Tuple "-2147483648" "2147483647")))
+       ("System.Int64" (Some (Tuple "-9223372036854775808" "9223372036854775807")))
+       ("System.Int16" (Some (Tuple "-32768" "32767")))
+       ("System.SByte" (Some (Tuple "-128" "127")))
+       ("System.Byte" (Some (Tuple "0" "255")))
+       ("System.UInt16" (Some (Tuple "0" "65535")))
+       ("System.UInt32" (Some (Tuple "0" "4294967295")))
+       ("System.UInt64" (Some (Tuple "0" "18446744073709551615")))
+       (else None)))
+    (_ None)))
+
+(: (-> IrExpr int bool))
+(defun (local? e n)
+  (match (record-ref e node)
+    ((ILocal k) (= k n))
+    (_ #f)))
+
+;; Whether `e` reads the field `name` of the `Option` in the local `m`.
+(: (-> IrExpr string int bool))
+(defun (reads-field? e name m)
+  (match (record-ref e node)
+    ((IRead (IrField f _) #i[x]) (and (= (.-Name f) name) (local? x m)))
+    (_ #f)))
+
+;; The argument and the member of a call of the runtime's `Some`.
+(: (-> IrExpr (Option (Tuple IrExpr IrMember))))
+(defun (some-of e)
+  (match (record-ref e node)
+    ((ICall m #i[x])
+     (match m
+       ((IrMethod mb _ _) #:when (and (= (.-Name mb) "Some")
+                                      (= (.-Name (.-DeclaringType mb)) "BjolangRuntime"))
+        (Some (Tuple x m)))
+       (_ None)))
+    (_ None)))
+
+(: (-> IrExpr bool))
+(defun (none-call? e)
+  (match (record-ref e node)
+    ((ICall (IrMethod mb _ _) #i[])
+     (and (= (.-Name mb) "None") (= (.-Name (.-DeclaringType mb)) "BjolangRuntime")))
+    (_ #f)))
+
+;; Whether `a` and `b` are the same local, argument or number.
+(: (-> IrExpr IrExpr bool))
+(defun (same-atom? a b)
+  (match (Tuple (record-ref a node) (record-ref b node))
+    ((Tuple (ILocal m) (ILocal n)) (= m n))
+    ((Tuple (IArg m) (IArg n)) (= m n))
+    ((Tuple (ILit (CNumber m _)) (ILit (CNumber n _))) (= m n))
+    (_ #f)))
+
+;; Whether `e` is the library's `Ord` or `Eq` of a type of .NET.
+(: (-> IrExpr bool))
+(defun (library-dictionary? e)
+  (match (record-ref e node)
+    ((IShared x) (library-dictionary? x))
+    ((IRead m xs)
+     (def id (canonical-member m))
+     (and (= (iarray-length xs) 0)
+          (or (string-starts-with? id "F:BjoMod.std.Ord_System_")
+              (string-starts-with? id "F:BjoMod.std.Eq_System_"))))
+    (_ #f)))
+
+;; `e` as one step of the accumulator in the local `m`, as the collectors of
+;; the prelude are lowered:
+;;
+;;     join  if m.IsSome  (p = m.Value;  b = p;  goto A)  else goto B
+;;       A:  if greater?(x, b)  Some(x)  else m
+;;       B:  Some(x)
+(: (-> IrExpr int (Option Step)))
+(defun (step-of e m)
+  (match (record-ref e node)
+    ((IJoin entry (Cons (Tuple a kept) (Cons (Tuple b first) Nil)))
+     (match (Tuple (record-ref entry node) (record-ref kept node) (some-of first))
+       ((Tuple (IIf test some none) (IIf compare new old) (Some (Tuple x0 _)))
+        #:when (and (reads-field? test "IsSome" m) (goes-to? none b) (local? old m))
+        (match (Tuple (value-local some a m) (record-ref compare node) (some-of new))
+          ((Tuple (Some best) (ICall (IrMethod mb on targs) xs) (Some (Tuple x1 maker)))
+           (def name (.-Name mb))
+           (def n (iarray-length xs))
+           (if (and (= n 4)
+                    (= (.-Name (.-DeclaringType mb)) "eq_Module")
+                    (or (= name "greater_QMARK") (= name "less_QMARK"))
+                    (library-dictionary? (iarray-ref xs 0))
+                    (library-dictionary? (iarray-ref xs 1))
+                    (local? (iarray-ref xs 3) best)
+                    (same-atom? x0 x1)
+                    (same-atom? x0 (iarray-ref xs 2)))
+               (Some (Step (value x0)
+                           (compare (IrMethod mb on targs))
+                           (dictionaries (list (iarray-ref xs 0) (iarray-ref xs 1)))
+                           (greater (= name "greater_QMARK"))
+                           (some maker)))
+               None))
+          (_ None)))
+       (_ None)))
+    (_ None)))
+
+(: (-> IrExpr int bool))
+(defun (goes-to? e label)
+  (match (record-ref e node)
+    ((IGoto l) (= l label))
+    (_ #f)))
+
+;; The local that `e` stores `m`'s value in before it goes to `label`: right
+;; away, or by way of another local.
+(: (-> IrExpr int int (Option int)))
+(defun (value-local e label m)
+  (match (record-ref e node)
+    ((ISeq #i[s g]) #:when (goes-to? g label)
+     (match (record-ref s node)
+       ((ISetLocal b v) #:when (reads-field? v "Value" m) (Some b))
+       (_ None)))
+    ((ISeq #i[s t g]) #:when (goes-to? g label)
+     (match (Tuple (record-ref s node) (record-ref t node))
+       ((Tuple (ISetLocal p v) (ISetLocal b w)) #:when (and (reads-field? v "Value" m) (local? w p))
+        (Some b))
+       (_ None)))
+    (_ None)))
+
+;; The steps in `e`, a value for the accumulator `m`, or `None` where `e` is of
+;; another shape: a step, `m` itself, or a choice between such values.
+(: (-> IrExpr int (Option (List Step))))
+(defun (steps-in e m)
+  (match (step-of e m)
+    ((Some s) (Some (list s)))
+    (None
+     (match (record-ref e node)
+       ((ILocal k) (if (= k m) (Some '()) None))
+       ((IIf test a b)
+        (match (Tuple (steps-in a m) (steps-in b m))
+          ((Tuple (Some x) (Some y)) (if (reads? test m) None (Some (list-append x y))))
+          (_ None)))
+       ((ISeq xs)
+        (def last (- (iarray-length xs) 1))
+        (if (or (< last 0)
+                (loop (:for i (range 0 last))
+                      (:finish (reads? (iarray-ref xs i) m) #t)
+                  => #f))
+            None
+            (steps-in (iarray-ref xs last) m)))
+       (_ None)))))
+
+(: (-> IrExpr int bool))
+(defun (reads? e n)
+  (exists-node? (fun (x) (local? x n)) e))
+
+;; An accumulator that is split: the local `whole`, those that hold its next
+;; value, the type of the number, what `best` starts as, and the members that
+;; make an `Option`.
+(type (: Split (Record (: whole int)
+                       (: nexts (List int))
+                       (: number IrType)
+                       (: start string)
+                       (: some IrMember)
+                       (: none IrExpr))))
+
+;; `f` with its accumulators of whole numbers split.
+(: (-> IrFunction IrFunction))
+(defun (split-extremes f)
+  (if (has-type-named? f "Option`1") (split-in f) f))
+
+(: (-> IrFunction IrFunction))
+(defun (split-in f)
+  (def body (record-ref f body))
+  (def n (list-length (record-ref f locals)))
+  ;; What each local is set to, at all its stores.
+  (def stores (: (make-array n #:fill '()) (Array (List IrExpr))))
+  (: (-> IrExpr Unit))
+  (defun (collect e)
+    (match (record-ref e node)
+      ((ISetLocal k v) (array-set! stores k (Cons v (array-ref stores k))))
+      (_ unit))
+    (iter-ir-children collect e))
+  (: (-> IrExpr bool))
+  (defun (label? e)
+    (match (record-ref e node)
+      ((ILabel _) #t)
+      (_ #f)))
+  ;; The locals that hold an `Option` of a whole number, with its type.
+  (def (: candidates (List (Tuple int IrType)))
+    {listing (Tuple k t)
+             (:for l (record-ref f locals))
+             (:for k (range 0 n))
+             (:when-let (Some t) (match (record-ref l type)
+                                   ((IrClr d (Cons t Nil)) #:when (= (.-Name d) "Option`1") (Some t))
+                                   (_ None)))
+             (:when (some? (ends-of t)))})
+  (if (or (list-empty? candidates) (exists-node? label? body))
+      f
+      (let ()
+        (collect body)
+        (def all (counts-of n body))
+        (def splits
+          {listing s (:for (Tuple k t) candidates) (:when-let (Some s) (split-of k t stores all))})
+        (if (list-empty? splits) f (rewritten f splits)))))
+
+;; The accumulator in the local `m`, if it is one: it is only set to `None`, and
+;; to locals set once, to its next value, with at least one step among those.
+(: (-> int IrType (Array (List IrExpr)) Counts (Option Split)))
+(defun (split-of m t stores all)
+  (def values (array-ref stores m))
+  (def nexts
+    (list-dedupe {listing r
+                          (:for v values)
+                          (:when-let (Some r) (match (record-ref v node)
+                                                ((ILocal r) (Some r))
+                                                (_ None)))}))
+  (def none (find none-call? values))
+  (def steps
+    {listing (if (and (= (list-length (array-ref stores r)) 1)
+                      (not (array-ref (.pinned all) r))
+                      (not (= r m)))
+                 (steps-in (list-head (array-ref stores r)) m)
+                 None)
+             (:for r nexts)})
+  (def found {listing s (:for o steps) (:when-let (Some l) o) (:subloop) (:for s l)})
+  (match (Tuple found none (ends-of t))
+    ((Tuple (Cons s others) (Some none) (Some (Tuple least greatest)))
+     #:when (and (all? some? steps)
+                 (not (array-ref (.pinned all) m))
+                 (all? #(= (.greater &) (.greater s)) others)
+                 (all? (fun (v)
+                         (or (none-call? v)
+                             (match (record-ref v node)
+                               ((ILocal _) #t)
+                               (_ #f))))
+                       values))
+     (Some (Split (whole m)
+                  (nexts nexts)
+                  (number t)
+                  (start (if (.greater s) least greatest))
+                  (some (.some s))
+                  (none none))))
+    (_ None)))
+
+(: (-> (List int) (List int)))
+(defun (list-dedupe xs)
+  (loop (:for x xs)
+        (:acc out (folding '() (if (list-contains? out x) out (Cons x out))))
+    => (list-reverse out)))
+
+(: (-> IrFunction (List Split) IrFunction))
+(defun (rewritten f splits)
+  (def void-t (clr-named "System.Void"))
+  (def bool-t (clr-named "System.Boolean"))
+  (def added (listbuilder-empty))
+  (def/mutable next (list-length (record-ref f locals)))
+  (: (-> string IrType int))
+  (defun (fresh name type)
+    (listbuilder-add! added (IrLocal (name name) (type type) (hidden #t)))
+    (set! next (+ next 1))
+    (- next 1))
+  ;; For each local that holds one of the `Option`s, whole or next: its split,
+  ;; and the locals of its value and of whether it has one.
+  (def parts (: (mutablemap) (MutableMap int (Tuple Split int int))))
+  (loop (:for s splits)
+        (:subloop)
+        (:for k (Cons (.whole s) (.nexts s)))
+        (:do (mutablemap-set! parts k (Tuple s (fresh "best" (.number s)) (fresh "any" bool-t)))))
+  (: (-> IrExpr int IrExpr IrExpr))
+  (defun (store at k v)
+    (IrExpr (type void-t) (range (record-ref at range)) (node (ISetLocal k v))))
+  (: (-> IrExpr IrType IrNode IrExpr))
+  (defun (mk at type node) (IrExpr (type type) (range (record-ref at range)) (node node)))
+  ;; The stores of both parts of `k`.
+  (: (-> IrExpr int IrExpr IrExpr (List IrExpr)))
+  (defun (store-parts at k best any)
+    (match (mutablemap-try-ref parts k)
+      ((Some (Tuple _ b a)) (list (store at b best) (store at a any)))
+      (None '())))
+  (: (-> IrExpr IrExpr))
+  (defun (go e)
+    (match (record-ref e node)
+      ((ILocal k)
+       (match (mutablemap-try-ref parts k)
+         ((Some (Tuple s best any))
+          (with-node e
+            (IIf (mk e bool-t (ILocal any))
+                 (with-node e (ICall (.some s) [(mk e (.number s) (ILocal best))]))
+                 (.none s))))
+         (None e)))
+      ((ISetLocal _ _)
+       (match (stored e)
+         ((Some items) (with-node e (ISeq (list->iarray items))))
+         (None (map-children go e))))
+      ((ISeq xs)
+       (with-node e
+         (ISeq (list->iarray {listing y
+                                      (:for x xs)
+                                      (:subloop)
+                                      (:for y (match (stored x)
+                                                ((Some items) items)
+                                                (None (list (go x)))))}))))
+      (_ (map-children go e))))
+  ;; What a store into one of the `Option`s becomes.
+  (: (-> IrExpr (Option (List IrExpr))))
+  (defun (stored e)
+    (match (record-ref e node)
+      ((ISetLocal k v)
+       (match (mutablemap-try-ref parts k)
+         ((Some (Tuple s _ _))
+          (Some (if (= k (.whole s))
+                    (match (record-ref v node)
+                      ((ILocal r) (copied e k r))
+                      (_
+                       (store-parts e
+                                    k
+                                    (mk e (.number s) (ILit (CNumber (.start s) (.number s))))
+                                    (mk e bool-t (ILit (CBool #f))))))
+                    (next-value v k s))))
+         (None None)))
+      (_ None)))
+  ;; `k` set to `from`, both `Option`s of one split.
+  (: (-> IrExpr int int (List IrExpr)))
+  (defun (copied at k from)
+    (match (mutablemap-try-ref parts from)
+      ((Some (Tuple s b a))
+       (store-parts at k (mk at (.number s) (ILocal b)) (mk at bool-t (ILocal a))))
+      (None '())))
+  ;; `r` set to `e`, a value of the shape `steps-in` takes.
+  (: (-> IrExpr int Split (List IrExpr)))
+  (defun (next-value e r s)
+    (def m (.whole s))
+    (match (step-of e m)
+      ((Some step)
+       (def best
+         (match (mutablemap-try-ref parts m)
+           ((Some (Tuple _ b _)) (mk e (.number s) (ILocal b)))
+           (None e)))
+       (def x (.value step))
+       (def greater?
+         (mk e
+             bool-t
+             (ICall (.compare step) (list->iarray (list-append (.dictionaries step) (list x best))))))
+       ;; First the value there is, then the new one if it is better: most are
+       ;; not, and then nothing more is done.
+       (match (mutablemap-try-ref parts r)
+         ((Some (Tuple _ b a))
+          (list (store e b best)
+                (mk e void-t (IIf greater? (store e b x) (mk e void-t (ISeq []))))
+                (store e a (mk e bool-t (ILit (CBool #t))))))
+         (None '())))
+      (None
+       (match (record-ref e node)
+         ((IIf test a b) (list (mk e void-t (IIf (go test) (block a r s) (block b r s)))))
+         ((ISeq xs)
+          (def last (- (iarray-length xs) 1))
+          (list-append {listing y
+                                (:for i (range 0 last))
+                                (:subloop)
+                                (:for y (match (stored (iarray-ref xs i))
+                                          ((Some items) items)
+                                          (None (list (go (iarray-ref xs i))))))}
+                       (next-value (iarray-ref xs last) r s)))
+         (_ (copied e r m))))))
+  (: (-> IrExpr int Split IrExpr))
+  (defun (block e r s) (mk e void-t (ISeq (list->iarray (next-value e r s)))))
+  (def body (go (record-ref f body)))
+  (record-set f (body body) (locals (list-append (record-ref f locals) (listbuilder->list added)))))
