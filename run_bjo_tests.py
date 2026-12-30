@@ -2205,7 +2205,7 @@ def test_builds_at_once(work, c):
 
 
 API_OLD = """(import (std prelude))
-(export Shape Point Handle Named name-of area scale limit fill total twice Item gone pair)
+(export Shape Point Handle Named name-of area scale limit fill total twice Item gone pair applied)
 (type (: Shape (Union (: Circle double) (: Square double))))
 (type (: Point (Record (: x int) (: y int))))
 (type (: Handle (Record (: id int))))
@@ -2225,6 +2225,8 @@ API_OLD = """(import (std prelude))
 (defun (total a) (array-length a))
 (: twice (-> int int))
 (defun (twice n) (+ n n))
+(: applied (-> (-> (Array int) int) int))
+(defun (applied f) (f (make-array 1)))
 (: gone (-> int))
 (defun (gone) 1)
 (: pair (-> %a %b (Tuple %b %a)))
@@ -2251,6 +2253,7 @@ API_NEW = (API_OLD
            .replace("(#:by int)", "(#:by int) (#:to int)").replace("#:by 1", "#:by 1 #:to 0")
            .replace("(: limit int)", "(: limit long)").replace("limit 3", "limit 3L")
            .replace("(Lent (Array int))", "(Array int)")
+           .replace("(-> (-> (Array int) int) int)", "(-> (-> (Lent (Array int)) int) int)")
            .replace("(array-length a)", "(match (list a) ((Cons b _) (array-length b)) (Nil 0))")
            .replace("(defun (twice n) (+ n n))",
                     '(defun (twice n) (+ n (string->int/raise "1")))'))
@@ -2287,7 +2290,8 @@ def test_api_diff(work, c):
                  "Named has the new method size-of, without a default",
                  "Item in Item: Num reads something else now",
                  "limit was int, is long",
-                 "fill parameter 1 is no longer Lent"):
+                 "fill parameter 1 is no longer Lent",
+                 "applied the function given to parameter 1 has to keep to other"):
         c.that(f"breaks: {text}", text in breaks, said(new))
     for text in ("scale has a new #:to",
                  "twice can raise System.FormatException",
