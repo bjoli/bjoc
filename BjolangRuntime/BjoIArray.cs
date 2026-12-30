@@ -162,6 +162,21 @@ public static class IArrayModule {
     public static IArray<T> FromList<T>(List<T> items) =>
         items.Count == 0 ? IArray<T>.Empty : new(ImmutableArray.Create<T>(CollectionsMarshal.AsSpan(items)));
 
+    /// The elements of a `MutableVec` that nothing else holds: `freeze`. A list
+    /// that is full gives its own array, and any other a copy, as its array is
+    /// longer than its count.
+    public static IArray<T> AdoptList<T>(List<T> items) =>
+        items.Count > 0 && items.Count == items.Capacity
+            ? new(ImmutableCollectionsMarshal.AsImmutableArray(ListArray<T>.Of(items)))
+            : FromList(items);
+
+    private static class ListArray<T> {
+        // The array of a List<T>. .NET has a span over it, and no way to the
+        // array itself.
+        [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_items")]
+        public static extern ref T[] Of(List<T> list);
+    }
+
     public static IArray<T> FromEnumerable<T>(IEnumerable<T> items) => new(ImmutableArray.CreateRange(items));
 
     /// A new array, which the caller can write.

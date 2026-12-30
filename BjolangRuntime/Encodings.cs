@@ -235,6 +235,24 @@ public static class Encodings {
     }
 
     /// <summary>
+    /// `freeze-string`: the text of UTF-8 bytes that nothing else holds. The
+    /// string keeps the array. Bytes that do not decode are reported as
+    /// <see cref="TryDecode"/> does.
+    /// </summary>
+    public static DecodeOutcome TryAdopt(byte[] bytes) {
+        if (Utf8String.TryAdoptUtf8(bytes, out var s)) return DecodeOutcome.Decoded(s);
+        var (at, length) = FirstInvalidUtf8(bytes);
+        return DecodeOutcome.Undecodable(at, bytes.AsSpan(at, length).ToArray());
+    }
+
+    /// <summary>
+    /// `freeze-string/lossy`: as <see cref="TryAdopt"/>, with U+FFFD for each
+    /// sequence that does not decode. Only such a text is copied.
+    /// </summary>
+    public static Utf8String AdoptLossy(byte[] bytes) =>
+        Utf8String.TryAdoptUtf8(bytes, out var s) ? s : Utf8String.FromUtf8Lossy(bytes);
+
+    /// <summary>
     /// `bytes->string`: the bytes from <paramref name="start"/> to
     /// <paramref name="end"/>, decoded strictly, in one pass.
     /// - Decoded: <see cref="DecodeOutcome.Failed"/> is false and

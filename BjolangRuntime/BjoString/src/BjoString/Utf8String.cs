@@ -95,6 +95,22 @@ public readonly partial struct Utf8String :
         return true;
     }
 
+    /// <summary>
+    /// A string whose bytes are <paramref name="utf8"/> itself, not a copy.
+    /// False if they are not valid UTF-8. Nothing else may hold the array: a
+    /// write to it afterwards would change the string.
+    /// </summary>
+    public static bool TryAdoptUtf8(byte[] utf8, out Utf8String result)
+    {
+        if (!Utf8.IsValid(utf8))
+        {
+            result = default;
+            return false;
+        }
+        result = new(utf8);
+        return true;
+    }
+
     /// <summary>Copies UTF-8 bytes, replacing every invalid sequence with U+FFFD.</summary>
     public static Utf8String FromUtf8Lossy(ReadOnlySpan<byte> utf8) => utf8.IsEmpty ? default : new(Utf8Ops.Lossy(utf8));
 
