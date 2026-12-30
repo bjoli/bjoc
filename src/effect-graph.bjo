@@ -32,6 +32,7 @@
 (import (only (bjoc typed-visit) iter-children exists-child))
 (import (only (bjoc trait-decl) suspending-copy))
 (import (only (bjoc check-env) recolour))
+(import (only (bjoc gensym) gensym))
 (import (only (bjoc loop-lowering) inlined-loop?))
 
 ;; ---------------------------------------------------------------------------
@@ -304,17 +305,116 @@
 
 ;; Pass state for `select-in`, caching `may` (async-allowed) and `sealed`
 ;; (sync-only) child callbacks to avoid allocating closures per node.
+;; `promoting` is `#t` inside a generated suspending copy of a `defun`, where
+;; an ordinary `fun` passed to a `-?->` parameter may promote to `EAsync` if
+;; its body reaches an await.
 (type (: Selector (Record (: reg Registry)
                           (: cells Cells)
+                          (: promoting bool)
                           (: may (-> TypedExpr TypedExpr) #:mutable)
                           (: sealed (-> TypedExpr TypedExpr) #:mutable))))
 
-(: (-> Registry Cells Selector))
-(defun (selector reg c)
-  (def s (Selector (reg reg) (cells c) (may (fun (x) x)) (sealed (fun (x) x))))
+(: (-> Registry Cells bool Selector))
+(defun (selector reg c promoting)
+  (def s (Selector (reg reg) (cells c) (promoting promoting) (may (fun (x) x)) (sealed (fun (x) x))))
   (record-set! s (may (fun (x) (select-in s #t x))))
   (record-set! s (sealed (fun (x) (select-in s #f x))))
   s)
+
+;; Return `#t` if `t` is an effect-polymorphic (`-?->`) function parameter type.
+(: (-> Cells HMType bool))
+(defun (poly-param-type? c t)
+  (match (settled c t)
+    ((TFun _ _ (EMeta _) _) #t)
+    (_ #f)))
+
+;; Return `#t` if `e` is a literal lambda currently typed `ESync`.
+(: (-> Cells TypedExpr bool))
+(defun (sync-lambda? c e)
+  (match (typed-node e)
+    ((TLambda _ _)
+     (match (settled c (typed-type e))
+       ((TFun _ _ eff _) (sync? (prune-effect c eff)))
+       (_ #f)))
+    (_ #f)))
+
+;; Lift a sync function argument to `EAsync` when another `-?->` parameter on
+;; the same call promoted the callee to its suspending copy.
+(: (-> Cells HMType TypedExpr TypedExpr))
+(defun (bridge-arg-to-async c param-type arg)
+  (match (settled c (typed-type arg))
+    ((TFun _ _ eff _) #:when (async? (prune-effect c eff)) arg)
+    (_
+     (match (typed-node arg)
+       ((TLambda _ _) (typed (recolour EAsync (typed-type arg)) (typed-range arg) (typed-node arg)))
+       (_
+        (match (settled c param-type)
+          ((TFun p-args p-ret _ _)
+           (def r (typed-range arg))
+           (def names {listing (gensym "__lift_arg") (:for _ p-args)})
+           (def idents {listing (typed t r (TIdent n '())) (:for n names) (:for t p-args)})
+           (def wanted (recolour EAsync param-type))
+           (match (typed-node arg)
+             ((TIdent _ _) (typed wanted r (TLambda names (typed p-ret r (TApply arg idents '())))))
+             (_
+              (def local (gensym "__lifted"))
+              (def callee (typed (typed-type arg) r (TIdent local '())))
+              (typed wanted
+                     r
+                     (TLet local
+                           #f
+                           (no-params '())
+                           arg
+                           (typed wanted r (TLambda names (typed p-ret r (TApply callee idents '())))))))))
+          (_ arg)))))))
+
+;; Select arguments of a call. Inside a generated suspending copy (`promoting`),
+;; an ordinary `fun` passed directly to a `-?->` parameter is promoted to
+;; `EAsync` iff its body reaches an await; pure sync lambdas stay `ESync`.
+(: (-> Selector bool HMType (List TypedExpr) (List TypedExpr)))
+(defun (select-apply-args s allowed target-type args)
+  (def c (record-ref s cells))
+  (def descend (if allowed (record-ref s may) (record-ref s sealed)))
+  (if (and allowed (record-ref s promoting))
+      (match (settled c target-type)
+        ((TFun param-types _ _ _) #:when (= (list-length param-types) (list-length args))
+         (def/mutable promoted #f)
+         (def args1
+           (loop (:for p param-types)
+                 (:for a args)
+                 (:acc out
+                       (listing
+                        (if (and (poly-param-type? c p) (sync-lambda? c a))
+                            (match (typed-node a)
+                              ((TLambda ps body)
+                               (def selected (select-in s #t body))
+                               (if (reaches-await? c selected)
+                                   (let ()
+                                     (set-colour! c EAsync p)
+                                     (set! promoted #t)
+                                     (typed (recolour EAsync (typed-type a))
+                                            (typed-range a)
+                                            (TLambda ps selected)))
+                                   (let ()
+                                     (bind-calls-to! c (inlined-loop-names selected) ESync selected)
+                                     (select-in s #f a))))
+                              (_ (descend a)))
+                            (descend a))))
+             => out))
+         (if promoted
+             (loop (:for p param-types)
+                   (:for a args1)
+                   (:acc out
+                         (listing
+                          (if (poly-param-type? c p)
+                              (let ()
+                                (set-colour! c EAsync p)
+                                (bridge-arg-to-async c p a))
+                              a)))
+               => out)
+             args1))
+        (_ {listing (descend a) (:for a args)}))
+      {listing (descend a) (:for a args)}))
 
 ;; Ground effects in `e` and redirect calls and bare references to the sync or
 ;; suspending copy. `allowed` is `#t` when the enclosing member may await.
@@ -385,21 +485,21 @@
     ;; Dictionary-dispatched trait methods have a separate suspending slot on
     ;; the interface.
     ((TInterfaceCall dict-type method method-type dict args)
+     (def args* (select-apply-args s allowed method-type args))
      (ground! c allowed method-type)
      (def suspending? (wants-suspending-copy? c method-type))
      (def method* (if suspending? (suspending-copy method) method))
      (def method-type* (if suspending? (recolour EAsync method-type) method-type))
      (def dict* (descend dict))
-     (def args* {listing (descend a) (:for a args)})
      (if (and (not suspending?) (eq? dict* dict) (all-eq? args* args))
          e
          (with-node e (TInterfaceCall dict-type method* method-type* dict* args*))))
     ((TApply target args kws)
-     ;; Ground the callee's type before selecting so `-?->` parameter effect
-     ;; cells are resolved.
+     ;; Select arguments first so any promoted `-?->` lambda updates `target`'s
+     ;; parameter effect cell before grounding and callee selection.
+     (def args* (select-apply-args s allowed (typed-type target) args))
      (ground! c allowed (typed-type target))
      (def target* (select-callee s allowed target))
-     (def args* {listing (descend a) (:for a args)})
      (def kws* {listing (Tuple n (descend v)) (:for (Tuple n v) kws)})
      (if (and (eq? target* target)
               (all-eq? args* args)
@@ -525,13 +625,19 @@
 ;; suspending copies.
 (: (-> Registry Cells (List TDecl) (List TDecl)))
 (defun (select-doubles reg c decls)
-  (def s (selector reg c))
+  (def s-plain (selector reg c #f))
+  (def s-promoting (selector reg c #t))
   {listing (map-decl-with-context (fun (owner e)
                                     (def allowed
                                       (match owner
                                         ((TDefun _ _ _ _ _ _ eff _ _) (async? (prune-effect c eff)))
                                         (_ #f)))
-                                    (select-in s allowed e))
+                                    (def promoting
+                                      (match owner
+                                        ((TDefun name _ _ _ _ _ _ _ _)
+                                         (in-set? (record-ref reg generated-copies) name))
+                                        (_ #f)))
+                                    (select-in (if promoting s-promoting s-plain) allowed e))
                                   d)
            (:for d decls)})
 
