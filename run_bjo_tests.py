@@ -1754,6 +1754,10 @@ def test_publish(work, c):
           '(import (std prelude))\n(import (greeter core))\n'
           '(defun (main) (println (greeting)) 0)\n')
 
+    ran = run_bjo(app, "run")
+    c.worked("bjo run finds declared resources under .bjo/build/", ran)
+    c.says("resource content is read in dev run", ran, "hello from a resource")
+
     out = app / "publish"
     published = run_bjo(app, "publish")
     c.worked("a project publishes", published)
@@ -3189,6 +3193,65 @@ def test_dep(work, c):
            run_bjo(app, "dep", "add", "--nuget", "No.Such.Package", env=env), "no NuGet package No.Such.Package")
 
 
+@test("dep-update")
+def test_dep_update(work, c):
+    repo = work / "lib-repo"
+    write(repo / "manifest.bjodat", '(package\n  (name (mylib))\n  (version "0.1.0"))\n')
+    write(repo / "src" / "core.bjo", '(export ver)\n(import (std prelude))\n(: (-> string))\n(defun (ver) "0.1.0")\n')
+    make_repo(repo)
+    tag_repo(repo, "v0.1.0")
+
+    write(repo / "manifest.bjodat", '(package\n  (name (mylib))\n  (version "0.2.0"))\n')
+    write(repo / "src" / "core.bjo", '(export ver)\n(import (std prelude))\n(: (-> string))\n(defun (ver) "0.2.0")\n')
+    tag_repo(repo, "v0.2.0")
+
+    write(repo / "manifest.bjodat", '(package\n  (name (mylib))\n  (version "1.0.0"))\n')
+    write(repo / "src" / "core.bjo", '(export ver)\n(import (std prelude))\n(: (-> string))\n(defun (ver) "1.0.0")\n')
+    tag_repo(repo, "v1.0.0")
+
+    # 1. version-at-least updates to newest tag (1.0.0) and refreshes bjo.lock.
+    app = work / "app-atleast"
+    write(app / "manifest.bjodat",
+          f'(package\n  (name (app))\n  (version "0.1.0")\n'
+          f'  (depends\n'
+          f'    ;; keep this comment\n'
+          f'    (package (name (mylib))\n'
+          f'             (version (version-at-least "0.1.0"))\n'
+          f'             (source (git (url "{repo}"))))))\n')
+    write(app / "src" / "main.bjo", '(import (std prelude))\n(import (mylib core))\n(defun (main) (println (ver)) 0)\n')
+    c.worked("initial fetch at 0.1.0", run_bjo(app, "fetch"))
+    c.that("lock starts at 0.1.0", '0.1.0' in (app / "bjo.lock").read_text())
+
+    upd = run_bjo(app, "update")
+    c.worked("bjo update bumps to 1.0.0", upd)
+    c.says("reports bump", upd, "(mylib) 0.1.0 -> 1.0.0")
+    mtxt = (app / "manifest.bjodat").read_text()
+    c.that("manifest bumped and comment preserved",
+           '(version-at-least "1.0.0")' in mtxt and ";; keep this comment" in mtxt, mtxt)
+    c.that("lock updated to 1.0.0", '1.0.0' in (app / "bjo.lock").read_text())
+
+    again = run_bjo(app, "update")
+    c.worked("second bjo update succeeds", again)
+    c.says("reports up to date", again, "all dependencies are up to date")
+    c.failed("unknown package name is refused", run_bjo(app, "dep", "update", "nope"))
+
+    # 2. version-between respects its upper bound (picks 0.2.0, not 1.0.0).
+    app2 = work / "app-between"
+    write(app2 / "manifest.bjodat",
+          f'(package\n  (name (app2))\n  (version "0.1.0")\n'
+          f'  (depends\n'
+          f'    (package (name (mylib))\n'
+          f'             (version (version-between "0.1.0" "0.9.0"))\n'
+          f'             (source (git (url "{repo}"))))))\n')
+    write(app2 / "src" / "main.bjo", '(import (std prelude))\n(import (mylib core))\n(defun (main) (println (ver)) 0)\n')
+    upd2 = run_bjo(app2, "dep", "update", "mylib")
+    c.worked("bjo dep update respects upper bound", upd2)
+    c.says("bumps to 0.2.0 within range", upd2, "(mylib) 0.1.0 -> 0.2.0")
+    c.that("manifest keeps upper bound",
+           '(version-between "0.2.0" "0.9.0")' in (app2 / "manifest.bjodat").read_text(),
+           (app2 / "manifest.bjodat").read_text())
+
+
 @test("task")
 def test_task(work, c):
     loose = work / "loose"
@@ -3370,7 +3433,7 @@ def test_completions(work, c):
         return done.stdout.split()
 
     c.that("bash completes the commands", "completions" in bash_completes('bjo ""', 1))
-    c.that("and the dep subcommands", bash_completes('bjo dep ""', 2) == ["add", "remove", "list"])
+    c.that("and the dep subcommands", bash_completes('bjo dep ""', 2) == ["add", "remove", "update", "list"])
     c.that("and the flags of a command", bash_completes('bjo fmt --c', 2) == ["--check"])
     c.that("and the task names", bash_completes('bjo task d', 2) == ["deploy"])
 
@@ -3380,7 +3443,7 @@ def test_completions(work, c):
             done = subprocess.run(["fish", "--no-config", "-c", script], cwd=project, env=env, capture_output=True, text=True)
             return [l.split("\t")[0] for l in done.stdout.splitlines()]
 
-        c.that("fish completes the dep subcommands", fish_completes("bjo dep ") == ["add", "list", "remove"])
+        c.that("fish completes the dep subcommands", fish_completes("bjo dep ") == ["add", "list", "remove", "update"])
         c.that("and the task names", fish_completes("bjo task -d ") == ["build", "count", "deploy", "status"])
         c.that("and nothing after a task named like a command", fish_completes("bjo task build ") == [])
 
