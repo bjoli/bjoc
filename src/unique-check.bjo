@@ -46,7 +46,7 @@
 (import (bjoc diagnostics))
 (import (only (bjoc ast) SrcRange ImportAlias Mode Modes))
 (import (only (bjoc modes) no-modes has-modes?))
-(import (only (bjoc trait-decl) suspending-copy? impl-key))
+(import (only (bjoc trait-decl) suspending-copy? impl-key impl-ctor-key))
 (import (only (bjoc fail) fail! format-pos))
 (import (only (bjoc unify) Checker prune))
 (import (only (bjoc ast-util) base-name))
@@ -473,6 +473,10 @@
     ("vecbuilder-ref" lends)
     ("vecbuilder-length" lends)
     ("vecbuilder->vec" lends)
+    ;; .NET's equality: `Equals` and `GetHashCode`.
+    ("clr-eq" lends)
+    ("clr-equals" lends)
+    ("clr-hash" lends)
     ("seq-enumerator" (modes (list MLent) MLent))
     ("seq-enumerator-next!" lends)
     ("seq-enumerator-current" lends)
@@ -1994,6 +1998,10 @@
     (if arrays-only inferred-for-arrays inferred-for-all))
   (def/mutable group (: Nil (List Symbol)))
   (def/mutable inferring #f)
+  ;; While a method of an implementation for every type is checked by
+  ;; `method-own-modes`: that type variable, and the methods called for it.
+  (def/mutable any-target (: None (Option Symbol)))
+  (def/mutable assumed (: Nil (List string)))
   (: (-> Symbol bool Modes))
   (defun (modes-of n unique-argument?)
     (match (declared-modes n)
@@ -2034,7 +2042,10 @@
        (set! group (Cons n group))
        (unless inferring
          (set! inferring #t)
+         (def target any-target)
+         (set! any-target None)
          (infer-group)
+         (set! any-target target)
          (set! group Nil)
          (set! inferring #f))
        (mutablemap-ref (inferred) n))))
@@ -2068,7 +2079,9 @@
   ;; declaration itself is checked.
   (: (-> Symbol Modes))
   (defun (lending n)
-    (def now (mutablemap-ref (inferred) n))
+    (lending-from n (mutablemap-ref (inferred) n)))
+  (: (-> Symbol Modes Modes))
+  (defun (lending-from n now)
     (match (mutablemap-try-ref own n)
       ((Some (TDefun _ _ mandatory _ _ _ _ body _))
        (def flow
@@ -2282,19 +2295,126 @@
                                                              (list-map (fun (_) MPlain)
                                                                        mandatory)))})))
       (_ written)))
+  (def conditional (: (mutablemap) (MutableMap Symbol Modes)))
+  ;; The modes of the module's own method `n`. In an implementation for every type,
+  ;; a parameter that is only given to other methods for that type is `MIf`.
+  (: (-> Symbol Modes))
+  (defun (method-own-modes n)
+    (match (mutablemap-try-ref conditional n)
+      ((Some m) m)
+      ;; What is known so far may still change.
+      (None #:when inferring (own-modes n))
+      (None
+       (def plain (own-modes n))
+       ;; For a method that reaches itself.
+       (mutablemap-set! conditional n plain)
+       (def modes
+         (match (Tuple (mutablemap-try-ref own n) (mutablemap-try-ref own-methods n))
+           ((Tuple (Some (TDefun _ _ mandatory _ _ _ _ _ _)) (Some (Tuple (Tuple _ key) _)))
+            #:when (and (= key (symbol->string blanket-ctor))
+                        (list-contains? (record-ref plain params) MPlain))
+            (match {listing v (:for (Tuple _ t) mandatory) (:when-let (TVar v) (prune ch reg t))}
+              (Nil plain)
+              ((Cons v _)
+               (def before any-target)
+               (def outer assumed)
+               (set! any-target (Some v))
+               (set! assumed Nil)
+               (def lent
+                 (lending-from n
+                               (record-set plain (params {listing (if (= m MPlain) MLent m)
+                                                                  (:for m (record-ref plain
+                                                                                      params))}))))
+               (def methods assumed)
+               (set! any-target before)
+               (set! assumed outer)
+               (if (= (record-ref lent result) (record-ref plain result))
+                   (record-set plain
+                               (params {listing (if (and (= m MPlain) (= l MLent)) (MIf methods) m)
+                                                (:for m (record-ref plain params))
+                                                (:for l (record-ref lent params))}))
+                   plain))))
+           (_ plain)))
+       (mutablemap-set! conditional n modes)
+       modes)))
+  ;; Whether each implementation of `method`, written `trait::method`, that a value
+  ;; of type `t` can have lends its parameters, and returns nothing of them.
+  (: (-> string HMType int bool))
+  (defun (lends-at? method t depth)
+    (def (Tuple trait name)
+      (match (->list (string-split method "::"))
+        ((List a b) (Tuple (string->symbol a) (string->symbol b)))
+        (_ (Tuple '? '?))))
+    (def head
+      (match (impl-ctor-key t)
+        ((Some c) c)
+        (None blanket-ctor)))
+    (def at-head {listing (record-ref i key) (:for i (impls-at-head reg trait head))})
+    ;; Those at the head can be for other arguments than those of `t`.
+    (def keys
+      (match (blanket-impl reg trait)
+        ((Some i) #:when (not (list-contains? at-head (symbol->string head)))
+         (Cons (record-ref i key) at-head))
+        (_ at-head)))
+    (: (-> string bool))
+    (defun (lends? key)
+      (def m (settled (modes-in trait name key) (list t) (+ depth 1)))
+      (and (not (list-empty? (record-ref m params)))
+           (all? (fun (p) (= p MLent)) (record-ref m params))
+           (or (= (record-ref m result) MPlain) (= (record-ref m result) MUnique))))
+    (and (< depth 4)
+         (match t
+           ((TVar _) #f)
+           ((TMeta _) #f)
+           (_ #t))
+         (not (list-empty? keys))
+         (all? lends? keys)))
+  ;; `m` with each `MIf` settled for the type that the implementation is used at.
+  (: (-> Modes (List HMType) int Modes))
+  (defun (settled m args depth)
+    (record-set m (params {listing (match p
+                                     ((MIf methods)
+                                      (match args
+                                        ((Cons t _)
+                                         (def at (prune ch reg t))
+                                         (if (all? (fun (x) (lends-at? x at depth)) methods)
+                                             MLent
+                                             MPlain))
+                                        (Nil MPlain)))
+                                     (_ p))
+                                   (:for p (record-ref m params))})))
+  ;; The modes of a method that the trait says nothing about, in one implementation.
+  (: (-> Symbol Symbol string Modes))
+  (defun (modes-in trait method key)
+    (def said (trait-modes reg trait method))
+    (def name (method-name-in trait method key))
+    (cond
+      ((has-modes? said) said)
+      ((mutablemap-contains? own-methods name) (method-own-modes name))
+      (else
+       (match (table-ref (record-ref reg impl-targets) (Tuple trait key))
+         ((Some target) (option-ref-or (map-try-ref (record-ref target modes) method) no-modes))
+         (None no-modes)))))
   (: (-> TraitRef Modes))
   (defun (method-modes tref)
     (def trait (record-ref tref trait))
     (def method (record-ref tref method))
     (def said (trait-modes reg trait method))
     (match (record-ref tref resolved)
-      ((Some (Tuple key _)) #:when (not (has-modes? said))
-       (def name (method-name-in trait method key))
-       (if (mutablemap-contains? own-methods name)
-           (own-modes name)
-           (match (table-ref (record-ref reg impl-targets) (Tuple trait key))
-             ((Some target) (option-ref-or (map-try-ref (record-ref target modes) method) no-modes))
-             (None no-modes))))
+      ((Some (Tuple key args)) #:when (not (has-modes? said))
+       (settled (modes-in trait method key) args 0))
+      (None #:when (and (not (has-modes? said))
+                        (some? any-target)
+                        (match (record-ref tref holes)
+                          ((Cons h _)
+                           (match (prune ch reg h)
+                             ((TVar v) (= any-target (Some v)))
+                             (_ #f)))
+                          (Nil #f)))
+            (def called (str (symbol->string trait) "::" (symbol->string method)))
+            (unless (list-contains? assumed called)
+              (set! assumed (Cons called assumed)))
+            (modes {listing MLent (:for _ (range 0 8))} MPlain))
       (_ said)))
   (record-set! known (method-modes method-modes))
   (loop (:for d decls)
@@ -2302,7 +2422,7 @@
   (def methods
     (loop (:for (Tuple n where) (mutablemap->list own-methods))
           (:let (Tuple implementation method) where)
-          (:let m (own-modes n))
+          (:let m (method-own-modes n))
           (:when (has-modes? m))
           (:acc out (folding (: (map-empty) MethodModes)
                              (map-set
