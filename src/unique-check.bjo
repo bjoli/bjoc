@@ -19,13 +19,16 @@
 ;; - A function of the module lends a plain parameter when its body does not
 ;;   keep it. Another module sees that only for a parameter of type `Array`,
 ;;   and otherwise needs `(Lent T)` in the signature.
+;; - What an implementation's method does with its parameters, and whether its
+;;   result is new, is read from its body, unless the trait says it. A call that
+;;   the type checker has resolved to the implementation uses that, in any module.
 ;; - Any other function is assumed to keep its arguments.
 ;;
 ;; Runs before inlining, on the program as written. A declaration is checked
 ;; when its signature has a mode, or when it names a function that takes a
 ;; `Unique` parameter. The rules are in unique-design.org.
 
-(export check-unique)
+(export check-unique MethodModes)
 
 (import (std prelude))
 (import (bjoc names))
@@ -40,7 +43,7 @@
 (import (bjoc diagnostics))
 (import (only (bjoc ast) SrcRange ImportAlias Mode Modes))
 (import (only (bjoc modes) no-modes has-modes?))
-(import (only (bjoc trait-decl) suspending-copy?))
+(import (only (bjoc trait-decl) suspending-copy? impl-key))
 (import (only (bjoc fail) fail! format-pos))
 (import (only (bjoc unify) Checker prune))
 (import (only (bjoc ast-util) base-name))
@@ -49,6 +52,9 @@
 (import (only (bjoc prelude) prelude-env))
 (import (only (bjoc must-use) never-returning))
 (import (only (bjoc effect-graph) written-name-of))
+
+;; The modes of methods, by the trait and the key of their implementation.
+(type (: MethodModes (Map (Tuple Symbol string) (Map Symbol Modes))))
 
 ;; ---------------------------------------------------------------------------
 ;; States
@@ -92,9 +98,11 @@
 ;;   makes has that value's cell.
 ;; - `nothing?`: whether a name is a case without values of a type.
 ;; - `immutable?`: whether nothing can write to a value of the type.
+;; - `method-modes`: what a call of a trait's method does.
 (type (: Known (Record (: wraps? (-> Symbol HMType bool))
                        (: nothing? (-> Symbol HMType bool))
-                       (: immutable? (-> HMType bool)))))
+                       (: immutable? (-> HMType bool))
+                       (: method-modes (-> TraitRef Modes) #:mutable))))
 
 ;; The state of the check at the current point of the program.
 ;; - `high`: the join of every state since the innermost `try` began.
@@ -372,43 +380,17 @@
     ("stringbuilder->string" lends)
     (_ no-modes)))
 
+;; The name of a method of an implementation, among the functions with modes.
+(: (-> Symbol Symbol string Symbol))
+(defun (method-name-in trait method key)
+  (string->symbol (str (symbol->string trait) "::" (symbol->string method) "::" key)))
+
 ;; The modes of a trait's method, for every implementation.
 (: (-> Registry Symbol Symbol Modes))
 (defun (trait-modes reg trait method)
   (match (map-try-ref (record-ref reg traits) trait)
     ((Some info) (option-ref-or (map-try-ref (record-ref info modes) method) no-modes))
     (None no-modes)))
-
-;; Methods whose trait says nothing: the prelude's own implementations for
-;; `Array` and the builders, and the result of `arraying`.
-(: (-> string bool))
-(defun (builder? head)
-  (match head
-    ("VecBuilder" #t)
-    ("ListBuilder" #t)
-    ("StringBuilder" #t)
-    ("BjoMod.std.prelude.core__MapBuilder" #t)
-    (_ #f)))
-
-(: (-> TraitRef Modes))
-(defun (known-trait-method tref)
-  (def method (symbol->string (record-ref tref method)))
-  (match (Tuple (symbol->string (record-ref tref trait)) (record-ref tref resolved))
-    ((Tuple "Addable!" (Some (Tuple head _))) #:when (builder? head) lends-first)
-    ((Tuple "Collection" (Some (Tuple head _))) #:when (builder? head) lends)
-    ((Tuple "Refable" (Some (Tuple "VecBuilder" _))) lends)
-    ((Tuple "Settable!" (Some (Tuple "VecBuilder" _))) lends-first)
-    ((Tuple "Refable" (Some (Tuple "Array" _))) lends)
-    ((Tuple "Collection" (Some (Tuple "Array" _))) lends)
-    ((Tuple "Settable!" (Some (Tuple "Array" _))) lends-first)
-    ((Tuple "Iterable" (Some (Tuple "Array" _)))
-     (if (or (string-starts-with? method "iterable-") (= method "count")) lends no-modes))
-    ((Tuple "Collector"
-            (Some (Tuple (or "BjoMod.std.prelude.core__Arraying"
-                             "BjoMod.std.prelude.core__ArrayingLength")
-                         _)))
-     (if (= method "collector-finish") makes no-modes))
-    (_ no-modes)))
 
 ;; ---------------------------------------------------------------------------
 ;; Expressions
@@ -1192,16 +1174,13 @@
                  Nil
                  r))
     ((TTraitCall tref args kw)
-     (check-call
-      fl
-      scope
-      (quoted (symbol->string (record-ref tref method)))
-      (fun (_)
-        (def modes (trait-modes (record-ref fl reg) (record-ref tref trait) (record-ref tref method)))
-        (if (has-modes? modes) modes (known-trait-method tref)))
-      args
-      (keyword-values kw)
-      r))
+     (check-call fl
+                 scope
+                 (quoted (symbol->string (record-ref tref method)))
+                 (fun (_) ((record-ref (record-ref fl known) method-modes) tref))
+                 args
+                 (keyword-values kw)
+                 r))
     ((TArrayMake items) (check-call fl scope "an array literal" (fun (_) makes) items Nil r))
     ((TRecordMake fields)
      (check-call fl scope "a record that stores it" (fun (_) makes) (keyword-values fields) Nil r))
@@ -1587,7 +1566,8 @@
 ;; - Returns the modes of each exported function that has some: those of its
 ;;   signature, and `Lent` for each other parameter of type `Array` that it
 ;;   does not keep. A re-exported name has those of its origin.
-(: (-> Checker Env Diags (List TDecl) (List (Tuple Symbol Modes))))
+;; - The second is what the methods of each implementation do (`ImplTarget`).
+(: (-> Checker Env Diags (List TDecl) (Tuple (List (Tuple Symbol Modes)) MethodModes)))
 (defun (check-unique ch env diags decls)
   (def reg (record-ref env registry))
   (def identity (name-identities env))
@@ -1645,6 +1625,8 @@
   (def known
     (Known (wraps? (fun (n t) (or (newtype? n) (case? n t 1))))
            (nothing? (fun (n t) (case? n t 0)))
+           ;; Set below: it needs the check itself.
+           (method-modes (fun (_) no-modes))
            (immutable? (fun (t)
                          (match (prune ch reg t)
                            ((TCon n _ _) (hashset-contains? immutable-types (symbol->string n)))
@@ -1663,6 +1645,9 @@
                (transienthashset-add! takers n))))
   ;; The module's own functions.
   (def own (: (mutablemap) (MutableMap Symbol TDecl)))
+  ;; Those of `own` that are methods of an implementation: its trait and key, and
+  ;; the method.
+  (def own-methods (: (mutablemap) (MutableMap Symbol (Tuple (Tuple Symbol string) Symbol))))
   (def exported (: (mutablemap) (MutableMap Symbol bool)))
   (: (-> (List TDecl) void))
   (defun (note-own! ds)
@@ -1670,6 +1655,16 @@
           (:do (match d
                  ((TModule _ inner _) (note-own! inner))
                  ((TDefun n _ _ _ _ _ _ _ _) (mutablemap-set! own n d))
+                 ((TImpl trait _ _ target _ _ methods _)
+                  (loop (:for m methods)
+                        (:when-let (TDefun n _ mandatory _ _ ret _ _ _) m)
+                        (:when (not (has-modes? (trait-modes reg trait n))))
+                        (:when (any? unlike-any? (Cons ret (list-map snd mandatory))))
+                        (:when-let (Some key) (impl-key (record-ref ch cells) target))
+                        (:do (mutablemap-set! own (method-name-in trait n key) m)
+                             (mutablemap-set! own-methods
+                                              (method-name-in trait n key)
+                                              (Tuple (Tuple trait key) n)))))
                  ((TExport names _)
                   (loop (:for n names)
                         (:do (mutablemap-set! exported n #t))))
@@ -1682,7 +1677,8 @@
   (defun (declared-modes n)
     (mutablemap-try-ref declared (identity n)))
   ;; Inferred `Lent`, by function. While a group is checked, each of its
-  ;; functions is first taken to lend every parameter.
+  ;; functions is first taken to lend every parameter, and each method to return
+  ;; something new.
   (def inferred-for-all (: (mutablemap) (MutableMap Symbol Modes)))
   (def inferred-for-arrays (: (mutablemap) (MutableMap Symbol Modes)))
   (: (-> (MutableMap Symbol Modes)))
@@ -1723,7 +1719,10 @@
                ((Cons m more) (Cons m (hopeful more (- k 1)))))))
        (mutablemap-set! (inferred)
                         n
-                        (record-set written (params (hopeful (record-ref written params) count))))
+                        (record-set written (params (hopeful (record-ref written params) count))
+                                            (result (if (mutablemap-contains? own-methods n)
+                                                        MUnique
+                                                        (record-ref written result)))))
        (set! group (Cons n group))
        (unless inferring
          (set! inferring #t)
@@ -1771,7 +1770,15 @@
        (def names {listing p (:for (Tuple p _) mandatory)})
        (def inner (with-functions scope names (record-ref now params)))
        (def result (try (check fl inner body) #:catch (System.Exception)))
+       (def new?
+         (match result
+           ((Ok (Some c)) (= (state-in (record-ref fl states) c) Unique))
+           ((Ok None) (record-ref fl dead))
+           ((Err _) #f)))
        (record-set now
+                   (result (if (and (mutablemap-contains? own-methods n) (not new?))
+                               MPlain
+                               (record-ref now result)))
                    (params {listing (match m
                                       (MLent
                                        (if (match result
@@ -1936,14 +1943,41 @@
                                                              (list-map (fun (_) MPlain)
                                                                        mandatory)))})))
       (_ written)))
+  (: (-> TraitRef Modes))
+  (defun (method-modes tref)
+    (def trait (record-ref tref trait))
+    (def method (record-ref tref method))
+    (def said (trait-modes reg trait method))
+    (match (record-ref tref resolved)
+      ((Some (Tuple key _)) #:when (not (has-modes? said))
+       (def name (method-name-in trait method key))
+       (if (mutablemap-contains? own-methods name)
+           (own-modes name)
+           (match (table-ref (record-ref reg impl-targets) (Tuple trait key))
+             ((Some target) (option-ref-or (map-try-ref (record-ref target modes) method) no-modes))
+             (None no-modes))))
+      (_ said)))
+  (record-set! known (method-modes method-modes))
   (loop (:for d decls)
         (:do (check-decl None d)))
+  (def methods
+    (loop (:for (Tuple n where) (mutablemap->list own-methods))
+          (:let (Tuple implementation method) where)
+          (:let m (own-modes n))
+          (:when (has-modes? m))
+          (:acc out (folding (: (map-empty) MethodModes)
+                             (map-set
+                              out
+                              implementation
+                              (map-set (map-ref-or out implementation (map-empty)) method m))))
+      => out))
   (set! arrays-only #t)
-  {listing (Tuple n m)
-           (:for n (vec-sort-by (fun (a b) (compare (symbol->string a) (symbol->string b)))
-                                {vecing n (:for (Tuple n _) (mutablemap->list exported))}))
-           (:let m (match (mutablemap-try-ref own n)
-                     ((Some d) (published-modes n d))
-                     ;; Re-exported, or an alias.
-                     (None (option-ref-or (declared-modes n) no-modes))))
-           (:when (has-modes? m))})
+  (Tuple {listing (Tuple n m)
+                  (:for n (vec-sort-by (fun (a b) (compare (symbol->string a) (symbol->string b)))
+                                       {vecing n (:for (Tuple n _) (mutablemap->list exported))}))
+                  (:let m (match (mutablemap-try-ref own n)
+                            ((Some d) (published-modes n d))
+                            ;; Re-exported, or an alias.
+                            (None (option-ref-or (declared-modes n) no-modes))))
+                  (:when (has-modes? m))}
+         methods))
