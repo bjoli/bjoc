@@ -39,6 +39,10 @@ if [ ! -f "$framework/System.Private.CoreLib.dll" ]; then
 fi
 
 crossgen2=$("$(dirname "$0")/find-crossgen2.sh" "$version")
+# The platform to compile for, which is this one.
+rid=$("$(dirname "$0")/build_runtime.sh" --rid)
+target_arch=${rid##*-}
+target_os=${rid%%-*}
 
 # The inputs are copied first, so that crossgen2 reads the references while
 # the results are moved over src/.
@@ -52,14 +56,14 @@ cp "$src"/*.dll "$src/main.exe" "$stage/in/"
 refs=(-r "$framework/*.dll" -r "$home/runtime/*.dll" -r "$stage/in/*.dll" -r "$stage/in/main.exe")
 while read -r dir; do refs+=(-r "$dir/*.dll"); done < <(find "$home/lib" -name '*.dll' -printf '%h\n' | sort -u)
 
-export crossgen2 stage
+export crossgen2 stage target_os target_arch
 printf '%s\0' "${refs[@]}" > "$stage/refs"
 compile() {
     local name
     name=$(basename "$1")
     local refs=()
     while IFS= read -r -d '' r; do refs+=("$r"); done < "$stage/refs"
-    if "$crossgen2" -O --targetos linux --targetarch x64 "${refs[@]}" "$1" -o "$stage/out/$name" \
+    if "$crossgen2" -O --targetos "$target_os" --targetarch "$target_arch" "${refs[@]}" "$1" -o "$stage/out/$name" \
             > "$stage/out/$name.log" 2>&1; then
         rm -f "$stage/out/$name.log"
     else

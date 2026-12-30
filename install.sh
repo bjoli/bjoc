@@ -4,7 +4,7 @@
 # writes bin/ but bootstrap.sh, which installs a release.
 #
 # Usage:
-#   install.sh [--rev REV] [--force] [--keep N] [--seed BJOC]
+#   install.sh [--rev REV] [--force] [--keep N] [--seed BJOC] [--no-tests]
 #   install.sh --rollback
 #   install.sh --use ID
 #   install.sh --status
@@ -17,6 +17,8 @@
 #   always kept.
 # - --seed BJOC: builds stage 1 with the bjoc main.exe BJOC instead of the
 #   installed one, for an installed bjoc that cannot build REV.
+# - --no-tests: leaves out step 6. For a bjoc that only builds the next one
+#   (bootstrap.sh); INSTALL-INFO says so.
 # - --rollback: makes bin/ the install it replaced again. Nothing is built.
 # - --use ID: makes bin/ the kept install installs/ID, as after --rollback.
 # - --status: prints what bin/ is.
@@ -74,6 +76,7 @@ rev=HEAD
 force=0
 keep=3
 seed_arg=""
+tests=1
 mode=install
 while [ $# -gt 0 ]; do
     case $1 in
@@ -81,10 +84,11 @@ while [ $# -gt 0 ]; do
         --force) force=1; shift ;;
         --keep) keep=$2; shift 2 ;;
         --seed) seed_arg=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+        --no-tests) tests=0; shift ;;
         --rollback) mode=rollback; shift ;;
         --use) mode=use; target=$2; shift 2 ;;
         --status) mode=status; shift ;;
-        *) echo "usage: install.sh [--rev REV] [--force] [--keep N] [--seed BJOC] | --rollback | --use ID | --status" >&2; exit 2 ;;
+        *) echo "usage: install.sh [--rev REV] [--force] [--keep N] [--seed BJOC] [--no-tests] | --rollback | --use ID | --status" >&2; exit 2 ;;
     esac
 done
 
@@ -292,6 +296,7 @@ BJOLANG_HOME="$staged" BJOLANG_SERVE=0 dotnet "$candidate/main.exe" --build-grap
     > "$logs/std.log" 2>&1 || die "the library failed to build; see $logs/std.log"
 say "the library is current ($((SECONDS - start)) s)"
 library() { (cd "$staged" && find lib runtime -type f -printf '%p %s %T@\n' | sort | md5sum); }
+if [ "$tests" = 1 ]; then
 before=$(library)
 start=$SECONDS
 (cd "$tree" && BJOLANG_HOME="$staged" BJOLANG_COMPILER="$candidate/main.exe" PYTHONUNBUFFERED=1 \
@@ -308,6 +313,7 @@ grep -q "Everything bjo was asked to do, it did." "$logs/run_bjo_tests.log" \
     || die "run_bjo_tests.py did not pass whole; see $logs/run_bjo_tests.log"
 [ "$(library)" = "$before" ] || die "the tests changed the library in $staged"
 say "run_bjo_tests.py passed in $((SECONDS - start)) s"
+fi
 
 # 7. The install.
 {
@@ -315,6 +321,7 @@ say "run_bjo_tests.py passed in $((SECONDS - start)) s"
     echo "subject $(git log -1 --format=%s "$commit")"
     echo "installed $(date -Iseconds)"
     echo "image $image"
+    if [ "$tests" = 0 ]; then echo "tests none"; fi
     echo "built-by ${seed_arg:-${current:-unknown}}"
     if [ -n "$current" ]; then echo "previous $current"; fi
 } > "$candidate/INSTALL-INFO"

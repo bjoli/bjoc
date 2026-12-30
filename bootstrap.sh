@@ -18,7 +18,9 @@
 #
 # - Downloads bjolang-VERSION-RID.tar.gz from the GitHub release VERSION,
 #   where RID is the platform (`build_runtime.sh --rid`), and checks it
-#   against the sha256 that bootstrap-version gives for RID.
+#   against the sha256 that bootstrap-version gives for RID. For a platform
+#   without one of its own, RID is `any`: a release without precompiled code,
+#   which runs wherever .NET does, and compiles more slowly.
 # - --from TARBALL: uses a tarball on disk instead of downloading one. It is
 #   checked the same way.
 # - --force: replaces the compiler the tree has (bin).
@@ -27,7 +29,10 @@
 # 1. The release's compiler goes to installs/release-VERSION, with the
 #    library and runtime it carries as its home, and bin becomes a link to
 #    it.
-# 2. ./install.sh --force builds, tests and installs the checkout with it.
+# 2. Each commit on a `via` line of bootstrap-version is built with the bjoc
+#    before it, in a clone, without tests: the release cannot build this tree
+#    itself.
+# 3. ./install.sh --force builds, tests and installs the checkout.
 #    The release carries its own runtime, which the tree's differs from
 #    (a build of it records the directory it was built in), so install.sh
 #    moves the release onto the tree's runtime first (its stage 0).
@@ -60,7 +65,11 @@ version=$(sed -n 's/^version //p' bootstrap-version | head -1)
 [ -n "$version" ] || die "bootstrap-version names no version"
 rid=$(./build_runtime.sh --rid)
 sha=$(sed -n "s/^sha256 $rid //p" bootstrap-version | head -1)
-[ -n "$sha" ] || die "release $version has no build for $rid; build bjoc from source and pass it to ./install.sh --seed"
+if [ -z "$sha" ]; then
+    rid=any
+    sha=$(sed -n "s/^sha256 any //p" bootstrap-version | head -1)
+fi
+[ -n "$sha" ] || die "release $version has no build for $(./build_runtime.sh --rid); build bjoc from source and pass it to ./install.sh --seed"
 name="bjolang-$version-$rid"
 
 mkdir -p installs
@@ -92,7 +101,28 @@ ln -sfn "installs/$id" "$here/.bin-next"
 mv -T "$here/.bin-next" "$here/bin"
 say "bin -> installs/$id"
 
-# 2. The checkout, built with it.
+# 2. The commits between the release and this tree. Each is built by the
+# scripts of this tree with its own bjo, library and runtime.
+while read -r commit; do
+    git rev-parse --verify --quiet "$commit^{commit}" > /dev/null \
+        || die "bootstrap-version names $commit, which this clone does not have (a shallow clone? git fetch --unshallow)"
+    short=$(git rev-parse --short "$commit")
+    say "building $short, on the way to this tree"
+    way="$tmp/$short"
+    git clone --quiet --shared --no-checkout "$here" "$way"
+    git -C "$way" checkout --quiet --detach "$commit"
+    cp install.sh bundle.sh find-crossgen2.sh "$way/"
+    (cd "$way" && BJOLANG_SERVE=0 ./install.sh --rev "$commit" --force --no-tests --seed "$here/bin/main.exe") \
+        || die "$short was not built"
+    id="via-$short"
+    rm -rf "${here:?}/installs/$id"
+    mv "$(readlink -f "$way/bin")" "$here/installs/$id"
+    ln -sfn "installs/$id" "$here/.bin-next"
+    mv -T "$here/.bin-next" "$here/bin"
+    rm -rf "${way:?}"
+done < <(sed -n 's/^via //p' bootstrap-version)
+
+# 3. The checkout.
 rm -rf "${tmp:?}"
 trap - EXIT
 exec "$here/install.sh" --force

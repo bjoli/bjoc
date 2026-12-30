@@ -77,7 +77,7 @@ fi
 # `bin` are skipped: a build writes generated C# into them.
 is_stale() {
     [ -f "$RUNTIME_DLL" ] || return 0
-    [ -n "$(find "$ROOT/BjolangRuntime" \( -name '*.cs' -o -name '*.csproj' \) \
+    [ -n "$(find "$ROOT/BjolangRuntime" \( -name '*.cs' -o -name '*.csproj' -o -name '*.props' \) \
                  -not -path '*/obj/*' -not -path '*/bin/*' -newer "$RUNTIME_DLL" -print -quit)" ]
 }
 

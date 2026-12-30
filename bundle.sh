@@ -103,6 +103,10 @@ if [ ! -f "$framework/System.Private.CoreLib.dll" ]; then
     exit 1
 fi
 crossgen2=$("$(dirname "$0")/find-crossgen2.sh" "$version")
+# The platform to compile for, which is this one.
+rid=$("$(dirname "$0")/build_runtime.sh" --rid)
+target_arch=${rid##*-}
+target_os=${rid%%-*}
 
 # The profile. A profile of an older bjoc still works: crossgen2 uses the
 # methods it finds and skips the others.
@@ -123,7 +127,7 @@ fi
 
 start=$(date +%s.%N)
 mkdir "$stage/out"
-if ! "$crossgen2" -O --targetos linux --targetarch x64 --codegenopt JitObjectStackAllocation=0 "${profile[@]}" \
+if ! "$crossgen2" -O --targetos "$target_os" --targetarch "$target_arch" --codegenopt JitObjectStackAllocation=0 "${profile[@]}" \
         -r "$framework/*.dll" --composite "${bubble[@]}" "$stage/in"/*.dll "$stage/in/main.exe" \
         -o "$stage/out/main.r2r.dll" > "$stage/crossgen2.log" 2>&1; then
     echo "bundle.sh: crossgen2 failed: $(grep -m1 -v '^\s*$' "$stage/crossgen2.log")" >&2
