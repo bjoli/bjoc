@@ -10,6 +10,7 @@
  */
 
 
+using System.Numerics;
 using System.Runtime.CompilerServices;
 
 namespace Bjolang.Runtime.Rrb;
@@ -562,32 +563,134 @@ public sealed partial class RrbList<T>
      */
     public RrbList<T> Filter(Func<T, bool> filter)
     {
-        var builder = new RrbBuilder<T>();
-        this.ForEach([NonUserCode] (elem) =>
+        if (Count == 0) return Empty;
+
+        if (Root == null)
         {
-            if (filter(elem))
+            var src = Tail;
+            var len = TailLen;
+            uint mask = 0;
+            for (var i = 0; i < len; i++)
             {
-                builder.Add(elem);
+                if (filter(src[i])) mask |= 1u << i;
             }
-        });
+            if (mask == 0) return Empty;
+            var kept = BitOperations.PopCount(mask);
+            if (kept == len) return this;
+            var dst = new T[kept];
+            var outIdx = 0;
+            while (mask != 0)
+            {
+                dst[outIdx++] = src[BitOperations.TrailingZeroCount(mask)];
+                mask &= mask - 1;
+            }
+            return new RrbList<T>(null, dst, kept, 0, kept);
+        }
+
+        var builder = new RrbBuilder<T>();
+        if (HeadLen > 0)
+        {
+            var items = Head!;
+            for (var i = 0; i < HeadLen; i++)
+            {
+                var elem = items[i];
+                if (filter(elem)) builder.Add(elem);
+            }
+        }
+        FilterNode(Root, Shift, filter, builder);
+        if (TailLen > 0)
+        {
+            var items = Tail;
+            for (var i = 0; i < TailLen; i++)
+            {
+                var elem = items[i];
+                if (filter(elem)) builder.Add(elem);
+            }
+        }
         return builder.ToImmutable();
+    }
+
+    private static void FilterNode(Node<T> node, int shift, Func<T, bool> filter, RrbBuilder<T> builder)
+    {
+        if (shift == 0)
+        {
+            var leaf = (LeafNode<T>)node;
+            var items = leaf.Items;
+            var len = leaf.Len;
+            for (var i = 0; i < len; i++)
+            {
+                var elem = items[i];
+                if (filter(elem)) builder.Add(elem);
+            }
+            return;
+        }
+
+        var internalNode = (InternalNode<T>)node;
+        var lenInternal = internalNode.Len;
+        for (var i = 0; i < lenInternal; i++)
+        {
+            var child = internalNode.Children[i]!;
+            if (child.IsPhantom()) continue;
+            FilterNode(child, shift - Constants.RRB_BITS, filter, builder);
+        }
     }
 
     public T? Find(Func<T, bool> predicate)
     {
-        T? res = default(T);
-        Iter([NonUserCode] (elem) =>
+        if (HeadLen > 0)
         {
-            if (predicate(elem))
+            var items = Head!;
+            for (var i = 0; i < HeadLen; i++)
             {
-                res = elem;
-                return false;
+                var elem = items[i];
+                if (predicate(elem)) return elem;
             }
+        }
+        if (Root != null && FindNode(Root, Shift, predicate, out var found))
+            return found;
+        if (TailLen > 0)
+        {
+            var items = Tail;
+            for (var i = 0; i < TailLen; i++)
+            {
+                var elem = items[i];
+                if (predicate(elem)) return elem;
+            }
+        }
+        return default;
+    }
 
-            return true;
-        });
+    private static bool FindNode(Node<T> node, int shift, Func<T, bool> predicate, out T? found)
+    {
+        if (shift == 0)
+        {
+            var leaf = (LeafNode<T>)node;
+            var items = leaf.Items;
+            var len = leaf.Len;
+            for (var i = 0; i < len; i++)
+            {
+                var elem = items[i];
+                if (predicate(elem))
+                {
+                    found = elem;
+                    return true;
+                }
+            }
+            found = default;
+            return false;
+        }
 
-        return res;
+        var internalNode = (InternalNode<T>)node;
+        var lenInternal = internalNode.Len;
+        for (var i = 0; i < lenInternal; i++)
+        {
+            var child = internalNode.Children[i]!;
+            if (child.IsPhantom()) continue;
+            if (FindNode(child, shift - Constants.RRB_BITS, predicate, out found))
+                return true;
+        }
+        found = default;
+        return false;
     }
 }
 
