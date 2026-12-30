@@ -23,6 +23,9 @@
 ;;   result is new, is read from its body, unless the trait says it. A call that
 ;;   the type checker has resolved to the implementation uses that, in any module.
 ;; - Any other function is assumed to keep its arguments.
+;; - A `View` is a value that may refer to other cells, its owners: the `(Lent T)`
+;;   result of a call, or a tuple. It can be used while they all can, keeping it
+;;   keeps them, and it is never unique itself.
 ;;
 ;; Runs before inlining, on the program as written. A declaration is checked
 ;; when its signature has a mode, or when it names a function that takes a
@@ -93,15 +96,33 @@
                       (: Function (List Mode) Mode))))
 (type (: Scope (Map Symbol Entry)))
 
+;; - `owners`: the cells it may refer to. None of them is a view.
+;; - `types`: the types of the parts that refer to them. `any-part` stands for
+;;   every type. A part of another type does not refer to an owner.
+(type (: View (Record (: owners (List int))
+                      (: types (List Symbol)))))
+
+(def any-part '*)
+
 ;; What the check knows about names and types.
 ;; - `wraps?`: whether a name is a constructor of one value for a type. What it
 ;;   makes has that value's cell.
 ;; - `nothing?`: whether a name is a case without values of a type.
 ;; - `immutable?`: whether nothing can write to a value of the type.
+;; - `immutable-parts?`: the same for the value and everything in it.
+;; - `part-of?`: whether a value of the type can be or have one of `types` in it.
+;; - `parts`: the types of the elements of a tuple.
+;; - `head`: the name of a type, or `any-part` for one that is not known.
+;; - `opaque?`: whether it is a .NET type, whose parts only an import can return.
 ;; - `method-modes`: what a call of a trait's method does.
 (type (: Known (Record (: wraps? (-> Symbol HMType bool))
                        (: nothing? (-> Symbol HMType bool))
                        (: immutable? (-> HMType bool))
+                       (: immutable-parts? (-> HMType bool))
+                       (: part-of? (-> (List Symbol) HMType bool))
+                       (: parts (-> HMType (List HMType)))
+                       (: head (-> HMType Symbol))
+                       (: opaque? (-> HMType bool))
                        (: method-modes (-> TraitRef Modes) #:mutable))))
 
 ;; The state of the check at the current point of the program.
@@ -115,6 +136,7 @@
                       (: labels (Map Symbol States) #:mutable)
                       (: names (Map int string) #:mutable)
                       (: next int #:mutable)
+                      (: views (Map int View) #:mutable)
                       (: follow-params bool #:mutable)
                       (: reg Registry)
                       (: modes-of (-> Symbol bool Modes))
@@ -167,10 +189,80 @@
                            (if (> (rank s) (rank (state-in before c))) (map-set out c s) out)))
     => out))
 
+(: (-> Flow int (Option View)))
+(defun (view-in fl c)
+  (map-try-ref (record-ref fl views) c))
+
+;; The cells that using `c` uses: its owners, if it is a view.
+(: (-> Flow int (List int)))
+(defun (cells-of fl c)
+  (match (view-in fl c)
+    ((Some v) (record-ref v owners))
+    (None (if (= c nothing-held) Nil (list c)))))
+
+(: (-> Flow (Option int) int bool))
+(defun (refers-to? fl cell c)
+  (match cell
+    ((Some x) (list-contains? (cells-of fl x) c))
+    (None #f)))
+
+;; A view of what is in `cells`, or `None` if they have no owners.
+(: (-> Flow (List int) (List Symbol) (Option int)))
+(defun (new-view! fl cells types)
+  (def owners
+    (loop* (:for c cells)
+           (:for o (cells-of fl c))
+           (:acc out (folding (: Nil (List int)) (if (list-contains? out o) out (Cons o out))))
+      => out))
+  (cond
+    ((list-empty? owners) None)
+    (else
+     (def c (record-ref fl next))
+     (def (: once (List Symbol))
+       (loop (:for t types)
+             (:acc out (folding Nil (if (list-contains? out t) out (Cons t out))))
+         => out))
+     (record-set! fl (next (+ c 1))
+                     (views (map-set (record-ref fl views) c (View (owners owners) (types once)))))
+     (Some c))))
+
+;; The types that the parts of a value of type `t` in cell `c` have, where they
+;; refer to a cell of `c`.
+(: (-> Flow int HMType (List Symbol)))
+(defun (types-of fl c t)
+  (match (view-in fl c)
+    ((Some v) (record-ref v types))
+    (None (list ((record-ref (record-ref fl known) head) t)))))
+
+;; The cell of a part, of the type `t`, of the value in `cell`. What is in a value
+;; that is not a view has none.
+(: (-> Flow (Option int) HMType (Option int)))
+(defun (part-cell fl cell t)
+  (match cell
+    ((Some c)
+     (match (view-in fl c)
+       ((Some v) #:when (and ((record-ref (record-ref fl known) part-of?) (record-ref v types) t)
+                             (not ((record-ref (record-ref fl known) immutable-parts?) t)))
+        cell)
+       (_ None)))
+    (None None)))
+
+;; Whether `e`, whose value is the view in `cell`, can be something with the view
+;; in it: a tuple, or a case or newtype of one value. A function that takes it out
+;; again is not seen to do so.
+(: (-> Flow (Option int) TypedExpr bool))
+(defun (around-view? fl cell e)
+  (match cell
+    ((Some c)
+     (and (some? (view-in fl c))
+          (= ((record-ref (record-ref fl known) head) (typed-type e)) any-part)))
+    (None #f)))
+
 (: (-> Flow int CellState void))
 (defun (set-state! fl c s)
-  (record-set! fl (states (raise-state (record-ref fl states) c s))
-                  (high (raise-state (record-ref fl high) c s))))
+  (loop (:for o (cells-of fl c))
+        (:do (record-set! fl (states (raise-state (record-ref fl states) o s))
+                             (high (raise-state (record-ref fl high) o s))))))
 
 (: (-> Flow CellState int))
 (defun (new-cell! fl s)
@@ -194,6 +286,7 @@
 ;;   path gives one that was made on that path.
 ;; - Otherwise each path's cell is `Held`: the joined value is one of them.
 ;; - A path that gives `nothing-held` does not count.
+;; - If a path gives a view, the value is a view of what every path gives.
 (: (-> Flow SrcRange States (List Out) Out))
 (defun (join-outs fl r before outs)
   (def live {listing o (:for o outs) (:when (not (record-ref o dead)))})
@@ -221,6 +314,16 @@
         (Out (states states) (dead #f) (cell (if every? (Some nothing-held) None))))
        ((and every? (all? (fun (c) (= c (list-head cells))) cells))
         (Out (states states) (dead #f) (cell (Some (list-head cells)))))
+       ((any? (fun (c) (some? (view-in fl c))) cells)
+        (Out (states states)
+             (dead #f)
+             (cell (new-view! fl
+                              cells
+                              {listing* t
+                                        (:for c cells)
+                                        (:for t (match (view-in fl c)
+                                                  ((Some v) (record-ref v types))
+                                                  (None (list any-part))))}))))
        ((and every? (all? (fun (c) (none? (map-try-ref before c))) cells))
         (def c (record-ref fl next))
         (record-set! fl (next (+ c 1)))
@@ -298,6 +401,9 @@
                "\n  A value is new when this function makes it, or when it is the `Unique` result of \
                 a call.")
            advice)))
+    ((Some c) #:when (some? (view-in fl c))
+     (require-present! fl name c r)
+     (refuse! r (str needs " may refer to " (owner-names fl c) ".")))
     ((Some c)
      (match (state-in (record-ref fl states) c)
        (Unique unit)
@@ -321,9 +427,19 @@
 
 (: (-> Flow string int SrcRange void))
 (defun (require-present! fl name c r)
-  (match (state-in (record-ref fl states) c)
-    ((Gone what at) (refuse-gone! name what at r))
-    (_ unit)))
+  (loop (:for o (cells-of fl c))
+        (:do (match (state-in (record-ref fl states) o)
+               ((Gone what at) #:when (= o c) (refuse-gone! name what at r))
+               ((Gone what at)
+                (refuse! r
+                         (str (if (string-starts-with? name "`loop") "the loop" name) " refers to "
+                              (cell-name fl o) ", which was given away by " what " " (at-line at)
+                              ".")))
+               (_ unit)))))
+
+(: (-> Flow int string))
+(defun (owner-names fl c)
+  (string-join-list {listing (cell-name fl o) (:for o (cells-of fl c))} " and "))
 
 ;; ---------------------------------------------------------------------------
 ;; Known operations
@@ -357,6 +473,11 @@
     ("vecbuilder-ref" lends)
     ("vecbuilder-length" lends)
     ("vecbuilder->vec" lends)
+    ("seq-enumerator" (modes (list MLent) MLent))
+    ("seq-enumerator-next!" lends)
+    ("seq-enumerator-current" lends)
+    ("seq-enumerator-end!" lends)
+    ("seq-enumerator-abort!" lends)
     ("listbuilder-empty" makes)
     ("list->listbuilder" makes)
     ("listbuilder-add!" lends-first)
@@ -413,7 +534,9 @@
 (: (-> Flow Symbol int void))
 (defun (name-cell! fl n c)
   (def text (base-name (symbol->string n)))
-  (unless (or (string-starts-with? text "loop") (some? (map-try-ref (record-ref fl names) c)))
+  (unless (or (string-starts-with? text "loop")
+              (= text "annotated")
+              (some? (map-try-ref (record-ref fl names) c)))
     (record-set! fl (names (map-set (record-ref fl names) c text)))))
 
 (: (-> Flow (Option int) string SrcRange void))
@@ -458,10 +581,13 @@
 ;;   whose own mode is being found or checked.
 (: (-> Flow int HMType bool))
 (defun (matters? fl c t)
-  (match (state-in (record-ref fl states) c)
-    (Unique ((record-ref fl taken?) t))
-    ((Parameter _) (record-ref fl follow-params))
-    (_ #f)))
+  (def view? (some? (view-in fl c)))
+  (any? (fun (o)
+          (match (state-in (record-ref fl states) o)
+            (Unique (or view? ((record-ref fl taken?) t)))
+            ((Parameter _) (record-ref fl follow-params))
+            (_ #f)))
+        (cells-of fl c)))
 
 ;; The function and the arguments of `e`, if it calls a function that is not a
 ;; local one.
@@ -476,17 +602,18 @@
        (_ None)))
     (_ None)))
 
-;; Checks a call of `taker` and returns its result's cell. `modes-of` gets
+;; Checks a call of `taker` and returns the cell of its result, of the type `t`. `modes-of` gets
 ;; whether an argument may be unique, and returns what the call does with each.
-(: (-> Flow Scope string (-> bool Modes) (List TypedExpr) (List TypedExpr) SrcRange (Option int)))
-(defun (check-call fl scope taker modes-of args kws r)
-  (check-call-in fl scope taker taker modes-of args kws r))
+(: (-> Flow Scope string (-> bool Modes) (List TypedExpr) (List TypedExpr) HMType SrcRange
+       (Option int)))
+(defun (check-call fl scope taker modes-of args kws t r)
+  (check-call-in fl scope taker taker modes-of args kws t r))
 
 ;; `check-call`, where messages name `keeper` as what may hold an argument that is
 ;; not taken over.
-(: (-> Flow Scope string string (-> bool Modes) (List TypedExpr) (List TypedExpr) SrcRange
+(: (-> Flow Scope string string (-> bool Modes) (List TypedExpr) (List TypedExpr) HMType SrcRange
        (Option int)))
-(defun (check-call-in fl scope taker keeper modes-of args kws r)
+(defun (check-call-in fl scope taker keeper modes-of args kws t r)
   (def all (list-append args kws))
   ;; One mode for each argument. A keyword argument has none.
   (: (-> Modes (List Mode)))
@@ -510,14 +637,18 @@
                                      (matters? fl c (typed-type e))))
                                (None #f)) #t)
                 => #f)))
-  (def each (for-each-argument modes))
+  (def each
+    {listing (if (and (= m MLent) (around-view? fl cell e)) MPlain m)
+             (:for m (for-each-argument modes))
+             (:for cell cells)
+             (:for e all)})
   (loop (:for e all)
         (:for cell cells)
         (:for m each)
         (:when (= m MUnique))
         (:when-let (Some c) cell)
         (:when (not (= c nothing-held)))
-        (:do (when (> (list-length {listing x (:for x cells) (:when (= x (Some c)))}) 1)
+        (:do (when (> (list-length {listing x (:for x cells) (:when (refers-to? fl x c))}) 1)
                (refuse! (typed-range e)
                         (str taker " takes " (value-name fl e cell)
                              " over, and it is also another argument of the same call.")))))
@@ -533,7 +664,25 @@
              (match cell
                ((Some c) (set-state! fl c (Gone taker r)))
                (None unit))))
-  (if (= (record-ref modes result) MUnique) (Some (new-cell! fl Unique)) None))
+  (def known (record-ref fl known))
+  (def lent {listing c (:for cell cells) (:for m each) (:when (= m MLent)) (:when-let (Some c) cell)})
+  (match (record-ref modes result)
+    (MUnique (Some (new-cell! fl Unique)))
+    ((MSame i)
+     (loop (:for cell cells)
+           (:for k (up-from 0))
+           (:finish (= k i) cell)
+       => None))
+    ((MView types) (new-view! fl lent types))
+    (MLent
+     (cond
+       (((record-ref known immutable-parts?) t) None)
+       (((record-ref known opaque?) t) (new-view! fl lent (list ((record-ref known head) t))))
+       (else
+        (loop (:for c lent)
+              (:do (hold! fl (Some c) (str "the result of " taker) r)))
+        None)))
+    (_ None)))
 
 ;; The name of a .NET method in a message: that of its import, if known.
 (: (-> string Modes string))
@@ -566,7 +715,14 @@
 ;; Runs `body` with `scope` where a pattern has bound its names to parts of
 ;; the value in `cell`.
 (: (-> Flow Scope TypedPattern (Option int) Scope))
-(defun (bind-pattern fl scope p cell)
+(defun (bind-pattern fl scope p value)
+  ;; What nothing can write to does not refer to anything.
+  (def cell
+    (match value
+      ((Some c) #:when (and (some? (view-in fl c))
+                            ((record-ref (record-ref fl known) immutable-parts?) (record-ref p type)))
+       None)
+      (_ value)))
   (: (-> Scope (List TypedPattern) (Option int) Scope))
   (defun (bind-each scope ps cell)
     (loop (:for q ps)
@@ -577,22 +733,28 @@
     (match rest
       ((Some q) (list q))
       (None Nil)))
+  ;; What the parts of the value are bound to.
+  (: (-> Scope (List TypedPattern) Scope))
+  (defun (bind-parts scope ps)
+    (loop (:for q ps)
+          (:acc s (folding scope (bind-pattern fl s q (part-cell fl cell (record-ref q type)))))
+      => s))
   (match (record-ref p node)
     ((TPIdent n) (bind-cell scope n cell))
     ((TPAs q n) (bind-pattern fl (bind-cell scope n cell) q cell))
     ((TPTypeTest _ (Some n)) (bind-cell scope n cell))
     ((TPAnd ps) (bind-each scope ps cell))
     ((TPOr ps) (bind-each scope ps cell))
-    ((TPList ps rest) (bind-each scope (list-append ps (rest-of rest)) None))
-    ((TPVec ps rest) (bind-each scope (list-append ps (rest-of rest)) None))
-    ((TPArray ps rest) (bind-each scope (list-append ps (rest-of rest)) None))
-    ((TPTuple ps) (bind-each scope ps None))
+    ((TPList ps rest) (bind-parts scope (list-append ps (rest-of rest))))
+    ((TPVec ps rest) (bind-parts scope (list-append ps (rest-of rest))))
+    ((TPArray ps rest) (bind-parts scope (list-append ps (rest-of rest))))
+    ((TPTuple ps) (bind-parts scope ps))
     ((TPConstruct n ps)
-     (bind-each scope
-                ps
-                (if ((record-ref (record-ref fl known) wraps?) n (record-ref p type)) cell None)))
-    ((TPRecord _ fields) (bind-each scope {listing q (:for (Tuple _ q) fields)} None))
-    ((TPCompare parts) (bind-each scope {listing q (:for (Tuple _ q) parts)} None))
+     (if ((record-ref (record-ref fl known) wraps?) n (record-ref p type))
+         (bind-each scope ps cell)
+         (bind-parts scope ps)))
+    ((TPRecord _ fields) (bind-parts scope {listing q (:for (Tuple _ q) fields)}))
+    ((TPCompare parts) (bind-parts scope {listing q (:for (Tuple _ q) parts)}))
     ((TPApp view q)
      (def r (record-ref p range))
      (hold! fl (check fl scope view) "a pattern" r)
@@ -716,6 +878,8 @@
                                            (if (= (list-length given) 1)
                                                " may keep its argument."
                                                (str " may keep argument " (int->string i) ".")))))))))
+    (when (and (= returned MLent) (list-contains? given MLent))
+      (refuse-function! (str "the result of " name " may refer to its argument.")))
     (when (and (= result MUnique) (not (= returned MUnique)) (not plain-result?))
       (refuse-function! (str "the result of " name " is not known to be new."))))
   (match (typed-node f)
@@ -739,7 +903,7 @@
                                (str (cell-name fl c) " is only lent to the function given to " taker
                                     ", and may be kept by " what ".")))
                      (_ unit))
-                   (when (= cell (Some c))
+                   (when (refers-to? fl cell c)
                      (refuse! (typed-range end)
                               (str (cell-name fl c) " is only lent to the function given to " taker
                                    ", and is returned.")))))
@@ -788,9 +952,9 @@
 
 (: (-> Flow string int SrcRange void))
 (defun (use-cell! fl name c r)
-  (unless (= c nothing-held)
-    (require-present! fl name c r)
-    (record-set! fl (uses (map-set (record-ref fl uses) c r)))))
+  (require-present! fl name c r)
+  (loop (:for o (cells-of fl c))
+        (:do (record-set! fl (uses (map-set (record-ref fl uses) o r))))))
 
 ;; Uses the value named `n`, if it has a cell.
 (: (-> Flow Scope Symbol SrcRange void))
@@ -836,9 +1000,11 @@
   (defun (changes out)
     (def after (record-ref out states))
     (def kept (changed-from before after))
-    (record-set out (states (match (record-ref out cell)
-                              ((Some c) (map-set kept c (state-in after c)))
-                              (None kept)))))
+    (record-set out (states (loop (:for c (match (record-ref out cell)
+                                            ((Some c) (cells-of fl c))
+                                            (None Nil)))
+                                  (:acc s (folding kept (map-set s c (state-in after c))))
+                              => s))))
   (def summary
     (Summary (params params)
              (uses (loop (:for (Tuple c r) (record-ref fl uses))
@@ -857,8 +1023,8 @@
 ;; Returns #t if `a` and `b` say the same about a call. A cell made in the
 ;; function has a new number each time it is checked. `outer` has the cells
 ;; that exist before the function.
-(: (-> States Summary Summary bool))
-(defun (same-summary? outer a b)
+(: (-> Flow States Summary Summary bool))
+(defun (same-summary? fl outer a b)
   (def params (record-ref a params))
   (: (-> int bool))
   (defun (lasting? c) (or (some? (map-try-ref outer c)) (list-contains? params c)))
@@ -869,11 +1035,16 @@
       => #t))
   (: (-> States States bool))
   (defun (same-states? x y) (and (covers? x y) (covers? y x)))
-  (: (-> Out int))
+  (: (-> Out (Option (Tuple (List int) (List Symbol)))))
   (defun (cell-key o)
     (match (record-ref o cell)
-      (None -1)
-      ((Some c) (if (lasting? c) c (- -2 (rank (state-in (record-ref o states) c)))))))
+      (None None)
+      ((Some c)
+       (Some (Tuple {listing (if (lasting? x) x (- -2 (rank (state-in (record-ref o states) x))))
+                             (:for x (cells-of fl c))}
+                    (match (view-in fl c)
+                      ((Some v) (record-ref v types))
+                      (None Nil)))))))
   (: (-> Out Out bool))
   (defun (same-out? x y)
     (and (= (record-ref x dead) (record-ref y dead))
@@ -934,7 +1105,7 @@
                (:for (Tuple _ s) summaries)})
     (if (loop (:for (Tuple _ a) summaries)
               (:for (Tuple _ b) next)
-              (:finish (not (same-summary? outer a b)) #f)
+              (:finish (not (same-summary? fl outer a b)) #f)
           => #t)
         (with-all scope next)
         (go next))))
@@ -945,13 +1116,17 @@
   (def callee (callee-name n))
   (def cells (check-all fl scope args))
   (check-kept fl scope kws callee r)
+  (loop (:for e args)
+        (:for cell cells)
+        (:when (around-view? fl cell e))
+        (:do (hold! fl cell callee r)))
   (def before (record-ref fl states))
   (def uses (record-ref s uses))
   (def ever (record-ref s ever))
   (: (-> int int))
   (defun (times-passed c)
     (loop (:for cell cells)
-          (:acc k (folding 0 (if (= cell (Some c)) (+ k 1) k)))
+          (:acc k (folding 0 (if (refers-to? fl cell c) (+ k 1) k)))
       => k))
   (: (-> int bool))
   (defun (takes? c)
@@ -1000,15 +1175,39 @@
     (loop (:for (Tuple c st) effects)
           (:acc m (folding before
                            (if (list-contains? (record-ref s params) c)
-                               (match (argument-of c)
-                                 ((Some a) (raise-state m a st))
-                                 (None m))
+                               (loop (:for a (match (argument-of c)
+                                               ((Some a) (cells-of fl a))
+                                               (None Nil)))
+                                     (:acc n (folding m (raise-state n a st)))
+                                 => n)
                                (raise-state m c st))))
       => m))
+  ;; The view `v` of a value that the function returns, with the owners it has
+  ;; for this call.
+  (: (-> Out States View Out))
+  (defun (view-out o states v)
+    (def/mutable now states)
+    (def owners
+      {listing* x
+                (:for c (record-ref v owners))
+                (:for x (cond
+                          ((list-contains? (record-ref s params) c)
+                           (match (argument-of c)
+                             ((Some a) (list a))
+                             (None Nil)))
+                          ((some? (map-try-ref before c)) (list c))
+                          (else
+                           (def fresh (record-ref fl next))
+                           (record-set! fl (next (+ fresh 1)))
+                           (set! now (map-set now fresh (state-in (record-ref o states) c)))
+                           (list fresh))))})
+    (def cell (new-view! fl owners (record-ref v types)))
+    (Out (states now) (dead (record-ref o dead)) (cell cell)))
   (: (-> Out Out))
   (defun (out-of o)
     (def states (applied (record-ref o states)))
     (match (record-ref o cell)
+      ((Some c) #:when (some? (view-in fl c)) (view-out o states (map-ref (record-ref fl views) c)))
       ((Some c)
        (cond
          ((list-contains? (record-ref s params) c)
@@ -1135,13 +1334,22 @@
           ((Some (Local s)) (check-local-call fl scope n s args kws r))
           ((Some (Function params result))
            (def modes (Modes (params params) (result result) (alias "")))
-           (check-call fl scope (written-in-message n) (fun (_) modes) args kws r))
+           (check-call fl scope (written-in-message n) (fun (_) modes) args kws (typed-type e) r))
           (_
            (cond
              ((and ((record-ref (record-ref fl known) wraps?) n (typed-type e))
                    (= (list-length args) 1))
               (match (list-head (check-all fl scope args))
-                ((Some c) (Some c))
+                ((Some c)
+                 (cond
+                   ;; The type says nothing of what is in a newtype.
+                   ((and (some? (view-in fl c))
+                         (not ((record-ref (record-ref fl known) part-of?)
+                               (record-ref (map-ref (record-ref fl views) c) types)
+                               (typed-type e))))
+                    (hold! fl (Some c) (written-in-message n) r)
+                    None)
+                   (else (Some c))))
                 (None
                  (if ((record-ref (record-ref fl known) immutable?) (typed-type (list-head args)))
                      (Some nothing-held)
@@ -1154,6 +1362,7 @@
                             #((record-ref fl modes-of) n &)
                             args
                             kws
+                            (typed-type e)
                             r))
               (when ((record-ref fl no-return?) n)
                 (record-set! fl (dead #t)))
@@ -1163,7 +1372,14 @@
         None)))
     ((TForeignStaticCall _ member args meta)
      (def modes (meta-modes meta))
-     (check-call fl scope (method-name member modes) (fun (_) modes) (list-map uncast args) Nil r))
+     (check-call fl
+                 scope
+                 (method-name member modes)
+                 (fun (_) modes)
+                 (list-map uncast args)
+                 Nil
+                 (typed-type e)
+                 r))
     ((TDotMethodCall target member args meta)
      (def modes (meta-modes meta))
      (check-call fl
@@ -1172,6 +1388,7 @@
                  (fun (_) modes)
                  (Cons target (list-map uncast args))
                  Nil
+                 (typed-type e)
                  r))
     ((TTraitCall tref args kw)
      (check-call fl
@@ -1180,10 +1397,42 @@
                  (fun (_) ((record-ref (record-ref fl known) method-modes) tref))
                  args
                  (keyword-values kw)
+                 (typed-type e)
                  r))
-    ((TArrayMake items) (check-call fl scope "an array literal" (fun (_) makes) items Nil r))
+    ((TArrayMake items)
+     (check-call fl scope "an array literal" (fun (_) makes) items Nil (typed-type e) r))
+    ;; The same object as another type. A tuple or a union can be taken apart.
+    ((TCast x _)
+     (def cell (check fl scope x))
+     (def t (typed-type e))
+     (match cell
+       ((Some c) #:when ((record-ref (record-ref fl known) opaque?) t)
+        (if ((record-ref (record-ref fl known) immutable-parts?) t)
+            None
+            (new-view! fl (list c) (list ((record-ref (record-ref fl known) head) t)))))
+       (_
+        (hold! fl cell "a cast" r)
+        None)))
+    ;; What is in the tuple can still be used, and so given away.
+    ((TTupleMake items)
+     (def held
+       {listing (Tuple c x)
+                (:for cell (check-all fl scope items))
+                (:for x items)
+                (:when-let (Some c) cell)
+                (:when (not ((record-ref (record-ref fl known) immutable-parts?) (typed-type x))))})
+     (new-view! fl
+                (list-map fst held)
+                {listing* t (:for (Tuple c x) held) (:for t (types-of fl c (typed-type x)))}))
     ((TRecordMake fields)
-     (check-call fl scope "a record that stores it" (fun (_) makes) (keyword-values fields) Nil r))
+     (check-call fl
+                 scope
+                 "a record that stores it"
+                 (fun (_) makes)
+                 (keyword-values fields)
+                 Nil
+                 (typed-type e)
+                 r))
     ;; `n` is written or copied when every field's value is evaluated.
     ((TRecordSet n fields)
      (check-kept fl scope (keyword-values fields) "a record that stores it" r)
@@ -1205,7 +1454,8 @@
                 (not ((record-ref fl record?) (typed-type target))))
        (hold! fl cell (string-append "the property " (quoted name)) r))
      None)
-    ((TNewObject cls args _) (check-call fl scope (quoted cls) (fun (_) makes) args Nil r))
+    ((TNewObject cls args _)
+     (check-call fl scope (quoted cls) (fun (_) makes) args Nil (typed-type e) r))
     ((TLet n #t fn value body) (check-local-definition fl scope (list (Tuple n #t fn value)) #f body))
     ((TLetRec bindings body) (check-local-definition fl scope bindings #t body))
     ((TLet n _ _ value body)
@@ -1215,8 +1465,19 @@
        (None unit))
      (check fl (bind-cell scope n cell) body))
     ((TLetTuple names value body)
-     (check-kept fl scope (list value) "a tuple" r)
-     (check fl (unbind scope names) body))
+     (def cell (check fl scope value))
+     (def types ((record-ref (record-ref fl known) parts) (typed-type value)))
+     (cond
+       ((= (list-length types) (list-length names))
+        (check fl
+               (loop (:for n names)
+                     (:for t types)
+                     (:acc s (folding scope (bind-cell s n (part-cell fl cell t))))
+                 => s)
+               body))
+       (else
+        (hold! fl cell "a tuple" r)
+        (check fl (unbind scope names) body))))
     ((TLetMutable n value body)
      (if (guard-binding? n)
          (check-guard-value fl scope value)
@@ -1252,6 +1513,7 @@
                                                                 (:for p (record-ref m params))})))
                                args
                                kws
+                               (typed-type e)
                                r)))
        (None (check-closure fl scope Nil body "a `bjo` that captures it" r)))
      None)
@@ -1506,6 +1768,7 @@
           (labels (map-empty))
           (names (map-empty))
           (next 0)
+          (views (map-empty))
           (follow-params #f)
           (reg reg)
           (modes-of modes-of)
@@ -1542,14 +1805,23 @@
                          (str p " is `Lent` in the signature of " name ", and may be kept by " what
                               ".")))
                (_ unit))
-             (when (= cell (Some c))
-               (refuse! end (str p " is `Lent` in the signature of " name ", and is returned.")))))
+             (when (and (refers-to? fl cell c) (not (= (record-ref written result) MLent)))
+               (refuse! end
+                        (str p " is `Lent` in the signature of " name ", and is returned"
+                             (if (= cell (Some c)) "." ", or referred to by what is returned."))))))
+  (when (and (= (record-ref written result) MLent)
+             (not ((record-ref (record-ref fl known) opaque?) (typed-type body))))
+    (refuse! end
+             (str "the signature of " name
+                  " says that its result is `Lent`, which is only for a .NET type.")))
   (when (and (= (record-ref written result) MUnique) (not (record-ref fl dead)))
     (def promise (str "the signature of " name " says that its result is `Unique`, and "))
     (match cell
       (None
        (unless ((record-ref (record-ref fl known) immutable?) (typed-type body))
          (refuse! end (str promise "the value returned here is not known to be new."))))
+      ((Some c) #:when (some? (view-in fl c))
+       (refuse! end (str promise "the value returned here may refer to " (owner-names fl c) ".")))
       ((Some c)
        (def value (cell-name fl c))
        (match (state-in (record-ref fl states) c)
@@ -1622,9 +1894,45 @@
     (match t
       ((TCon n _ _) (table-has-key? (record-ref reg unions) n))
       (_ #f)))
+  (: (-> HMType bool))
+  (defun (immutable-parts? t)
+    (match (prune ch reg t)
+      ((TCon n args _)
+       (and (hashset-contains? immutable-types (symbol->string n)) (all? immutable-parts? args)))
+      ((TTuple args _) (all? immutable-parts? args))
+      ((TNum _ _ _) #t)
+      (_ #f)))
+  (: (-> HMType Symbol))
+  (defun (head-of t)
+    (match (prune ch reg t)
+      ((TCon n _ _) #:when (not (wrapper? (prune ch reg t))) n)
+      (_ any-part)))
+  (: (-> (List Symbol) HMType bool))
+  (defun (part-of? types t)
+    (or (list-contains? types any-part)
+        (match (prune ch reg t)
+          ((TCon n args _) (or (list-contains? types n) (any? (fun (a) (part-of? types a)) args)))
+          ((TTuple args _) (any? (fun (a) (part-of? types a)) args))
+          ((TMeta _) #t)
+          ((TAssoc _ _ _ _) #t)
+          (_ #f))))
   (def known
     (Known (wraps? (fun (n t) (or (newtype? n) (case? n t 1))))
            (nothing? (fun (n t) (case? n t 0)))
+           (immutable-parts? immutable-parts?)
+           (part-of? part-of?)
+           (parts (fun (t)
+                    (match (prune ch reg t)
+                      ((TTuple ts _) ts)
+                      (_ Nil))))
+           (head head-of)
+           (opaque? (fun (t)
+                      (match (prune ch reg t)
+                        ((and t (TCon n _ _))
+                         (not (or (table-has-key? (record-ref reg records) n)
+                                  (newtype? n)
+                                  (some? (union-cases-of reg t)))))
+                        (_ #f))))
            ;; Set below: it needs the check itself.
            (method-modes (fun (_) no-modes))
            (immutable? (fun (t)
@@ -1746,6 +2054,15 @@
         => any))
     (when (or changed (> (list-length group) size))
       (infer-group)))
+  ;; What is true of a result with either of the two modes.
+  (: (-> Mode Mode Mode))
+  (defun (either-result a b)
+    (match (Tuple a b)
+      ((Tuple MUnique _) b)
+      ((Tuple _ MUnique) a)
+      ((Tuple (MView x) (MView y))
+       (MView (list-append x {listing t (:for t y) (:when (not (list-contains? x t)))})))
+      (_ (if (= a b) a MPlain))))
   ;; What the body of `n` does with its parameters, by what is known so far. A
   ;; body with an error lends nothing: the error is reported when the
   ;; declaration itself is checked.
@@ -1770,20 +2087,42 @@
        (def names {listing p (:for (Tuple p _) mandatory)})
        (def inner (with-functions scope names (record-ref now params)))
        (def result (try (check fl inner body) #:catch (System.Exception)))
-       (def new?
+       ;; The argument that `c` is the cell of.
+       (: (-> int (Option int)))
+       (defun (argument c)
+         (loop (:for p cells)
+               (:for i (up-from 0))
+               (:finish (= p c) (Some i))
+           => None))
+       (def returned
          (match result
-           ((Ok (Some c)) (= (state-in (record-ref fl states) c) Unique))
-           ((Ok None) (record-ref fl dead))
-           ((Err _) #f)))
+           ((Ok (Some c))
+            (match (Tuple (view-in fl c) (argument c))
+              ((Tuple (Some v) _)
+               (MView (vec->list (vec-sort-by (fun (a b)
+                                                (compare (symbol->string a) (symbol->string b)))
+                                              (list->vec (record-ref v types))))))
+              ((Tuple _ (Some i)) (MSame i))
+              (_ (if (= (state-in (record-ref fl states) c) Unique) MUnique MPlain))))
+           ((Ok None) (if (record-ref fl dead) MUnique MPlain))
+           ((Err _) MPlain)))
+       (def result-mode
+         (if (mutablemap-contains? own-methods n)
+             (either-result (record-ref now result) returned)
+             (record-ref now result)))
+       (def refers?
+         (match result-mode
+           ((MView _) #t)
+           ((MSame _) #t)
+           (MLent #t)
+           (_ #f)))
        (record-set now
-                   (result (if (and (mutablemap-contains? own-methods n) (not new?))
-                               MPlain
-                               (record-ref now result)))
+                   (result result-mode)
                    (params {listing (match m
                                       (MLent
                                        (if (match result
                                              ((Ok returned)
-                                              (and (not (= returned (Some c)))
+                                              (and (or refers? (not (refers-to? fl returned c)))
                                                    (= (rank (state-in (record-ref fl high) c)) 1)))
                                              ((Err _) #f))
                                            MLent
