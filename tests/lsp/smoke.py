@@ -2988,6 +2988,196 @@ def rechecking():
         expect("rechecking: server exits cleanly", server.proc.wait(timeout=10) == 0)
 
 
+def codelens():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "lenses.bjo")
+        uri = "file://" + path
+        initial = (
+            "(import (std prelude))\n\n"
+            "(: (-> int int))\n"
+            "(defun (signed x) (+ x 1))\n\n"
+            "(defun (inferred x) (+ x 1))\n"
+        )
+        with open(path, "w") as f:
+            f.write(initial)
+
+        server = Server()
+        init = server.send(
+            "initialize",
+            {
+                "processId": None,
+                "rootUri": "file://" + tmp,
+                "capabilities": {"workspace": {"codeLens": {"refreshSupport": True}}},
+            },
+            request=True,
+        )["result"]["capabilities"]
+        expect("codelens: advertises codeLensProvider", "codeLensProvider" in init, init)
+        expect(
+            "codelens: advertises bjolang.writeSignature command",
+            "bjolang.writeSignature" in (init.get("executeCommandProvider") or {}).get("commands", []),
+            init.get("executeCommandProvider"),
+        )
+        server.send("initialized")
+
+        def wait_server_request(method):
+            for i, m in enumerate(server.pending):
+                if m.get("method") == method:
+                    return server.pending.pop(i)
+            while True:
+                m = read(server.proc.stdout)
+                if m.get("method") == method:
+                    return m
+                server.pending.append(m)
+
+        server.diagnostics_after("textDocument/didOpen", uri, initial)
+        refresh1 = wait_server_request("workspace/codeLens/refresh")
+        expect("codelens: sends workspace/codeLens/refresh after check", refresh1.get("method") == "workspace/codeLens/refresh", refresh1)
+
+        lenses = server.send("textDocument/codeLens", {"textDocument": {"uri": uri}}, request=True)["result"]
+        expect(
+            "codelens: only unsigned function gets a lens",
+            len(lenses) == 1
+            and lenses[0]["range"]["start"]["line"] == 5
+            and lenses[0]["command"]["title"] == "(: (-> int int))"
+            and lenses[0]["command"]["command"] == "bjolang.writeSignature",
+            lenses,
+        )
+
+        # Updating the body updates the inferred CodeLens signature.
+        updated = initial.replace("(defun (inferred x) (+ x 1))", "(defun (inferred x) (string-length x))")
+        server.change(uri, updated, 2)
+        server.next_diagnostics(uri)
+        refresh2 = wait_server_request("workspace/codeLens/refresh")
+        expect("codelens: refreshes after edit", refresh2.get("method") == "workspace/codeLens/refresh", refresh2)
+
+        lenses = server.send("textDocument/codeLens", {"textDocument": {"uri": uri}}, request=True)["result"]
+        expect(
+            "codelens: lens updates to new inferred type",
+            len(lenses) == 1 and lenses[0]["command"]["title"] == "(: (-> string int))",
+            lenses,
+        )
+
+        # Clicking the lens executes the command and sends workspace/applyEdit.
+        cmd = lenses[0]["command"]
+        ans = server.send(
+            "workspace/executeCommand",
+            {"command": cmd["command"], "arguments": cmd["arguments"]},
+            request=True,
+        )
+        expect("codelens: executeCommand succeeds", "result" in ans and ans["result"] is None, ans)
+        apply_req = wait_server_request("workspace/applyEdit")
+        expect("codelens: executeCommand sends workspace/applyEdit", apply_req.get("method") == "workspace/applyEdit", apply_req)
+
+        edits = apply_req["params"]["edit"]["changes"][uri]
+        lines = updated.splitlines(keepends=True)
+        e = edits[0]
+        sl, sc = e["range"]["start"]["line"], e["range"]["start"]["character"]
+        el, ec = e["range"]["end"]["line"], e["range"]["end"]["character"]
+        applied = "".join(lines[:sl]) + lines[sl][:sc] + e["newText"] + lines[el][ec:] + "".join(lines[el + 1:])
+        expect(
+            "codelens: edit inserts signature directly above unsigned defun",
+            "(: (-> string int))\n(defun (inferred x) (string-length x))" in applied,
+            applied,
+        )
+
+        # After applying the edit, no lenses remain.
+        server.change(uri, applied, 3)
+        server.next_diagnostics(uri)
+        lenses = server.send("textDocument/codeLens", {"textDocument": {"uri": uri}}, request=True)["result"]
+        expect("codelens: lens disappears once signature is written", lenses == [], lenses)
+
+        server.send("shutdown", request=True)
+        server.send("exit")
+        expect("codelens: server exits cleanly", server.proc.wait(timeout=10) == 0)
+
+
+def update_signature():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "update_sig.bjo")
+        uri = "file://" + path
+        src = (
+            "(import (std prelude))\n\n"
+            "(: (-> int int))\n"
+            "(defun (ret-changed x) (int->string x))\n\n"
+            "(: (-> int int))\n"
+            "(defun (arg-changed x) (string-length x))\n\n"
+            "(: arity-changed (-> int int))\n"
+            "(defun (arity-changed x y) (+ x (+ y 1)))\n"
+        )
+        with open(path, "w") as f:
+            f.write(src)
+
+        server = Server()
+        server.send(
+            "initialize",
+            {"processId": None, "rootUri": "file://" + tmp, "capabilities": {}},
+            request=True,
+        )
+        server.send("initialized")
+        diags = server.diagnostics_after("textDocument/didOpen", uri, src)
+
+        def actions_at(line, col=2):
+            pos = {"line": line, "character": col}
+            return server.send(
+                "textDocument/codeAction",
+                {
+                    "textDocument": {"uri": uri},
+                    "range": {"start": pos, "end": pos},
+                    "context": {"diagnostics": diags},
+                },
+                request=True,
+            )["result"]
+
+        def apply_one(text, action):
+            e = action["edit"]["changes"][uri][0]
+            lines = text.splitlines(keepends=True)
+            sl, sc = e["range"]["start"]["line"], e["range"]["start"]["character"]
+            el, ec = e["range"]["end"]["line"], e["range"]["end"]["character"]
+            return "".join(lines[:sl]) + lines[sl][:sc] + e["newText"] + lines[el][ec:] + "".join(lines[el + 1:])
+
+        # 1. Return type mismatch
+        acts = actions_at(3)
+        expect(
+            "update-sig: offers return-type update",
+            any(a["title"] == "Update the signature to (: (-> int string))" for a in acts),
+            [a["title"] for a in acts],
+        )
+        a1 = [a for a in acts if a["title"] == "Update the signature to (: (-> int string))"][0]
+        after1 = apply_one(src, a1)
+        expect(
+            "update-sig: replaces unnamed signature on return change",
+            "(: (-> int string))\n(defun (ret-changed x) (int->string x))" in after1,
+            after1,
+        )
+
+        # 2. Parameter type mismatch
+        acts = actions_at(6)
+        expect(
+            "update-sig: offers parameter-type update",
+            any(a["title"] == "Update the signature to (: (-> string int))" for a in acts),
+            [a["title"] for a in acts],
+        )
+
+        # 3. Arity mismatch + named signature preservation
+        acts = actions_at(9)
+        expect(
+            "update-sig: offers arity update preserving named signature",
+            any(a["title"] == "Update the signature to (: arity-changed (-> int int int))" for a in acts),
+            [a["title"] for a in acts],
+        )
+        a3 = [a for a in acts if a["title"] == "Update the signature to (: arity-changed (-> int int int))"][0]
+        after3 = apply_one(src, a3)
+        expect(
+            "update-sig: replaces named signature cleanly",
+            "(: arity-changed (-> int int int))\n(defun (arity-changed x y) (+ x (+ y 1)))" in after3,
+            after3,
+        )
+
+        server.send("shutdown", request=True)
+        server.send("exit")
+        expect("update-sig: server exits cleanly", server.proc.wait(timeout=10) == 0)
+
+
 if wanted("packages"):
     packages()
 
@@ -2999,5 +3189,11 @@ if wanted("renaming_exported"):
 
 if wanted("referencing_exported"):
     referencing_exported()
+
+if wanted("codelens"):
+    codelens()
+
+if wanted("update_signature"):
+    update_signature()
 
 sys.exit(1 if failures else 0)
