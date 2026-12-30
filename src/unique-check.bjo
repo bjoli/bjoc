@@ -7,6 +7,9 @@
 ;;   (something may hold it) or `Gone` (given to a `Unique` parameter). A state
 ;;   only moves down that list.
 ;; - A value without a cell may be held by anything.
+;; - `Some`, `Ok`, `Err` and a newtype have the cell of the value in them.
+;; - `None` and values that nothing can write to, as numbers, have the cell
+;;   `nothing-held`, which is always `Unique`.
 ;; - A local function called by name has a `Summary`: what a call does to its
 ;;   parameters and to the cells it uses from outside. Recursive functions are
 ;;   checked until their summaries are stable.
@@ -41,7 +44,7 @@
 (import (only (bjoc guard-names) guard-binding?))
 (import (only (bjoc naming) qualified-binding))
 (import (only (bjoc prelude) prelude-env))
-(import (only (bjoc must-use) return-only-generics))
+(import (only (bjoc must-use) never-returning))
 (import (only (bjoc effect-graph) written-name-of))
 
 ;; ---------------------------------------------------------------------------
@@ -79,6 +82,17 @@
                       (: Local Summary))))
 (type (: Scope (Map Symbol Entry)))
 
+;; What the check knows about names and types.
+;; - `wraps?`: a constructor of one value, whose result has that value's cell.
+;; - `nothing?`: `None`.
+;; - `wraps-event?`: `uevt-wrap`, which takes an event over, and a function for
+;;   the event's value.
+;; - `immutable?`: nothing can write to a value of the type.
+(type (: Known (Record (: wraps? (-> Symbol bool))
+                       (: nothing? (-> Symbol bool))
+                       (: wraps-event? (-> Symbol bool))
+                       (: immutable? (-> HMType bool)))))
+
 ;; The state of the check at the current point of the program.
 ;; - `high`: the join of every state since the innermost `try` began.
 ;; - `labels`: the states at the start of each open `with-return`.
@@ -97,9 +111,9 @@
                       ;; Whether something in the declaration may take a value
                       ;; of the type over.
                       (: taken? (-> HMType bool))
-                      (: newtype? (-> Symbol bool))
+                      (: known Known)
                       (: record? (-> HMType bool))
-                      (: return-only (-> Symbol bool)))))
+                      (: no-return? (-> Symbol bool)))))
 
 (: (-> CellState int))
 (defun (rank s)
@@ -119,9 +133,14 @@
     ((Some s) s)
     (None Unique)))
 
+;; The cell of a value that has nothing to share. Its state never changes.
+(def nothing-held -1)
+
 (: (-> States int CellState States))
 (defun (raise-state states c s)
-  (map-set states c (worse (state-in states c) s)))
+  (if (= c nothing-held)
+      states
+      (map-set states c (worse (state-in states c) s))))
 
 (: (-> States States States))
 (defun (join-states a b)
@@ -163,6 +182,7 @@
 ;; - The value has a cell when every path gives the same one, or when every
 ;;   path gives one that was made on that path.
 ;; - Otherwise each path's cell is `Held`: the joined value is one of them.
+;; - A path that gives `nothing-held` does not count.
 (: (-> Flow SrcRange States (List Out) Out))
 (defun (join-outs fl r before outs)
   (def live {listing o (:for o outs) (:when (not (record-ref o dead)))})
@@ -179,10 +199,15 @@
        (loop (:for o rest)
              (:acc s (folding (record-ref first states) (join-states s (record-ref o states))))
          => s))
-     (def cells {listing c (:for o live) (:when-let (Some c) (record-ref o cell))})
-     (def every? (= (list-length cells) (list-length live)))
+     (def every? (all? (fun (o) (some? (record-ref o cell))) live))
+     (def cells
+       {listing c
+                (:for o live)
+                (:when-let (Some c) (record-ref o cell))
+                (:when (not (= c nothing-held)))})
      (cond
-       ((list-empty? cells) (Out (states states) (dead #f) (cell None)))
+       ((list-empty? cells)
+        (Out (states states) (dead #f) (cell (if every? (Some nothing-held) None))))
        ((and every? (all? (fun (c) (= c (list-head cells))) cells))
         (Out (states states) (dead #f) (cell (Some (list-head cells)))))
        ((and every? (all? (fun (c) (none? (map-try-ref before c))) cells))
@@ -447,7 +472,9 @@
   (match (typed-node e)
     ((TApply target args kw)
      (match (typed-node target)
-       ((TIdent n _) #:when (not (or (some? (map-try-ref scope n)) ((record-ref fl newtype?) n)))
+       ((TIdent n _) #:when (not (or (some? (map-try-ref scope n))
+                                     ((record-ref (record-ref fl known) wraps?) n)
+                                     ((record-ref (record-ref fl known) wraps-event?) n)))
         (Some (Tuple n args (keyword-values kw))))
        (_ None)))
     (_ None)))
@@ -490,6 +517,7 @@
         (:for m each)
         (:when (= m MUnique))
         (:when-let (Some c) cell)
+        (:when (not (= c nothing-held)))
         (:do (when (> (list-length {listing x (:for x cells) (:when (= x (Some c)))}) 1)
                (refuse! (typed-range e)
                         (str taker " takes " (value-name fl e cell)
@@ -553,8 +581,8 @@
     ((TPVec ps rest) (bind-each scope (list-append ps (rest-of rest)) None))
     ((TPArray ps rest) (bind-each scope (list-append ps (rest-of rest)) None))
     ((TPTuple ps) (bind-each scope ps None))
-    ;; A newtype and the value in it are one object.
-    ((TPConstruct n ps) (bind-each scope ps (if ((record-ref fl newtype?) n) cell None)))
+    ((TPConstruct n ps)
+     (bind-each scope ps (if ((record-ref (record-ref fl known) wraps?) n) cell None)))
     ((TPRecord _ fields) (bind-each scope {listing q (:for (Tuple _ q) fields)} None))
     ((TPCompare parts) (bind-each scope {listing q (:for (Tuple _ q) parts)} None))
     ((TPApp view q)
@@ -581,6 +609,12 @@
 ;; - What it does to other cells stays inside it.
 (: (-> Flow Scope (List Symbol) TypedExpr string SrcRange void))
 (defun (check-closure fl scope params body what r)
+  (check-function fl scope params (Parameter #f) body what r (fun (_) unit)))
+
+;; `check-closure`, where the parameters begin as `state`. `at-end` gets the cell
+;; of the body's value, in the state at the end of the body.
+(: (-> Flow Scope (List Symbol) CellState TypedExpr string SrcRange (-> (Option int) void) void))
+(defun (check-function fl scope params state body what r at-end)
   (def inner (unbind scope params))
   (: (-> Symbol SrcRange void))
   (defun (hold-target! n at)
@@ -611,12 +645,46 @@
   (def with-params
     (loop (:for n params)
           (:acc s (folding inner
-                           (let ((c (new-cell! fl (Parameter #f))))
+                           (let ((c (new-cell! fl state)))
                              (name-cell! fl n c)
                              (map-set s n (Cell c)))))
       => s))
-  (ignore (check fl with-params body))
+  (at-end (check fl with-params body))
   (record-set! fl (states states) (high high) (dead dead) (uses uses) (exits exits)))
+
+;; Checks `f`, which `taker` calls at most once, with a value that nothing else
+;; holds. `taker` promises that nothing else holds the result either.
+(: (-> Flow Scope string TypedExpr void))
+(defun (check-event-function fl scope taker f)
+  (match (typed-node f)
+    ((TLambda params body)
+     (def end (last-of body))
+     (check-function
+      fl
+      scope
+      params
+      Unique
+      body
+      "a function that captures it"
+      (typed-range f)
+      (fun (cell)
+        (unless (or (record-ref fl dead)
+                    (and (none? cell)
+                         ((record-ref (record-ref fl known) immutable?) (typed-type body))))
+          (require-unique! fl
+                           taker
+                           (value-name fl end cell)
+                           (array-typed? body)
+                           cell
+                           (typed-range end))))))
+    ((TIdent n _) #:when (and (none? (map-try-ref scope n))
+                              ((record-ref (record-ref fl known) wraps?) n))
+     unit)
+    (_
+     (refuse! (typed-range f)
+              (str taker
+                   " needs its function written in the call, as `(fun (x) ...)`: the compiler has to \
+                    see what it does with the value.")))))
 
 ;; The name of a module-level function in a message.
 (: (-> Symbol string))
@@ -625,8 +693,9 @@
 
 (: (-> Flow string int SrcRange void))
 (defun (use-cell! fl name c r)
-  (require-present! fl name c r)
-  (record-set! fl (uses (map-set (record-ref fl uses) c r))))
+  (unless (= c nothing-held)
+    (require-present! fl name c r)
+    (record-set! fl (uses (map-set (record-ref fl uses) c r)))))
 
 ;; Uses the value named `n`, if it has a cell.
 (: (-> Flow Scope Symbol SrcRange void))
@@ -816,7 +885,7 @@
              (require-unique! fl callee name (array-typed? e) cell (typed-range e))
              (match cell
                ((Some c)
-                (when (> (times-passed c) 1)
+                (when (and (> (times-passed c) 1) (not (= c nothing-held)))
                   (refuse! (typed-range e)
                            (str callee " takes " name
                                 " over, and it is also another argument of the same call.")))
@@ -954,7 +1023,7 @@
        (None
         (when (takes-over? ((record-ref fl modes-of) n #f))
           (refuse-as-value! r (written-in-message n)))
-        None)))
+        (if ((record-ref (record-ref fl known) nothing?) n) (Some nothing-held) None))))
     ((TApply target args kw)
      (def kws (keyword-values kw))
      (match (typed-node target)
@@ -963,8 +1032,25 @@
           ((Some (Local s)) (check-local-call fl scope n s args kws r))
           (_
            (cond
-             ((and ((record-ref fl newtype?) n) (= (list-length args) 1))
-              (list-head (check-all fl scope args)))
+             ((and ((record-ref (record-ref fl known) wraps?) n) (= (list-length args) 1))
+              (match (list-head (check-all fl scope args))
+                ((Some c) (Some c))
+                (None
+                 (if ((record-ref (record-ref fl known) immutable?) (typed-type (list-head args)))
+                     (Some nothing-held)
+                     None))))
+             ((and ((record-ref (record-ref fl known) wraps-event?) n) (= (list-length args) 2))
+              (def taker (written-in-message n))
+              (def made
+                (check-call fl
+                            scope
+                            taker
+                            #((record-ref fl modes-of) n &)
+                            (list (list-head args))
+                            kws
+                            r))
+              (check-event-function fl scope taker (list-head (list-tail args)))
+              made)
              (else
               (def cell
                 (check-call fl
@@ -974,7 +1060,7 @@
                             args
                             kws
                             r))
-              (when ((record-ref fl return-only) n)
+              (when ((record-ref fl no-return?) n)
                 (record-set! fl (dead #t)))
               cell)))))
        (_
@@ -1315,10 +1401,10 @@
     (_ e)))
 
 ;; A new check of one body. `params` maps each parameter to its first state.
-(: (-> Registry (-> Symbol bool Modes) (-> HMType bool) (-> HMType bool) (-> Symbol bool)
-       (-> HMType bool) (-> Symbol bool) (List (Tuple Symbol CellState))
+(: (-> Registry (-> Symbol bool Modes) (-> HMType bool) (-> HMType bool) Known (-> HMType bool)
+       (-> Symbol bool) (List (Tuple Symbol CellState))
        (Tuple Flow Scope (List int))))
-(defun (start-flow reg modes-of unlike-any? taken? newtype? record? return-only params)
+(defun (start-flow reg modes-of unlike-any? taken? known record? no-return? params)
   (def fl
     (Flow (states (map-empty))
           (high (map-empty))
@@ -1333,9 +1419,9 @@
           (modes-of modes-of)
           (unlike-any? unlike-any?)
           (taken? taken?)
-          (newtype? newtype?)
+          (known known)
           (record? record?)
-          (return-only return-only)))
+          (no-return? no-return?)))
   (def cells
     {listing (let ((c (new-cell! fl s)))
                (name-cell! fl n c)
@@ -1369,7 +1455,9 @@
   (when (and (= (record-ref written result) MUnique) (not (record-ref fl dead)) (not trust-result?))
     (def promise (str "the signature of " name " says that its result is `Unique`, and "))
     (match cell
-      (None (refuse! end (str promise "the value returned here is not known to be new.")))
+      (None
+       (unless ((record-ref (record-ref fl known) immutable?) (typed-type body))
+         (refuse! end (str promise "the value returned here is not known to be new."))))
       ((Some c)
        (def value (cell-name fl c))
        (match (state-in (record-ref fl states) c)
@@ -1393,7 +1481,7 @@
   (def reg (record-ref env registry))
   (def identity (name-identities env))
   (def aliases (record-ref reg import-aliases))
-  (def return-only (return-only-generics ch env))
+  (def no-return? (never-returning ch env))
   (def current (record-ref env current-module))
   ;; While the modes to publish are inferred, only arrays are followed: other
   ;; modules see an inferred `Lent` for those alone.
@@ -1413,11 +1501,26 @@
           (_ #f))))
   (: (-> Symbol bool))
   (defun (newtype? n) (table-has-key? (record-ref reg newtypes) n))
+  ;; A type with a constructor that keeps the cell of its value.
+  (: (-> Symbol bool))
+  (defun (wrapper? n)
+    (or (newtype? n) (list-contains? '("Option" "Result") (symbol->string n))))
   (: (-> HMType bool))
   (defun (record? t)
     (match (prune ch reg t)
       ((TCon n _ _) (table-has-key? (record-ref reg records) n))
       (_ #f)))
+  ;; `errors/unique_wrap_*.bjo` fail if this is not its name: its calls would then
+  ;; go unchecked.
+  (def event-wrapper (qualified-binding "BjoMod.std.unique_chan" "uevt-wrap"))
+  (def known
+    (Known (wraps? (fun (n) (or (newtype? n) (list-contains? '("Some" "Ok" "Err") (identity n)))))
+           (nothing? (fun (n) (= (identity n) "None")))
+           (wraps-event? (fun (n) (= (identity n) event-wrapper)))
+           (immutable? (fun (t)
+                         (match (prune ch reg t)
+                           ((TCon n _ _) (hashset-contains? immutable-types (symbol->string n)))
+                           (_ #f))))))
   ;; The modes that signatures give, by identity, and the original names of the
   ;; functions that take a value over.
   (def declared (: (mutablemap) (MutableMap string Modes)))
@@ -1529,9 +1632,9 @@
                      modes-of
                      unlike-any?
                      (fun (_) #t)
-                     newtype?
+                     known
                      record?
-                     return-only
+                     no-return?
                      {listing (Tuple p (if (= m MUnique) Unique (Parameter #f)))
                               (:for (Tuple p _) mandatory)
                               (:for m (record-ref now params))}))
@@ -1590,9 +1693,9 @@
   ;; the arguments of each call that takes one.
   ;; - Without it, a new record that is passed on would have the modes of all
   ;;   functions that it reaches inferred, for a value that nothing takes.
-  ;; - A value keeps its type on its way to a call, except that a newtype and
-  ;;   what it wraps are one value. One of those, or a type variable, stands
-  ;;   for every type.
+  ;; - A value keeps its type on its way to a call, except that a newtype, an
+  ;;   `Option` or a `Result` is one value with what is in it. One of those, or
+  ;;   a type variable, stands for every type.
   (: (-> TDecl (-> HMType bool)))
   (defun (taken-in d)
     (def heads (transienthashset-empty))
@@ -1601,7 +1704,7 @@
     (defun (note! args)
       (loop (:for x args)
             (:do (match (prune ch reg (typed-type x))
-                   ((TCon n _ _) #:when (not (newtype? n)) (transienthashset-add! heads n))
+                   ((TCon n _ _) #:when (not (wrapper? n)) (transienthashset-add! heads n))
                    (_ (set! any-type #t))))))
     (: (-> TypedExpr bool))
     (defun (note-taken! e)
@@ -1623,7 +1726,7 @@
     (fun (t)
       (or any-type
           (match (prune ch reg t)
-            ((TCon n _ _) (or (newtype? n) (transienthashset-contains? heads n)))
+            ((TCon n _ _) (or (wrapper? n) (transienthashset-contains? heads n)))
             (_ #t)))))
   ;; `trait`: that of the implementation `d` is in, whose names are its methods.
   (: (-> (Option Symbol) TDecl void))
@@ -1666,9 +1769,9 @@
                      (if (= (record-ref written result) MUnique)
                          (fun (_) #t)
                          (taken-in d))
-                     newtype?
+                     known
                      record?
-                     return-only
+                     no-return?
                      {listing (Tuple p (if (= m MUnique) Unique (Parameter (not method?))))
                               (:for (Tuple p _) mandatory)
                               (:for m modes)}))
@@ -1681,7 +1784,7 @@
        (check-body-modes fl n written modes cells cell body trust-result?))
       (_
        (def (Tuple fl scope _)
-         (start-flow reg modes-of unlike-any? (taken-in d) newtype? record? return-only Nil))
+         (start-flow reg modes-of unlike-any? (taken-in d) known record? no-return? Nil))
        (loop (:for e (decl-exprs d))
              (:do (ignore (check fl scope e)))))))
   ;; The modes of `n` that other modules see.

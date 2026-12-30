@@ -2251,7 +2251,7 @@ API_NEW = (API_OLD
            .replace("(#:by int)", "(#:by int) (#:to int)").replace("#:by 1", "#:by 1 #:to 0")
            .replace("(: limit int)", "(: limit long)").replace("limit 3", "limit 3L")
            .replace("(Lent (Array int))", "(Array int)")
-           .replace("(array-length a)", "(match (Some a) ((Some b) (array-length b)) (None 0))")
+           .replace("(array-length a)", "(match (list a) ((Cons b _) (array-length b)) (Nil 0))")
            .replace("(defun (twice n) (+ n n))",
                     '(defun (twice n) (+ n (string->int/raise "1")))'))
 
