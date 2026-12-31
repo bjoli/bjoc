@@ -751,6 +751,40 @@ public static partial class BjolangRuntime {
     }
 
     /// <summary>
+    /// The builder for some of the elements of `source`, or null when `source`
+    /// has one block: what is kept of that is one array.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Bjolang.Runtime.Rrb.RrbBuilder<TResult> vecsubkeptsubroom<T, TResult>(Bjolang.Runtime.Rrb.RrbList<T> source) where T : notnull where TResult : notnull =>
+        source.TailLen == source.Count ? null! : new Bjolang.Runtime.Rrb.RrbBuilder<TResult>();
+
+    /// <summary>
+    /// The array that the kept elements of each block are written to where there
+    /// is a builder, which copies them from it. Null where there is none.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static T[] vecsubkeptsubshared<T>(Bjolang.Runtime.Rrb.RrbBuilder<T> builder) where T : notnull =>
+        builder == null ? null! : new T[Bjolang.Runtime.Rrb.Constants.RRB_BRANCHING];
+
+    /// <summary>The array for the kept elements of a block of `length`.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static T[] vecsubkeptsubarray<T>(T[] shared, int length) where T : notnull => shared ?? new T[length];
+
+    /// <summary>
+    /// Takes the first `count` of `items`, the array of `vecsubkeptsubarray`.
+    /// `more` is the number of elements of the source after its block. When it is
+    /// 0, returns the vec of all that were taken. Until then, `none`.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Bjolang.Runtime.Rrb.RrbList<T> vecsubkeptsubblock<T>(
+        Bjolang.Runtime.Rrb.RrbBuilder<T> builder, T[] items, int count, int more, Bjolang.Runtime.Rrb.RrbList<T> none) where T : notnull
+    {
+        if (builder == null) return Bjolang.Runtime.Rrb.RrbList<T>.OfFirst(items, count);
+        builder.AppendRange(items.AsSpan(0, count));
+        return more > 0 ? none : builder.ToImmutable();
+    }
+
+    /// <summary>
     /// The room for the next block of a vec that a loop adds to: `most`, or
     /// `left` when it is less. `left` is a limit minus a smaller cursor, which
     /// as an `int` can be negative.

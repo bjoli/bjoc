@@ -479,6 +479,17 @@ public sealed partial class RrbList<T>
         return OfManyBlocks(blocks, last);
     }
 
+    /// <summary>
+    ///     Returns a list of the first <paramref name="count"/> of <paramref name="items"/>, which are at
+    ///     most a leaf's worth. The array is used when it holds no more, and copied when it does.
+    /// </summary>
+    internal static RrbList<T> OfFirst(T[] items, int count)
+    {
+        if (count == 0) return Empty;
+        if (count != items.Length) items = items.AsSpan(0, count).ToArray();
+        return new RrbList<T>(null, items, count, 0, count);
+    }
+
     // Kept separate from `OfBlocks`, which would otherwise allocate the closure for a short list too.
     private RrbList<TResult> OfManyBlocks<TResult>(TResult[][] blocks, TResult[] last)
     {
