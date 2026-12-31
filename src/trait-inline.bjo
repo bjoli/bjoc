@@ -59,6 +59,7 @@
               scheme-type-vars
               impls-for))
 (import (only (bjoc impl-names) impl-class-name landing-pad-name))
+(import (only (bjoc seq-fusion) fusable? walked-once? loop-source?))
 (import (only (bjoc infer) infer infer-checked call-suspends?))
 (import (only (bjoc obligations) solve-pending trait-method-of))
 (import (only (bjoc open-case) resolve-open-case-names))
@@ -93,6 +94,7 @@
               map-pattern-children-with
               map-expr
               map-types
+              map-list-if-changed
               map-list-with-if-changed))
 (import (only (bjoc typed-interface)
               TypedTemplate
@@ -758,12 +760,17 @@
   (go e))
 
 ;; ---------------------------------------------------------------------------
-;; Bodies of functions that take a function
+;; Bodies of functions that take a function, or take or return a seq
 ;; ---------------------------------------------------------------------------
 
 ;; The largest body, in untyped nodes, published without `#:inline`.
 (: max-inline-body-size int)
 (def max-inline-body-size 50)
+
+;; The same for a function that takes or returns a seq. A `seql` that does
+;; nothing has about 40 nodes, most of which are gone once it is fused.
+(: max-inline-seq-size int)
+(def max-inline-seq-size 150)
 
 ;; Returns #t if any function value appears in `e` outside a direct call target.
 (: (-> Cells TypedExpr bool))
@@ -782,6 +789,13 @@
                (:acc hit (oring (passes-function? c a)))
            => hit)))
     (_ (exists-child #(passes-function? c &) e))))
+
+;; Whether `t` is the type of a seq.
+(: (-> Cells HMType bool))
+(defun (seq-type? c t)
+  (match (resolve-head c t)
+    ((TCon n (Cons _ Nil) _) (= (symbol->string n) "Seq"))
+    (_ #f)))
 
 ;; Returns #t if `e` calls a `defbjouble` whose sync/async overload depends on call-site context.
 (: (-> Env TypedExpr bool))
@@ -839,8 +853,9 @@
         => hit)))
 
 ;; Publishes eligible function bodies from the current module into `env` for inlining.
-;; - Higher-order functions: mandatory parameters only, unconstrained, not a
-;;   `defbjouble`, not `#:no-inline`, and at most `max-inline-body-size` nodes.
+;; - Higher-order functions, and those that take or return a seq: mandatory
+;;   parameters only, unconstrained, not a `defbjouble`, not `#:no-inline`, and
+;;   at most `max-inline-body-size` or `max-inline-seq-size` nodes.
 ;; - `#:inline` functions: any size, may have keyword parameters and defaults,
 ;;   may not be directly recursive; ineligible `#:inline` functions emit a warning.
 ;; - Records `#:no-inline` names in `not-inlined`.
@@ -856,14 +871,18 @@
     (match (list-reverse typed)
       ((Cons (TModule _ inner _) _) inner)
       (_ typed)))
-  (def takes-function
+  (: (-> (-> HMType bool) bool NameSet))
+  (defun (functions-with wanted? result?)
     (name-set (loop (:for d typed-own)
-                    (:when-let (TDefun name _ args Nil None _ _ _ _) d)
-                    (:when (loop (:for (Tuple _ t) args)
-                                 (:acc hit (oring (function-type? c t)))
-                             => hit))
+                    (:when-let (TDefun name _ args Nil None ret _ _ _) d)
+                    (:when (or (and result? (wanted? ret))
+                               (loop (:for (Tuple _ t) args)
+                                     (:acc hit (oring (wanted? t)))
+                                 => hit)))
                     (:acc out (listing name))
                 => out)))
+  (def has-seqs (functions-with #(seq-type? c &) #t))
+  (def worth-a-copy (set-union (functions-with #(function-type? c &) #f) has-seqs))
   (defun (unconstrained? name)
     (match (names-ref (record-ref env bindings) name)
       ((Some b) (list-empty? (scheme-constraints (record-ref b scheme))))
@@ -885,9 +904,9 @@
                              (Some (Tuple name args body #t)))
                             ((DDefDouble name args _ bjo-body _) #:when (map-has-key? opted-in name)
                              (Some (Tuple name args bjo-body #t)))
-                            ((DDefun name args body Ordinary _) #:when (in-set? takes-function name)
+                            ((DDefun name args body Ordinary _) #:when (in-set? worth-a-copy name)
                              (Some (Tuple name args body #f)))
-                            ((DDefDouble name args _ bjo-body _) #:when (in-set? takes-function name)
+                            ((DDefDouble name args _ bjo-body _) #:when (in-set? worth-a-copy name)
                              (Some (Tuple name args bjo-body #f)))
                             (_ None)))
           (:when-let (Some (Tuple name args body inline?)) candidate)
@@ -922,7 +941,9 @@
        (Some "it has a keyword parameter"))
       ((and inline? (calls-itself? name args body))
        (Some "it calls itself, and a copy would still hold the call"))
-      ((and (not inline?) (> (expr-guard-free-size body) max-inline-body-size))
+      ((and (not inline?)
+            (> (expr-guard-free-size body)
+               (if (in-set? has-seqs name) max-inline-seq-size max-inline-body-size)))
        (Some "it is too large"))
       (else None)))
   (def bodies
@@ -1004,8 +1025,13 @@
 ;; - `TraitMethod`: an implementation's method, resolved statically. Free.
 ;; - `GivenFunction`: a function given a known function, for the sake of that
 ;;   function.
+;; - `SeqFunction`: a function that returns a seq or is given one, for a loop
+;;   to fuse with it; whether a loop walks what it returns.
 ;; - `OptedIn`: a function written `#:inline`; whether it suspends.
-(type (: SpliceKind (Union TraitMethod GivenFunction (: OptedIn bool))))
+(type (: SpliceKind (Union TraitMethod
+                           GivenFunction
+                           (: SeqFunction bool)
+                           (: OptedIn bool))))
 
 ;; What function splices may still add to the declaration being inlined.
 (type (: Budget (Record (: left int #:mutable))))
@@ -1049,6 +1075,9 @@
 ;; - `deferred`: set by the first pass at a call it leaves to the second.
 ;; - `can-suspend`: a yield point is allowed here.
 ;; - `mandatory-only`: splice only an inline trait's methods.
+;; - `walked`: a loop walks the expression, as far as the inliner can see. Set for
+;;   that expression alone.
+;; - `made`: the names of seqs that a loop can fuse with, each used once.
 ;; - `kept`: the copies checked so far, by key, suspending, types and
 ;;   keywords; the template and the environment are compared by identity.
 ;; - `writes-module`: by template key, a variable of its module that the
@@ -1070,6 +1099,8 @@
                          (: budget Budget)
                          (: can-suspend bool)
                          (: mandatory-only bool)
+                         (: walked bool)
+                         (: made NameSet)
                          ;; The module whose declarations are inlined.
                          (: into-module string)
                          (: kept (MutableMap (Tuple string bool (List HMType) (List Symbol))
@@ -2225,12 +2256,68 @@
       kws
       {listing (Tuple n (inline-expr ix x)) (:for (Tuple n x) kws)}))
 
+;; `inline-expr` of each argument, a seq among them as one that is walked.
+(: (-> Inliner (List TypedExpr) (List TypedExpr)) #:sync)
+(defun (inline-walked ix args)
+  (def c (cells-of ix))
+  (def walked (record-set ix (walked #t)))
+  (map-list-if-changed (fun (a) (inline-expr (if (seq-type? c (typed-type a)) walked ix) a)) args))
+
+;; Whether a call of `name` may be given up for the function's body when a seq
+;; that can fuse is among its arguments.
+(: (-> Inliner Symbol (List TypedExpr) bool))
+(defun (takes-seqs? ix name args)
+  (def c (cells-of ix))
+  (and (any? #(seq-type? c (typed-type &)) args)
+       (match (top-level-function ix name)
+         ((Some (Tuple m original))
+          (match (map-try-ref (get ix .ienv .registry .constrained-bodies) original)
+            ((Some tpl) (= (record-ref tpl origin-module) m))
+            (None #f)))
+         (None #f))))
+
+;; Whether `n`, a seq, has one use in `e`, and that is as an argument of a
+;; function that `takes-seqs?`.
+(: (-> Inliner Symbol TypedExpr bool))
+(defun (given-once? ix n e)
+  (: (-> TypedExpr bool))
+  (defun (names? a)
+    (match (typed-node a)
+      ((TIdent m _) (= m n))
+      (_ #f)))
+  (: (-> TypedExpr bool))
+  (defun (gives? x)
+    (match (typed-node x)
+      ((TApply callee args Nil) #:when (any? names? args)
+       (match (typed-node callee)
+         ((TIdent f _) (takes-seqs? ix f args))
+         (_ #f)))
+      (_ (exists-child gives? x))))
+  (and (= (occurrences n e) 1) (gives? e)))
+
+;; Whether `a` is a seq that a loop can fuse with, or the name of one.
+(: (-> Inliner TypedExpr bool))
+(defun (fuses? ix a)
+  (match (typed-node a)
+    ((TIdent n _) (in-set? (record-ref ix made) n))
+    (_ (fusable? a))))
+
 (: (-> Inliner TypedExpr TypedExpr) #:sync)
 (defun (inline-expr ix e)
+  (if (record-ref ix walked)
+      (inline-node (record-set ix (walked #f)) #t e)
+      (inline-node ix #f e)))
+
+;; `inline-expr`, where `walked` is whether a loop walks `e`.
+(: (-> Inliner bool TypedExpr TypedExpr) #:sync)
+(defun (inline-node ix walked e)
   (def c (cells-of ix))
   (match (record-ref e node)
     ((TTraitCall tref args kws)
-     (def args* (map-list-with-if-changed inline-expr ix args))
+     (def args*
+       (if (= (record-ref tref trait) 'Iterable)
+           (inline-walked ix args)
+           (map-list-with-if-changed inline-expr ix args)))
      (def kws* (inline-keywords ix kws))
      ;; `e` itself where nothing in it changed.
      (def kept
@@ -2299,7 +2386,10 @@
     ((TApply callee args kws)
      (match (record-ref callee node)
        ((TIdent name _)
-        (def args* (map-list-with-if-changed inline-expr ix args))
+        (def args*
+          (if (takes-seqs? ix name args)
+              (inline-walked ix args)
+              (map-list-with-if-changed inline-expr ix args)))
         (def kws* (inline-keywords ix kws))
         ;; `e` itself where nothing in it changed.
         (def call
@@ -2321,7 +2411,10 @@
             call
             (match (inline-opted-in ix name callee args* kws* call)
               ((Some inlined) inlined)
-              (None (if (list-empty? kws*) (inline-function-call ix name callee args* call) call)))))
+              (None
+               (if (list-empty? kws*)
+                   (inline-function-call ix walked name callee args* call)
+                   call)))))
        (_ (map-children (walker-of ix) e))))
     ;; A lambda uses its own inferred/declared effect.
     ((TLambda parameters body)
@@ -2340,6 +2433,23 @@
         (def value* (inline-bound-function ix value))
         (with-node e (TLet name #t fn* value* (inline-expr ix body))))
        (_ (map-children (walker-of ix) e))))
+    ;; A seq that a loop walks, by the name the loop or the user gave it.
+    ((TLet name #f fn value body)
+     #:when (and (seq-type? c (record-ref value type))
+                 (or walked (loop-source? name) (walked-once? name body) (given-once? ix name body)))
+     (def used-once (or (loop-source? name) (walked-once? name body) (given-once? ix name body)))
+     (def value* (inline-expr (record-set ix (walked used-once)) value))
+     (def made
+       (if (and used-once (fusable? value*))
+           (set-add (record-ref ix made) name)
+           (record-ref ix made)))
+     (def body* (inline-expr (record-set ix (walked walked) (made made)) body))
+     (if (and (eq? value* value) (eq? body* body))
+         e
+         (with-node e (TLet name #f fn value* body*))))
+    ((TLet name #f fn value body) #:when walked
+     (with-node e
+       (TLet name #f fn (inline-expr ix value) (inline-expr (record-set ix (walked #t)) body))))
     ;; A `seq` body never suspends, and a hoisted form runs in a method of its
     ;; own.
     ((TSeq body)
@@ -2436,16 +2546,19 @@
        (None #f)))
     (_ #f)))
 
-;; Inlines a call to a published top-level function when passed a known function.
-(: (-> Inliner Symbol TypedExpr (List TypedExpr) TypedExpr TypedExpr) #:sync)
-(defun (inline-function-call ix name callee args call)
+;; Inlines a call to a published top-level function when passed a known function,
+;; or where a loop can fuse with a seq it returns or is given.
+;; - `walked`: whether a loop walks what the call returns.
+(: (-> Inliner bool Symbol TypedExpr (List TypedExpr) TypedExpr TypedExpr) #:sync)
+(defun (inline-function-call ix walked name callee args call)
   (def c (cells-of ix))
   (def env (record-ref ix ienv))
   (def reg (record-ref env registry))
+  (def given-function? (any? #(known-function? ix &) args))
   (def origin
-    (if (loop (:for a args)
-              (:acc hit (oring (known-function? ix a)))
-          => hit)
+    (if (or given-function?
+            (and walked (seq-type? c (record-ref call type)))
+            (any? #(fuses? ix &) args))
         (top-level-function ix name)
         None))
   (def template
@@ -2493,7 +2606,7 @@
          (Splice (key key)
                  (describe (string-append/3 "'" (symbol->string name) "'"))
                  (template tpl)
-                 (kind GivenFunction)
+                 (kind (if given-function? GivenFunction (SeqFunction walked)))
                  (types (function-types (ctx-checker (record-ref ix cx)) binding t-args))
                  (fallback (fun () call)))
          args
@@ -2668,7 +2781,7 @@
              (def refused
                (match kind
                  (TraitMethod #f)
-                 (GivenFunction
+                 ((or GivenFunction (SeqFunction _))
                   (or (calls-colour-chosen-double? env typed-body)
                       (yields? c typed-body)
                       (> cost budget-before)))
@@ -2698,10 +2811,18 @@
                                               ((TLambda _ _) (> (occurrences name inlined) 1))
                                               (_ #f))))
                        => hit))
-                   (if (and (match kind
-                              (GivenFunction #t)
-                              (_ #f))
-                            lambda-kept)
+                   ;; One that is spliced for a seq has to give a loop or a
+                   ;; `seql` something to fuse with.
+                   (def in-vain
+                     (match kind
+                       (GivenFunction lambda-kept)
+                       ((SeqFunction walked)
+                        (not (or (and walked (fusable? inlined))
+                                 (loop (:for (Tuple name arg) bindings)
+                                       (:finish (and (fuses? ix arg) (walked-once? name inlined)) #t)
+                                   => #f))))
+                       (_ #f)))
+                   (if in-vain
                        (let ()
                          (record-set! budget (left budget-before))
                          (fallback))
@@ -2995,6 +3116,8 @@
              (budget (Budget (left 0)))
              (can-suspend #f)
              (mandatory-only (not optimize))
+             (walked #f)
+             (made (map-empty))
              (into-module (record-ref env current-module))
              (kept (mutablemap))
              (writes-module (mutablemap))
