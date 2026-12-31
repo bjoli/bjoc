@@ -10,16 +10,17 @@ Bjolang needs .NET 11. Running programs only needs the runtime, while building f
 
 ### From a release
 
-Prebuilt `linux-x64` tarballs are available on [the releases page](https://github.com/bjoli/bjoc/releases) (latest: [v0.4.0](https://github.com/bjoli/bjoc/releases/tag/v0.4.0)). Download and unpack one:
+Prebuilt tarballs are available on [the releases page](https://github.com/bjoli/bjoc/releases) (latest: [v0.5.1](https://github.com/bjoli/bjoc/releases/tag/v0.5.1)): one for `linux-x64`, one for `linux-arm64`, and `any`, which has no precompiled code. That one runs wherever .NET 11 does, but starts slower. Download and unpack one:
 
 ```sh
-VERSION=v0.4.0
-curl -fLO https://github.com/bjoli/bjoc/releases/download/$VERSION/bjolang-$VERSION-linux-x64.tar.gz
+VERSION=v0.5.1
+RID=linux-x64   # or linux-arm64, or any
+curl -fLO https://github.com/bjoli/bjoc/releases/download/$VERSION/bjolang-$VERSION-$RID.tar.gz
 curl -fLO https://github.com/bjoli/bjoc/releases/download/$VERSION/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS
 mkdir -p ~/.local
-tar -xzf bjolang-$VERSION-linux-x64.tar.gz -C ~/.local
-export PATH="$HOME/.local/bjolang-$VERSION-linux-x64/bjo:$PATH"
+tar -xzf bjolang-$VERSION-$RID.tar.gz -C ~/.local
+export PATH="$HOME/.local/bjolang-$VERSION-$RID/bjo:$PATH"
 ```
 
 Add the `export` line (with the version expanded) to your shell profile if you want `bjo` on your `PATH` permanently.
@@ -34,7 +35,7 @@ bjo run
 
 ### From source
 
-Since the compiler is written in Bjolang, bootstrapping from source requires a release binary. `./bootstrap.sh` downloads the release listed in `bootstrap-version`, verifies its checksum, and uses it to build, test, and install the checkout (this takes a few minutes).
+Since the compiler is written in Bjolang, bootstrapping from source requires a release binary. `./bootstrap.sh` downloads the release listed in `bootstrap-version`, verifies its checksum, and uses it to build, test, and install the checkout (this takes a few minutes). On a platform without a tarball of its own it uses `any`.
 
 ```sh
 git clone https://github.com/bjoli/bjoc.git
