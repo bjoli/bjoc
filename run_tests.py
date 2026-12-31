@@ -2343,6 +2343,18 @@ def run_staleness():
         res4 = subprocess.run(["dotnet", COMPILER_DLL, str(STALE_DIR / "app.bjo")], capture_output=True, text=True)
         stale_check("a library whose interface file is gone is rebuilt", (0, 1, True),
                     (res4.returncode, res4.stdout.count("Building imported module"), (STALE_DIR / "leaf.bjoi").exists()))
+
+        # A library of another interface format is out of date. Copying it gives
+        # the `.dll` a new time, and the record is then not of that `.dll`.
+        record = STALE_DIR / "leaf.bjobuild"
+        lines = record.read_text().split("\n")
+        stale_check("a build record names its interface format", 1,
+                    sum(l.startswith("interface-format ") for l in lines))
+        record.write_text("\n".join("interface-format 1.1" if l.startswith("interface-format ") else l for l in lines))
+        os.utime(STALE_DIR / "leaf.dll")
+        res5 = subprocess.run(["dotnet", COMPILER_DLL, str(STALE_DIR / "app.bjo")], capture_output=True, text=True)
+        stale_check("a copied library of an older format is rebuilt", (0, 1, False),
+                    (res5.returncode, res5.stdout.count("Building imported module"), "interface-format 1.1" in record.read_text()))
     else:
         stale_check("a chain of three modules builds", "a banana\n", "it did not compile")
 
