@@ -5,27 +5,33 @@
 ;;   the loop's body for `x`, avoiding enumerator allocation.
 ;; - Runs after trait inlining and before dictionary and loop lowering, when
 ;;   optimizations are enabled.
-;; - Consumer slots (`:with` bindings and accumulators) become mutable cells.
+;; - Consumer slots (`:with` bindings, the cursors of its other `:for`s and
+;;   accumulators) become mutable cells.
 ;;   Each consumer jump updates the cells and continues the producer; each
 ;;   producer exit calls the consumer's finish on the accumulator cells.
 ;; - Side effects run in the same order as unfused code because the consumer
 ;;   pulls the producer once, in order.
 ;; - Early exit from the consumer closes the producer's cursors via the
 ;;   `loopends` function around the yield. A yield without one does not fuse.
+;; - Of two seqs side by side only one can run the loop. The other is stepped
+;;   where it can be: its own loop runs from one element to the next, with its
+;;   position among the consumer's variables (`step-beside`).
 ;; - Runs bottom-up so a fused loop can act as a `seq` literal for an enclosing
 ;;   loop.
 ;; - Inlines and removes every `loopends` binding afterward.
 ;; - `BJOLANG_NO_FUSION` skips fusion while still removing `loopends` bindings.
 ;;
 ;; A loop is left unfused when:
-;; - the consumer has more than one level or more than one `:for`;
+;; - the consumer has more than one level;
+;; - another `:for` of the consumer walks something that has to be ended or
+;;   cleaned up, as a second `Seq` has;
 ;; - the producer is not a `seql` loop (a yield is not a `:do` in tail position
 ;;   of its member, or the producer uses `yield-from`);
 ;; - the producer has more than `max-yield-sites` yields;
 ;; - copying the producer's continuation into multiple consumer jumps would
 ;;   exceed `rest-budget` nodes or duplicate multiple yields.
 
-(export seq-fusion fusable? walked-once? loop-source?)
+(export seq-fusion fusable? walked-once? loop-source? Facts)
 
 (import (std prelude))
 (import (bjoc types))
@@ -98,6 +104,15 @@
     ((TApply callee _ _) (ident? name callee))
     (_ #f)))
 
+;; What the pass asks about the program.
+;; - `cheap?`: whether an expression has no effect, cannot raise and costs a few
+;;   instructions.
+;; - `changes?`: whether a variable can change while a loop runs.
+;; - `field-changes?`: the same for a field of a record type.
+(type (: Facts (Record (: cheap? (-> TypedExpr bool))
+                       (: changes? (-> Symbol bool))
+                       (: field-changes? (-> HMType Symbol bool)))))
+
 ;; Whether `e` reads, sets or updates `name` itself.
 (: (-> Symbol TypedExpr bool))
 (defun (refers? name e)
@@ -125,6 +140,19 @@
 (defun (mentions? name e)
   (exists-expr #(refers? name &) e))
 
+;; `xs` without the item at `n`.
+(: (-> (List %a) int (List %a)))
+(defun (without-nth xs n)
+  (list-append (take-n xs n) (drop-n xs (+ n 1))))
+
+;; The number of `xs` for which `p` holds.
+(: (-> (-> %a bool) (List %a) int))
+(defun (count-of p xs)
+  (loop (:for x xs)
+        (:when (p x))
+        (:acc n (counting x))
+    => n))
+
 ;; Replaces every reference to `name` in `e` with `replacement`. The caller
 ;; must freshen `e` first so no binder captures a free name in `replacement`.
 (: (-> Symbol TypedExpr TypedExpr TypedExpr))
@@ -146,6 +174,17 @@
           (ident? cursor arg)))
     (_ #f)))
 
+;; Whether `e` does nothing, as `iterable-end` does for most collections.
+(: (-> TypedExpr bool))
+(defun (idle? e)
+  (match (typed-node e)
+    ((TWhen c _ #f)
+     (match (typed-node c)
+       ((TBool #f) #t)
+       (_ #f)))
+    ((TTupleMake Nil) #t)
+    (_ #f)))
+
 ;; Matches a `(set! cell value)` statement writing to a loop guard cell,
 ;; returning `(Some (Tuple cell rest))`.
 (: (-> TypedExpr (Option (Tuple Symbol TypedExpr))))
@@ -164,6 +203,28 @@
         ((TIdent n _) (guard-cell? n))
         (_ #f))
       (exists-child reads-guard-cell? e)))
+
+;; Whether a loop guard's cleanup `e` does nothing but calls that `spared?`
+;; accepts.
+(: (-> (-> TypedExpr bool) TypedExpr bool))
+(defun (idle-cleanup? spared? e)
+  (match (typed-node e)
+    ((TLet '_ #f _ v rest) (and (idle-cleanup? spared? v) (idle-cleanup? spared? rest)))
+    ((TIf _ t f) (and (idle-cleanup? spared? t) (idle-cleanup? spared? f)))
+    ((TMatch _ clauses) {anding (idle-cleanup? spared? (record-ref c body)) : (c clauses)})
+    (_ (or (idle? e) (spared? e)))))
+
+;; Whether `e` ends the enumerator of a `Seq`, normally or not.
+(: (-> TypedExpr bool))
+(defun (ends-enumerator? e)
+  (match (typed-node e)
+    ((TApply callee _ Nil)
+     (match (typed-node callee)
+       ((TIdent f _)
+        (or (= (symbol->string f) "seq-enumerator-end!")
+            (= (symbol->string f) "seq-enumerator-abort!")))
+       (_ #f)))
+    (_ #f)))
 
 ;; Removes all guard-cell stores to `cell` from `e`.
 (: (-> Symbol TypedExpr TypedExpr))
@@ -232,7 +293,8 @@
 
 ;; Returns `e` and every node in tail position under it (binding bodies,
 ;; `if` branches, `match` arms, and `when` bodies). Matches the tail edges
-;; followed by loop lowering.
+;; followed by loop lowering. The members of a `loopstep` group are called in tail
+;; position only.
 (: (-> TypedExpr (List TypedExpr)))
 (defun (tail-spine e)
   (Cons e
@@ -240,7 +302,15 @@
           ((TLet _ _ _ _ body) (tail-spine body))
           ((TLetTuple _ _ body) (tail-spine body))
           ((TLetMutable _ _ body) (tail-spine body))
-          ((TLetRec _ body) (tail-spine body))
+          ((TLetRec bindings body)
+           (list-append (loop (:for (Tuple n _ _ v) bindings)
+                              (:when (base-is? "loopstep" n))
+                              (:when-let (TLambda _ inner) (typed-node v))
+                              (:subloop)
+                              (:for x (tail-spine inner))
+                              (:acc out (listing x))
+                          => out)
+                        (tail-spine body)))
           ((TIf _ t f) (list-append (tail-spine t) (tail-spine f)))
           ((TMatch _ clauses)
            {listing x (:for c clauses) (:subloop) (:for x (tail-spine (record-ref c body)))})
@@ -284,19 +354,63 @@
 ;; The consumer
 ;; ---------------------------------------------------------------------------
 
+;; What a level does before it steps the fused cursor.
+;; - `HeadTests`: an `or` chain of end tests.
+;; - `HeadBinds`: a node that binds names around the rest of the iteration: the
+;;   step of another `:for`, whose `None` ends the level, or a `let`. With its
+;;   names and their types, and the node made again from an exit and a rest.
+(type (: Head (Union (: HeadTests TypedExpr)
+                     (: HeadBinds (Tuple TypedExpr
+                                         (List (Tuple Symbol HMType))
+                                         (-> TypedExpr TypedExpr TypedExpr))))))
+
+;; The names that `heads` bind.
+(: (-> (List Head) (List (Tuple Symbol HMType))))
+(defun (head-names heads)
+  {listing n (:for h heads) (:when-let (HeadBinds (Tuple _ names _)) h) (:subloop) (:for n names)})
+
+;; What `heads` evaluate.
+(: (-> (List Head) (List TypedExpr)))
+(defun (head-exprs heads)
+  {listing (match h
+             ((HeadTests t) t)
+             ((HeadBinds (Tuple e _ _)) e))
+           (:for h heads)})
+
+;; `rest` after `heads`, which leave by `exit`.
+(: (-> (List Head) TypedExpr TypedExpr TypedExpr))
+(defun (after-heads heads exit rest)
+  (loop (:for h (list-reverse heads))
+        (:acc out (folding rest
+                           (match h
+                             ((HeadTests t) (typed (typed-type out) (typed-range t) (TIf t exit out)))
+                             ((HeadBinds (Tuple _ _ make)) (make exit out)))))
+    => out))
+
+;; `t` before `heads`: one more test of the chain that they begin with, or a
+;; chain of its own.
+(: (-> TypedExpr (List Head) (List Head)))
+(defun (with-test t heads)
+  (match heads
+    ((Cons (HeadTests ts) rest)
+     (def always (typed bool-type (typed-range t) (TBool #t)))
+     (Cons (HeadTests (typed bool-type (typed-range t) (TIf t always ts))) rest))
+    (_ (Cons (HeadTests t) heads))))
+
 ;; A one-level `(loop (:for e S) ...)`, as loop desugaring and
 ;; letrecification leave it.
 ;; - `seq-name`: the `loopseq` the source is bound to.
 ;; - `level`: the `looplevel` member, which every jump calls; `cursor` is its
-;;   `loopcur` parameter.
-;; - `withs`, `accs`: its `:with` and accumulator slots, in parameter order.
-;;   `starts`: their initial values.
+;;   `loopcur` parameter, at `cursor-at` among the parameters.
+;; - `withs`, `accs`: its other slots, in parameter order: the cursors of its
+;;   other `:for`s and its `:with`s, then its accumulators. `starts`: their
+;;   initial values.
 ;; - `exit-call`: the call of the `loopexit` finish at exhaustion, on the
 ;;   slots' names.
-;; - `pre-tests`, `post-tests`: the level's other end tests before and after
-;;   its `:for`, as one `or` chain each. A pre-test runs before the producer
-;;   resumes; a post-test after the yielded expression and before the
-;;   element is bound.
+;; - `before`: what the level does before the step of its cursor: end tests and
+;;   the steps of the `:for`s in front. It runs before the producer resumes.
+;; - `post-tests`: the end tests right after the step, as one `or` chain, which
+;;   may read the element.
 ;; - `wrap-withs`: puts the tuple-pattern `:with` destructuring around an
 ;;   expression.
 ;; - `elem-bind`: the binding of the element (`let` or `let-tuple`) around
@@ -305,15 +419,27 @@
 (type (: Consumer (Record (: seq-name Symbol)
                           (: level Symbol)
                           (: cursor Symbol)
+                          (: cursor-at int)
                           (: withs (List Symbol))
                           (: accs (List Symbol))
                           (: starts (List TypedExpr))
                           (: exit-call TypedExpr)
-                          (: pre-tests (Option TypedExpr))
+                          (: before (List Head))
                           (: post-tests (Option TypedExpr))
                           (: wrap-withs (-> TypedExpr TypedExpr))
                           (: elem-bind TypedExpr)
                           (: group TypedExpr))))
+
+;; The step of a `:for` in a level, as `iterable-step` is matched on.
+;; - `scrut`: the step; `none-clause`, `some-clause`: the clauses for its end
+;;   and for an element.
+;; - `elem`, `next`: the names of the element and the next cursor, with types.
+(type (: Step (Record (: scrut TypedExpr)
+                      (: none-clause TMatchClause)
+                      (: some-clause TMatchClause)
+                      (: elem (Tuple Symbol HMType))
+                      (: next (Tuple Symbol HMType))
+                      (: range SrcRange))))
 
 ;; The tests as one `(if t1 #t (if t2 #t t3))`, or `None` when there are none.
 (: (-> (List TypedExpr) (Option TypedExpr)))
@@ -336,9 +462,19 @@
   (def (Tuple lvl-name fun? _ value) lvl)
   (def n-accs (list-length (record-ref exit-fn params)))
   (match (Tuple (typed-node value) (typed-node entry))
-    ;; The member's parameters: the cursor, the `:with`s, then the
+    ;; The member's parameters: the cursors, the `:with`s, then the
     ;; accumulators, which are `loopexit`'s parameters.
-    ((Tuple (TLambda (Cons cur slots) member-body) (TApply callee (Cons _ starts) Nil))
+    ((Tuple (TLambda params member-body) (TApply callee args Nil))
+     #:when (and (= (list-length params) (list-length args))
+                 (= (count-of #(mentions? seq-name &) args) 1))
+     (def at
+       (loop (:for a args)
+             (:for i (up-from 0))
+             (:finish (mentions? seq-name a) i)
+         => -1))
+     (def cur (list-ref params at))
+     (def slots (without-nth params at))
+     (def starts (without-nth args at))
      (def n-withs (- (list-length slots) n-accs))
      (def withs (take-n slots n-withs))
      (def accs (drop-n slots n-withs))
@@ -346,12 +482,7 @@
                        (base-is? "looplevel" lvl-name)
                        (ident? lvl-name callee)
                        (base-is? "loopcur" cur)
-                       (= (list-length slots) (list-length starts))
-                       (>= n-withs 0)))
-             ;; A second cursor is a second `:for` at the same level.
-             (loop (:for w withs)
-                   (:acc hit (oring (base-is? "loopcur" w)))
-               => hit))
+                       (>= n-withs 0))))
          None
          (let ()
            ;; The tuple-pattern `:with` destructuring around the member body.
@@ -380,7 +511,7 @@
            ;; The level's `iterable-end` and guard stores in front of the exit.
            (defun (peel-ends e)
              (match (typed-node e)
-               ((TLet '_ #f _ v inner) #:when (end-of? cur v) (peel-ends inner))
+               ((TLet '_ #f _ v inner) #:when (or (end-of? cur v) (idle? v)) (peel-ends inner))
                (_
                 (match (guard-store e)
                   ((Some (Tuple _ inner)) (peel-ends inner))
@@ -396,11 +527,14 @@
              (match (typed-node e*)
                ((TIf t b rest) #:when (exits? b) (after-step rest (Cons t post)))
                (_ (Tuple (list-reverse post) e*))))
-           (defun (split e pre)
-             (def e* (peel-stores e))
-             (match (typed-node e*)
-               ((TIf t b rest) #:when (exits? b) (split rest (Cons t pre)))
+           ;; The step of a `:for`: what it matches on, its two clauses, and the
+           ;; names of the element and the next cursor.
+           (defun (step-of e)
+             (match (typed-node e)
                ((TMatch scrut (List none-clause some-clause))
+                #:when (and (none? (record-ref none-clause guard))
+                            (none? (record-ref some-clause guard))
+                            (exits? (record-ref none-clause body)))
                 (match (Tuple (record-ref (record-ref none-clause pattern) node)
                               (record-ref (record-ref some-clause pattern) node))
                   ((Tuple (TPConstruct 'None Nil) (TPConstruct 'Some (List item)))
@@ -408,44 +542,84 @@
                      ((TPTuple (List elem-pat next-pat))
                       (match (Tuple (record-ref elem-pat node) (record-ref next-pat node))
                         ((Tuple (TPIdent elem) (TPIdent next))
-                         #:when (and (mentions? cur scrut)
-                                     (none? (record-ref none-clause guard))
-                                     (none? (record-ref some-clause guard))
-                                     (exits? (record-ref none-clause body)))
+                         (Some (Step (scrut scrut)
+                                     (none-clause none-clause)
+                                     (some-clause some-clause)
+                                     (elem (Tuple elem (record-ref elem-pat type)))
+                                     (next (Tuple next (record-ref next-pat type)))
+                                     (range (record-ref elem-pat range)))))
+                        (_ None)))
+                     (_ None)))
+                  (_ None)))
+               (_ None)))
+           ;; The heads, the exhausted exit, the element's binding around the
+           ;; rest, and the tests after the step.
+           (: (-> TypedExpr (Option (Tuple (List Head) TypedExpr TypedExpr (List TypedExpr)))))
+           (defun (split e)
+             (def e* (peel-stores e))
+             (: (-> (-> (List Head) (List Head)) TypedExpr
+                    (Option (Tuple (List Head) TypedExpr TypedExpr (List TypedExpr)))))
+             (defun (behind add rest)
+               (option-map (fun (found)
+                             (def (Tuple heads exit-branch bind post) found)
+                             (Tuple (add heads) exit-branch bind post))
+                           (split rest)))
+             (match (typed-node e*)
+               ((TIf t b rest) #:when (exits? b) (behind #(with-test t &) rest))
+               ((TLet n #f fn v rest) #:when (not (= n '_))
+                (def (: make (-> TypedExpr TypedExpr TypedExpr))
+                  (fun (_ x) (record-set e* (type (typed-type x)) (node (TLet n #f fn v x)))))
+                (behind #(Cons (HeadBinds (Tuple v (list (Tuple n (typed-type v))) make)) &) rest))
+               (_
+                (match (step-of e*)
+                  (None None)
+                  ((Some st)
+                   (def some-clause (record-ref st some-clause))
+                   (def none-clause (record-ref st none-clause))
+                   (def scrut (record-ref st scrut))
+                   (def (Tuple next next-type) (record-ref st next))
+                   (def (Tuple elem elem-type) (record-ref st elem))
+                   (def pr (record-ref st range))
+                   (if (mentions? cur scrut)
+                       (let ()
                          (def renamed
                            (substitute next
-                                       (typed (record-ref next-pat type)
-                                              (record-ref next-pat range)
-                                              (TIdent cur '()))
+                                       (typed next-type pr (TIdent cur '()))
                                        (record-ref some-clause body)))
                          (def (Tuple post rest) (after-step renamed '()))
-                         (def elem-ref
-                           (typed (record-ref elem-pat type)
-                                  (record-ref elem-pat range)
-                                  (TIdent elem '())))
-                         (Some (Tuple (list-reverse pre)
+                         (def elem-ref (typed elem-type pr (TIdent elem '())))
+                         (Some (Tuple '()
                                       (record-ref none-clause body)
                                       (typed (typed-type rest)
                                              (typed-range rest)
                                              (TLet elem #f (no-params '()) elem-ref rest))
                                       post)))
-                        (_ None)))
-                     (_ None)))
-                  (_ None)))
-               (_ None)))
+                       (let ()
+                         (def (: make (-> TypedExpr TypedExpr TypedExpr))
+                           (fun (exit x)
+                             (record-set e* (type (typed-type x))
+                                            (node (TMatch scrut
+                                                          (list (record-set none-clause (body exit))
+                                                                (record-set some-clause
+                                                                            (body x))))))))
+                         (def names (list (record-ref st elem) (record-ref st next)))
+                         (behind #(Cons (HeadBinds (Tuple scrut names make)) &)
+                                 (record-ref some-clause body)))))))))
            (defun (cursor-test? t)
              (or (mentions? cur t) (mentions? seq-name t)))
-           (match (split core '())
-             ((Some (Tuple pre exit-branch elem-bind post)) #:when (not (any? cursor-test?
-                                                                              (list-append pre post)))
+           (match (split core)
+             ((Some (Tuple heads exit-branch elem-bind post))
+              #:when (and (exits? exit-branch)
+                          (not (any? cursor-test? (list-append (head-exprs heads) post))))
               (Some (Consumer (seq-name seq-name)
                               (level lvl-name)
                               (cursor cur)
+                              (cursor-at at)
                               (withs withs)
                               (accs accs)
                               (starts starts)
                               (exit-call (peel-ends exit-branch))
-                              (pre-tests (or-chain pre))
+                              (before heads)
                               (post-tests (or-chain post))
                               (wrap-withs wrap-withs)
                               (elem-bind elem-bind)
@@ -563,6 +737,22 @@
        (descend inner
                 exit-found
                 (fun (ex g) (wrap ex (record-set e (type (typed-type g)) (node (TIf cond ex g)))))))
+      ;; The first step of a `:for` in front of a seq that was fused into this
+      ;; producer. At its end it exits like the test above.
+      ((TMatch scrut (List end-clause some-clause))
+       #:when (and (none? (record-ref end-clause guard))
+                   (none? (record-ref some-clause guard))
+                   (match exit-found
+                     ((Some exit) (exits-to? exit (record-ref end-clause body)))
+                     (None #f)))
+       (descend (record-ref some-clause body)
+                exit-found
+                (fun (ex g)
+                  (wrap ex
+                        (record-set e (type (typed-type g))
+                                      (node (TMatch scrut
+                                                    (list (record-set end-clause (body ex))
+                                                          (record-set some-clause (body g))))))))))
       ;; The producer's loop guard. The fused group stays inside it. A `try`
       ;; the user wrote is not taken: its cleanup would run after the
       ;; consumer's finish.
@@ -623,7 +813,11 @@
   (def level (record-ref c level))
   (def cursor (record-ref c cursor))
   (def exit-call (record-ref c exit-call))
-  (def pre-tests (record-ref c pre-tests))
+  (def heads (record-ref c before))
+  (def heads-size
+    (loop (:for e (head-exprs heads))
+          (:acc n (summing (guard-free-size e)))
+      => n))
   (def post-tests (record-ref c post-tests))
   (def wrap-withs (record-ref c wrap-withs))
   (def elem-bind (record-ref c elem-bind))
@@ -665,7 +859,8 @@
              (loop (:for site tail-yield-sites)
                    (:acc hit (oring (match (typed-node site)
                                       ((TLet _ _ _ _ rest)
-                                       (> (* jump-count (guard-free-size rest)) rest-budget))
+                                       (> (* jump-count (+ heads-size (guard-free-size rest)))
+                                          rest-budget))
                                       (_ #f))))
                => hit))))
   (if (or (not (= yield-count (list-length tail-yield-sites)))
@@ -694,7 +889,16 @@
         ;; The producer's group returns the consumer's result: every call of a
         ;; member is typed so, and every call of its finish is the
         ;; consumer's finish.
-        (def members (record-ref p members))
+        (def steps
+          {listing n
+                   (:for b member-bodies)
+                   (:subloop)
+                   (:for x (tail-spine b))
+                   (:when-let (TLetRec bindings _) (typed-node x))
+                   (:subloop)
+                   (:for (Tuple n _ _ _) bindings)
+                   (:when (base-is? "loopstep" n))})
+        (def members (list-append steps (record-ref p members)))
         (def producer-exit (record-ref p exit-name))
         (defun (redirect e)
           (match (typed-node e)
@@ -708,16 +912,20 @@
                                             {listing (Tuple k (redirect v))
                                                      (:for (Tuple k v) kws)}))))
                (_ (map-children redirect e))))
+            ((TLetRec bindings body) #:when (any? #(list-contains? steps (binding-name &)) bindings)
+             (with-node e
+               (TLetRec {listing (Tuple n fun? fn (returning v)) (:for (Tuple n fun? fn v) bindings)}
+                        (redirect body))))
             (_ (map-children redirect e))))
+        ;; A member declared to return the consumer's result.
+        (defun (returning v)
+          (def v* (redirect v))
+          (record-set v* (type (match (typed-type v)
+                                 ((TFun args _ eff _) (tfun args result-type eff))
+                                 (t t)))))
         (def group*
           (match (record-ref (record-ref p group) node)
             ((TLetRec bindings entry)
-             ;; Each member declared to return the consumer's result.
-             (defun (returning v)
-               (def v* (redirect v))
-               (record-set v* (type (match (typed-type v)
-                                      ((TFun args _ eff _) (tfun args result-type eff))
-                                      (t t)))))
              (def bindings*
                {listing (Tuple n fun? fn (returning v)) (:for (Tuple n fun? fn v) bindings)})
              (retype (with-node (record-ref p group) (TLetRec bindings* (redirect entry)))))
@@ -740,26 +948,48 @@
                                   r
                                   (TLet slot #f (no-params '()) (typed t r (TIdent cell '())) out))))
                   => out))
-              ;; The pre-tests on the slots' current values, ahead of
-              ;; `resume`, which pulls the next element. One that holds ends
-              ;; the loop by `exit`.
+              ;; The heads on the slots' current values, ahead of `resume`,
+              ;; which pulls the next element. They end the loop by `exit`.
               (defun (before-pulling exit resume)
-                (match pre-tests
-                  (None resume)
-                  ((Some t)
-                   (read-slots (wrap-withs (typed (typed-type resume) r (TIf t exit resume)))))))
+                (if (list-empty? heads)
+                    resume
+                    (read-slots (wrap-withs (after-heads heads exit resume)))))
+              ;; The names the heads bind, those that the iteration reads. Each
+              ;; is kept in a cell while the producer finds its element.
+              (def held
+                {listing (Tuple n (gensym (string-append (base-name (symbol->string n)) "_held")) t)
+                         (:for (Tuple n t) (head-names heads))
+                         (:when (or (mentions? n k1)
+                                    (match post-tests
+                                      ((Some p) (mentions? n p))
+                                      (None #f))))})
+              (defun (ref n t)
+                (typed t r (TIdent n '())))
+              (defun (hold rest)
+                (stores r
+                        {listing cell (:for (Tuple _ cell _) held)}
+                        {listing (ref n t) (:for (Tuple n _ t) held)}
+                        rest))
+              (defun (read-held body)
+                (loop (:for (Tuple n cell t) (list-reverse held))
+                      (:acc out (folding body
+                                         (typed (typed-type out)
+                                                r
+                                                (TLet n #f (no-params '()) (ref cell t) out))))
+                  => out))
               ;; Where the consumer stops early it ended its cursor. Fused,
               ;; the call of the `loopends` around the yield ends the
               ;; producer's cursors. A yield without one does not fuse.
               (def missing-ends (make-box #f))
-              (def needs-ends? (or (some? pre-tests) (some? post-tests) (mentions? cursor k1)))
+              (def needs-ends?
+                (or (not (list-empty? heads)) (some? post-tests) (mentions? cursor k1)))
               (defun (ends-to-call call e)
                 (: (-> TypedExpr TypedExpr))
                 (defun (go x)
                   (if (end-of? cursor x) call (map-children go x)))
                 (go e))
               ;; The consumer's body for one element: the cells read, the
-              ;; yielded expression, the post-tests, the element bound, and
+              ;; yielded expression bound to the element, the post-tests, and
               ;; every jump a store and the producer's continuation `rest`.
               ;; Freshened per yield.
               (defun (per-site ends x rest)
@@ -788,9 +1018,9 @@
                 (def n-cells (list-length cells))
                 (defun (jump-args e)
                   (match (typed-node e)
-                    ((TApply callee (Cons _ slot-args) Nil)
-                     (if (and (ident? level callee) (= (list-length slot-args) n-cells))
-                         (Some slot-args)
+                    ((TApply callee args Nil)
+                     (if (and (ident? level callee) (= (list-length args) (+ n-cells 1)))
+                         (Some (without-nth args (record-ref c cursor-at)))
                          None))
                     (_ None)))
                 (defun (as-stores e)
@@ -799,25 +1029,16 @@
                      (stores r
                              cells
                              {listing (as-stores a) (:for a slot-args)}
-                             (before-pulling exit-ending rest)))
+                             (before-pulling exit-ending (hold rest))))
                     (None (map-children as-stores e))))
                 (def iteration (retype (as-stores body)))
                 (def tested
-                  (match post-tests
-                    (None (rebind-elem x iteration))
-                    ((Some t)
-                     (def held (gensym "elem"))
-                     (def held-ref (typed (typed-type x) (typed-range x) (TIdent held '())))
-                     (typed (typed-type iteration)
-                            r
-                            (TLet held
-                                  #f
-                                  (no-params '())
-                                  x
-                                  (typed (typed-type iteration)
-                                         r
-                                         (TIf t exit-ending (rebind-elem held-ref iteration))))))))
-                (fst (freshen-typed '() (read-slots (wrap-withs tested)))))
+                  (rebind-elem x
+                               (match post-tests
+                                 (None iteration)
+                                 ((Some t)
+                                  (typed (typed-type iteration) r (TIf t exit-ending iteration))))))
+                (fst (freshen-typed '() (read-slots (wrap-withs (read-held tested))))))
               ;; The yields replaced, innermost first. `ends` is the innermost
               ;; `loopends` around `e`.
               (defun (replace-yields ends e)
@@ -846,16 +1067,22 @@
                   None
                   (let ()
                     ;; The cells, then the producer's prologue around the
-                    ;; group. The pre-tests run on the start values before
+                    ;; group. The heads run on the start values before
                     ;; the prologue.
+                    (def pulled ((record-ref p rebuild) exit-on-cells fused-group))
                     (def producer*
-                      (match pre-tests
-                        (None ((record-ref p rebuild) exit-on-cells fused-group))
-                        ((Some _)
-                         (fst (freshen-typed '()
-                                             (before-pulling
-                                              exit-call
-                                              ((record-ref p rebuild) exit-on-cells fused-group)))))))
+                      (if (list-empty? heads)
+                          pulled
+                          (fst (freshen-typed
+                                '()
+                                (before-pulling
+                                 exit-call
+                                 (loop (:for (Tuple n cell t) (list-reverse held))
+                                       (:acc out (folding pulled
+                                                          (typed (typed-type out)
+                                                                 r
+                                                                 (TLetMutable cell (ref n t) out))))
+                                   => out))))))
                     (Some
                      (loop (:for (Tuple cell start)
                                  (list-reverse {listing (Tuple cell start)
@@ -864,6 +1091,329 @@
                            (:acc out (folding producer*
                                               (typed result-type r (TLetMutable cell start out))))
                        => out)))))))))
+
+;; ---------------------------------------------------------------------------
+;; A seq beside other `:for`s
+;; ---------------------------------------------------------------------------
+
+;; A producer that can be stepped: walked a stretch at a time, from one element
+;; to the next, with its position in variables of the consumer.
+;; - `prologue`: its bindings, to go around the consumer's loop.
+;; - `member`, `fn`, `params`, `param-types`, `starts`: its one level, whose
+;;   parameters are the position, and where it starts.
+;; - `body`: the level's body.
+;; - `exit-name`: the finish it calls at its end.
+(type (: Stepper (Record (: prologue (-> TypedExpr TypedExpr))
+                         (: member Symbol)
+                         (: fn LocalFun)
+                         (: params (List Symbol))
+                         (: param-types (List HMType))
+                         (: starts (List TypedExpr))
+                         (: body TypedExpr)
+                         (: exit-name Symbol))))
+
+;; `(when #f unit)`: nothing.
+(: (-> SrcRange TypedExpr))
+(defun (nothing r)
+  (typed unit-type r (TWhen (typed bool-type r (TBool #f)) (typed unit-type r (TTupleMake '())) #f)))
+
+;; The body of a level whose walk ends nothing, without its `loopends` and the
+;; calls of it.
+(: (-> TypedExpr TypedExpr))
+(defun (without-ends body)
+  (match (ends-marker body)
+    (None body)
+    ((Some m)
+     (: (-> TypedExpr TypedExpr))
+     (defun (go x)
+       (match (typed-node x)
+         ((TApply callee Nil Nil) #:when (ident? (record-ref m name) callee)
+          (nothing (typed-range x)))
+         (_ (map-children go x))))
+     (go (record-ref m body)))))
+
+;; Whether evaluating `e` when the consumer's loop starts, and not at the seq's
+;; first element, can make no difference.
+;; - `cells`: the producer's own variables.
+(: (-> Facts (List Symbol) TypedExpr bool))
+(defun (steady? facts cells e)
+  (: (-> TypedExpr bool))
+  (defun (go x)
+    (match (typed-node x)
+      ((or (TInt _) (TBool _) (TString _) (TChar _)) #t)
+      ((TIdent n _) (and (not ((record-ref facts changes?) n)) (not (list-contains? cells n))))
+      ((TTupleMake items) (all? go items))
+      ((TRecordMake fields) {anding (go v) : ((Tuple _ v) fields)})
+      ((TGetField r f) (and (not ((record-ref facts field-changes?) (typed-type r) f)) (go r)))
+      ((TApply callee args Nil)
+       (and (or ((record-ref facts cheap?) x)
+                (match (Tuple (typed-node callee) (typed-type x))
+                  ;; The start of a walk over a `Vec`, which cannot change.
+                  ((Tuple (TIdent f _) (TCon t _ _))
+                   (and (= (symbol->string f) "vec-cursor") (= (symbol->string t) "VecCursor")))
+                  (_ #f)))
+            (all? go args)))
+      (_ #f)))
+  (go e))
+
+;; `producer-body` as a `Stepper`, or `None`: it has one level, whose walk ends
+;; and cleans up nothing, one yield, and only the next position to work out after
+;; it.
+(: (-> Facts TypedExpr (Option Stepper)))
+(defun (stepper-of facts producer-body)
+  (def fresh (fst (freshen-typed '() producer-body)))
+  (def/mutable cells (: '() (List Symbol)))
+  (: (-> TypedExpr (Option Symbol) (-> TypedExpr TypedExpr) (Option Stepper)))
+  (defun (descend e exit-found wrap)
+    (match (typed-node e)
+      ((TLet n #t fn v inner)
+       #:when (and (base-is? "loopexit" n) (none? exit-found) (trivial-exit? n fn v))
+       (descend inner (Some n) wrap))
+      ((TLet n #f fn v inner) #:when (steady? facts cells v)
+       (descend inner exit-found (fun (x)
+                                   (wrap (record-set e (type (typed-type x))
+                                                       (node (TLet n #f fn v x)))))))
+      ((TLetMutable cell _ inner) #:when (or (guard-cell? cell) (yield-flag? cell))
+       (option-map #(record-set & (body (without-stores cell (record-ref & body))))
+                   (descend inner exit-found wrap)))
+      ((TLetMutable cell v inner) #:when (steady? facts cells v)
+       (set! cells (Cons cell cells))
+       (descend inner exit-found (fun (x)
+                                   (wrap (record-set e (type (typed-type x))
+                                                       (node (TLetMutable cell v x)))))))
+      ((TTryFinally inner cleanup) #:when (and (reads-guard-cell? cleanup)
+                                               (idle-cleanup? (fun (_) #f) cleanup))
+       (descend inner exit-found wrap))
+      ((TLetRec bindings entry)
+       (def levels {listing b (:for b bindings) (:when (not (base-is? "loopexit" (binding-name b))))})
+       (def exits {listing b (:for b bindings) (:when (base-is? "loopexit" (binding-name b)))})
+       (def exit-name
+         (match (Tuple exit-found exits)
+           ((Tuple (Some n) Nil) (Some n))
+           ((Tuple None (List (Tuple n _ fn v))) #:when (trivial-exit? n fn v) (Some n))
+           (_ None)))
+       (match (Tuple exit-name levels (typed-node entry))
+         ((Tuple (Some exit) (List (Tuple member #t fn value)) (TApply callee starts Nil))
+          #:when (and (base-is? "looplevel" member)
+                      (ident? member callee)
+                      (all? #(steady? facts cells &) starts))
+          (match (Tuple (typed-node value) (typed-type value))
+            ((Tuple (TLambda params body) (TFun types _ _ _)) #:when (= (list-length params)
+                                                                        (list-length starts))
+             (Some (Stepper (prologue wrap)
+                            (member member)
+                            (fn fn)
+                            (params params)
+                            (param-types types)
+                            (starts starts)
+                            (body (without-ends body))
+                            (exit-name exit))))
+            (_ None)))
+         (_ None)))
+      (_ None)))
+  ;; Whether what follows the yield only stores and passes on the next position,
+  ;; so that it can as well run right after the element is made.
+  (: (-> Stepper TypedExpr bool))
+  (defun (moves-on? st rest)
+    (match (typed-node rest)
+      ((TLet '_ #f _ v inner)
+       (match (typed-node v)
+         ((TSet cell value)
+          (and (list-contains? cells cell) ((record-ref facts cheap?) value) (moves-on? st inner)))
+         (_ #f)))
+      ((TLet _ #f _ v inner) (and ((record-ref facts cheap?) v) (moves-on? st inner)))
+      ((TApply callee args Nil)
+       (and (ident? (record-ref st member) callee) (all? (record-ref facts cheap?) args)))
+      (_ #f)))
+  ;; A function in the body could read a cell after the store.
+  (: (-> TypedExpr bool))
+  (defun (keeps-cell? e)
+    (match (typed-node e)
+      ((or (TLambda _ _) (TSeq _) (TBjo _ _) (THoist _)) (any? #(mentions? & e) cells))
+      (_ (exists-child keeps-cell? e))))
+  (match (descend fresh None (fun (x) x))
+    (None None)
+    ((Some st)
+     (def body (record-ref st body))
+     (match {listing s (:for s (tail-spine body)) (:when (yield-statement? s))}
+       ((List site) #:when (and (= (own-yield-count body) 1) (not (keeps-cell? body)))
+        (match (typed-node site)
+          ((TLet _ _ _ _ rest) (if (moves-on? st rest) (Some st) None))
+          (_ None)))
+       (_ None)))))
+
+;; Steps a producer in the loop `rest`, which walks it by the name `seq-name`
+;; beside other `:for`s, or returns `None`.
+;; - The producer's position takes the place of the cursor among the level's
+;;   parameters.
+;; - The step of the cursor becomes the producer's own loop, from there to its
+;;   next element. Its yield goes on with the consumer's iteration, and its
+;;   finish ends the level.
+(: (-> Facts Symbol TypedExpr TypedExpr (Option TypedExpr)))
+(defun (step-beside facts seq-name producer-body rest)
+  ;; The level, with the guard cell of the cursor in `live`.
+  (: (-> TypedExpr (Tuple Symbol bool LocalFun TypedExpr) TypedExpr Stepper (Option TypedExpr)))
+  (defun (stepped group lvl entry st)
+    (def (Tuple level fun? fn value) lvl)
+    (def r (typed-range group))
+    (def result-type (typed-type group))
+    (match (Tuple (typed-node value) (typed-type value) (typed-node entry))
+      ((Tuple (TLambda params body) (TFun types ret eff rest-type) (TApply callee args Nil))
+       #:when (and fun?
+                   (base-is? "looplevel" level)
+                   (ident? level callee)
+                   (= (list-length params) (list-length args))
+                   (= (count-of #(mentions? seq-name &) args) 1)
+                   (> (count-of #(base-is? "loopcur" &) params) 1))
+       (def at
+         (loop (:for a args)
+               (:for i (up-from 0))
+               (:finish (mentions? seq-name a) i)
+           => -1))
+       (def cur (list-ref params at))
+       (def position (record-ref st params))
+       (def position-types (record-ref st param-types))
+       ;; `xs` with `ys` in the place of the cursor.
+       (def types*
+         (list-append (take-n types at) (list-append position-types (drop-n types (+ at 1)))))
+       (def level-type (tfun types* ret eff))
+       (defun (call-level ys zs)
+         (typed result-type
+                r
+                (TApply (typed level-type r (TIdent level '()))
+                        (list-append (take-n zs at) (list-append ys (drop-n zs (+ at 1))))
+                        '())))
+       (def found (make-box #f))
+       ;; The consumer's rest after the step, for an element `x` and the
+       ;; producer's own `onward`, which ends in its jump.
+       (defun (go-on-with some-body elem next x onward)
+         (def names {listing (gensym (base-name (symbol->string p))) (:for p position)})
+         (def refs {listing (typed t r (TIdent n '())) (:for n names) (:for t position-types)})
+         (defun (jumps e)
+           (match (typed-node e)
+             ((TApply callee args Nil) #:when (ident? level callee)
+              (call-level refs {listing (jumps a) (:for a args)}))
+             (_ (map-children jumps e))))
+         (def after (jumps (without-cursor next some-body)))
+         (defun (onto e)
+           (match (typed-node e)
+             ((TLet n #f fn v inner)
+              (def inner* (onto inner))
+              (record-set e (type (typed-type inner*)) (node (TLet n #f fn v inner*))))
+             ((TApply _ args Nil)
+              (loop (:for (Tuple n a) (list-reverse
+                                       {listing (Tuple n a) (:for n names) (:for a args)}))
+                    (:acc out (folding after (typed result-type r (TLet n #f (no-params '()) a out))))
+                => out))
+             (_ (fail "internal error: a stepped producer goes on with something else than a jump"))))
+         (def (Tuple name _) elem)
+         (typed result-type r (TLet name #f (no-params '()) x (onto onward))))
+       (defun (step-in e)
+         (match (typed-node e)
+           ((TMatch scrut (List none-clause some-clause)) #:when (mentions? cur scrut)
+            (match (Tuple (record-ref (record-ref none-clause pattern) node)
+                          (record-ref (record-ref some-clause pattern) node))
+              ((Tuple (TPConstruct 'None Nil) (TPConstruct 'Some (List item)))
+               (match (record-ref item node)
+                 ((TPTuple (List elem-pat next-pat))
+                  (match (Tuple (record-ref elem-pat node) (record-ref next-pat node))
+                    ((Tuple (TPIdent elem) (TPIdent next))
+                     (box-set! found #t)
+                     (own-loop (without-cursor cur (record-ref none-clause body))
+                               (record-ref some-clause body)
+                               (Tuple elem (record-ref elem-pat type))
+                               next))
+                    (_ e)))
+                 (_ e)))
+              (_ e)))
+           (_ (map-children step-in e))))
+       (def member (record-ref st member))
+       (def member* (gensym "loopstep"))
+       (def member-type (tfun position-types result-type eff))
+       (defun (call-member args)
+         (typed result-type r (TApply (typed member-type r (TIdent member* '())) args '())))
+       ;; The producer's loop, with `at-end` for its finish.
+       (defun (own-loop at-end some-body elem next)
+         (defun (walk e)
+           (match (typed-node e)
+             ((TLet '_ #f _ v onward)
+              (match (typed-node v)
+                ((TYield x) (go-on-with some-body elem next x onward))
+                (_ (map-children walk e))))
+             ((TApply callee args Nil) #:when (ident? member callee)
+              (call-member {listing (walk a) (:for a args)}))
+             ((TApply callee Nil Nil) #:when (ident? (record-ref st exit-name) callee)
+              (fst (freshen-typed '() at-end)))
+             (_ (map-children walk e))))
+         (def body* (retype (walk (record-ref st body))))
+         (def lambda (typed member-type r (TLambda position body*)))
+         (typed result-type
+                r
+                (TLetRec (list (Tuple member* #t (record-ref st fn) lambda))
+                         (call-member {listing (typed t r (TIdent n '()))
+                                               (:for n position)
+                                               (:for t position-types)}))))
+       ;; Nothing is left to end.
+       (defun (without-cursor c e)
+         (: (-> TypedExpr TypedExpr))
+         (defun (go x)
+           (if (end-of? c x) (nothing r) (map-children go x)))
+         (go e))
+       (def body* (retype (without-cursor cur (step-in body))))
+       (def params* (list-append (take-n params at) (list-append position (drop-n params (+ at 1)))))
+       (def fn* (if (list-empty? (record-ref fn params)) fn (record-set fn (params params*))))
+       (def value* (record-set value (type level-type) (node (TLambda params* body*))))
+       (if (and (box-ref found) (not (mentions? cur body*)))
+           (Some (with-node group
+                   (TLetRec (list (Tuple level fun? fn* value*))
+                            (call-level (record-ref st starts) args))))
+           None))
+      (_ None)))
+  ;; The guard cell that holds the cursor: the one a store gives `seq-name`.
+  (: (-> TypedExpr (Option Symbol)))
+  (defun (live-cell e)
+    (match (typed-node e)
+      ((TSet cell v) #:when (and (guard-cell? cell) (mentions? seq-name v)) (Some cell))
+      (_
+       (def found (make-box (: None (Option Symbol))))
+       (iter-children (fun (x)
+                        (when (none? (box-ref found))
+                          (box-set! found (live-cell x))))
+                      e)
+       (box-ref found))))
+  (: (-> Symbol TypedExpr TypedExpr))
+  (defun (without-cleanup cell e)
+    (match (typed-node e)
+      ((TMatch scrut _) #:when (ident? cell scrut) (nothing (typed-range e)))
+      (_ (map-children #(without-cleanup cell &) e))))
+  (: (-> TypedExpr Stepper (Option TypedExpr)))
+  (defun (descend x st)
+    (match (typed-node x)
+      ((TLet n #t fn v group) #:when (base-is? "loopexit" n)
+       (match (typed-node group)
+         ((TLetRec (List lvl) entry)
+          (option-map #(with-node x (TLet n #t fn v &)) (stepped group lvl entry st)))
+         (_ None)))
+      ((TLet n #f fn v body) (option-map #(with-node x (TLet n #f fn v &)) (descend body st)))
+      ((TLetMutable n v body) (option-map #(with-node x (TLetMutable n v &)) (descend body st)))
+      ((TTryFinally body cleanup) #:when (reads-guard-cell? cleanup)
+       (option-map #(with-node x (TTryFinally & cleanup)) (descend body st)))
+      (_ None)))
+  (: (-> Symbol TypedExpr TypedExpr))
+  (defun (without-cell cell e)
+    (match (typed-node e)
+      ((TLetMutable n _ body) #:when (= n cell) body)
+      (_ (map-children #(without-cell cell &) e))))
+  (match (stepper-of facts producer-body)
+    (None None)
+    ((Some st)
+     (match (live-cell rest)
+       (None None)
+       ((Some cell)
+        (match (descend (without-cell cell (without-cleanup cell (without-stores cell rest))) st)
+          ((Some loop*) #:when (not (or (mentions? seq-name loop*) (mentions? cell loop*)))
+           (Some ((record-ref st prologue) loop*)))
+          (_ None)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Finding the shape
@@ -875,8 +1425,8 @@
 ;;   cell and `try`, `loopexit`, and the single-member `letrec`.
 ;; - Any `let` bindings wrapping the `seq` literal (from spliced arguments) are
 ;;   preserved around the fused loop.
-(: (-> TypedExpr (Option TypedExpr)))
-(defun (try-fuse e)
+(: (-> Facts TypedExpr (Option TypedExpr)))
+(defun (try-fuse facts e)
   (match (typed-node e)
     ((TLet seq-name #f _ source rest) #:when (base-is? "loopseq" seq-name)
      (defun (peel src wrap)
@@ -897,17 +1447,24 @@
                             (fuse c producer-body)))
                (None None)))
             (_ None)))
-         ((TLet n #f fn v body) #:when (base-is? "loopcol" n)
+         ;; What another `:for` walks, or a collector.
+         ((TLet n #f fn v body)
           (option-map #(with-node x (TLet n #f fn v &)) (descend body producer-body)))
          ;; The consumer's guard: its cursor is gone, and the producer's
          ;; guard ends what is live.
          ((TLetMutable cell _ body) #:when (guard-cell? cell)
           (option-map #(without-stores cell &) (descend body producer-body)))
          ((TLetMutable flag _ body) #:when (yield-flag? flag) (descend body producer-body))
-         ((TTryFinally body cleanup) #:when (reads-guard-cell? cleanup) (descend body producer-body))
+         ((TTryFinally body cleanup) #:when (and (reads-guard-cell? cleanup)
+                                                 (idle-cleanup? ends-enumerator? cleanup))
+          (descend body producer-body))
          (_ None)))
      (match (peel source (fun (x) x))
-       ((Some (Tuple producer-body wrap)) (option-map wrap (descend rest producer-body)))
+       ((Some (Tuple producer-body wrap))
+        (option-map wrap
+                    (match (descend rest producer-body)
+                      (None (step-beside facts seq-name producer-body rest))
+                      (found found))))
        (None None)))
     (_ None)))
 
@@ -936,10 +1493,10 @@
     (_ e*)))
 
 ;; Fuses every loop over a `seq` literal in `e`, bottom-up.
-(: (-> TypedExpr TypedExpr))
-(defun (fuse-expr e)
-  (def e* (map-children fuse-expr e))
-  (match (try-fuse e*)
+(: (-> Facts TypedExpr TypedExpr))
+(defun (fuse-expr facts e)
+  (def e* (map-children #(fuse-expr facts &) e))
+  (match (try-fuse facts e*)
     ((Some fused) fused)
     (None e*)))
 
@@ -965,11 +1522,11 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Fuses loops over `seq` literals across `decls` and removes `loopends` bindings.
-(: (-> (List TDecl) (List TDecl)))
-(defun (seq-fusion decls)
+(: (-> Facts (List TDecl) (List TDecl)))
+(defun (seq-fusion facts decls)
   (match (get-environment-variable "BJOLANG_NO_FUSION")
     ((Some _) {listing (map-decl inline-ends d) (:for d decls)})
     (None
      (def propagated {listing (map-decl propagate d) (:for d decls)})
-     (def fused {listing (map-decl fuse-expr d) (:for d propagated)})
+     (def fused {listing (map-decl #(fuse-expr facts &) d) (:for d propagated)})
      {listing (map-decl inline-ends d) (:for d fused)})))
