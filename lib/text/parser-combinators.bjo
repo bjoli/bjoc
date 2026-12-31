@@ -14,21 +14,16 @@
 ;;
 ;; Parser combinators, after FParsec.
 ;;
-;; A parser is a function from a mutable State to a Reply, and it advances the
-;; state in place. A parser that fails may therefore have consumed input, and
-;; whether it did is what the rest of the design is built on:
+;; A parser is a function from a mutable State to a (Result Failure %a) that
+;; advances the state in place.
 ;;
-;;   - (por p q) runs q only when p failed without consuming anything, so an
-;;     error deep inside p is reported where it happened rather than being
-;;     replaced by whatever q has to say.
-;;   - (attempt p) restores the position on failure, which is how a grammar
-;;     asks for the backtracking por does not do by itself.
-;;   - pstring, pint and pdouble restore the position themselves when they
-;;     fail, so (por (pstring "hello") (pstring "world")) needs no attempt.
-;;
-;; An error carries a position and a list of expectations. Two errors at the
-;; same position merge, which is what turns the choice above into
-;; "Expecting: 'hello' or 'world'".
+;; - (por p q) runs q only when p failed without consuming input.
+;; - (attempt p) restores the position on failure to enable backtracking.
+;; - pstring, pint, and pdouble do not advance the position on failure, so
+;;   choices between them need no attempt.
+;; - Failure is a 1-byte opaque sentinel; error position and expectations live
+;;   on State. run-parser runs with error collection disabled on pass 1 and
+;;   re-runs once with error collection enabled only if the parse fails.
 
 (export
   ;; types
@@ -38,10 +33,10 @@
   ;; primitives
   preturn pzero pfail pbind pmap pright pleft pboth ppipe2 ppipe3 psequence
   ;; choice, backtracking, errors
-  por choice attempt look-ahead followed-by not-followed-by plabel pposition
+  por choice pdispatch pdispatch/or attempt look-ahead followed-by not-followed-by plabel pposition
   ;; characters and strings
   satisfy any-char pchar pchar/ci any-of none-of pstring pstring/ci
-  many-satisfy many-satisfy1 many-chars many-chars1
+  many-satisfy many-satisfy1 many-any-of many-any-of1 many-none-of many-none-of1 many-chars many-chars1
   spaces spaces1 pnewline letter digit alphanumeric eof
   ;; repetition
   many many1 skip-many skip-many1 many-fold many-till prepeat
@@ -57,146 +52,145 @@
 
 (:doc #:file "parser-combinators.bjodoc")
 
+(import/class
+  ((SearchValues %a) (: System.Buffers.SearchValues)))
+
+(import/extern
+  (utf8-span                   (: BjoString.Utf8String.AsSpan (-> string (RoSpan byte)) #:no-raise))
+  (utf8-byte-length            (: BjoString.Utf8String.ByteLength (-> string int) #:get #:no-raise))
+  (utf8-substring              (: BjoString.Utf8String.SubstringBytes (-> string int int string) #:no-raise))
+  (char-from-valid             (: Bjolang.Runtime.BjoChar.FromValid (-> uint char) #:no-raise))
+  (sv-create                   (: System.Buffers.SearchValues.Create (-> (RoSpan byte) (SearchValues byte)) #:no-raise))
+  (span-index-of-byte          (: System.MemoryExtensions.IndexOf (-> (RoSpan byte) byte int) #:no-raise))
+  (span-index-of-any2          (: System.MemoryExtensions.IndexOfAny (-> (RoSpan byte) byte byte int) #:no-raise))
+  (span-index-of-any3          (: System.MemoryExtensions.IndexOfAny (-> (RoSpan byte) byte byte byte int) #:no-raise))
+  (span-index-of-any-sv        (: System.MemoryExtensions.IndexOfAny (-> (RoSpan byte) (SearchValues byte) int) #:no-raise))
+  (span-index-of-any-except1   (: System.MemoryExtensions.IndexOfAnyExcept (-> (RoSpan byte) byte int) #:no-raise))
+  (span-index-of-any-except2   (: System.MemoryExtensions.IndexOfAnyExcept (-> (RoSpan byte) byte byte int) #:no-raise))
+  (span-index-of-any-except3   (: System.MemoryExtensions.IndexOfAnyExcept (-> (RoSpan byte) byte byte byte int) #:no-raise))
+  (span-index-of-any-except-sv (: System.MemoryExtensions.IndexOfAnyExcept (-> (RoSpan byte) (SearchValues byte) int) #:no-raise)))
+
 ;; ---------------------------------------------------------------------------
-;; The state
+;; UTF-8 byte helpers
 ;; ---------------------------------------------------------------------------
-;; The cursor is where the parser is. The line and the start of it are carried
-;; along so that a position costs a walk of the current line rather than of
-;; everything before it.
 
-(type (: State (Record (: text string)
-                       (: pos StringCursor #:mutable)
-                       (: line int #:mutable)
-                       (: line-start StringCursor #:mutable))))
-
-;; What a backtracking combinator saves. A struct, so saving one is a read of
-;; three fields and no allocation. The fields are named apart from State's so
-;; that a (record-ref st pos) resolves without the state having been pinned to
-;; a type first.
-(type (: Mark (Struct (: cursor StringCursor)
-                      (: row int)
-                      (: row-start StringCursor))))
-
-(type (: Position (Struct (: line int)
-                          (: column int))))
-
-(: make-state (-> string State))
-(defun (make-state text)
-  (State (text text)
-         (pos (string-cursor-start text))
-         (line 1)
-         (line-start (string-cursor-start text))))
-
-(: mark (-> State Mark))
-(defun (mark st)
-  (Mark (cursor (record-ref st pos))
-        (row (record-ref st line))
-        (row-start (record-ref st line-start))))
-
-(: reset! (-> State Mark void))
-(defun (reset! st m)
-  (record-set! st (pos (struct-ref m cursor))
-                  (line (struct-ref m row))
-                  (line-start (struct-ref m row-start))))
-
-;; Whether anything has been consumed since the mark was taken.
-(: moved? (-> State Mark bool))
-(defun (moved? st m)
-  (not (string-cursor=? (record-ref st pos) (struct-ref m cursor))))
-
-(: at-end? (-> State bool))
-(defun (at-end? st)
-  (string-cursor-end? (record-ref st text) (record-ref st pos)))
-
-;; Steps over the character at the cursor. A line ends at the newline whether
-;; or not a return came before it, so a lone #\return counts as no line.
-(: advance! (-> State char StringCursor void))
-(defun (advance! st c next)
+;; Decodes a multi-byte UTF-8 sequence starting at `i` with lead byte `b0` (>= 128).
+;; Valid UTF-8 is guaranteed by `string`.
+(: decode-non-ascii (-> (RoSpan byte) int int (Tuple char int)))
+(defun (decode-non-ascii span i b0)
+  (def c1 (bitwise-and (cast int (ro-span-ref span (+ i 1))) 63))
   (cond
-    ((char=? c #\newline)
-     (record-set! st (pos next) (line (+ 1 (record-ref st line))) (line-start next)))
-    (else (record-set! st (pos next)))))
-
-;; Consumes characters while they satisfy pred, and answers how many.
-(: skip-while! (-> State (-> char bool) int))
-(defun (skip-while! st pred)
-  (def text (record-ref st text))
-  (let go ((n 0))
-    (cond
-      ((at-end? st) n)
-      (else
-       (def (Tuple c next) (string-cursor-ref+next text (record-ref st pos)))
-       (cond
-         ((pred c)
-          (advance! st c next)
-          (go (+ n 1)))
-         (else n))))))
-
-;; Consumes one particular character, and answers whether it was there.
-(: skip-char! (-> State char bool))
-(defun (skip-char! st c)
-  (cond
-    ((at-end? st) #f)
+    ((< b0 224)
+     (Tuple (char-from-valid (cast uint (bitwise-ior (shift-left (bitwise-and b0 31) 6) c1))) (+ i 2)))
     (else
-     (def (Tuple got next) (string-cursor-ref+next (record-ref st text) (record-ref st pos)))
+     (def c2 (bitwise-ior (shift-left c1 6) (bitwise-and (cast int (ro-span-ref span (+ i 2))) 63)))
      (cond
-       ((char=? got c)
-        (advance! st got next)
-        #t)
-       (else #f)))))
+       ((< b0 240)
+        (Tuple (char-from-valid (cast uint (bitwise-ior (shift-left (bitwise-and b0 15) 12) c2))) (+ i 3)))
+       (else
+        (def c3 (bitwise-ior (shift-left c2 6) (bitwise-and (cast int (ro-span-ref span (+ i 3))) 63)))
+        (Tuple (char-from-valid (cast uint (bitwise-ior (shift-left (bitwise-and b0 7) 18) c3))) (+ i 4)))))))
 
-(: state-position (-> State Position))
-(defun (state-position st)
-  (Position (line (record-ref st line))
-            (column (column-of (record-ref st text) (record-ref st line-start) (record-ref st pos)))))
+;; Decodes the UTF-8 character at byte offset `i` (< len) and returns (Tuple char next-offset).
+(: decode-char (-> (RoSpan byte) int (Tuple char int)) #:inline)
+(defun (decode-char span i)
+  (def b0 (cast int (ro-span-ref span i)))
+  (if (< b0 128)
+      (Tuple (char-from-valid (cast uint b0)) (+ i 1))
+      (decode-non-ascii span i b0)))
 
-;; Returns the 1-based column of `pos` from `line-start` without copying.
-(: column-of (-> string StringCursor StringCursor int))
-(defun (column-of text line-start pos)
-  (+ 1 (slice-count (string-slice text #:from line-start #:to pos))))
+;; Converts a valid UTF-8 boundary byte offset into a StringCursor.
+(: byte-offset->cursor (-> string int StringCursor))
+(defun (byte-offset->cursor text offset)
+  (slice-cursor-start (string-slice-bytes text offset 0)))
+
+;; Scans `text` up to byte offset `target` to compute 1-based line number and
+;; the byte offset of that line's start. Only called by `state-position` and
+;; error reporting.
+(: line-and-start (-> string int (Tuple int int)))
+(defun (line-and-start text target)
+  (def span (utf8-span text))
+  (let go ((i 0)
+           (line 1)
+           (line-start 0))
+    (cond
+      ((>= i target) (Tuple line line-start))
+      ((= (ro-span-ref span i) (cast byte 10))
+       (go (+ i 1) (+ line 1) (+ i 1)))
+      (else (go (+ i 1) line line-start)))))
 
 ;; ---------------------------------------------------------------------------
-;; Errors
+;; Errors and State
 ;; ---------------------------------------------------------------------------
 
 (type (: ErrorItem (Union (: Expected string)
                           (: Unexpected string)
                           (: ErrorMessage string))))
 
-;; Expectations combine as a tree rather than by copying lists. A merge at one
-;; position is a node, and the list is read back in order only when an error is
-;; printed, so merging costs no allocation.
+;; Expectations combine as a tree rather than copying lists; flattened only
+;; when formatting a ParseError.
 (type (: ErrorItems
          #:opaque
          (Union ItemsNone
                 (: ItemsLeaf (List ErrorItem))
                 (: ItemsBoth ErrorItems ErrorItems))))
 
-;; Nothing expected. What a failed choice starts from, and what an expectation
-;; from elsewhere merges cleanly with.
 (def no-items ItemsNone)
 
-;; What a parser hands back when it fails: only what cannot be recovered later,
-;; the position and the expectations. The source, the line and the line start
-;; are worked out once by `run-parser`, so a reply carries far less.
-(type (: Failure #:opaque
-         (Struct (: err-pos StringCursor)
-                 (: items ErrorItems))))
+;; Opaque 1-byte failure token so Result<Failure, T> carries no extra GC
+;; reference and stays small in registers. Detailed error position and items
+;; live on State when error collection is enabled.
+(type (: Failure #:opaque (Newtype byte)))
 
-;; The public error. Built by `run-parser`, so a user of a parser still gets a
-;; `ParseError` carrying the source and the line exactly as before.
+(: fail-token Failure)
+(def fail-token (Failure (cast byte 0)))
+
+;; Mutable parser state. `pos` is a UTF-8 byte offset on a scalar boundary.
+;; `err-pos` and `err-items` are populated only when `collect-errors` is #t.
+(type (: State #:opaque
+         (Record (: text string)
+                 (: pos int #:mutable)
+                 (: len int)
+                 (: collect-errors bool)
+                 (: err-pos int #:mutable)
+                 (: err-items ErrorItems #:mutable))))
+
+(type (: Position (Struct (: line int)
+                          (: column int))))
+
+;; Public parse error built by `run-parser`.
 (type (: ParseError (Struct (: source string)
                             (: err-pos StringCursor)
                             (: err-line int)
                             (: err-line-start StringCursor)
                             (: items ErrorItems))))
 
-(: failure-at (-> State ErrorItems Failure))
-(defun (failure-at st xs)
-  (Failure (err-pos (record-ref st pos)) (items xs)))
+(: make-state (-> string State))
+(defun (make-state text)
+  (State (text text)
+         (pos 0)
+         (len (utf8-byte-length text))
+         (collect-errors #f)
+         (err-pos 0)
+         (err-items no-items)))
 
-;; The item tree for a fixed expectation, built once when a parser is made
-;; rather than on every failure. A failing parser then allocates nothing.
+(: make-state/errors (-> string State))
+(defun (make-state/errors text)
+  (State (text text)
+         (pos 0)
+         (len (utf8-byte-length text))
+         (collect-errors #t)
+         (err-pos 0)
+         (err-items no-items)))
+
+;; Records a failure at `st`'s current position when error collection is active.
+(: fail! (-> State ErrorItems (Result Failure %a)) #:inline)
+(defun (fail! st xs)
+  (when (record-ref st collect-errors)
+    (record-set! st (err-pos (record-ref st pos)) (err-items xs)))
+  (Err fail-token))
+
+;; Prebuilt expectation leaves allocated once at parser construction time.
 (: expected-items (-> string ErrorItems))
 (defun (expected-items what)
   (ItemsLeaf (Cons (Expected what) Nil)))
@@ -205,7 +199,6 @@
 (defun (message-items msg)
   (ItemsLeaf (Cons (ErrorMessage msg) Nil)))
 
-;; Left to right, which is the order the expectations were reported in.
 (: items-flatten (-> ErrorItems (List ErrorItem)))
 (defun (items-flatten xs)
   (match xs
@@ -213,8 +206,6 @@
     ((ItemsLeaf l) l)
     ((ItemsBoth a b) (list-append (items-flatten a) (items-flatten b)))))
 
-;; A side that is empty is dropped, so a choice that failed with nothing to say
-;; does not stand in the way of one that did.
 (: items-merge (-> ErrorItems ErrorItems ErrorItems))
 (defun (items-merge a b)
   (match a
@@ -224,9 +215,66 @@
        (ItemsNone a)
        (_ (ItemsBoth a b))))))
 
-;; The character at a cursor, as a message names it. Used when printing an
-;; error, not while parsing: the error carries the position, so nothing on the
-;; parse path has to read the character to describe it.
+;; Merges an earlier failure `(prev-pos, prev-items)` with `st`'s current
+;; failure, storing the furthest error (or merged expectations on a tie) in `st`.
+(: merge-error! (-> State int ErrorItems void))
+(defun (merge-error! st prev-pos prev-items)
+  (def cur-pos (record-ref st err-pos))
+  (cond
+    ((< prev-pos cur-pos) unit)
+    ((> prev-pos cur-pos)
+     (record-set! st (err-pos prev-pos) (err-items prev-items)))
+    (else
+     (record-set! st (err-items (items-merge prev-items (record-ref st err-items)))))))
+
+(: state-position (-> State Position))
+(defun (state-position st)
+  (def text (record-ref st text))
+  (def pos (record-ref st pos))
+  (def (Tuple line line-start) (line-and-start text pos))
+  (Position (line line)
+            (column (+ 1 (slice-count (string-slice-bytes text line-start (- pos line-start)))))))
+
+;; Returns the 1-based column of `pos` from `line-start` without copying.
+(: column-of (-> string StringCursor StringCursor int))
+(defun (column-of text line-start pos)
+  (+ 1 (slice-count (string-slice text #:from line-start #:to pos))))
+
+;; Advances `st` while characters satisfy `pred`, returning the character count.
+(: skip-while! (-> State (-> char bool) int) #:inline)
+(defun (skip-while! st pred)
+  (def span (utf8-span (record-ref st text)))
+  (def len (ro-span-length span))
+  (def start (record-ref st pos))
+  (let go ((i start)
+           (n 0))
+    (cond
+      ((>= i len)
+       (when (not (= i start))
+         (record-set! st (pos i)))
+       n)
+      (else
+       (def b0 (cast int (ro-span-ref span i)))
+       (if (< b0 128)
+           (if (pred (char-from-valid (cast uint b0)))
+               (go (+ i 1) (+ n 1))
+               (let ()
+                 (when (not (= i start))
+                   (record-set! st (pos i)))
+                 n))
+           (let ()
+             (def (Tuple c next) (decode-non-ascii span i b0))
+             (if (pred c)
+                 (go next (+ n 1))
+                 (let ()
+                   (when (not (= i start))
+                     (record-set! st (pos i)))
+                   n))))))))
+
+;; ---------------------------------------------------------------------------
+;; Reporting
+;; ---------------------------------------------------------------------------
+
 (: found (-> string StringCursor string))
 (defun (found text cursor)
   (cond
@@ -245,24 +293,6 @@
 (defun (quoted s)
   (str "'" s "'"))
 
-;; The error that got further wins; two at the same place become one listing
-;; both expectations.
-(: error-merge (-> Failure Failure Failure))
-(defun (error-merge a b)
-  (def pa (record-ref a err-pos))
-  (def pb (record-ref b err-pos))
-  (cond
-    ((string-cursor<? pa pb) b)
-    ((string-cursor<? pb pa) a)
-    (else (Failure (err-pos pa) (items (items-merge (record-ref a items) (record-ref b items)))))))
-
-;; ---------------------------------------------------------------------------
-;; Reporting
-;; ---------------------------------------------------------------------------
-
-;; The items of one kind, in the order they were reported. `:when-let` is the
-;; whole of the selection: an item of another kind matches no pattern and the
-;; iteration is skipped.
 (: expected-strings (-> (List ErrorItem) (List string)))
 (defun (expected-strings xs)
   (unique {listing s (:for it xs) (:when-let (Expected s) it)}))
@@ -284,9 +314,6 @@
        ((= x y) #t)
        (else (member? x rest))))))
 
-;; `seen` carries the elements already passed, so the test is against what the
-;; iterations before this one saw rather than against what the accumulator has
-;; become — a collector is a builder and cannot be read back mid-loop.
 (: unique (-> (List string) (List string)))
 (defun (unique xs)
   (loop (:for x xs)
@@ -295,10 +322,7 @@
         (:acc out (listing x))
     => out))
 
-;; "a", "a or b", "a, b or c".
-;;
-;; `over-list` walks the tails, so what follows an element is in hand when the
-;; separator after it is chosen and the last two need no special case.
+;; Formats expectations as "a", "a or b", "a, b or c".
 (: or-join (-> (List string) string))
 (defun (or-join xs)
   (def sb (stringbuilder-empty))
@@ -340,9 +364,6 @@
     (None unit))
   (def items (items-flatten (record-ref e items)))
   (def expected (expected-strings items))
-  ;; The character at the error position is shown when the error also has
-  ;; expectations: a parser that only knows what it wanted still says what it
-  ;; found. An error carrying no expectation is printed as it was written.
   (def unexpected
     (if (list-empty? expected)
         (unexpected-strings items)
@@ -367,29 +388,28 @@
 
 (type (: (Parser %a) (-> State (Result Failure %a))))
 
-(: failure->error (-> Failure string ParseError))
-(defun (failure->error f text)
-  (let go ((sc (string-cursor-start text))
-           (line 1)
-           (line-start (string-cursor-start text)))
-    (cond
-      ((string-cursor=? sc (record-ref f err-pos))
-       (ParseError (source text)
-                   (err-pos sc)
-                   (err-line line)
-                   (err-line-start line-start)
-                   (items (record-ref f items))))
-      (else
-       (def (Tuple c next) (string-cursor-ref+next text sc))
-       (cond
-         ((char=? c #\newline) (go next (+ line 1) next))
-         (else (go next line line-start)))))))
+(: state-failure->error (-> State ParseError))
+(defun (state-failure->error st)
+  (def text (record-ref st text))
+  (def epos (record-ref st err-pos))
+  (def (Tuple line line-start) (line-and-start text epos))
+  (ParseError (source text)
+              (err-pos (byte-offset->cursor text epos))
+              (err-line line)
+              (err-line-start (byte-offset->cursor text line-start))
+              (items (record-ref st err-items))))
 
+;; Runs `p` on `text`. Pass 1 skips error-item construction; on failure, pass 2
+;; re-runs `p` once with error collection enabled to build the ParseError.
 (: run-parser (-> (Parser %a) string (Result ParseError %a)))
 (defun (run-parser p text)
   (match (p (make-state text))
     ((Ok v) (Ok v))
-    ((Err f) (Err (failure->error f text)))))
+    ((Err _)
+     (def st (make-state/errors text))
+     (match (p st)
+       ((Ok v) (Ok v))
+       ((Err _) (Err (state-failure->error st)))))))
 
 (: run-parser/message (-> (Parser %a) string (Result string %a)))
 (defun (run-parser/message p text)
@@ -403,108 +423,121 @@
 
 (: preturn (-> %a (Parser %a)))
 (defun (preturn v)
-  (fun (st) (Ok v)))
+  (fun (_) (Ok v)))
 
-;; Fails with nothing to say, which is what choice folds over and what an
-;; expectation from elsewhere merges cleanly with.
 (: pzero (Parser %a))
 (defun (pzero st)
-  (Err (failure-at st no-items)))
+  (fail! st no-items))
 
 (: pfail (-> string (Parser %a)))
 (defun (pfail msg)
   (def items (message-items msg))
-  (fun (st) (Err (failure-at st items))))
+  (fun (st) (fail! st items)))
 
 (: pbind (-> (Parser %a) (-> %a (Parser %b)) (Parser %b)))
 (defun (pbind p f)
   (fun (st)
     (match (p st)
       ((Ok v) ((f v) st))
-      ((Err e) (Err e)))))
+      ((Err _) (Err fail-token)))))
 
 (: pmap (-> (-> %a %b) (Parser %a) (Parser %b)))
 (defun (pmap f p)
   (fun (st)
     (match (p st)
       ((Ok v) (Ok (f v)))
-      ((Err e) (Err e)))))
+      ((Err _) (Err fail-token)))))
 
 (: ppipe2 (-> (Parser %a) (Parser %b) (-> %a %b %c) (Parser %c)))
 (defun (ppipe2 p q f)
   (fun (st)
     (match (p st)
-      ((Err e) (Err e))
+      ((Err _) (Err fail-token))
       ((Ok a)
        (match (q st)
-         ((Err e) (Err e))
+         ((Err _) (Err fail-token))
          ((Ok b) (Ok (f a b))))))))
 
 (: ppipe3 (-> (Parser %a) (Parser %b) (Parser %c) (-> %a %b %c %d) (Parser %d)))
 (defun (ppipe3 p q r f)
   (fun (st)
     (match (p st)
-      ((Err e) (Err e))
+      ((Err _) (Err fail-token))
       ((Ok a)
        (match (q st)
-         ((Err e) (Err e))
+         ((Err _) (Err fail-token))
          ((Ok b)
           (match (r st)
-            ((Err e) (Err e))
+            ((Err _) (Err fail-token))
             ((Ok c) (Ok (f a b c))))))))))
 
 (: pright (-> (Parser %a) (Parser %b) (Parser %b)))
 (defun (pright p q)
   (fun (st)
     (match (p st)
-      ((Err e) (Err e))
-      ((Ok _)
-       (match (q st)
-         ((Err e) (Err e))
-         ((Ok b) (Ok b)))))))
+      ((Err _) (Err fail-token))
+      ((Ok _) (q st)))))
 
 (: pleft (-> (Parser %a) (Parser %b) (Parser %a)))
 (defun (pleft p q)
   (fun (st)
     (match (p st)
-      ((Err e) (Err e))
+      ((Err _) (Err fail-token))
       ((Ok a)
        (match (q st)
-         ((Err e) (Err e))
+         ((Err _) (Err fail-token))
          ((Ok _) (Ok a)))))))
 
 (: pboth (-> (Parser %a) (Parser %b) (Parser (Tuple %a %b))))
 (defun (pboth p q)
   (fun (st)
     (match (p st)
-      ((Err e) (Err e))
+      ((Err _) (Err fail-token))
       ((Ok a)
        (match (q st)
-         ((Err e) (Err e))
+         ((Err _) (Err fail-token))
          ((Ok b) (Ok (Tuple a b))))))))
 
 (: between (-> (Parser %open) (Parser %close) (Parser %a) (Parser %a)))
 (defun (between popen pclose p)
-  (pright popen (pleft p pclose)))
+  (fun (st)
+    (match (popen st)
+      ((Err _) (Err fail-token))
+      ((Ok _)
+       (match (p st)
+         ((Err _) (Err fail-token))
+         ((Ok a)
+          (match (pclose st)
+            ((Err _) (Err fail-token))
+            ((Ok _) (Ok a)))))))))
 
-;; Every parser in turn, collecting what they answer.
-;;
-;; Written out rather than as a loop over ps: the first failure has to leave
-;; with its error, and `ret` may only stand as a statement or in tail position
-;; — not as the expression a collector accumulates.
+(: parsers->array (-> (List (Parser %a)) (Array (Parser %a))))
+(defun (parsers->array ps)
+  (def n (list-length ps))
+  (def arr (make-array n))
+  (let go ((i 0)
+           (rest ps))
+    (match rest
+      (Nil arr)
+      ((Cons p more)
+       (array-set! arr i p)
+       (go (+ i 1) more)))))
+
 (: psequence (-> (List (Parser %a)) (Parser (List %a))))
 (defun (psequence ps)
-  (fun (st)
-    (def b (listbuilder-empty))
-    (let go ((rest ps))
-      (match rest
-        (Nil (Ok (listbuilder->list b)))
-        ((Cons p more)
-         (match (p st)
-           ((Ok v)
-            (listbuilder-add! b v)
-            (go more))
-           ((Err e) (Err e))))))))
+  (def arr (parsers->array ps))
+  (if (= (array-length arr) 0)
+      (fun (_) (Ok Nil))
+      (fun (st)
+        (def b (listbuilder-empty))
+        (let go ((i 0))
+          (if (< i (array-length arr))
+              (match ((array-ref arr i) st)
+                ((Ok v)
+                 (listbuilder-add! b v)
+                 (go (+ i 1)))
+                ((Err _) (Err fail-token)))
+              (Ok (listbuilder->list b)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Choice and backtracking
@@ -513,90 +546,195 @@
 (: por (-> (Parser %a) (Parser %a) (Parser %a)))
 (defun (por p q)
   (fun (st)
-    (def m (mark st))
+    (def m (record-ref st pos))
     (match (p st)
       ((Ok v) (Ok v))
-      ((Err e1)
+      ((Err _)
        (cond
-         ((moved? st m) (Err e1))
-         (else
+         ((not (= (record-ref st pos) m)) (Err fail-token))
+         ((record-ref st collect-errors)
+          (def e1-pos (record-ref st err-pos))
+          (def e1-items (record-ref st err-items))
           (match (q st)
             ((Ok v) (Ok v))
-            ((Err e2) (Err (error-merge e1 e2))))))))))
+            ((Err _)
+             (merge-error! st e1-pos e1-items)
+             (Err fail-token))))
+         (else (q st)))))))
+
+(: choice-errors (-> (Array (Parser %a)) State int (Result Failure %a)))
+(defun (choice-errors arr st m)
+  (let go ((i 0)
+           (acc-pos m)
+           (acc-items no-items))
+    (if (< i (array-length arr))
+        (match ((array-ref arr i) st)
+          ((Ok v) (Ok v))
+          ((Err _)
+           (merge-error! st acc-pos acc-items)
+           (if (not (= (record-ref st pos) m))
+               (Err fail-token)
+               (go (+ i 1) (record-ref st err-pos) (record-ref st err-items)))))
+        (let ()
+          (record-set! st (err-pos acc-pos) (err-items acc-items))
+          (Err fail-token)))))
 
 (: choice (-> (List (Parser %a)) (Parser %a)))
 (defun (choice ps)
-  (fun (st)
-    (def m (mark st))
-    (let go ((rest ps)
-             (acc (failure-at st no-items)))
-      (match rest
-        (Nil (Err acc))
-        ((Cons p more)
-         (match (p st)
-           ((Ok v) (Ok v))
-           ((Err e)
-            (cond
-              ;; An alternative that consumed input ended the choice: its error
-              ;; is the one to report, with whatever earlier ones said.
-              ((moved? st m) (Err (error-merge acc e)))
-              (else (go more (error-merge acc e)))))))))))
+  (def arr (parsers->array ps))
+  (def n (array-length arr))
+  (cond
+    ((= n 0) (fun (st) (fail! st no-items)))
+    ((= n 1) (array-ref arr 0))
+    ((= n 2) (por (array-ref arr 0) (array-ref arr 1)))
+    (else
+     (fun (st)
+       (def m (record-ref st pos))
+       (if (record-ref st collect-errors)
+           (choice-errors arr st m)
+           (let go ((i 0))
+             (if (< i (array-length arr))
+                 (match ((array-ref arr i) st)
+                   ((Ok v) (Ok v))
+                   ((Err _)
+                    (if (not (= (record-ref st pos) m))
+                        (Err fail-token)
+                        (go (+ i 1)))))
+                 (Err fail-token))))))))
 
-;; Turns a failure that consumed input into one that did not, which is what
-;; lets por try the next alternative after it.
+;; Builds a 128-entry ASCII jump table for leading-byte dispatch.
+;; - Duplicate entries for the same ASCII byte combine left-to-right via `por`.
+;; - Any arm whose leading-character string includes non-ASCII characters is
+;;   also included in the non-ASCII fallback chain before `fallback`.
+(: build-dispatch (-> (List (Tuple string (Parser %a))) (Parser %a) (Parser %a)))
+(defun (build-dispatch entries fallback)
+  (def (: slots (Array (Option (Parser %a)))) (make-array 128 #:fill None))
+  (def non-ascii-b (listbuilder-empty))
+  (let walk ((rest entries))
+    (match rest
+      (Nil unit)
+      ((Cons (Tuple chars p) more)
+       (def span (utf8-span chars))
+       (def len (ro-span-length span))
+       (def/mutable has-non-ascii #f)
+       (let scan ((i 0))
+         (when (< i len)
+           (def b (cast int (ro-span-ref span i)))
+           (cond
+             ((< b 128)
+              (def updated
+                (match (array-ref slots b)
+                  (None p)
+                  ((Some prev) (por prev p))))
+              (array-set! slots b (Some updated))
+              (scan (+ i 1)))
+             (else
+              (set! has-non-ascii #t)
+              (def (Tuple _ next) (decode-non-ascii span i b))
+              (scan next)))))
+       (when has-non-ascii
+         (listbuilder-add! non-ascii-b p))
+       (walk more))))
+  (def non-ascii-list (listbuilder->list non-ascii-b))
+  (def non-ascii-fallback
+    (if (list-empty? non-ascii-list)
+        fallback
+        (por (choice non-ascii-list) fallback)))
+  (def (: table (Array (Parser %a))) (make-array 128 #:fill fallback))
+  (let fill ((i 0))
+    (when (< i 128)
+      (match (array-ref slots i)
+        ((Some p) (array-set! table i p))
+        (None unit))
+      (fill (+ i 1))))
+  (fun (st)
+    (def i (record-ref st pos))
+    (def span (utf8-span (record-ref st text)))
+    (if (< i (ro-span-length span))
+        (let ((b (cast int (ro-span-ref span i))))
+          (if (< b 128)
+              ((array-ref table b) st)
+              (non-ascii-fallback st)))
+        (fallback st))))
+
+;; Dispatches on the next character in O(1) for ASCII entries, falling back to
+;; `fallback` when the next character is not in the table or at end of input.
+(: pdispatch/or (-> (List (Tuple string (Parser %a))) (Parser %a) (Parser %a)))
+(defun (pdispatch/or entries fallback)
+  (build-dispatch entries fallback))
+
+;; Dispatches on the next character in O(1) for ASCII entries. On a miss during
+;; error collection, runs all branch parsers in order to report their combined
+;; expectations like `choice`.
+(: pdispatch (-> (List (Tuple string (Parser %a))) (Parser %a)))
+(defun (pdispatch entries)
+  (def all-arr
+    (parsers->array
+     (let go ((rest entries) (b (listbuilder-empty)))
+       (match rest
+         (Nil (listbuilder->list b))
+         ((Cons (Tuple _ p) more)
+          (listbuilder-add! b p)
+          (go more b))))))
+  (def miss
+    (fun (st)
+      (if (record-ref st collect-errors)
+          (choice-errors all-arr st (record-ref st pos))
+          (Err fail-token))))
+  (build-dispatch entries miss))
+
 (: attempt (-> (Parser %a) (Parser %a)))
 (defun (attempt p)
   (fun (st)
-    (def m (mark st))
+    (def m (record-ref st pos))
     (match (p st)
       ((Ok v) (Ok v))
-      ((Err e)
-       (reset! st m)
-       (Err e)))))
+      ((Err _)
+       (record-set! st (pos m))
+       (Err fail-token)))))
 
 (: look-ahead (-> (Parser %a) (Parser %a)))
 (defun (look-ahead p)
   (fun (st)
-    (def m (mark st))
+    (def m (record-ref st pos))
     (def reply (p st))
-    (reset! st m)
+    (record-set! st (pos m))
     reply))
 
 (: followed-by (-> (Parser %a) string (Parser void)))
 (defun (followed-by p what)
   (def items (expected-items what))
   (fun (st)
-    (def m (mark st))
+    (def m (record-ref st pos))
     (def reply (p st))
-    (reset! st m)
+    (record-set! st (pos m))
     (match reply
-      ((Ok v) (Ok unit))
-      ((Err e) (Err (failure-at st items))))))
+      ((Ok _) (Ok unit))
+      ((Err _) (fail! st items)))))
 
 (: not-followed-by (-> (Parser %a) string (Parser void)))
 (defun (not-followed-by p what)
   (def items (ItemsLeaf (Cons (Unexpected what) Nil)))
   (fun (st)
-    (def m (mark st))
+    (def m (record-ref st pos))
     (def reply (p st))
-    (reset! st m)
+    (record-set! st (pos m))
     (match reply
-      ((Ok v) (Err (failure-at st items)))
-      ((Err e) (Ok unit)))))
+      ((Ok _) (fail! st items))
+      ((Err _) (Ok unit)))))
 
-;; Replaces what p expected, as long as p did not get anywhere: a failure
-;; inside p that consumed input knows more than the label does.
+;; Replaces what `p` expected when `p` fails without consuming input.
 (: plabel (-> (Parser %a) string (Parser %a)))
 (defun (plabel p what)
   (def items (expected-items what))
   (fun (st)
-    (def m (mark st))
+    (def m (record-ref st pos))
     (match (p st)
       ((Ok v) (Ok v))
-      ((Err e)
-       (cond
-         ((moved? st m) (Err e))
-         (else (Err (failure-at st items))))))))
+      ((Err _)
+       (if (not (= (record-ref st pos) m))
+           (Err fail-token)
+           (fail! st items))))))
 
 (: pposition (Parser Position))
 (def pposition (fun (st) (Ok (state-position st))))
@@ -609,15 +747,17 @@
 (defun (satisfy pred what)
   (def items (expected-items what))
   (fun (st)
-    (cond
-      ((at-end? st) (Err (failure-at st items)))
-      (else
-       (def (Tuple c next) (string-cursor-ref+next (record-ref st text) (record-ref st pos)))
-       (cond
-         ((pred c)
-          (advance! st c next)
-          (Ok c))
-         (else (Err (failure-at st items))))))))
+    (def i (record-ref st pos))
+    (def span (utf8-span (record-ref st text)))
+    (if (>= i (ro-span-length span))
+        (fail! st items)
+        (let ()
+          (def (Tuple c next) (decode-char span i))
+          (if (pred c)
+              (let ()
+                (record-set! st (pos next))
+                (Ok c))
+              (fail! st items))))))
 
 (: any-char-items ErrorItems)
 (def any-char-items (expected-items "any character"))
@@ -625,174 +765,592 @@
 (: any-char (Parser char))
 (def any-char
   (fun (st)
-    (cond
-      ((at-end? st) (Err (failure-at st any-char-items)))
-      (else
-       (def (Tuple c next) (string-cursor-ref+next (record-ref st text) (record-ref st pos)))
-       (advance! st c next)
-       (Ok c)))))
+    (def i (record-ref st pos))
+    (def span (utf8-span (record-ref st text)))
+    (if (>= i (ro-span-length span))
+        (fail! st any-char-items)
+        (let ()
+          (def (Tuple c next) (decode-char span i))
+          (record-set! st (pos next))
+          (Ok c)))))
 
 (: pchar (-> char (Parser char)))
 (defun (pchar c)
-  (satisfy (fun (x) (char=? x c)) (char-name c)))
+  (def items (expected-items (char-name c)))
+  (def cp (char->int c))
+  (if (< cp 128)
+      (let ((want (cast byte cp)))
+        (fun (st)
+          (def i (record-ref st pos))
+          (def span (utf8-span (record-ref st text)))
+          (if (and (< i (ro-span-length span)) (= (ro-span-ref span i) want))
+              (let ()
+                (record-set! st (pos (+ i 1)))
+                (Ok c))
+              (fail! st items))))
+      (fun (st)
+        (def i (record-ref st pos))
+        (def span (utf8-span (record-ref st text)))
+        (if (>= i (ro-span-length span))
+            (fail! st items)
+            (let ()
+              (def (Tuple got next) (decode-char span i))
+              (if (char=? got c)
+                  (let ()
+                    (record-set! st (pos next))
+                    (Ok c))
+                  (fail! st items)))))))
 
 (: pchar/ci (-> char (Parser char)))
 (defun (pchar/ci c)
-  (satisfy (fun (x) (char-ci=? x c)) (char-name c)))
+  (def items (expected-items (char-name c)))
+  (fun (st)
+    (def i (record-ref st pos))
+    (def span (utf8-span (record-ref st text)))
+    (if (>= i (ro-span-length span))
+        (fail! st items)
+        (let ()
+          (def (Tuple got next) (decode-char span i))
+          (if (char-ci=? got c)
+              (let ()
+                (record-set! st (pos next))
+                (Ok got))
+              (fail! st items))))))
+
+;; 128-bit ASCII bitmask for O(1) lookup in any-of / none-of.
+(type (: AsciiSet (Struct (: lo long)
+                          (: hi long)
+                          (: ascii-only bool))))
+
+(: make-ascii-set (-> string AsciiSet))
+(defun (make-ascii-set s)
+  (def span (utf8-span s))
+  (def len (ro-span-length span))
+  (let go ((i 0)
+           (lo 0L)
+           (hi 0L)
+           (ascii-only #t))
+    (if (>= i len)
+        (AsciiSet (lo lo) (hi hi) (ascii-only ascii-only))
+        (let ()
+          (def (Tuple c next) (decode-char span i))
+          (def cp (char->int c))
+          (cond
+            ((< cp 64) (go next (bitwise-ior lo (shift-left 1L cp)) hi ascii-only))
+            ((< cp 128) (go next lo (bitwise-ior hi (shift-left 1L (- cp 64))) ascii-only))
+            (else (go next lo hi #f)))))))
+
+(: ascii-set-has? (-> long long int bool) #:inline)
+(defun (ascii-set-has? lo hi b)
+  (if (< b 64)
+      (not (= (bitwise-and lo (shift-left 1L b)) 0L))
+      (not (= (bitwise-and hi (shift-left 1L (- b 64))) 0L))))
 
 (: char-in? (-> char string bool))
 (defun (char-in? c s)
-  (let go ((sc (string-cursor-start s)))
-    (cond
-      ((string-cursor-end? s sc) #f)
-      (else
-       (def (Tuple got next) (string-cursor-ref+next s sc))
-       (cond
-         ((char=? got c) #t)
-         (else (go next)))))))
+  (def span (utf8-span s))
+  (def len (ro-span-length span))
+  (let go ((i 0))
+    (if (>= i len)
+        #f
+        (let ()
+          (def (Tuple got next) (decode-char span i))
+          (if (char=? got c) #t (go next))))))
 
 (: any-of (-> string (Parser char)))
 (defun (any-of s)
   (def items (expected-items (str "one of " (quoted s))))
-  (fun (st)
-    (if (at-end? st)
-        (Err (failure-at st items))
-        (let ()
-          (def (Tuple c next) (string-cursor-ref+next (record-ref st text) (record-ref st pos)))
-          (cond
-            ((char-in? c s)
-             (advance! st c next)
-             (Ok c))
-            (else (Err (failure-at st items))))))))
+  (def aset (make-ascii-set s))
+  (def lo (struct-ref aset lo))
+  (def hi (struct-ref aset hi))
+  (if (struct-ref aset ascii-only)
+      (fun (st)
+        (def i (record-ref st pos))
+        (def span (utf8-span (record-ref st text)))
+        (if (< i (ro-span-length span))
+            (let ((b0 (cast int (ro-span-ref span i))))
+              (if (and (< b0 128) (ascii-set-has? lo hi b0))
+                  (let ()
+                    (record-set! st (pos (+ i 1)))
+                    (Ok (char-from-valid (cast uint b0))))
+                  (fail! st items)))
+            (fail! st items)))
+      (fun (st)
+        (def i (record-ref st pos))
+        (def span (utf8-span (record-ref st text)))
+        (if (>= i (ro-span-length span))
+            (fail! st items)
+            (let ()
+              (def b0 (cast int (ro-span-ref span i)))
+              (cond
+                ((< b0 128)
+                 (if (ascii-set-has? lo hi b0)
+                     (let ()
+                       (record-set! st (pos (+ i 1)))
+                       (Ok (char-from-valid (cast uint b0))))
+                     (fail! st items)))
+                (else
+                 (def (Tuple c next) (decode-non-ascii span i b0))
+                 (if (char-in? c s)
+                     (let ()
+                       (record-set! st (pos next))
+                       (Ok c))
+                     (fail! st items)))))))))
 
 (: none-of (-> string (Parser char)))
 (defun (none-of s)
   (def items (expected-items (str "a character other than " (quoted s))))
-  (fun (st)
-    (if (at-end? st)
-        (Err (failure-at st items))
-        (let ()
-          (def (Tuple c next) (string-cursor-ref+next (record-ref st text) (record-ref st pos)))
-          (if (char-in? c s)
-              (Err (failure-at st items))
-              (let ()
-                (advance! st c next)
-                (Ok c)))))))
+  (def aset (make-ascii-set s))
+  (def lo (struct-ref aset lo))
+  (def hi (struct-ref aset hi))
+  (if (struct-ref aset ascii-only)
+      (fun (st)
+        (def i (record-ref st pos))
+        (def span (utf8-span (record-ref st text)))
+        (if (>= i (ro-span-length span))
+            (fail! st items)
+            (let ()
+              (def b0 (cast int (ro-span-ref span i)))
+              (if (< b0 128)
+                  (if (ascii-set-has? lo hi b0)
+                      (fail! st items)
+                      (let ()
+                        (record-set! st (pos (+ i 1)))
+                        (Ok (char-from-valid (cast uint b0)))))
+                  (let ()
+                    (def (Tuple c next) (decode-non-ascii span i b0))
+                    (record-set! st (pos next))
+                    (Ok c))))))
+      (fun (st)
+        (def i (record-ref st pos))
+        (def span (utf8-span (record-ref st text)))
+        (if (>= i (ro-span-length span))
+            (fail! st items)
+            (let ()
+              (def b0 (cast int (ro-span-ref span i)))
+              (if (< b0 128)
+                  (if (ascii-set-has? lo hi b0)
+                      (fail! st items)
+                      (let ()
+                        (record-set! st (pos (+ i 1)))
+                        (Ok (char-from-valid (cast uint b0)))))
+                  (let ()
+                    (def (Tuple c next) (decode-non-ascii span i b0))
+                    (if (char-in? c s)
+                        (fail! st items)
+                        (let ()
+                          (record-set! st (pos next))
+                          (Ok c))))))))))
 
-;; All or nothing: a half-matched literal leaves the cursor where it was, so a
-;; choice between literals needs no attempt.
+;; All or nothing: does not modify `st.pos` on mismatch, so choices between
+;; literals need no `attempt`.
 (: pstring (-> string (Parser string)))
 (defun (pstring s)
   (def items (expected-items (quoted s)))
-  (fun (st)
-    (def m (mark st))
-    (def text (record-ref st text))
-    (let go ((sc (string-cursor-start s)))
-      (cond
-        ((string-cursor-end? s sc) (Ok s))
-        ((at-end? st)
-         (reset! st m)
-         (Err (failure-at st items)))
-        (else
-         (def (Tuple want wnext) (string-cursor-ref+next s sc))
-         (def (Tuple got gnext) (string-cursor-ref+next text (record-ref st pos)))
-         (cond
-           ((char=? want got)
-            (advance! st got gnext)
-            (go wnext))
-           (else
-            (reset! st m)
-            (Err (failure-at st items)))))))))
+  (def n (utf8-byte-length s))
+  (if (= n 0)
+      (fun (_) (Ok s))
+      (let ((b0 (ro-span-ref (utf8-span s) 0)))
+        (fun (st)
+          (def i (record-ref st pos))
+          (def tspan (utf8-span (record-ref st text)))
+          (if (or (> (+ i n) (ro-span-length tspan))
+                  (not (= (ro-span-ref tspan i) b0)))
+              (fail! st items)
+              (let ()
+                (def sspan (utf8-span s))
+                (let go ((k 1))
+                  (cond
+                    ((>= k n)
+                     (record-set! st (pos (+ i n)))
+                     (Ok s))
+                    ((= (ro-span-ref tspan (+ i k)) (ro-span-ref sspan k))
+                     (go (+ k 1)))
+                    (else (fail! st items))))))))))
 
 (: pstring/ci (-> string (Parser string)))
 (defun (pstring/ci s)
   (def items (expected-items (quoted s)))
-  (fun (st)
-    (def m (mark st))
-    (def text (record-ref st text))
-    (def start (record-ref st pos))
-    (let go ((sc (string-cursor-start s)))
-      (cond
-        ((string-cursor-end? s sc) (Ok (substring text start (record-ref st pos))))
-        ((at-end? st)
-         (reset! st m)
-         (Err (failure-at st items)))
-        (else
-         (def (Tuple want wnext) (string-cursor-ref+next s sc))
-         (def (Tuple got gnext) (string-cursor-ref+next text (record-ref st pos)))
-         (cond
-           ((char-ci=? want got)
-            (advance! st got gnext)
-            (go wnext))
-           (else
-            (reset! st m)
-            (Err (failure-at st items)))))))))
+  (def slen (utf8-byte-length s))
+  (if (= slen 0)
+      (fun (_) (Ok ""))
+      (fun (st)
+        (def text (record-ref st text))
+        (def tspan (utf8-span text))
+        (def tlen (ro-span-length tspan))
+        (def sspan (utf8-span s))
+        (def start (record-ref st pos))
+        (let go ((ti start)
+                 (si 0))
+          (cond
+            ((>= si slen)
+             (record-set! st (pos ti))
+             (Ok (utf8-substring text start (- ti start))))
+            ((>= ti tlen) (fail! st items))
+            (else
+             (def (Tuple want snext) (decode-char sspan si))
+             (def (Tuple got tnext) (decode-char tspan ti))
+             (if (char-ci=? want got)
+                 (go tnext snext)
+                 (fail! st items))))))))
 
-;; The run of characters satisfying pred, as a string. Never fails.
+;; Returns the run of characters satisfying `pred`. Never fails.
 (: many-satisfy (-> (-> char bool) (Parser string)))
 (defun (many-satisfy pred)
   (fun (st)
+    (def text (record-ref st text))
     (def start (record-ref st pos))
     (ignore (skip-while! st pred))
-    (Ok (substring (record-ref st text) start (record-ref st pos)))))
+    (def end (record-ref st pos))
+    (if (= end start)
+        (Ok "")
+        (Ok (utf8-substring text start (- end start))))))
 
 (: many-satisfy1 (-> (-> char bool) string (Parser string)))
 (defun (many-satisfy1 pred what)
   (def items (expected-items what))
   (fun (st)
+    (def text (record-ref st text))
     (def start (record-ref st pos))
-    (cond
-      ((= 0 (skip-while! st pred)) (Err (failure-at st items)))
-      (else (Ok (substring (record-ref st text) start (record-ref st pos)))))))
+    (if (= 0 (skip-while! st pred))
+        (fail! st items)
+        (Ok (utf8-substring text start (- (record-ref st pos) start))))))
+
+;; Helper for SIMD byte-run scanners: advances `st.pos` by `count` bytes and
+;; returns the matched substring (or "" when count is 0).
+(: take-bytes! (-> State string int int (Result Failure string)) #:inline)
+(defun (take-bytes! st text start count)
+  (if (= count 0)
+      (Ok "")
+      (let ()
+        (record-set! st (pos (+ start count)))
+        (Ok (utf8-substring text start count)))))
+
+(: take-bytes1! (-> State string int int ErrorItems (Result Failure string)) #:inline)
+(defun (take-bytes1! st text start count items)
+  (if (= count 0)
+      (fail! st items)
+      (let ()
+        (record-set! st (pos (+ start count)))
+        (Ok (utf8-substring text start count)))))
+
+;; Scans bytes from `start` until a character in `s` (for non-ASCII sets).
+(: scan-none-of-unicode (-> (RoSpan byte) int long long string int))
+(defun (scan-none-of-unicode span start lo hi s)
+  (def len (ro-span-length span))
+  (let go ((i start))
+    (if (>= i len)
+        (- i start)
+        (let ((b0 (cast int (ro-span-ref span i))))
+          (if (< b0 128)
+              (if (ascii-set-has? lo hi b0) (- i start) (go (+ i 1)))
+              (let ()
+                (def (Tuple c next) (decode-non-ascii span i b0))
+                (if (char-in? c s) (- i start) (go next))))))))
+
+;; Scans bytes from `start` while characters are in `s` (for non-ASCII sets).
+(: scan-any-of-unicode (-> (RoSpan byte) int long long string int))
+(defun (scan-any-of-unicode span start lo hi s)
+  (def len (ro-span-length span))
+  (let go ((i start))
+    (if (>= i len)
+        (- i start)
+        (let ((b0 (cast int (ro-span-ref span i))))
+          (if (< b0 128)
+              (if (ascii-set-has? lo hi b0) (go (+ i 1)) (- i start))
+              (let ()
+                (def (Tuple c next) (decode-non-ascii span i b0))
+                (if (char-in? c s) (go next) (- i start))))))))
+
+;; Consumes zero or more characters not in `s` using SIMD byte search when `s`
+;; is ASCII-only. Never fails.
+(: many-none-of (-> string (Parser string)))
+(defun (many-none-of s)
+  (def n (utf8-byte-length s))
+  (def aset (make-ascii-set s))
+  (cond
+    ((= n 0)
+     (fun (st)
+       (def text (record-ref st text))
+       (def start (record-ref st pos))
+       (take-bytes! st text start (- (record-ref st len) start))))
+    ((struct-ref aset ascii-only)
+     (def ss (utf8-span s))
+     (cond
+       ((= n 1)
+        (def b0 (ro-span-ref ss 0))
+        (fun (st)
+          (def text (record-ref st text))
+          (def start (record-ref st pos))
+          (def rem (ro-span-slice (utf8-span text) #:from start))
+          (def idx (span-index-of-byte rem b0))
+          (take-bytes! st text start (if (< idx 0) (ro-span-length rem) idx))))
+       ((= n 2)
+        (def b0 (ro-span-ref ss 0))
+        (def b1 (ro-span-ref ss 1))
+        (fun (st)
+          (def text (record-ref st text))
+          (def start (record-ref st pos))
+          (def rem (ro-span-slice (utf8-span text) #:from start))
+          (def idx (span-index-of-any2 rem b0 b1))
+          (take-bytes! st text start (if (< idx 0) (ro-span-length rem) idx))))
+       ((= n 3)
+        (def b0 (ro-span-ref ss 0))
+        (def b1 (ro-span-ref ss 1))
+        (def b2 (ro-span-ref ss 2))
+        (fun (st)
+          (def text (record-ref st text))
+          (def start (record-ref st pos))
+          (def rem (ro-span-slice (utf8-span text) #:from start))
+          (def idx (span-index-of-any3 rem b0 b1 b2))
+          (take-bytes! st text start (if (< idx 0) (ro-span-length rem) idx))))
+       (else
+        (def sv (sv-create ss))
+        (fun (st)
+          (def text (record-ref st text))
+          (def start (record-ref st pos))
+          (def rem (ro-span-slice (utf8-span text) #:from start))
+          (def idx (span-index-of-any-sv rem sv))
+          (take-bytes! st text start (if (< idx 0) (ro-span-length rem) idx))))))
+    (else
+     (def lo (struct-ref aset lo))
+     (def hi (struct-ref aset hi))
+     (fun (st)
+       (def text (record-ref st text))
+       (def start (record-ref st pos))
+       (take-bytes! st text start (scan-none-of-unicode (utf8-span text) start lo hi s))))))
+
+(: many-none-of1 (-> string string (Parser string)))
+(defun (many-none-of1 s what)
+  (def items (expected-items what))
+  (def n (utf8-byte-length s))
+  (def aset (make-ascii-set s))
+  (cond
+    ((= n 0)
+     (fun (st)
+       (def text (record-ref st text))
+       (def start (record-ref st pos))
+       (take-bytes1! st text start (- (record-ref st len) start) items)))
+    ((struct-ref aset ascii-only)
+     (def ss (utf8-span s))
+     (cond
+       ((= n 1)
+        (def b0 (ro-span-ref ss 0))
+        (fun (st)
+          (def text (record-ref st text))
+          (def start (record-ref st pos))
+          (def rem (ro-span-slice (utf8-span text) #:from start))
+          (def idx (span-index-of-byte rem b0))
+          (take-bytes1! st text start (if (< idx 0) (ro-span-length rem) idx) items)))
+       ((= n 2)
+        (def b0 (ro-span-ref ss 0))
+        (def b1 (ro-span-ref ss 1))
+        (fun (st)
+          (def text (record-ref st text))
+          (def start (record-ref st pos))
+          (def rem (ro-span-slice (utf8-span text) #:from start))
+          (def idx (span-index-of-any2 rem b0 b1))
+          (take-bytes1! st text start (if (< idx 0) (ro-span-length rem) idx) items)))
+       ((= n 3)
+        (def b0 (ro-span-ref ss 0))
+        (def b1 (ro-span-ref ss 1))
+        (def b2 (ro-span-ref ss 2))
+        (fun (st)
+          (def text (record-ref st text))
+          (def start (record-ref st pos))
+          (def rem (ro-span-slice (utf8-span text) #:from start))
+          (def idx (span-index-of-any3 rem b0 b1 b2))
+          (take-bytes1! st text start (if (< idx 0) (ro-span-length rem) idx) items)))
+       (else
+        (def sv (sv-create ss))
+        (fun (st)
+          (def text (record-ref st text))
+          (def start (record-ref st pos))
+          (def rem (ro-span-slice (utf8-span text) #:from start))
+          (def idx (span-index-of-any-sv rem sv))
+          (take-bytes1! st text start (if (< idx 0) (ro-span-length rem) idx) items)))))
+    (else
+     (def lo (struct-ref aset lo))
+     (def hi (struct-ref aset hi))
+     (fun (st)
+       (def text (record-ref st text))
+       (def start (record-ref st pos))
+       (take-bytes1! st text start (scan-none-of-unicode (utf8-span text) start lo hi s) items)))))
+
+;; Consumes zero or more characters in `s` using SIMD byte search when `s` is
+;; ASCII-only. Never fails.
+(: many-any-of (-> string (Parser string)))
+(defun (many-any-of s)
+  (def n (utf8-byte-length s))
+  (def aset (make-ascii-set s))
+  (cond
+    ((= n 0) (fun (_) (Ok "")))
+    ((struct-ref aset ascii-only)
+     (def ss (utf8-span s))
+     (cond
+       ((= n 1)
+        (def b0 (ro-span-ref ss 0))
+        (fun (st)
+          (def text (record-ref st text))
+          (def start (record-ref st pos))
+          (def rem (ro-span-slice (utf8-span text) #:from start))
+          (def idx (span-index-of-any-except1 rem b0))
+          (take-bytes! st text start (if (< idx 0) (ro-span-length rem) idx))))
+       ((= n 2)
+        (def b0 (ro-span-ref ss 0))
+        (def b1 (ro-span-ref ss 1))
+        (fun (st)
+          (def text (record-ref st text))
+          (def start (record-ref st pos))
+          (def rem (ro-span-slice (utf8-span text) #:from start))
+          (def idx (span-index-of-any-except2 rem b0 b1))
+          (take-bytes! st text start (if (< idx 0) (ro-span-length rem) idx))))
+       ((= n 3)
+        (def b0 (ro-span-ref ss 0))
+        (def b1 (ro-span-ref ss 1))
+        (def b2 (ro-span-ref ss 2))
+        (fun (st)
+          (def text (record-ref st text))
+          (def start (record-ref st pos))
+          (def rem (ro-span-slice (utf8-span text) #:from start))
+          (def idx (span-index-of-any-except3 rem b0 b1 b2))
+          (take-bytes! st text start (if (< idx 0) (ro-span-length rem) idx))))
+       (else
+        (def sv (sv-create ss))
+        (fun (st)
+          (def text (record-ref st text))
+          (def start (record-ref st pos))
+          (def rem (ro-span-slice (utf8-span text) #:from start))
+          (def idx (span-index-of-any-except-sv rem sv))
+          (take-bytes! st text start (if (< idx 0) (ro-span-length rem) idx))))))
+    (else
+     (def lo (struct-ref aset lo))
+     (def hi (struct-ref aset hi))
+     (fun (st)
+       (def text (record-ref st text))
+       (def start (record-ref st pos))
+       (take-bytes! st text start (scan-any-of-unicode (utf8-span text) start lo hi s))))))
+
+(: many-any-of1 (-> string string (Parser string)))
+(defun (many-any-of1 s what)
+  (def items (expected-items what))
+  (def n (utf8-byte-length s))
+  (def aset (make-ascii-set s))
+  (cond
+    ((= n 0) (fun (st) (fail! st items)))
+    ((struct-ref aset ascii-only)
+     (def ss (utf8-span s))
+     (cond
+       ((= n 1)
+        (def b0 (ro-span-ref ss 0))
+        (fun (st)
+          (def text (record-ref st text))
+          (def start (record-ref st pos))
+          (def rem (ro-span-slice (utf8-span text) #:from start))
+          (def idx (span-index-of-any-except1 rem b0))
+          (take-bytes1! st text start (if (< idx 0) (ro-span-length rem) idx) items)))
+       ((= n 2)
+        (def b0 (ro-span-ref ss 0))
+        (def b1 (ro-span-ref ss 1))
+        (fun (st)
+          (def text (record-ref st text))
+          (def start (record-ref st pos))
+          (def rem (ro-span-slice (utf8-span text) #:from start))
+          (def idx (span-index-of-any-except2 rem b0 b1))
+          (take-bytes1! st text start (if (< idx 0) (ro-span-length rem) idx) items)))
+       ((= n 3)
+        (def b0 (ro-span-ref ss 0))
+        (def b1 (ro-span-ref ss 1))
+        (def b2 (ro-span-ref ss 2))
+        (fun (st)
+          (def text (record-ref st text))
+          (def start (record-ref st pos))
+          (def rem (ro-span-slice (utf8-span text) #:from start))
+          (def idx (span-index-of-any-except3 rem b0 b1 b2))
+          (take-bytes1! st text start (if (< idx 0) (ro-span-length rem) idx) items)))
+       (else
+        (def sv (sv-create ss))
+        (fun (st)
+          (def text (record-ref st text))
+          (def start (record-ref st pos))
+          (def rem (ro-span-slice (utf8-span text) #:from start))
+          (def idx (span-index-of-any-except-sv rem sv))
+          (take-bytes1! st text start (if (< idx 0) (ro-span-length rem) idx) items)))))
+    (else
+     (def lo (struct-ref aset lo))
+     (def hi (struct-ref aset hi))
+     (fun (st)
+       (def text (record-ref st text))
+       (def start (record-ref st pos))
+       (take-bytes1! st text start (scan-any-of-unicode (utf8-span text) start lo hi s) items)))))
 
 (: many-chars (-> (Parser char) (Parser string)))
 (defun (many-chars p)
   (fun (st)
-    (def b (stringbuilder-empty))
-    (let go ()
-      (def m (mark st))
-      (match (p st)
-        ((Err e)
-         (if (moved? st m)
-             (Err e)
-             (Ok (stringbuilder->string b))))
-        ((Ok c)
-         (stringbuilder-add! b c)
-         (go))))))
-
-(: many-chars1 (-> (Parser char) (Parser string)))
-(defun (many-chars1 p)
-  (fun (st)
-    (def b (stringbuilder-empty))
+    (def m0 (record-ref st pos))
     (match (p st)
-      ((Err e) (Err e))
-      ((Ok c)
-       (stringbuilder-add! b c)
+      ((Err _)
+       (if (not (= (record-ref st pos) m0))
+           (Err fail-token)
+           (Ok "")))
+      ((Ok first)
+       (def b (stringbuilder-empty))
+       (stringbuilder-add! b first)
        (let go ()
-         (def m (mark st))
+         (def m (record-ref st pos))
          (match (p st)
-           ((Err e)
-            (if (moved? st m)
-                (Err e)
+           ((Err _)
+            (if (not (= (record-ref st pos) m))
+                (Err fail-token)
                 (Ok (stringbuilder->string b))))
            ((Ok c)
             (stringbuilder-add! b c)
             (go))))))))
 
+(: many-chars1 (-> (Parser char) (Parser string)))
+(defun (many-chars1 p)
+  (fun (st)
+    (match (p st)
+      ((Err _) (Err fail-token))
+      ((Ok c)
+       (def b (stringbuilder-empty))
+       (stringbuilder-add! b c)
+       (let go ()
+         (def m (record-ref st pos))
+         (match (p st)
+           ((Err _)
+            (if (not (= (record-ref st pos) m))
+                (Err fail-token)
+                (Ok (stringbuilder->string b))))
+           ((Ok c2)
+            (stringbuilder-add! b c2)
+            (go))))))))
+
+;; Bitmask for ASCII whitespace: tab (9), newline (10), carriage return (13), space (32).
 (: spaces (Parser Unit))
 (def spaces
   (fun (st)
-    (def text (record-ref st text))
-    (let go ()
-      (if (at-end? st)
-          (Ok unit)
-          (let ()
-            (def (Tuple c next) (string-cursor-ref+next text (record-ref st pos)))
-            (cond
-              ((or (char=? c #\space) (char=? c #\tab) (char=? c #\newline) (char=? c #\return))
-               (advance! st c next)
-               (go))
-              (else (Ok unit))))))))
+    (def span (utf8-span (record-ref st text)))
+    (def len (ro-span-length span))
+    (def start (record-ref st pos))
+    (if (< start len)
+        (let ((b0 (cast int (ro-span-ref span start))))
+          (if (> b0 32)
+              (Ok unit)
+              (let go ((i start))
+                (if (< i len)
+                    (let ((b (cast int (ro-span-ref span i))))
+                      (if (and (<= b 32) (not (= (bitwise-and 4294977024L (shift-left 1L b)) 0L)))
+                          (go (+ i 1))
+                          (let ()
+                            (when (not (= i start))
+                              (record-set! st (pos i)))
+                            (Ok unit))))
+                    (let ()
+                      (when (not (= i start))
+                        (record-set! st (pos i)))
+                      (Ok unit))))))
+        (Ok unit))))
 
 (: spaces1-items ErrorItems)
 (def spaces1-items (expected-items "whitespace"))
@@ -800,23 +1358,35 @@
 (: spaces1 (Parser void))
 (def spaces1
   (fun (st)
-    (cond
-      ((> (skip-while! st char-whitespace?) 0) (Ok unit))
-      (else (Err (failure-at st spaces1-items))))))
+    (if (> (skip-while! st char-whitespace?) 0)
+        (Ok unit)
+        (fail! st spaces1-items))))
 
-;; A line ending in any of its three spellings, answering #\newline.
+;; Matches "\r\n", "\r", or "\n" and returns #\newline.
 (: pnewline-items ErrorItems)
 (def pnewline-items (expected-items "a newline"))
 
 (: pnewline (Parser char))
 (def pnewline
   (fun (st)
-    (cond
-      ((skip-char! st #\return)
-       (ignore (skip-char! st #\newline))
-       (Ok #\newline))
-      ((skip-char! st #\newline) (Ok #\newline))
-      (else (Err (failure-at st pnewline-items))))))
+    (def i (record-ref st pos))
+    (def span (utf8-span (record-ref st text)))
+    (def len (ro-span-length span))
+    (if (>= i len)
+        (fail! st pnewline-items)
+        (let ((b (ro-span-ref span i)))
+          (cond
+            ((= b (cast byte 10))
+             (record-set! st (pos (+ i 1)))
+             (Ok #\newline))
+            ((= b (cast byte 13))
+             (def next
+               (if (and (< (+ i 1) len) (= (ro-span-ref span (+ i 1)) (cast byte 10)))
+                   (+ i 2)
+                   (+ i 1)))
+             (record-set! st (pos next))
+             (Ok #\newline))
+            (else (fail! st pnewline-items)))))))
 
 (: ascii-digit? (-> char bool))
 (defun (ascii-digit? c)
@@ -825,8 +1395,22 @@
 (: letter (Parser char))
 (def letter (satisfy char-alphabetic? "a letter"))
 
+(: digit-items ErrorItems)
+(def digit-items (expected-items "a digit"))
+
 (: digit (Parser char))
-(def digit (satisfy ascii-digit? "a digit"))
+(def digit
+  (fun (st)
+    (def i (record-ref st pos))
+    (def span (utf8-span (record-ref st text)))
+    (if (< i (ro-span-length span))
+        (let ((b (cast int (ro-span-ref span i))))
+          (if (and (>= b 48) (<= b 57))
+              (let ()
+                (record-set! st (pos (+ i 1)))
+                (Ok (char-from-valid (cast uint b))))
+              (fail! st digit-items)))
+        (fail! st digit-items))))
 
 (: alphanumeric (Parser char))
 (def alphanumeric
@@ -838,146 +1422,324 @@
 (: eof (Parser void))
 (def eof
   (fun (st)
-    (cond
-      ((at-end? st) (Ok unit))
-      (else (Err (failure-at st eof-items))))))
+    (if (>= (record-ref st pos) (record-ref st len))
+        (Ok unit)
+        (fail! st eof-items))))
 
 ;; ---------------------------------------------------------------------------
 ;; Repetition
 ;; ---------------------------------------------------------------------------
-;; p is run until it fails. A failure that consumed input is the whole loop's
-;; failure: it is a grammar error inside p rather than the end of the run.
 
 (: many-fold (-> (-> %a %s %s) %s (Parser %a) (Parser %s)))
 (defun (many-fold f init p)
   (fun (st)
     (let go ((acc init))
-      (def m (mark st))
+      (def m (record-ref st pos))
       (match (p st)
         ((Ok v)
-         (cond
-           ((moved? st m) (go (f v acc)))
-           (else
-            (panic!
-             "text parser-combinators: a parser under many succeeded without consuming input"))))
-        ((Err e)
-         (cond
-           ((moved? st m) (Err e))
-           (else (Ok acc))))))))
+         (if (not (= (record-ref st pos) m))
+             (go (f v acc))
+             (panic!
+              "text parser-combinators: a parser under many succeeded without consuming input")))
+        ((Err _)
+         (if (not (= (record-ref st pos) m))
+             (Err fail-token)
+             (Ok acc)))))))
 
 (: many (-> (Parser %a) (Parser (List %a))))
 (defun (many p)
   (fun (st)
     (def b (listbuilder-empty))
     (let go ()
-      (def m (mark st))
+      (def m (record-ref st pos))
       (match (p st)
         ((Ok v)
-         (cond
-           ((moved? st m)
-            (listbuilder-add! b v)
-            (go))
-           (else
-            (panic!
-             "text parser-combinators: a parser under many succeeded without consuming input"))))
-        ((Err e)
-         (cond
-           ((moved? st m) (Err e))
-           (else (Ok (listbuilder->list b)))))))))
+         (if (not (= (record-ref st pos) m))
+             (let ()
+               (listbuilder-add! b v)
+               (go))
+             (panic!
+              "text parser-combinators: a parser under many succeeded without consuming input")))
+        ((Err _)
+         (if (not (= (record-ref st pos) m))
+             (Err fail-token)
+             (Ok (listbuilder->list b))))))))
 
 (: many1 (-> (Parser %a) (Parser (List %a))))
 (defun (many1 p)
-  (ppipe2 p (many p) (fun (x xs) (Cons x xs))))
+  (fun (st)
+    (match (p st)
+      ((Err _) (Err fail-token))
+      ((Ok first)
+       (def b (listbuilder-empty))
+       (listbuilder-add! b first)
+       (let go ()
+         (def m (record-ref st pos))
+         (match (p st)
+           ((Ok v)
+            (if (not (= (record-ref st pos) m))
+                (let ()
+                  (listbuilder-add! b v)
+                  (go))
+                (panic!
+                 "text parser-combinators: a parser under many succeeded without consuming input")))
+           ((Err _)
+            (if (not (= (record-ref st pos) m))
+                (Err fail-token)
+                (Ok (listbuilder->list b))))))))))
 
 (: skip-many (-> (Parser %a) (Parser void)))
 (defun (skip-many p)
-  (many-fold (fun (x acc) acc) unit p))
+  (fun (st)
+    (let go ()
+      (def m (record-ref st pos))
+      (match (p st)
+        ((Ok _)
+         (if (not (= (record-ref st pos) m))
+             (go)
+             (panic!
+              "text parser-combinators: a parser under many succeeded without consuming input")))
+        ((Err _)
+         (if (not (= (record-ref st pos) m))
+             (Err fail-token)
+             (Ok unit)))))))
 
 (: skip-many1 (-> (Parser %a) (Parser void)))
 (defun (skip-many1 p)
-  (pright p (skip-many p)))
+  (fun (st)
+    (match (p st)
+      ((Err _) (Err fail-token))
+      ((Ok _)
+       (let go ()
+         (def m (record-ref st pos))
+         (match (p st)
+           ((Ok _)
+            (if (not (= (record-ref st pos) m))
+                (go)
+                (panic!
+                 "text parser-combinators: a parser under many succeeded without consuming input")))
+           ((Err _)
+            (if (not (= (record-ref st pos) m))
+                (Err fail-token)
+                (Ok unit)))))))))
 
-;; p until end matches. end is tried first, so it wins a tie.
+;; Runs `p` until `end` matches. `end` is tried first so it wins a tie.
 (: many-till (-> (Parser %a) (Parser %end) (Parser (List %a))))
 (defun (many-till p end)
   (fun (st)
     (def b (listbuilder-empty))
     (let go ()
-      (def m (mark st))
+      (def m (record-ref st pos))
       (match (end st)
-        ((Ok v) (Ok (listbuilder->list b)))
-        ((Err e1)
+        ((Ok _) (Ok (listbuilder->list b)))
+        ((Err _)
          (cond
-           ((moved? st m) (Err e1))
+           ((not (= (record-ref st pos) m)) (Err fail-token))
+           ((record-ref st collect-errors)
+            (def e1-pos (record-ref st err-pos))
+            (def e1-items (record-ref st err-items))
+            (match (p st)
+              ((Ok v)
+               (listbuilder-add! b v)
+               (go))
+              ((Err _)
+               (merge-error! st e1-pos e1-items)
+               (Err fail-token))))
            (else
             (match (p st)
               ((Ok v)
                (listbuilder-add! b v)
                (go))
-              ((Err e2) (Err (error-merge e1 e2)))))))))))
+              ((Err _) (Err fail-token))))))))))
 
 (: prepeat (-> int (Parser %a) (Parser (List %a))))
 (defun (prepeat n p)
-  (fun (st)
-    (def b (listbuilder-empty))
-    (let go ((i 0))
-      (cond
-        ((>= i n) (Ok (listbuilder->list b)))
-        (else
-         (match (p st)
-           ((Ok v)
-            (listbuilder-add! b v)
-            (go (+ i 1)))
-           ((Err e) (Err e))))))))
+  (if (<= n 0)
+      (fun (_) (Ok Nil))
+      (fun (st)
+        (def b (listbuilder-empty))
+        (let go ((i 0))
+          (if (>= i n)
+              (Ok (listbuilder->list b))
+              (match (p st)
+                ((Ok v)
+                 (listbuilder-add! b v)
+                 (go (+ i 1)))
+                ((Err _) (Err fail-token))))))))
 
 (: sep-by1 (-> (Parser %a) (Parser %sep) (Parser (List %a))))
 (defun (sep-by1 p sep)
-  (ppipe2 p (many (pright sep p)) (fun (x xs) (Cons x xs))))
+  (fun (st)
+    (match (p st)
+      ((Err _) (Err fail-token))
+      ((Ok first)
+       (def b (listbuilder-empty))
+       (listbuilder-add! b first)
+       (let go ()
+         (def m (record-ref st pos))
+         (match (sep st)
+           ((Err _)
+            (if (not (= (record-ref st pos) m))
+                (Err fail-token)
+                (Ok (listbuilder->list b))))
+           ((Ok _)
+            (match (p st)
+              ((Err _)
+               (if (not (= (record-ref st pos) m))
+                   (Err fail-token)
+                   (Ok (listbuilder->list b))))
+              ((Ok v)
+               (if (not (= (record-ref st pos) m))
+                   (let ()
+                     (listbuilder-add! b v)
+                     (go))
+                   (panic!
+                    "text parser-combinators: a parser under many succeeded without consuming input")))))))))))
 
 (: sep-by (-> (Parser %a) (Parser %sep) (Parser (List %a))))
 (defun (sep-by p sep)
-  (por (sep-by1 p sep) (preturn Nil)))
+  (fun (st)
+    (def m0 (record-ref st pos))
+    (match (p st)
+      ((Err _)
+       (if (not (= (record-ref st pos) m0))
+           (Err fail-token)
+           (Ok Nil)))
+      ((Ok first)
+       (def b (listbuilder-empty))
+       (listbuilder-add! b first)
+       (let go ()
+         (def m (record-ref st pos))
+         (match (sep st)
+           ((Err _)
+            (if (not (= (record-ref st pos) m))
+                (Err fail-token)
+                (Ok (listbuilder->list b))))
+           ((Ok _)
+            (match (p st)
+              ((Err _)
+               (if (not (= (record-ref st pos) m))
+                   (Err fail-token)
+                   (Ok (listbuilder->list b))))
+              ((Ok v)
+               (if (not (= (record-ref st pos) m))
+                   (let ()
+                     (listbuilder-add! b v)
+                     (go))
+                   (panic!
+                    "text parser-combinators: a parser under many succeeded without consuming input")))))))))))
 
-;; The separator before the end is not followed by a p, so the loop has to be
-;; able to give it back — which sep-by1 cannot do and is the whole difference
-;; between the two.
 (: sep-end-by1 (-> (Parser %a) (Parser %sep) (Parser (List %a))))
 (defun (sep-end-by1 p sep)
-  (pleft (ppipe2 p (many (attempt (pright sep p))) (fun (x xs) (Cons x xs))) (optional sep)))
+  (fun (st)
+    (match (p st)
+      ((Err _) (Err fail-token))
+      ((Ok first)
+       (def b (listbuilder-empty))
+       (listbuilder-add! b first)
+       (let go ()
+         (def m (record-ref st pos))
+         (match (sep st)
+           ((Err _)
+            (if (not (= (record-ref st pos) m))
+                (Err fail-token)
+                (Ok (listbuilder->list b))))
+           ((Ok _)
+            (def after-sep (record-ref st pos))
+            (match (p st)
+              ((Ok v)
+               (if (not (= (record-ref st pos) m))
+                   (let ()
+                     (listbuilder-add! b v)
+                     (go))
+                   (panic!
+                    "text parser-combinators: a parser under many succeeded without consuming input")))
+              ((Err _)
+               (record-set! st (pos after-sep))
+               (Ok (listbuilder->list b)))))))))))
 
 (: sep-end-by (-> (Parser %a) (Parser %sep) (Parser (List %a))))
 (defun (sep-end-by p sep)
-  (por (sep-end-by1 p sep) (preturn Nil)))
+  (fun (st)
+    (def m0 (record-ref st pos))
+    (match (p st)
+      ((Err _)
+       (if (not (= (record-ref st pos) m0))
+           (Err fail-token)
+           (Ok Nil)))
+      ((Ok first)
+       (def b (listbuilder-empty))
+       (listbuilder-add! b first)
+       (let go ()
+         (def m (record-ref st pos))
+         (match (sep st)
+           ((Err _)
+            (if (not (= (record-ref st pos) m))
+                (Err fail-token)
+                (Ok (listbuilder->list b))))
+           ((Ok _)
+            (def after-sep (record-ref st pos))
+            (match (p st)
+              ((Ok v)
+               (if (not (= (record-ref st pos) m))
+                   (let ()
+                     (listbuilder-add! b v)
+                     (go))
+                   (panic!
+                    "text parser-combinators: a parser under many succeeded without consuming input")))
+              ((Err _)
+               (record-set! st (pos after-sep))
+               (Ok (listbuilder->list b)))))))))))
 
 (: opt (-> (Parser %a) (Parser (Option %a))))
 (defun (opt p)
-  (por (pmap (fun (x) (Some x)) p) (preturn None)))
+  (fun (st)
+    (def m (record-ref st pos))
+    (match (p st)
+      ((Ok v) (Ok (Some v)))
+      ((Err _)
+       (if (not (= (record-ref st pos) m))
+           (Err fail-token)
+           (Ok None))))))
 
 (: opt-or (-> (Parser %a) %a (Parser %a)))
 (defun (opt-or p fallback)
-  (por p (preturn fallback)))
+  (fun (st)
+    (def m (record-ref st pos))
+    (match (p st)
+      ((Ok v) (Ok v))
+      ((Err _)
+       (if (not (= (record-ref st pos) m))
+           (Err fail-token)
+           (Ok fallback))))))
 
 (: optional (-> (Parser %a) (Parser void)))
 (defun (optional p)
-  (por (pmap (fun (x) unit) p) (preturn unit)))
+  (fun (st)
+    (def m (record-ref st pos))
+    (match (p st)
+      ((Ok _) (Ok unit))
+      ((Err _)
+       (if (not (= (record-ref st pos) m))
+           (Err fail-token)
+           (Ok unit))))))
 
-;; One or more p, separated by an operator that says how to fold them.
 (: chainl1 (-> (Parser %a) (Parser (-> %a %a %a)) (Parser %a)))
 (defun (chainl1 p op)
   (fun (st)
     (match (p st)
-      ((Err e) (Err e))
+      ((Err _) (Err fail-token))
       ((Ok first)
        (let go ((acc first))
-         (def m (mark st))
+         (def m (record-ref st pos))
          (match (op st)
-           ((Err e)
-            (cond
-              ((moved? st m) (Err e))
-              (else (Ok acc))))
+           ((Err _)
+            (if (not (= (record-ref st pos) m))
+                (Err fail-token)
+                (Ok acc)))
            ((Ok f)
             (match (p st)
-              ((Err e) (Err e))
+              ((Err _) (Err fail-token))
               ((Ok y) (go (f acc y)))))))))))
 
 (: chainr-fold (-> %a (List (-> %a %a %a)) (List %a) %a))
@@ -991,8 +1753,6 @@
        (match ops
          (Nil acc)
          ((Cons f more)
-          ;; The last operator left takes the first operand, which was not part
-          ;; of the collected pairs.
           (cond
             ((list-empty? vals) (go (f x0 acc) more Nil))
             (else (go (f (list-head vals) acc) more (list-tail vals))))))))))
@@ -1001,45 +1761,34 @@
 (defun (chainr1 p op)
   (fun (st)
     (match (p st)
-      ((Err e) (Err e))
+      ((Err _) (Err fail-token))
       ((Ok first)
        (let collect ((ops Nil)
                      (vals Nil))
-         (def m (mark st))
+         (def m (record-ref st pos))
          (match (op st)
-           ((Err e)
-            (cond
-              ((moved? st m) (Err e))
-              (else (Ok (chainr-fold first ops vals)))))
+           ((Err _)
+            (if (not (= (record-ref st pos) m))
+                (Err fail-token)
+                (Ok (chainr-fold first ops vals))))
            ((Ok f)
             (match (p st)
-              ((Err e) (Err e))
+              ((Err _) (Err fail-token))
               ((Ok y) (collect (Cons f ops) (Cons y vals)))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Numbers
 ;; ---------------------------------------------------------------------------
-;; Both restore the position when what follows the sign is not a number, so
-;; neither needs an attempt around it. Both throw on a literal too large for
-;; the type, which is .NET's answer and not a parse error.
 
-(: skip-sign! (-> State bool))
-(defun (skip-sign! st)
-  (or (skip-char! st #\-) (skip-char! st #\+)))
-
-(: skip-digits! (-> State int))
-(defun (skip-digits! st)
-  (def text (record-ref st text))
-  (let go ((n 0))
-    (if (at-end? st)
-        n
-        (let ()
-          (def (Tuple c next) (string-cursor-ref+next text (record-ref st pos)))
-          (cond
-            ((ascii-digit? c)
-             (advance! st c next)
-             (go (+ n 1)))
-            (else n))))))
+(: skip-digits-span (-> (RoSpan byte) int int int))
+(defun (skip-digits-span span len i)
+  (let go ((k i))
+    (if (< k len)
+        (let ((b (cast int (ro-span-ref span k))))
+          (if (and (>= b 48) (<= b 57))
+              (go (+ k 1))
+              k))
+        k)))
 
 (: pint-items ErrorItems)
 (def pint-items (expected-items "an integer"))
@@ -1047,68 +1796,93 @@
 (: pint-range-items ErrorItems)
 (def pint-range-items (expected-items "an integer from -2147483648 to 2147483647"))
 
+;; One-pass 32-bit signed integer parser. Does not mutate `st.pos` on failure.
 (: pint (Parser int))
 (def pint
   (fun (st)
-    (def text (record-ref st text))
-    (def m (mark st))
+    (def span (utf8-span (record-ref st text)))
+    (def len (ro-span-length span))
     (def start (record-ref st pos))
-    (ignore (skip-sign! st))
-    (cond
-      ((= 0 (skip-digits! st))
-       (reset! st m)
-       (Err (failure-at st pint-items)))
-      (else
-       ;; The digits are checked, so `None` is a number outside int. It fails
-       ;; where it starts and reads nothing, as a sign with no digits does.
-       (match (slice->int (string-slice text #:from start #:to (record-ref st pos)))
-         ((Some n) (Ok n))
-         (None
-          (reset! st m)
-          (Err (failure-at st pint-range-items))))))))
+    (if (>= start len)
+        (fail! st pint-items)
+        (let ()
+          (def b0 (cast int (ro-span-ref span start)))
+          (def neg (= b0 45))
+          (def dstart (if (or neg (= b0 43)) (+ start 1) start))
+          (def limit (if neg 2147483648L 2147483647L))
+          (let go ((i dstart)
+                   (acc 0L)
+                   (overflow #f))
+            (if (< i len)
+                (let ((b (cast int (ro-span-ref span i))))
+                  (if (and (>= b 48) (<= b 57))
+                      (if overflow
+                          (go (+ i 1) acc #t)
+                          (let ((next (+ (* acc 10L) (cast long (- b 48)))))
+                            (if (> next limit)
+                                (go (+ i 1) next #t)
+                                (go (+ i 1) next #f))))
+                      (cond
+                        ((= i dstart) (fail! st pint-items))
+                        (overflow (fail! st pint-range-items))
+                        (else
+                         (record-set! st (pos i))
+                         (Ok (cast int (if neg (- 0L acc) acc)))))))
+                (cond
+                  ((= i dstart) (fail! st pint-items))
+                  (overflow (fail! st pint-range-items))
+                  (else
+                   (record-set! st (pos i))
+                   (Ok (cast int (if neg (- 0L acc) acc)))))))))))
 
 (: pdouble-items ErrorItems)
 (def pdouble-items (expected-items "a number"))
 
+;; Parses a floating-point literal without mutating `st.pos` on failure.
 (: pdouble (Parser double))
 (def pdouble
   (fun (st)
     (def text (record-ref st text))
-    (def m (mark st))
+    (def span (utf8-span text))
+    (def len (ro-span-length span))
     (def start (record-ref st pos))
-    (ignore (skip-sign! st))
-    (cond
-      ((= 0 (skip-digits! st))
-       (reset! st m)
-       (Err (failure-at st pdouble-items)))
-      (else
-       (skip-fraction! st)
-       (skip-exponent! st)
-       (Ok (slice->double/raise (string-slice text #:from start #:to (record-ref st pos))))))))
-
-;; A dot with no digit after it belongs to whatever comes next, not to the
-;; number, so it is given back.
-(: skip-fraction! (-> State void))
-(defun (skip-fraction! st)
-  (def m (mark st))
-  (when (skip-char! st #\.)
-    (when (= 0 (skip-digits! st))
-      (reset! st m))))
-
-(: skip-exponent! (-> State void))
-(defun (skip-exponent! st)
-  (def m (mark st))
-  (when (or (skip-char! st #\e) (skip-char! st #\E))
-    (ignore (skip-sign! st))
-    (when (= 0 (skip-digits! st))
-      (reset! st m))))
+    (if (>= start len)
+        (fail! st pdouble-items)
+        (let ()
+          (def b0 (cast int (ro-span-ref span start)))
+          (def i0 (if (or (= b0 45) (= b0 43)) (+ start 1) start))
+          (def i1 (skip-digits-span span len i0))
+          (if (= i1 i0)
+              (fail! st pdouble-items)
+              (let ()
+                ;; Optional fractional part: '.' followed by at least one digit.
+                (def i2
+                  (if (and (< i1 len) (= (ro-span-ref span i1) (cast byte 46)))
+                      (let ((after-frac (skip-digits-span span len (+ i1 1))))
+                        (if (> after-frac (+ i1 1)) after-frac i1))
+                      i1))
+                ;; Optional exponent: 'e'/'E', optional sign, at least one digit.
+                (def i3
+                  (if (< i2 len)
+                      (let ((eb (cast int (ro-span-ref span i2))))
+                        (if (or (= eb 101) (= eb 69))
+                            (let ()
+                              (def e1 (+ i2 1))
+                              (def e2
+                                (if (< e1 len)
+                                    (let ((sb (cast int (ro-span-ref span e1))))
+                                      (if (or (= sb 45) (= sb 43)) (+ e1 1) e1))
+                                    e1))
+                              (def after-exp (skip-digits-span span len e2))
+                              (if (> after-exp e2) after-exp i2))
+                            i2))
+                      i2))
+                (record-set! st (pos i3))
+                (Ok (slice->double/raise (string-slice-bytes text start (- i3 start))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Recursive grammars
 ;; ---------------------------------------------------------------------------
-;; A grammar written as top-level defuns is recursive already. One built out of
-;; values needs a cell to refer to before it is filled, which is what a
-;; ParserRef is.
 
 (type (: (ParserRef %a) (Record (: target (Parser %a) #:mutable))))
 
@@ -1124,8 +1898,6 @@
 (defun (pforward-set! r p)
   (record-set! r (target p)))
 
-;; Builds the parser on first use and keeps it, which is the other way to tie a
-;; knot. The cell is filled once, so the thunk does not run again.
 (type (: (LazyCell %a) (Record (: built (Option (Parser %a)) #:mutable))))
 
 (: plazy (-> (-> (Parser %a)) (Parser %a)))

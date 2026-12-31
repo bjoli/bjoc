@@ -1249,14 +1249,19 @@ public static partial class BjolangRuntime {
     public struct Option<T> : IEquatable<Option<T>> {
         public readonly bool IsSome;
         public readonly T Value;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public Option(T value) { IsSome = true; Value = value; }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static implicit operator Option<T>(T value) => new Option<T>(value);
 
         /// What `Some` and `None` patterns actually test, and an `int` on
         /// purpose. Matching on `IsSome` directly would give C# two arms that
         /// between them cover a `bool`, so it would rule the generated
         /// match-failure arm unreachable and refuse to compile the switch.
-        public int Tag => IsSome ? 1 : 0;
+        public int Tag {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => IsSome ? 1 : 0;
+        }
 
         // Without these, `equal?` on an Option would fall back to ValueType's
         // reflective structural comparison.
@@ -1303,6 +1308,7 @@ public static partial class BjolangRuntime {
         public readonly TOk OkValue;
         public readonly TErr ErrValue;
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private Result(bool isOk, TOk okValue, TErr errValue) {
             IsOk = isOk;
             OkValue = okValue;
@@ -1312,7 +1318,10 @@ public static partial class BjolangRuntime {
         /// What `Ok` and `Err` patterns test, and an `int` for the same reason
         /// `Option.Tag` is: two arms covering a `bool` between them make C#
         /// rule the generated match-failure arm unreachable.
-        public int Tag => IsOk ? 1 : 0;
+        public int Tag {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => IsOk ? 1 : 0;
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Result<TErr, TOk> Ok(TOk value) => new Result<TErr, TOk>(true, value, default!);
