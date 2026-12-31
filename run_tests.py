@@ -2724,10 +2724,11 @@ def run_machine_code_tests():
     modes = ("dense", "joined", "short")
     for mode in modes:
         # On a busy machine .NET may not have optimized every function when the
-        # program ends, so one that is missing gets two more runs.
-        for attempt in range(3):
+        # program ends, so one that is missing gets more runs, with longer pauses
+        # (milliseconds, eight of them).
+        for wait in (100, 100, 500, 2000):
             listing.unlink(missing_ok=True)
-            ran = subprocess.run(["dotnet", str(SOURCE.with_suffix(".exe")), mode], capture_output=True, text=True, env=env)
+            ran = subprocess.run(["dotnet", str(SOURCE.with_suffix(".exe")), mode, str(wait)], capture_output=True, text=True, env=env)
             if ran.returncode != 0 or not listing.exists():
                 found = [f"float_sums.exe {mode} ended with {ran.returncode}: {ran.stderr[-500:]}"]
                 break
