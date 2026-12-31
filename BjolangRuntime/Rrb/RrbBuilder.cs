@@ -432,6 +432,32 @@ public class RrbBuilder<T>
         }
     }
 
+    // Adds the first `count` of `items`, an array of up to a leaf's worth that is
+    // the builder's from then on. It becomes the tail as it is, unless the tail
+    // before it does not fill a leaf. Then its items are copied, so that every
+    // leaf but the last is whole.
+    //
+    // `more` is about how many items will follow, for the room to make for
+    // their leaves. Less than 0 is a lot.
+    internal void AddBlock(T[] items, int count, int more)
+    {
+        if (count == 0) return;
+        if ((_currentTailLen & Constants.RRB_MASK) != 0)
+        {
+            AppendRange(items.AsSpan(0, count));
+            return;
+        }
+
+        if (_currentTailLen != 0)
+        {
+            if (_currentChunk == null) ReserveLeaves((int)((uint)more >> Constants.RRB_BITS) + 2);
+            PushTailAsLeaf();
+        }
+        _currentTail = items;
+        _currentTailLen = count;
+        _tailShared = false;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void AddLeaf(LeafNode<T> leaf)
     {

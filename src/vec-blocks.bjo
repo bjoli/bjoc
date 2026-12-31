@@ -1,0 +1,818 @@
+;; (bjoc vec-blocks) — makes a loop that fills a `VecBuilder` two loops: one over
+;; blocks of up to 32 elements, and inside it one that fills an array.
+;;
+;; A vec holds its elements in arrays of up to 32. A `VecBuilder` takes one
+;; element at a time, and tests at each whether its open array is full. The loop
+;; `{vecing (f x) : (x v)}` is
+;;
+;;     L(c, b): if done?(c)  exit
+;;              x = current(c)
+;;              add!(b, f(x))                L(next(c), b)
+;;
+;; and becomes
+;;
+;;     L(c, b): if done?(c)  exit
+;;              items = block(c);  len = block-length(c);  out = new array of len
+;;              K(i) from 0: if i >= len
+;;                             add-block!(b, out, i)     L(next-block(c), b)
+;;                           x = items[i]
+;;                           out[i] = f(x)               K(i + 1)
+;;
+;; - The inner loop is one over arrays, which `(bjoc vector-loop)` can give a
+;;   vector part, and which .NET keeps in registers. The builder gets each full
+;;   array as it is.
+;; - Where the loop ends on ints, as over an array or a range, `len` is the
+;;   least of 32 and what is left, and the inner loop keeps the cursors and
+;;   their test: `if c >= limit or i >= len`. So `len` is only a guess of the
+;;   room to make. A limit that changes, and a cursor that takes longer steps,
+;;   end a block early, and the builder copies what is in it.
+;; - `i` is the number of elements added to the block. So each way through the
+;;   body that jumps back has to add one, and a loop with a `:when` is left as
+;;   it is.
+;; - Another way out of the loop, as where the second of two arrays ends or for
+;;   a `:finish`, first gives the builder what is in the block.
+;; - Where the loop walks a whole vec and has no other way out, the new vec has
+;;   as many elements in each block, and there is no builder. The blocks go to
+;;   `room`, and with the last one the vec is made in the shape of `v`, as
+;;   `vec-map` makes it.
+;; - The builder is filled later than the source says. No one can see that: it
+;;   is made at the loop's entry, and the body names it only to add to it and to
+;;   pass it on.
+;;
+;; Runs on lowered loops, after the names are made unique and before the vector
+;; loops are found.
+
+(export fill-vecs-by-blocks)
+
+(import (std prelude))
+(import (bjoc types))
+(import (bjoc typed-ast))
+(import (only (bjoc gensym) gensym))
+(import (only (bjoc ast) SrcRange))
+(import (only (bjoc alpha-rename) rename-typed))
+(import (only (bjoc literals) array-of bool-type int-type unit-type))
+(import (only (bjoc loop-lowering) flat-loop-entry mentions-name?))
+(import (only (bjoc typed-map) map-children map-decl map-expr with-node))
+(import (only (bjoc typed-visit) exists-child))
+
+;; What a pass over one loop needs.
+;; - `builtin`: the runtime builtin a name calls, or None.
+;; - `slots`: the loop's slots.
+;; - `builders`: the slots that are filled by blocks, each with its block.
+;; - `walk`: the cursor of a `Vec`, if the loop walks one, with the array of its
+;;   block and the type of an element.
+;; - `index`: the place in the block, `i` above.
+;; - `outer`: the names of the outer loop's slots.
+;; - `exits?`: whether the body may leave the loop.
+;; - `flush`: the expression, after the blocks go to their builders. It is given
+;;   the number of elements in each block.
+(type (: Fill (Record (: builtin (-> Symbol (Option Symbol)))
+                      (: slots (List Symbol))
+                      (: builders (List (Tuple Symbol TypedExpr)))
+                      (: walk (Option (Tuple Symbol TypedExpr HMType)))
+                      (: index TypedExpr)
+                      (: outer (Map Symbol Symbol))
+                      (: exits? bool)
+                      (: flush (-> (-> Symbol TypedExpr) TypedExpr TypedExpr)))))
+
+;; ---------------------------------------------------------------------------
+;; Expressions
+;; ---------------------------------------------------------------------------
+
+;; Whether `f` names the runtime builtin `name`.
+(: (-> (-> Symbol (Option Symbol)) TypedExpr string bool))
+(defun (builtin? builtin f name)
+  (match (typed-node f)
+    ((TIdent n _) (= (builtin n) (Some (string->symbol name))))
+    (_ #f)))
+
+(: (-> TypedExpr Symbol bool))
+(defun (is? e name)
+  (match (typed-node e)
+    ((TIdent n Nil) (= n name))
+    (_ #f)))
+
+(: (-> HMType SrcRange Symbol TypedExpr))
+(defun (name-at t r n)
+  (typed t r (TIdent n '())))
+
+(: (-> SrcRange int TypedExpr))
+(defun (int-at r n)
+  (typed int-type r (TInt (int->string n))))
+
+;; A call of the builtin `name` at the type arguments `targs`.
+(: (-> SrcRange string (List HMType) (List TypedExpr) HMType TypedExpr))
+(defun (call r name targs args t)
+  (def f
+    (typed (tfun-sync {listing (typed-type a) : (a args)} t) r (TIdent (string->symbol name) targs)))
+  (typed t r (TApply f args '())))
+
+;; A call of the method of the runtime that `name` stands for. The language has
+;; no name for it.
+(: (-> SrcRange string (List HMType) (List TypedExpr) HMType TypedExpr))
+(defun (runtime-call r name targs args t)
+  (call r (string-append "BjolangRuntime::" name) targs args t))
+
+(: (-> string HMType HMType))
+(defun (runtime-type name element)
+  (tcon (string->symbol name) (list element)))
+
+(: (-> Symbol TypedExpr TypedExpr TypedExpr))
+(defun (let-in name value body)
+  (with-node body (TLet name #f (no-params '()) value body)))
+
+;; ---------------------------------------------------------------------------
+;; The end of the loop
+;; ---------------------------------------------------------------------------
+
+;; What ends a loop: a walk of a `Vec`, by its cursor, or ints that reach a
+;; limit, each a cursor and its limit.
+(type (: End (Union (: WalkEnd Symbol)
+                    (: IntEnd (List (Tuple TypedExpr TypedExpr))))))
+
+;; Whether evaluating `e` again gives nothing but its value: a name, a literal,
+;; a field of a name, or the length of an array.
+(: (-> (-> Symbol (Option Symbol)) TypedExpr bool))
+(defun (limit? builtin e)
+  (match (typed-node e)
+    ((or (TInt _) (TIdent _ Nil)) #t)
+    ((TGetField x _) (limit? builtin x))
+    ((TApply f (Cons x Nil) Nil) (and (builtin? builtin f "array-length") (limit? builtin x)))
+    ((TForeignStaticCall "Bjolang.Runtime.IArrayModule" "Count" (Cons x Nil) _) (limit? builtin x))
+    (_ #f)))
+
+(: (-> (-> Symbol (Option Symbol)) (List (Tuple Symbol HMType)) TypedExpr (Option End)))
+(defun (end-of builtin slots test)
+  (: (-> TypedExpr bool))
+  (defun (slot? e)
+    (any? (fun ((Tuple s _)) (is? e s)) slots))
+  (: (-> TypedExpr bool))
+  (defun (int-slot? e)
+    (any? (fun ((Tuple s t)) (and (is? e s) (= t int-type))) slots))
+  (match (typed-node test)
+    ((TApply f (Cons c Nil) Nil) #:when (and (builtin? builtin f "vec-cursor-done?") (slot? c))
+     (match (typed-node c)
+       ((TIdent n _) (Some (WalkEnd n)))
+       (_ None)))
+    ((TApply f (Cons c (Cons limit Nil)) Nil)
+     #:when (and (builtin? builtin f ">=") (int-slot? c) (limit? builtin limit))
+     (Some (IntEnd (list (Tuple c limit)))))
+    ((TIf a t b) #:when (match (typed-node t)
+                          ((TBool x) x)
+                          (_ #f))
+     (match (Tuple (end-of builtin slots a) (end-of builtin slots b))
+       ((Tuple (Some (IntEnd x)) (Some (IntEnd y))) (Some (IntEnd (list-append x y))))
+       (_ None)))
+    (_ None)))
+
+;; ---------------------------------------------------------------------------
+;; The body
+;; ---------------------------------------------------------------------------
+
+;; `e` as the inner loop computes it: the element of a walk is read from its
+;; block. None if `e` names a builder, or the walk's cursor for anything else.
+(: (-> Fill TypedExpr (Option TypedExpr)))
+(defun (value fill e)
+  (: (-> TypedExpr TypedExpr))
+  (defun (go x)
+    (match (Tuple (record-ref fill walk) (typed-node x))
+      ((Tuple (Some (Tuple c items t)) (TApply f (Cons at Nil) Nil))
+       #:when (and (is? at c) (builtin? (record-ref fill builtin) f "vec-cursor-current"))
+       (call (typed-range x) "array-ref" (list t) (list items (record-ref fill index)) t))
+      (_ (map-children go x))))
+  (def e* (go e))
+  (: (-> Symbol bool))
+  (defun (taken? n)
+    (or (any? (fun ((Tuple b _)) (= b n)) (record-ref fill builders))
+        (match (record-ref fill walk)
+          ((Some (Tuple c _ _)) (= c n))
+          (None #f))))
+  (if (mentions-name? taken? e*) None (Some e*)))
+
+;; Whether `e` is the walk's next cursor.
+(: (-> Fill TypedExpr bool))
+(defun (next? fill e)
+  (match (Tuple (record-ref fill walk) (typed-node e))
+    ((Tuple (Some (Tuple c _ _)) (TApply f (Cons at Nil) Nil))
+     (and (is? at c) (builtin? (record-ref fill builtin) f "vec-cursor-next")))
+    (_ #f)))
+
+(: (-> TLoopMember TypedExpr))
+(defun (member-body m)
+  (record-ref m body))
+
+;; Whether `e`, in a loop, jumps to that loop, which is `depth` loops out.
+(: (-> int TypedExpr bool))
+(defun (jumps? depth e)
+  (match (typed-node e)
+    ((TRecur d _ args) (or (= d depth) (any? #(jumps? depth &) args)))
+    ((TLoop members entry)
+     (or (any? #(jumps? (+ depth 1) (member-body &)) members)
+         (match entry
+           ((Some x) (jumps? depth x))
+           (None #f))))
+    (_ (exists-child #(jumps? depth &) e))))
+
+;; `e` with its jumps out of `depth` loops or more going out of one more.
+(: (-> int TypedExpr TypedExpr))
+(defun (deeper depth e)
+  (match (typed-node e)
+    ((TRecur d m args)
+     (with-node e (TRecur (if (>= d depth) (+ d 1) d) m {listing (deeper depth a) : (a args)})))
+    ((TLoop members entry)
+     (with-node e
+       (TLoop {listing (record-set m (body (deeper (+ depth 1) (member-body m)))) : (m members)}
+              (match entry
+                ((Some x) (Some (deeper depth x)))
+                (None None)))))
+    (_ (map-children #(deeper depth &) e))))
+
+;; `e`, which leaves the loop, as the inner loop leaves both: the builders take
+;; their blocks first. None if `e` names the walk's cursor.
+(: (-> Fill (List Symbol) TypedExpr (Option TypedExpr)))
+(defun (exit-of fill added e)
+  (def r (typed-range e))
+  (def out
+    (rename-typed {mapping (Tuple b (map-ref (record-ref fill outer) b))
+                           : ((Tuple b _) (record-ref fill builders))}
+                  (deeper 1 e)))
+  (: (-> Symbol TypedExpr))
+  (defun (filled b)
+    (if (list-contains? added b)
+        (call r "+" (list int-type) (list (record-ref fill index) (int-at r 1)) int-type)
+        (record-ref fill index)))
+  (match (value fill out)
+    ((Some x) (Some ((record-ref fill flush) filled x)))
+    (None None)))
+
+;; The body as the inner loop's, or None if it is not one that adds an element
+;; to each builder on each way through it that jumps back.
+;; - `added`: the builders this way has added to.
+;; - `nexts`: the names of the walk's next cursor. Their `let`s are left out.
+(: (-> Fill (List Symbol) (List Symbol) TypedExpr (Option TypedExpr)))
+(defun (body-of fill added nexts e)
+  (match (typed-node e)
+    (_ #:when (not (jumps? 0 e)) (if (record-ref fill exits?) (exit-of fill added e) None))
+    ;; `(let (n (let (n2 v2) inner)) rest)`, with the `let`s in turn.
+    ((TLet n #f p v rest) #:when (match (typed-node v)
+                                   ((TLet _ #f _ _ _) #t)
+                                   (_ #f))
+     (match (typed-node v)
+       ((TLet n2 _ p2 v2 inner)
+        (body-of fill
+                 added
+                 nexts
+                 (with-node e (TLet n2 #f p2 v2 (with-node e (TLet n #f p inner rest))))))
+       (_ None)))
+    ((TLet n #f _ v rest) #:when (next? fill v) (body-of fill added (Cons n nexts) rest))
+    ((TLet n #f p v rest) #:when (some? (add-of fill v))
+     (def (Tuple b out x) (option-ref (add-of fill v)))
+     (if (list-contains? added b)
+         None
+         (match (Tuple (value fill x) (body-of fill (Cons b added) nexts rest))
+           ((Tuple (Some x*) (Some rest*))
+            (def put
+              (call (typed-range v)
+                    "array-set!"
+                    (list (typed-type x))
+                    (list out (record-ref fill index) x*)
+                    (typed-type v)))
+            (Some (with-node e (TLet n #f p put rest*))))
+           (_ None))))
+    ((TLet n f? p v rest)
+     (match (Tuple (value fill (with-node e (TLet n f? p v (int-at (typed-range e) 0))))
+                   (body-of fill added nexts rest))
+       ((Tuple (Some head) (Some rest*))
+        (match (typed-node head)
+          ((TLet _ _ p* v* _) (Some (with-node e (TLet n f? p* v* rest*))))
+          (_ None)))
+       (_ None)))
+    ((TLetTuple ns v rest)
+     (match (Tuple (value fill v) (body-of fill added nexts rest))
+       ((Tuple (Some v*) (Some rest*)) (Some (with-node e (TLetTuple ns v* rest*))))
+       (_ None)))
+    ((TIf test a b)
+     (match (Tuple (value fill test) (body-of fill added nexts a) (body-of fill added nexts b))
+       ((Tuple (Some test*) (Some a*) (Some b*)) (Some (with-node e (TIf test* a* b*))))
+       (_ None)))
+    ((TMatch x clauses)
+     (def clauses* {listing (clause-of fill added nexts c) : (c clauses)})
+     (match (value fill x)
+       ((Some x*) #:when (not (list-contains? {listing (none? c) : (c clauses*)} #t))
+        (Some (with-node e (TMatch x* {listing c (:for o clauses*) (:when-let (Some c) o)}))))
+       (_ None)))
+    ((TRecur 0 0 args) #:when (and (= (list-length added) (list-length (record-ref fill builders)))
+                                   (= (list-length args) (list-length (record-ref fill slots))))
+     (jump-of fill nexts e args))
+    (_ None)))
+
+(: (-> Fill (List Symbol) (List Symbol) TMatchClause (Option TMatchClause)))
+(defun (clause-of fill added nexts c)
+  (def guard
+    (match (record-ref c guard)
+      (None (Some None))
+      ((Some g)
+       (match (value fill g)
+         ((Some g*) (Some (Some g*)))
+         (None None)))))
+  (match (Tuple guard (body-of fill added nexts (record-ref c body)))
+    ((Tuple (Some g) (Some body)) (Some (record-set c (guard g) (body body))))
+    (_ None)))
+
+;; The builder, its block and the element, where `v` is a call that adds one.
+(: (-> Fill TypedExpr (Option (Tuple Symbol TypedExpr TypedExpr))))
+(defun (add-of fill v)
+  (match (typed-node v)
+    ((TApply f (Cons at (Cons x Nil)) Nil)
+     #:when (builtin? (record-ref fill builtin) f "vecbuilder-add!")
+     (loop (:for (Tuple b out) (record-ref fill builders))
+           (:finish (is? at b) (Some (Tuple b out x)))
+       => None))
+    (_ None)))
+
+;; The jump back `e` as one of the inner loop: without the walk and the
+;; builders, which it has to pass on as they are, and with the next index.
+(: (-> Fill (List Symbol) TypedExpr (List TypedExpr) (Option TypedExpr)))
+(defun (jump-of fill nexts e args)
+  (def r (typed-range e))
+  (def walk
+    (match (record-ref fill walk)
+      ((Some (Tuple c _ _)) (Some c))
+      (None None)))
+  ;; Each argument kept, or None for one that is not as it has to be.
+  (def kept
+    {listing k
+             (:for slot (record-ref fill slots))
+             (:for a args)
+             (:let builder? (any? (fun ((Tuple b _)) (= b slot)) (record-ref fill builders)))
+             (:let passed? (cond
+                             (builder? (is? a slot))
+                             ((= walk (Some slot))
+                              (or (next? fill a)
+                                  (match (typed-node a)
+                                    ((TIdent n Nil) (list-contains? nexts n))
+                                    (_ #f))))
+                             (else #f)))
+             (:when (not passed?))
+             (:let k (if (or builder? (= walk (Some slot))) None (value fill a)))})
+  (if (list-contains? {listing (none? k) : (k kept)} #t)
+      None
+      (Some (with-node e
+              (TRecur 0
+                      0
+                      (list-append {listing k (:for o kept) (:when-let (Some k) o)}
+                                   (list (call r
+                                               "+"
+                                               (list int-type)
+                                               (list (record-ref fill index) (int-at r 1))
+                                               int-type))))))))
+
+;; ---------------------------------------------------------------------------
+;; The loop
+;; ---------------------------------------------------------------------------
+
+;; The type of the elements of a builder of type `t`.
+(: (-> HMType (Option HMType)))
+(defun (built-type t)
+  (match t
+    ((TCon n (Cons a Nil) _) #:when (= (symbol->string n) "VecBuilder") (Some a))
+    (_ None)))
+
+;; The loop with the one member `m`, entered with `inits`, as two loops, or None
+;; if it is not one this pass takes.
+(: (-> (-> Symbol (Option Symbol)) TypedExpr TLoopMember TypedExpr (List TypedExpr)
+       (Option TypedExpr)))
+(defun (by-blocks builtin e m entry inits)
+  (def slots (record-ref m slots))
+  (def names {listing s : ((Tuple s _) slots)})
+  (def fresh
+    {listing (Tuple s a)
+             (:for (Tuple s t) slots)
+             (:for init inits)
+             (:when-let (Some a) (built-type t))
+             (:when (match (typed-node init)
+                      ((TApply f Nil Nil) (builtin? builtin f "vecbuilder-empty"))
+                      (_ #f)))})
+  (match (typed-node (record-ref m body))
+    ((TIf test exit body) #:when (and (not (list-empty? fresh)) (= (record-ref m locals) names))
+     (match (end-of builtin slots test)
+       ((Some end)
+        (def shaped
+          (match end
+            ((WalkEnd c)
+             (match (source-of builtin slots inits c)
+               ((Some v) (two-loops builtin e m entry inits fresh test end exit body (Some v)))
+               (None None)))
+            (_ None)))
+        (if (some? shaped)
+            shaped
+            (two-loops builtin e m entry inits fresh test end exit body None)))
+       (None None)))
+    (_ None)))
+
+;; The vec that the walk by the cursor `c` is of, if it is the whole of one and
+;; evaluating it before the other slots' first values changes nothing.
+(: (-> (-> Symbol (Option Symbol)) (List (Tuple Symbol HMType)) (List TypedExpr) Symbol
+       (Option TypedExpr)))
+(defun (source-of builtin slots inits c)
+  (let go ((ss slots) (xs inits))
+    (match (Tuple ss xs)
+      ((Tuple (Cons (Tuple s _) ss*) (Cons x xs*))
+       (match (typed-node x)
+         ((TApply f (Cons v Nil) Nil) #:when (and (= s c) (builtin? builtin f "vec-cursor")) (Some v))
+         ((TApply f Nil Nil) #:when (builtin? builtin f "vecbuilder-empty") (go ss* xs*))
+         ((TInt _) (go ss* xs*))
+         (_ None)))
+      (_ None))))
+
+;; `exit` with `(vecbuilder->vec b)` as `b` for each of `builders`, or None if it
+;; names one for anything else.
+(: (-> (-> Symbol (Option Symbol)) (List Symbol) TypedExpr (Option TypedExpr)))
+(defun (exit-with-vecs builtin builders exit)
+  (def other (make-box #f))
+  (: (-> TypedExpr bool))
+  (defun (builder? x)
+    (any? #(is? x &) builders))
+  (: (-> TypedExpr TypedExpr))
+  (defun (go x)
+    (match (typed-node x)
+      ((TApply f (Cons b Nil) Nil) #:when (and (builder? b) (builtin? builtin f "vecbuilder->vec"))
+       (record-set b (type (typed-type x))))
+      (_
+       (when (builder? x)
+         (box-set! other #t))
+       (map-children go x))))
+  (def exit* (go exit))
+  (if (box-ref other) None (Some exit*)))
+
+;; The two loops.
+;; - `source`: the vec whose shape the new ones get, or None for new ones that
+;;   builders make.
+(: (-> (-> Symbol (Option Symbol)) TypedExpr TLoopMember TypedExpr (List TypedExpr)
+       (List (Tuple Symbol HMType)) TypedExpr End TypedExpr TypedExpr (Option TypedExpr)
+       (Option TypedExpr)))
+(defun (two-loops builtin e m entry inits fresh test end exit body source)
+  (def r (typed-range body))
+  (def slots (record-ref m slots))
+  ;; The outer loop has new names, so that the inner one keeps the body's.
+  (def outer
+    (loop (:for (Tuple s _) slots)
+          (:acc out (folding (map-empty) (map-set out s (gensym (symbol->string s)))))
+      => out))
+  (: (-> Symbol HMType TypedExpr))
+  (defun (outer-slot s t) (name-at t r (map-ref outer s)))
+  (def index (gensym "blockat"))
+  (def at (name-at int-type r index))
+  (def room (gensym "blockroom"))
+  (def len (name-at int-type r room))
+  (def blocks {listing (Tuple s (name-at (array-of a) r (gensym "block")) a) : ((Tuple s a) fresh)})
+  (def walk
+    (match end
+      ((WalkEnd c)
+       (def ct
+         (option-ref (loop (:for (Tuple s t) slots)
+                           (:finish (= s c) (Some t))
+                       => None)))
+       (match ct
+         ((TCon _ (Cons t Nil) _) (Some (Tuple c (name-at (array-of t) r (gensym "blockitems")) t)))
+         (_ None)))
+      ((IntEnd _) None)))
+  ;; What a new vec in the shape of `source` takes: the source, the number of
+  ;; the block, and for each builder the room for its blocks.
+  (def given (gensym "blocksource"))
+  (def number (gensym "blocknumber"))
+  (def rooms {listing (Tuple s (gensym "blocks")) : ((Tuple s _) fresh)})
+  (: (-> Symbol HMType TypedExpr))
+  (defun (room-of s a)
+    (name-at (array-of (array-of a))
+             r
+             (option-ref (loop (:for (Tuple b n) rooms)
+                               (:finish (= b s) (Some n))
+                           => None))))
+  (: (-> TypedExpr TypedExpr))
+  (defun (given-at v) (name-at (typed-type v) r given))
+  ;; About how many elements follow the block.
+  (def more
+    (match (Tuple end walk)
+      ((Tuple (WalkEnd c) (Some (Tuple _ _ t)))
+       (runtime-call r
+                     "vec-cursor-after-block"
+                     (list t)
+                     (list (outer-slot c (runtime-type "VecCursor" t)))
+                     int-type))
+      ((Tuple (IntEnd (Cons (Tuple c limit) _)) _)
+       (call r "-" (list int-type) (list limit c) int-type))
+      (_ (int-at r 0))))
+  (: (-> (-> Symbol TypedExpr) TypedExpr TypedExpr))
+  (defun (flush filled rest)
+    (loop (:for (Tuple s out a) (list-reverse blocks))
+          (:acc k (folding
+                   rest
+                   (let-in (string->symbol "_")
+                           (runtime-call
+                            r
+                            "vecbuilder-add-block!"
+                            (list a)
+                            (list (outer-slot s (runtime-type "VecBuilder" a)) out (filled s) more)
+                            unit-type)
+                           k)))
+      => k))
+  (def fill
+    (Fill (builtin builtin)
+          (slots {listing s : ((Tuple s _) slots)})
+          (builders {listing (Tuple s out) : ((Tuple s out _) blocks)})
+          (walk walk)
+          (index at)
+          (outer outer)
+          (exits? (none? source))
+          (flush flush)))
+  (: (-> Symbol bool))
+  (defun (inner? s)
+    (not (or (any? (fun ((Tuple b _)) (= b s)) fresh)
+             (match walk
+               ((Some (Tuple c _ _)) (= c s))
+               (None #f)))))
+  (: (-> Symbol bool))
+  (defun (walked? n)
+    (match walk
+      ((Some (Tuple c _ _)) (= n c))
+      (None #f)))
+  (def exit*
+    (if (and (some? source) (not (mentions-name? walked? exit)))
+        (exit-with-vecs builtin {listing s : ((Tuple s _) fresh)} exit)
+        (if (some? source) None (Some exit))))
+  (match (Tuple (body-of fill '() '() body) exit*)
+    ((Tuple (Some body*) (Some exit*))
+     (def ret (record-ref m ret-type))
+     ;; The end of a block: the builders take it, and the outer loop goes on
+     ;; from the inner one's slots.
+     (: (-> Symbol HMType TypedExpr))
+     (defun (after-block s t)
+       (match (Tuple walk source (built-type t))
+         ((Tuple (Some (Tuple c _ _)) (Some _) _) #:when (= c s)
+          (call r "+" (list int-type) (list (outer-slot s int-type) len) int-type))
+         ((Tuple (Some (Tuple c _ a)) _ _) #:when (= c s)
+          (runtime-call r "vec-cursor-next-block" (list a) (list (outer-slot s t)) t))
+         ((Tuple (Some (Tuple _ _ a)) (Some v) (Some b)) #:when (not (inner? s))
+          (def vec-type (runtime-type "Vec" b))
+          (runtime-call r
+                        "vec-shape-block"
+                        (list a b)
+                        (list (given-at v)
+                              (room-of s b)
+                              (name-at int-type r number)
+                              (option-ref (loop (:for (Tuple n out _) blocks)
+                                                (:finish (= n s) (Some out))
+                                            => None))
+                              (outer-slot s vec-type))
+                        vec-type))
+         (_ (if (inner? s) (name-at t r s) (outer-slot s t)))))
+     (def again
+       (typed ret
+              r
+              (TRecur 1
+                      0
+                      (list-append {listing (after-block s t) : ((Tuple s t) slots)}
+                                   (if (some? source)
+                                       (list (call r
+                                                   "+"
+                                                   (list int-type)
+                                                   (list (name-at int-type r number) (int-at r 1))
+                                                   int-type))
+                                       '())))))
+     (def block-done
+       (if (some? source)
+           again
+           (flush (fun (_) at) again)))
+     (def full (call r ">=" (list int-type) (list at len) bool-type))
+     (def inner-test
+       (match end
+         ((WalkEnd _) full)
+         ((IntEnd _) (typed bool-type r (TIf test (typed bool-type r (TBool #t)) full)))))
+     (def inner-slots {listing (Tuple s t) (:for (Tuple s t) slots) (:when (inner? s))})
+     (def inner-name (gensym "blockloop"))
+     (def inner-args
+       (list-append {listing (outer-slot s t) : ((Tuple s t) inner-slots)} (list (int-at r 0))))
+     (def inner
+       (typed ret
+              r
+              (TLoop (list (TLoopMember (loop-name inner-name)
+                                        (slots (list-append inner-slots
+                                                            (list (Tuple index int-type))))
+                                        (locals (list-append {listing s : ((Tuple s _) inner-slots)}
+                                                             (list index)))
+                                        (ret-type ret)
+                                        (effect (record-ref m effect))
+                                        (body (typed ret r (TIf inner-test block-done body*)))))
+                     (Some (typed ret
+                                  r
+                                  (TApply (typed (tfun {listing (typed-type a) : (a inner-args)}
+                                                       ret
+                                                       (record-ref m effect))
+                                                 r
+                                                 (TIdent inner-name '()))
+                                          inner-args
+                                          '()))))))
+     (def with-outs
+       (loop (:for (Tuple _ out a) (list-reverse blocks))
+             (:acc k (folding inner
+                              (let-in (name-of out)
+                                      (call r "make-array" (list a) (list len) (array-of a))
+                                      k)))
+         => k))
+     (def with-room
+       (match (Tuple end walk)
+         ((Tuple (WalkEnd c) (Some (Tuple _ items t)))
+          (def (Tuple block length place)
+            (match source
+              ((Some v)
+               (Tuple "vec-shape-items"
+                      "vec-shape-length"
+                      (list (given-at v) (outer-slot c int-type))))
+              (None
+               (Tuple "vec-cursor-block"
+                      "vec-cursor-block-length"
+                      (list (outer-slot c (runtime-type "VecCursor" t)))))))
+          (let-in (name-of items)
+                  (runtime-call r block (list t) place (array-of t))
+                  (let-in room (runtime-call r length (list t) place int-type) with-outs)))
+         ((Tuple (IntEnd ends) _)
+          (def least
+            (loop (:for (Tuple c limit) ends)
+                  (:acc most (folding (int-at r 32)
+                                      (runtime-call r
+                                                    "vec-block-room"
+                                                    '()
+                                                    (list most
+                                                          (call r
+                                                                "-"
+                                                                (list int-type)
+                                                                (list (rename-typed outer limit)
+                                                                      (rename-typed outer c))
+                                                                int-type))
+                                                    int-type)))
+              => most))
+          (let-in room least with-outs))
+         (_ with-outs)))
+     ;; The slots of the outer loop. In the shape of `source`, a builder's holds
+     ;; the new vec, the walk's the index of the block's first element, and the
+     ;; number of the block comes last.
+     (: (-> Symbol HMType HMType))
+     (defun (held s t)
+       (cond
+         ((or (none? source) (inner? s)) t)
+         (else
+          (match (built-type t)
+            ((Some a) (runtime-type "Vec" a))
+            (None int-type)))))
+     (def outer-slots
+       (list-append {listing (Tuple (map-ref outer s) (held s t)) : ((Tuple s t) slots)}
+                    (if (some? source) (list (Tuple number int-type)) '())))
+     (def outer-member
+       (record-set
+        m
+        (slots outer-slots)
+        (locals {listing s : ((Tuple s _) outer-slots)})
+        (body (with-node (record-ref m body)
+                (TIf (match (Tuple source walk)
+                       ((Tuple (Some v) (Some (Tuple c _ t)))
+                        (call r
+                              ">="
+                              (list int-type)
+                              (list (outer-slot c int-type)
+                                    (call r "vec-length" (list t) (list (given-at v)) int-type))
+                              bool-type))
+                       (_ (rename-typed outer test)))
+                     (rename-typed outer exit*)
+                     with-room)))))
+     (match (Tuple source walk)
+       ((Tuple (Some v) (Some (Tuple c _ t)))
+        (def inits*
+          (list-append {listing (cond
+                                  ((= s c) (int-at r 0))
+                                  ((inner? s) x)
+                                  (else (typed (held s st) r (TVecMake '()))))
+                                : ((Tuple s st) slots) (x inits)}
+                       (list (int-at r 0))))
+        (def entry*
+          (with-node entry
+            (TApply (typed (tfun {listing (typed-type a) : (a inits*)} ret (record-ref m effect))
+                           r
+                           (typed-node (callee-of entry)))
+                    inits*
+                    '())))
+        (def looped (with-node e (TLoop (list outer-member) (Some entry*))))
+        (Some (let-in given
+                      v
+                      (loop (:for (Tuple s a) fresh)
+                            (:acc k (folding looped
+                                             (let-in (name-of (room-of s a))
+                                                     (runtime-call r
+                                                                   "vec-shape-room"
+                                                                   (list t a)
+                                                                   (list (given-at v))
+                                                                   (array-of (array-of a)))
+                                                     k)))
+                        => k))))
+       (_ (Some (with-node e (TLoop (list outer-member) (Some entry)))))))
+    (_ None)))
+
+(: (-> TypedExpr TypedExpr))
+(defun (callee-of e)
+  (match (typed-node e)
+    ((TApply f _ _) f)
+    (_ (panic! "vec-blocks: not a call"))))
+
+;; `(let (f (fun (p ...) body)) loop)` as the loop alone, where `f` is what the
+;; loop does at its end and nothing else calls it, and the loop has a builder.
+;; Its end then shows what becomes of the builder.
+(: (-> Cells TypedExpr TypedExpr))
+(defun (with-end-inside cells e)
+  (match (typed-node e)
+    ((TLet f #t p v looped) #:when (and (list-empty? (record-ref p keyword-args))
+                                        (none? (record-ref p rest-arg)))
+     (match (Tuple (typed-node v) (typed-node looped))
+       ((Tuple (TLambda ps body) (TLoop (Cons m Nil) entry))
+        #:when (and (any? (fun ((Tuple _ t)) (some? (built-type (followed cells t))))
+                          (record-ref m slots))
+                    (not (leaves? 0 body)))
+        (match (ending f (list-length ps) (record-ref m body))
+          ((Some (Tuple test args rest))
+           (def names
+             (loop (:for x ps)
+                   (:for a args)
+                   (:acc out (folding (map-empty) (map-set out x a)))
+               => out))
+           (def m*
+             (record-set m (body (with-node (record-ref m body)
+                                   (TIf test (rename-typed names body) rest)))))
+           (with-node looped (TLoop (list m*) entry)))
+          (None e)))
+       (_ e)))
+    (_ e)))
+
+;; The test, the arguments and the rest of a loop's body `(if test (f arg ...)
+;; rest)`, where each of the `count` arguments is a name and nothing else in it
+;; names `f`.
+(: (-> Symbol int TypedExpr (Option (Tuple TypedExpr (List Symbol) TypedExpr))))
+(defun (ending f count body)
+  (match (typed-node body)
+    ((TIf test exit rest)
+     (match (typed-node exit)
+       ((TApply g args Nil) #:when (and (is? g f)
+                                        (not (mentions-name? #(= & f) test))
+                                        (not (mentions-name? #(= & f) rest)))
+        (def names {listing n (:for a args) (:when-let (Some n) (name-if a))})
+        (if (and (= (list-length args) count) (= (list-length names) count))
+            (Some (Tuple test names rest))
+            None))
+       (_ None)))
+    (_ None)))
+
+(: (-> TypedExpr (Option Symbol)))
+(defun (name-if e)
+  (match (typed-node e)
+    ((TIdent n Nil) (Some n))
+    (_ None)))
+
+;; Whether `e`, in `depth` loops of its own, jumps out of them.
+(: (-> int TypedExpr bool))
+(defun (leaves? depth e)
+  (match (typed-node e)
+    ((TRecur d _ args) (or (>= d depth) (any? #(leaves? depth &) args)))
+    ((TLoop members entry)
+     (or (any? #(leaves? (+ depth 1) (member-body &)) members)
+         (match entry
+           ((Some x) (leaves? depth x))
+           (None #f))))
+    (_ (exists-child #(leaves? depth &) e))))
+
+(: (-> TypedExpr Symbol))
+(defun (name-of e)
+  (match (typed-node e)
+    ((TIdent n _) n)
+    (_ (panic! "vec-blocks: not a name"))))
+
+;; `decls` with each loop that fills a new `VecBuilder`, an element each round,
+;; filling it by blocks. `builtin` returns the runtime builtin a name calls.
+(: (-> Cells (-> Symbol (Option Symbol)) (List TDecl) (List TDecl)))
+(defun (fill-vecs-by-blocks cells builtin decls)
+  ;; `m` with its slots' types as far as they are known.
+  (: (-> TLoopMember TLoopMember))
+  (defun (settled m)
+    (record-set m (slots {listing (Tuple s (followed cells t))
+                                  : ((Tuple s t) (record-ref m slots))})))
+  (: (-> TypedExpr TypedExpr))
+  (defun (rewrite e)
+    (match (typed-node e)
+      ((TLoop members (Some entry))
+       (match (flat-loop-entry members entry)
+         ((Some (Tuple m inits)) (option-ref-or (by-blocks builtin e (settled m) entry inits) e))
+         (None e)))
+      (_ e)))
+  (: (-> TypedExpr TypedExpr))
+  (defun (followed-end e)
+    (match (typed-node e)
+      ((TLet _ #t _ _ _) (with-end-inside cells e))
+      (_ e)))
+  {listing (map-decl #(map-expr rewrite (map-expr followed-end &)) d) : (d decls)})

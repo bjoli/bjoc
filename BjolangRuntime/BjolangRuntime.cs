@@ -707,6 +707,57 @@ public static partial class BjolangRuntime {
         return unit;
     }
 
+    /// <summary>
+    /// Adds the first `count` of `items`, which has room for up to 32 and is
+    /// the builder's from then on. `more` is about how many will follow.
+    /// `(bjoc vec-blocks)` writes the calls.
+    /// </summary>
+    public static Unit vecbuildersubaddsubblock_BANG<T>(Bjolang.Runtime.Rrb.RrbBuilder<T> builder, T[] items, int count, int more) where T : notnull {
+        builder.AddBlock(items, count, more);
+        return unit;
+    }
+
+    /// <summary>
+    /// The array of the block of `source` that starts with element `at`. It may
+    /// be longer than the block, whose length is `vecsubshapesublength`.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static T[] vecsubshapesubitems<T>(Bjolang.Runtime.Rrb.RrbList<T> source, int at) where T : notnull =>
+        Bjolang.Runtime.Rrb.RrbFun.BlockItems(source, at);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int vecsubshapesublength<T>(Bjolang.Runtime.Rrb.RrbList<T> source, int at) where T : notnull =>
+        Bjolang.Runtime.Rrb.RrbFun.BlockLength(source, at);
+
+    /// <summary>
+    /// Room for the blocks but the last of a vec with the shape of `source`.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static TResult[][] vecsubshapesubroom<T, TResult>(Bjolang.Runtime.Rrb.RrbList<T> source) where T : notnull where TResult : notnull =>
+        source.BlockRoom<TResult>();
+
+    /// <summary>
+    /// Takes block `at` of a vec with the shape of `source`. The last one,
+    /// which `blocks` has no room for, gives the vec. Until then, `none`.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Bjolang.Runtime.Rrb.RrbList<TResult> vecsubshapesubblock<T, TResult>(
+        Bjolang.Runtime.Rrb.RrbList<T> source, TResult[][] blocks, int at, TResult[] block, Bjolang.Runtime.Rrb.RrbList<TResult> none)
+        where T : notnull where TResult : notnull
+    {
+        if (at >= blocks.Length) return source.OfBlocks(blocks, block);
+        blocks[at] = block;
+        return none;
+    }
+
+    /// <summary>
+    /// The room for the next block of a vec that a loop adds to: `most`, or
+    /// `left` when it is less. `left` is a limit minus a smaller cursor, which
+    /// as an `int` can be negative.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int vecsubblocksubroom(int most, int left) => (int)Math.Min((uint)most, (uint)left);
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Unit vecbuildersubset_BANG<T>(Bjolang.Runtime.Rrb.RrbBuilder<T> builder, int index, T item) where T : notnull {
         Bjolang.Runtime.Rrb.RrbBuilderFun.SetItem(builder, index, item);
@@ -947,6 +998,24 @@ public static partial class BjolangRuntime {
             get => new(_items, I, -(int)(_span >> 32));
         }
 
+        /// An array that starts with the elements of `Block`: the leaf's own, or
+        /// a copy of them for a walk that starts inside a leaf.
+        public T[] BlockArray {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => I == 0 ? _items : Block.ToArray();
+        }
+
+        /// The number of elements after `Block`.
+        public int AfterBlock {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => Stop - NextIndex;
+        }
+
+        public int BlockLength {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => -(int)(_span >> 32);
+        }
+
         /// Whether the walk goes on after `Block`.
         public bool HasMoreBlocks {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1012,6 +1081,18 @@ public static partial class BjolangRuntime {
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static VecCursor<T> vecsubcursorsubnext<T>(VecCursor<T> cursor) where T : notnull => cursor.Next();
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static T[] vecsubcursorsubblock<T>(VecCursor<T> cursor) where T : notnull => cursor.BlockArray;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int vecsubcursorsubblocksublength<T>(VecCursor<T> cursor) where T : notnull => cursor.BlockLength;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int vecsubcursorsubaftersubblock<T>(VecCursor<T> cursor) where T : notnull => cursor.AfterBlock;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static VecCursor<T> vecsubcursorsubnextsubblock<T>(VecCursor<T> cursor) where T : notnull => cursor.NextBlock();
 
     /// <summary>
     /// One walk of a `Seq`: the sequence's .NET enumerator, with .NET's
