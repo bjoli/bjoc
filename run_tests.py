@@ -2745,6 +2745,37 @@ def run_machine_code_tests():
     return "machine", len(modes) * (wanted + lanes_wanted), len(failures), failures
 
 
+def run_loop_step_tests():
+    # That a loop changes its counter in place, once, and has one jump back:
+    # what .NET needs to test the bounds of an array before the loop. No answer
+    # depends on it. Read from the IL by `TestFiles/il/loop_steps.fsx`, since
+    # the machine code differs between processors.
+    SOURCE = Path("TestFiles/il/loop_steps.bjo")
+    READER = Path("TestFiles/il/loop_steps.fsx")
+    if not SOURCE.exists():
+        return "steps", 0, 0, []
+    wanted = {}
+    for counters, name in re.findall(r"^;; counters: (\d+)\n\(: .*\)\n\(defun \((step-[^ )]+)", SOURCE.read_text(), re.M):
+        wanted[name.replace("-", "sub")] = f"inplace={counters} moved=0 back=1"
+    built = subprocess.run(["dotnet", COMPILER_DLL, str(SOURCE)], capture_output=True, text=True)
+    if built.returncode != 0:
+        return "steps", 1, 1, ["loop_steps.bjo does not build: " + built.stdout[-500:]]
+    program = SOURCE.with_suffix(".exe")
+    ran = subprocess.run(["dotnet", str(program)], capture_output=True, text=True)
+    read = subprocess.run(["dotnet", "fsi", "--quiet", "--exec", str(READER), str(program)], capture_output=True, text=True)
+    found = dict(line.split(" ", 1) for line in read.stdout.splitlines() if " " in line)
+    failures = [f"{name.replace('sub', '-')}: {found.get(name, 'not found')}, not {counts}"
+                for name, counts in wanted.items() if found.get(name) != counts]
+    if len(wanted) != SOURCE.read_text().count("(defun (step-") or not wanted:
+        failures.append("a step- function has no line that gives its counters")
+    if ran.stdout != "(9 9 9 5 15 9 9 9 0 9)\n":
+        failures.append("the loops give " + ran.stdout + ran.stderr[-300:])
+    if read.returncode != 0:
+        failures.append("the reader failed: " + (read.stdout + read.stderr)[-500:])
+    remove_artifacts(SOURCE)
+    return "steps", len(wanted) + 1, len(failures), failures
+
+
 def run_signal_tests():
     # How a program ends when it is signalled, or fails while fibers still run.
     # `TestFiles/signals/exit.bjo` has a mode for each case. It writes "ready"
@@ -3055,6 +3086,7 @@ if not PROGRAMS_ONLY:
     start_phase("Checking debug symbols...", run_pdb_tests)
     start_phase("Checking how a program ends on a signal...", run_signal_tests)
     start_phase("Checking the machine code of float loops...", run_machine_code_tests)
+    start_phase("Checking the steps of loops...", run_loop_step_tests)
     start_phase("Checking (std read) against the compiler's reader...", run_read_conformance)
 
 # Paketproven startas här, samtidigt som testgrupperna, eftersom de är ett
@@ -3181,6 +3213,8 @@ pdb_failures = []
 signal_total = signal_failed = 0
 machine_total = machine_failed = 0
 machine_failures = []
+steps_total = steps_failed = 0
+steps_failures = []
 signal_failures = []
 read_total = read_failed = 0
 read_failures = []
@@ -3262,6 +3296,13 @@ for future in as_completed(phases):
         else:
             for f in machine_failures:
                 print(f"  [{RED}FAIL{NC}] {f}")
+    elif name == "steps":
+        steps_total, steps_failed, steps_failures = total, failed, failures
+        if failed == 0:
+            print(f"  [{GREEN}PASS{NC}] loops change their counters in place")
+        else:
+            for f in steps_failures:
+                print(f"  [{RED}FAIL{NC}] {f}")
     elif name == "signals":
         signal_total, signal_failed, signal_failures = total, failed, failures
         if failed == 0:
@@ -3329,6 +3370,8 @@ if pdb_total > 0:
     print(f"Debug symbols:      {pdb_total - pdb_failed}/{pdb_total} as a debugger should see them")
 if signal_total > 0:
     print(f"Signals:            {signal_total - signal_failed}/{signal_total} ended as they should")
+if steps_total > 0:
+    print(f"Loop steps:         {steps_total - steps_failed}/{steps_total} are in place")
 if machine_total > 0:
     print(f"Float loops:        {machine_total - machine_failed}/{machine_total} keep their sums in registers")
 if read_total > 0:
@@ -3360,11 +3403,12 @@ print_failures("--check Failures", check_failures)
 print_failures("Debug Symbol Failures", pdb_failures)
 print_failures("Signal Failures", signal_failures)
 print_failures("Machine Code Failures", machine_failures)
+print_failures("Loop Step Failures", steps_failures)
 print_failures("(std read) Failures", read_failures)
 print_failures("Package Failures", package_failures)
 print_failures("Graph Build Failures", graph_failures)
 
-if (error_failed or repl_failed or units_failed or repro_failed or batchsame_failed or serversame_failed or stale_failed or warning_failed or raises_failed or check_failed or pdb_failed or signal_failed or machine_failed or read_failed or package_failed or graph_failed) and not compiled_failed and not run_failed:
+if (error_failed or repl_failed or units_failed or repro_failed or batchsame_failed or serversame_failed or stale_failed or warning_failed or raises_failed or check_failed or pdb_failed or signal_failed or machine_failed or steps_failed or read_failed or package_failed or graph_failed) and not compiled_failed and not run_failed:
     sys.exit(1)
     
 if compiled_failed or run_failed:
