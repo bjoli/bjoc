@@ -5,6 +5,9 @@
 ;; - Decides a `match` on a local bound to a known union case at compile time.
 ;; - Pushes a `match` or `let` scope into the tails of a branch whose tails
 ;;   are all union cases, deciding each arm there.
+;; - Where that copies too much, or some tail is unknown: makes join points of
+;;   the arms, so that each known tail goes straight to its arm. The same for a
+;;   record that some tails make and that is only read.
 ;; - Drops unused pure local bindings.
 ;; - Folds `if` on a boolean literal condition.
 ;; - Rewrites `(if c #f #t)` to `(bool-not c)`, `(if c #t #f)` to `c`, and
@@ -47,6 +50,7 @@
 (import (bjoc registry))
 (import (only (bjoc literals) unit-type bool-type))
 (import (only (bjoc seq-fusion) Facts))
+(import (only (bjoc alpha-rename) pattern-names rename-typed))
 (import (only (bjoc guard-names) guard-cell? yield-flag?))
 (import (only (bjoc typed-map) map-children with-node map-decl))
 (import (only (bjoc typed-visit)
@@ -97,6 +101,7 @@
 (type (: Ctx (Record (: cases (HashSet Symbol))
                      (: written (HashSet Symbol))
                      (: aliases (Table Symbol ImportAlias))
+                     (: mutable-fields (Table Symbol (List Symbol)))
                      (: cells Cells))))
 
 ;; Whether the variable `n` can change: this module writes it, or it is a
@@ -276,6 +281,16 @@
   (loop (:for e es)
         (:finish (not (pure? ctx e)) #f)
     => #t))
+
+;; Whether the field `field` of the record type `t` is `#:mutable`.
+(: (-> Ctx HMType Symbol bool))
+(defun (field-changes? ctx t field)
+  (match (settled ctx t)
+    ((TCon n _ _)
+     (match (table-ref (record-ref ctx mutable-fields) n)
+       ((Some fields) (list-contains? fields field))
+       (None #f)))
+    (_ #t)))
 
 ;; `t` with its solved metavariables followed.
 (: (-> Ctx HMType HMType))
@@ -1029,6 +1044,28 @@
 ;; binding: a record only read, or a case.
 (: (-> Ctx TypedExpr Symbol TypedExpr TypedExpr TypedExpr))
 (defun (simplify-named-let ctx e name value body)
+  (if (and (or (branch? value)
+               (join-group? value)
+               (some? (case-of ctx value))
+               (match (typed-node value)
+                 ((TRecordMake _) #t)
+                 (_ #f)))
+           (not (written? ctx name))
+           (rebinds? name body))
+      ;; A name that `body` binds again, as `(match r ((Some r) ...))` does:
+      ;; the rules are tried with a name of its own.
+      (let ()
+        (def own (gensym (symbol->string name)))
+        (def body* (rename-typed (map-set (map-empty) name own) body))
+        (def renamed (with-node e (TLet own #f (no-params '()) value body*)))
+        (def out (simplify-known-let ctx renamed own value body*))
+        (if (eq? out renamed) e out))
+      (simplify-known-let ctx e name value body)))
+
+;; `simplify-named-let`, where `body` does not bind `name` again or nothing is
+;; known of `value`.
+(: (-> Ctx TypedExpr Symbol TypedExpr TypedExpr TypedExpr))
+(defun (simplify-known-let ctx e name value body)
   (def (Tuple outer core) (peel-locals body value))
   (match (typed-node core)
     ;; A record made here and only read, as the `Range` of
@@ -1123,14 +1160,17 @@
        (else
         (match (scope-into-tails ctx e name value body)
           ((Some out) out)
-          (None e)))))))
+          (None
+           (match (into-first-match ctx name value body)
+             ((Some out) (with-type out (typed-type e)))
+             (None e)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; A match on a branch whose every tail is a case
 ;; ---------------------------------------------------------------------------
 
-;; The most nodes that moving a match or a scope into a branch's tails may
-;; add. Without join points, a scope is copied into each tail.
+;; The most nodes that a match or a scope copied into a branch's tails may
+;; add. Above it, the tails share the scope by join points.
 (: tails-slack int)
 (def tails-slack 10)
 
@@ -1211,6 +1251,7 @@
 (: (-> Ctx TypedExpr TypedExpr (List TMatchClause) TypedExpr))
 (defun (simplify-match ctx e s clauses)
   (cond
+    ((join-group? s) (option-ref-or (join-arms ctx e s clauses) e))
     ((not (branch? s)) e)
     (else
      (def t (typed-type e))
@@ -1229,13 +1270,13 @@
        ((Some out)
         (match (small-enough e out)
           ((Some o) o)
-          (None e)))
-       (None e)))))
+          (None (option-ref-or (join-arms ctx e s clauses) e))))
+       (None (option-ref-or (join-arms ctx e s clauses) e))))))
 
 ;; The scope of `(let ((name value)) body)` moved into each tail of `value`
 ;; when `value` is an `if` or a `match` whose every tail is a case, and
 ;; decided there. `None` when it cannot be, or when copying `body` into the
-;; tails makes it too large.
+;; tails makes it too large, unless the tails can share it (`join-scope`).
 (: (-> Ctx TypedExpr Symbol TypedExpr TypedExpr (Option TypedExpr)))
 (defun (scope-into-tails ctx e name value body)
   (match (typed-node value)
@@ -1245,10 +1286,417 @@
        (def bound (with-node e (TLet name #f (no-params '()) tail body)))
        (def out (simplify-case-let ctx bound name tail body))
        (if (eq? out bound) None (Some out)))
-     (match (into-tails ctx value (typed-type e) (list body) decide-at)
-       ((Some out) (small-enough e out))
-       (None None)))
+     (match (match (into-tails ctx value (typed-type e) (list body) decide-at)
+              ((Some out) (small-enough e out))
+              (None None))
+       (None (join-scope ctx e name value body))
+       (out out)))
+    (_ (if (join-group? value) (join-scope ctx e name value body) None))))
+
+;; `body` with the branch `value` in place of `name`, where the one use of
+;; `name` is a match that `body` evaluates before anything else, as in
+;; `(let ((name value)) (let ((x (match name ...))) ...))`. `None` unless the
+;; match can then be decided in a tail of the branch.
+(: (-> Ctx Symbol TypedExpr TypedExpr (Option TypedExpr)))
+(defun (into-first-match ctx name value body)
+  (: (-> TypedExpr (Option TypedExpr)))
+  (defun (go x)
+    (match (typed-node x)
+      ((TMatch s clauses)
+       (if (ident? name s)
+           (let ()
+             (def moved (with-node x (TMatch value clauses)))
+             (def out (simplify-match ctx moved value clauses))
+             (if (eq? out moved) None (Some out)))
+           (option-map #(simplify-node ctx (with-node x (TMatch & clauses))) (go s))))
+      ((TLet n #f fn v rest)
+       (option-map #(simplify-node ctx (with-node x (TLet n #f fn & rest))) (go v)))
+      ((TLetTuple names v rest)
+       (option-map #(simplify-node ctx (with-node x (TLetTuple names & rest))) (go v)))
+      ((TLetMutable n v rest)
+       (option-map #(simplify-node ctx (with-node x (TLetMutable n & rest))) (go v)))
+      ((TIf c yes no) (option-map #(simplify-node ctx (with-node x (TIf & yes no))) (go c)))
+      (_ None)))
+  (if (and (or (branch? value) (join-group? value))
+           (not (rebinds? name body))
+           (not (written? ctx name))
+           (= (calls-of name body) 1))
+      (go body)
+      None))
+
+;; ---------------------------------------------------------------------------
+;; Join points
+;; ---------------------------------------------------------------------------
+
+;; Code that several tails of a branch go on to, with what it reads of the
+;; branch's value as parameters.
+;; - It is a member of a `letrec` that is only called in tail position, so loop
+;;   lowering makes it a block and each call a jump. Such a jump may be to a
+;;   loop around the group as well.
+;; - The branch is a member too, `joinstart`, as a group is entered by a call.
+(type (: Join (Record (: name Symbol)
+                      (: params (List (Tuple Symbol HMType)))
+                      (: body TypedExpr))))
+
+(: join-start string)
+(def join-start "joinstart")
+
+;; The type of a join point of `params`, in an expression of the type `t`.
+(: (-> (List (Tuple Symbol HMType)) HMType HMType))
+(defun (join-type params t)
+  (tfun {listing p (:for (Tuple _ p) params)} t ESync))
+
+;; A call of the join point `name` with `args`.
+(: (-> Symbol (List (Tuple Symbol HMType)) HMType SrcRange (List TypedExpr) TypedExpr))
+(defun (jump-to name params t r args)
+  (typed t r (TApply (typed (join-type params t) r (TIdent name '())) args '())))
+
+;; The names that `p` binds, with their types, or `None` where a type is not
+;; known here or a name stands in several alternatives.
+(: (-> TypedPattern (Option (List (Tuple Symbol HMType)))))
+(defun (pattern-params p)
+  (: (-> (List TypedPattern) (Option (List (Tuple Symbol HMType)))))
+  (defun (all ps)
+    (loop (:for q ps)
+          (:acc acc (folding (Some '())
+                             (match (Tuple acc (pattern-params q))
+                               ((Tuple (Some a) (Some b)) (Some (list-append a b)))
+                               (_ None))))
+      => acc))
+  (match (record-ref p node)
+    ((TPIdent n) (Some (list (Tuple n (record-ref p type)))))
+    ((TPTuple ps) (all ps))
+    ((TPConstruct _ ps) (all ps))
+    ((TPRecord _ fields) (all {listing q (:for (Tuple _ q) fields)}))
+    ((TPAs q n) (option-map #(Cons (Tuple n (record-ref p type)) &) (pattern-params q)))
+    ((or TPWildcard (TPInt _) (TPString _) (TPChar _) (TPBool _) (TPKeyword _) (TPSymbol _))
+     (Some '()))
     (_ None)))
+
+;; Every name that `e` binds.
+(: (-> TypedExpr (HashSet Symbol)))
+(defun (names-bound e)
+  (: (-> (HashSet Symbol) (List Symbol) (HashSet Symbol)))
+  (defun (add s names)
+    (loop (:for n names)
+          (:acc out (folding s (hashset-add out n)))
+      => out))
+  (typed-fold (fun (s x)
+                (match (typed-node x)
+                  ((TLet n _ _ _ _) (hashset-add s n))
+                  ((TLetMutable n _ _) (hashset-add s n))
+                  ((TLetTuple names _ _) (add s names))
+                  ((TLetRec bindings _) (add s {listing n (:for (Tuple n _ _ _) bindings)}))
+                  ((TLambda names _) (add s names))
+                  ((TMatch _ clauses)
+                   (loop (:for c clauses)
+                         (:acc s (folding s (add s (pattern-names (record-ref c pattern)))))
+                     => s))
+                  ((TDefMatch p _ _ arms)
+                   (loop (:for a arms)
+                         (:acc s (folding (add s (pattern-names p))
+                                          (add s (pattern-names (record-ref a pattern)))))
+                     => s))
+                  (_ s)))
+              (: (hashset-empty) (HashSet Symbol))
+              e))
+
+;; The number of times `e` names `name`.
+(: (-> Symbol TypedExpr int))
+(defun (calls-of name e)
+  (typed-fold (fun (n x) (if (ident? name x) (+ n 1) n)) 0 e))
+
+;; Whether `e` is a group that join points were made for.
+(: (-> TypedExpr bool))
+(defun (join-group? e)
+  (match (typed-node e)
+    ((TLetRec (Cons (Tuple n _ _ _) _) _) (string-starts-with? (symbol->string n) join-start))
+    (_ #f)))
+
+;; `s` at the type `t`, with each tail `x` replaced by `(at-tail x)`. Unlike
+;; `into-tails`, this moves nothing but calls into `s`.
+(: (-> Ctx TypedExpr HMType (-> TypedExpr TypedExpr) TypedExpr))
+(defun (with-tails ctx s t at-tail)
+  (: (-> (List Symbol) TypedExpr TypedExpr))
+  (defun (go members s)
+    (def r (typed-range s))
+    (match (typed-node s)
+      ((TIf c a b)
+       (def a* (go members a))
+       (def b* (go members b))
+       (simplify-if ctx (typed t r (TIf c a* b*)) c a* b*))
+      ((TLet x fun? fn v rest) (typed t r (TLet x fun? fn v (go members rest))))
+      ((TLetTuple names v rest) (typed t r (TLetTuple names v (go members rest))))
+      ((TLetMutable n v rest) #:when (not (or (guard-cell? n) (yield-flag? n)))
+       (typed t r (TLetMutable n v (go members rest))))
+      ((TMatch scrutinee clauses)
+       (typed t
+              r
+              (TMatch scrutinee
+                      {listing (record-set c (body (go members (record-ref c body))))
+                               (:for c clauses)})))
+      ((TThrow _) (record-set s (type t)))
+      ;; A group of an earlier round: the tails of its members, but not the
+      ;; jumps between them.
+      ((TLetRec bindings entry) #:when (join-group? s)
+       (def names {listing n (:for (Tuple n _ _ _) bindings)})
+       (typed t
+              r
+              (TLetRec {listing (Tuple n fun? fn (member (list-append names members) v))
+                                (:for (Tuple n fun? fn v) bindings)}
+                       (go (list-append names members) entry))))
+      ((TApply callee args Nil) #:when (match (typed-node callee)
+                                         ((TIdent n _) (list-contains? members n))
+                                         (_ #f))
+       (typed t r (TApply (returning callee) args '())))
+      (_ (at-tail s))))
+  (: (-> (List Symbol) TypedExpr TypedExpr))
+  (defun (member members v)
+    (match (typed-node v)
+      ((TLambda params body) (returning (record-set v (node (TLambda params (go members body))))))
+      (_ v)))
+  (defun (returning f)
+    (match (typed-type f)
+      ((TFun args _ eff _) (record-set f (type (tfun args t eff))))
+      (_ f)))
+  (go '() s))
+
+;; `start` with `joins`, of the type of `e`.
+;; - A join point that nothing calls is dropped, and one with a single call goes
+;;   where the call is, unless a name of `bound`, which `start` binds, would
+;;   capture a name there.
+(: (-> Ctx TypedExpr (HashSet Symbol) TypedExpr (List Join) TypedExpr))
+(defun (with-joins ctx e bound start joins)
+  (def t (typed-type e))
+  (def r (typed-range e))
+  (: (-> Join TypedExpr TypedExpr))
+  (defun (in-place j x)
+    (match (typed-node x)
+      ((TApply callee args Nil) #:when (ident? (record-ref j name) callee)
+       (def bindings {listing (Tuple p a) (:for (Tuple p _) (record-ref j params)) (:for a args)})
+       (loop (:for (Tuple p a) (list-reverse bindings))
+             (:acc out (folding (record-ref j body) (simplify-node ctx (let-in p a out))))
+         => out))
+      (_
+       (def x* (map-children #(in-place j &) x))
+       (if (eq? x* x) x (simplify-node ctx x*)))))
+  (: (-> Join (Tuple Symbol bool LocalFun TypedExpr)))
+  (defun (member-of j)
+    (def params (record-ref j params))
+    (def names {listing n (:for (Tuple n _) params)})
+    (Tuple (record-ref j name)
+           #t
+           (no-params names)
+           (typed (join-type params t) r (TLambda names (with-type (record-ref j body) t)))))
+  ;; `pending` may call those after them, and are called by `start` and `kept`.
+  (let go ((start start)
+           (pending joins)
+           (kept (: '() (List Join))))
+    (match pending
+      (Nil
+       (if (list-empty? kept)
+           start
+           (let ()
+             (def name (gensym join-start))
+             (def members
+               (Cons (Tuple name #t (no-params '()) (typed (join-type '() t) r (TLambda '() start)))
+                     {listing (member-of j) (:for j (list-reverse kept))}))
+             (typed t r (TLetRec members (jump-to name '() t r '()))))))
+      ((Cons j rest)
+       (def name (record-ref j name))
+       (def calls
+         (loop (:for k kept)
+               (:acc n (folding (calls-of name start) (+ n (calls-of name (record-ref k body)))))
+           => n))
+       (cond
+         ((= calls 0) (go start rest kept))
+         ((and (= calls 1)
+               (not (exists-expr (fun (x)
+                                   (match (typed-node x)
+                                     ((TIdent n _) (hashset-contains? bound n))
+                                     (_ #f)))
+                                 (record-ref j body))))
+          (go (in-place j start)
+              rest
+              {listing (record-set k (body (in-place j (record-ref k body)))) (:for k kept)}))
+         (else (go start rest (Cons j kept))))))))
+
+;; `(match s clauses)`, which `e` is, where some tail of the branch `s` is a
+;; known case: that tail goes straight on to its clause, and the others to one
+;; match that they share. `None` where no clause can be decided.
+(: (-> Ctx TypedExpr TypedExpr (List TMatchClause) (Option TypedExpr)))
+(defun (join-arms ctx e s clauses)
+  (def t (typed-type e))
+  (: (-> TMatchClause (Option Join)))
+  (defun (arm-of c)
+    (match (pattern-params (record-ref c pattern))
+      ((Some params) #:when (not (any? #(written? ctx (fst &)) params))
+       (Some (Join (name (gensym "joinarm")) (params params) (body (record-ref c body)))))
+      (_ None)))
+  (def joins (: {listing j (:for c clauses) (:when-let (Some j) (arm-of c))} (List Join)))
+  (if (not (= (list-length joins) (list-length clauses)))
+      None
+      (let ()
+        ;; The clauses, each going on to its join point.
+        (: (-> TMatchClause Join TMatchClause))
+        (defun (stub c j)
+          (def params (record-ref j params))
+          (def args {listing (typed pt (typed-range e) (TIdent p '())) (:for (Tuple p pt) params)})
+          (record-set c (body (jump-to (record-ref j name) params t (get c .body .range) args))))
+        (def stubs {listing (stub c j) (:for c clauses) (:for j joins)})
+        (def decided (make-box 0))
+        (def undecided (make-box (: '() (List TypedExpr))))
+        (def shared (gensym "joinmatch"))
+        (def value (gensym "matched"))
+        (def shared-params (list (Tuple value (typed-type s))))
+        (def start
+          (with-tails ctx
+            s
+            t
+            (fun (x)
+              (def known (gensym "known"))
+              (def body
+                (typed t
+                       (typed-range e)
+                       (TMatch (typed (typed-type x) (typed-range x) (TIdent known '())) stubs)))
+              (def bound (typed t (typed-range e) (TLet known #f (no-params '()) x body)))
+              (def out (if (some? (case-of ctx x)) (simplify-case-let ctx bound known x body) bound))
+              (if (eq? out bound)
+                  (let ()
+                    (box-set! undecided (Cons x (box-ref undecided)))
+                    (jump-to shared shared-params t (typed-range x) (list x)))
+                  (let ()
+                    (box-set! decided (+ (box-ref decided) 1))
+                    out)))))
+        (if (= (box-ref decided) 0)
+            None
+            (let ()
+              (: (-> TypedExpr TypedExpr))
+              (defun (match-on x)
+                (typed t (typed-range e) (TMatch x stubs)))
+              ;; With one tail left, the match stands there.
+              (: (-> TypedExpr TypedExpr))
+              (defun (match-there x)
+                (match (typed-node x)
+                  ((TApply callee (List arg) Nil) #:when (ident? shared callee) (match-on arg))
+                  (_ (map-children match-there x))))
+              (def (Tuple start* others)
+                (match (box-ref undecided)
+                  (Nil (Tuple start '()))
+                  ((List _) (Tuple (match-there start) '()))
+                  (_
+                   (Tuple start
+                          (list (Join (name shared)
+                                      (params shared-params)
+                                      (body (match-on (typed (typed-type s)
+                                                             (typed-range s)
+                                                             (TIdent value '()))))))))))
+              (Some (with-joins ctx e (names-bound s) start* (list-append others joins))))))))
+
+;; `(let ((name value)) body)`, which `e` is, where the tails of the branch
+;; `value` can share `body`: it is a match on `name`, or only reads fields of
+;; the record `name`, which some tail makes.
+(: (-> Ctx TypedExpr Symbol TypedExpr TypedExpr (Option TypedExpr)))
+(defun (join-scope ctx e name value body)
+  (match (typed-node body)
+    ((TMatch scrutinee clauses) #:when (and (ident? name scrutinee)
+                                            (not (loop (:for c clauses)
+                                                       (:finish (or (mentions? name
+                                                                               (record-ref c body))
+                                                                    (match (record-ref c guard)
+                                                                      ((Some g) (mentions? name g))
+                                                                      (None #f))) #t)
+                                                   => #f)))
+     (join-arms ctx e value clauses))
+    (_
+     (if (and (not (rebinds? name body)) (only-field-reads? name body))
+         (join-fields ctx e name value body)
+         None))))
+
+;; The fields that `e` reads of the record `name`, each once, with their types.
+(: (-> Symbol TypedExpr (List (Tuple Symbol HMType))))
+(defun (fields-read name e)
+  (list-reverse (typed-fold (fun (acc x)
+                              (match (typed-node x)
+                                ((TGetField target field)
+                                 #:when (and (ident? name target) (not (any? #(= (fst &) field) acc)))
+                                 (Cons (Tuple field (typed-type x)) acc))
+                                (_ acc)))
+                            (: '() (List (Tuple Symbol HMType)))
+                            e)))
+
+;; `join-scope` of a record: `body` takes the fields that it reads.
+;; - A tail that makes the record evaluates every field, in the order they
+;;   stand, and passes on those that are read.
+;; - Any other tail reads them from its record, which has to be one whose fields
+;;   cannot change.
+(: (-> Ctx TypedExpr Symbol TypedExpr TypedExpr (Option TypedExpr)))
+(defun (join-fields ctx e name value body)
+  (def t (typed-type e))
+  (def read (fields-read name body))
+  (def params {listing (Tuple (gensym (symbol->string field)) ft) (:for (Tuple field ft) read)})
+  (def join (gensym "joinbody"))
+  (def made (make-box 0))
+  (def steady? (not (any? #(field-changes? ctx (typed-type value) (fst &)) read)))
+  (def start
+    (with-tails ctx
+      value
+      t
+      (fun (x)
+        (def r (typed-range x))
+        (def (Tuple outer core) (peel-locals body x))
+        (match (typed-node core)
+          ((TRecordMake fields)
+           (box-set! made (+ (box-ref made) 1))
+           (def named
+             {listing (Tuple field (if (literal? v) None (Some (gensym (symbol->string field)))) v)
+                      (:for (Tuple field v) fields)})
+           (def args
+             {listing (let ()
+                        (def (Some (Tuple _ fresh v)) (find #(= (first-of &) field) named) :panic)
+                        (match fresh
+                          ((Some f) (with-node v (TIdent f '())))
+                          (None v)))
+                      (:for (Tuple field _) read)})
+           (def jump
+             (wrap-in-order
+              ctx
+              {listing (Tuple f v) (:for (Tuple _ fresh v) named) (:when-let (Some f) fresh)}
+              (jump-to join params t r args)))
+           (loop (:for (Tuple n v) (list-reverse outer))
+                 (:acc acc (folding jump (let-in n v acc)))
+             => acc))
+          (_
+           (def whole (gensym (symbol->string name)))
+           (let-in whole
+                   x
+                   (jump-to
+                    join
+                    params
+                    t
+                    r
+                    {listing
+                     (typed ft r (TGetField (typed (typed-type x) r (TIdent whole '())) field))
+                     (:for (Tuple field ft) read)})))))))
+  (if (or (= (box-ref made) 0) (not steady?))
+      None
+      (let ()
+        (def locals
+          (loop (:for (Tuple field _) read)
+                (:for (Tuple p _) params)
+                (:acc m (folding (map-empty) (map-set m field (TIdent p '()))))
+            => m))
+        (Some (with-joins ctx
+                e
+                (names-bound value)
+                start
+                (list
+                 (Join (name join) (params params) (body (read-locals ctx name locals body)))))))))
+
+(: (-> (Tuple %a %b %c) %a))
+(defun (first-of t)
+  (def (Tuple a _ _) t)
+  a)
 
 ;; ---------------------------------------------------------------------------
 ;; Yield flags
@@ -1336,6 +1784,7 @@
          (Ctx (cases cases)
               (written written)
               (aliases (record-ref reg import-aliases))
+              (mutable-fields (record-ref reg mutable-record-fields))
               (cells cells)))
        ;; One closure for the declaration, not one per node.
        (: (-> TypedExpr TypedExpr))
@@ -1364,17 +1813,12 @@
     (Ctx (cases builtin-cases)
          (written (hashset-empty))
          (aliases (record-ref reg import-aliases))
+         (mutable-fields (record-ref reg mutable-record-fields))
          (cells cells)))
   (Facts (left? (make-box #f))
          (cheap? #(cheap-and-pure? ctx &))
          (changes? #(or (hashset-contains? (written) &) (written? ctx &)))
-         (field-changes? (fun (t field)
-                           (match (settled ctx t)
-                             ((TCon n _ _)
-                              (match (table-ref (record-ref reg mutable-record-fields) n)
-                                ((Some fields) (list-contains? fields field))
-                                (None #f)))
-                             (_ #t))))))
+         (field-changes? (fun (t field) (field-changes? ctx t field)))))
 
 ;; `decls` with the declarations of a module in its place.
 (: (-> (List TDecl) (List TDecl)))
@@ -1460,7 +1904,11 @@
                                             d)))
       => s))
   (def ctx
-    (Ctx (cases cases) (written written) (aliases (record-ref reg import-aliases)) (cells cells)))
+    (Ctx (cases cases)
+         (written written)
+         (aliases (record-ref reg import-aliases))
+         (mutable-fields (record-ref reg mutable-record-fields))
+         (cells cells)))
   ;; `(let ((a v)) a)` is `v`; otherwise `e`.
   (defun (own-read a v body e)
     (match (typed-node body)

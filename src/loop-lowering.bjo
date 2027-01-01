@@ -3,6 +3,9 @@
 ;; - Module-level `defun`s, impl methods, named `let`s, and inner `defun`s
 ;;   that recur are lowered to a `TLoop` whose members are targeted by
 ;;   tail-position `TRecur` jumps.
+;; - A local function that is only called in tail position, and that goes on
+;;   with a loop around it, is a member of a group with its scope, so that the
+;;   loop stays one method.
 ;; - Each jump passes one argument per slot: keyword arguments in their
 ;;   positional slot, with omitted optional arguments filled from defaults.
 ;; - A member whose body forms a closure reads per-iteration copies of its
@@ -35,13 +38,20 @@
 (import (bjoc typed-ast))
 (import (only (bjoc ast) SrcRange))
 (import (only (bjoc typed-map) map-children with-node))
-(import (only (bjoc typed-visit) typed-children exists-expr exists-child iter-children decl-exprs))
+(import (only (bjoc typed-visit)
+              typed-fold
+              typed-children
+              exists-expr
+              exists-child
+              iter-children
+              decl-exprs))
 (import (only (bjoc alpha-rename) pattern-names rename-typed))
 (import (only (bjoc guard-names) guard-cell? yield-flag?))
 (import (only (bjoc trait-decl) impl-key))
 (import (only (bjoc impl-names) landing-pad-name))
 (import (only (bjoc fail) fail fail! format-pos))
 (import (bjoc gensym))
+(import (only (bjoc type-show) show-type))
 
 ;; ---------------------------------------------------------------------------
 ;; Loop targets
@@ -868,14 +878,122 @@
        ;; tail position.
        ((Some group) (lower-expr sc in-tail group))
        (None
-        (def v* (if fun? (lower-expr (scope-with sc '()) #t v) (lower-expr sc #f v)))
-        (def b* (lower-expr (scope-with sc (shadow targets (list n))) in-tail b))
-        (if (and (eq? v* v) (eq? b* b))
-            e
-            (with-node e (TLet n fun? fn v* b*))))))
+        (match (if (and in-tail fun?) (jump-helper (record-ref sc cells) targets n fn v b) None)
+          ;; A local function that jumps to an enclosing loop: with its scope,
+          ;; a group of two members, which is entered by a call.
+          ((Some helper)
+           (def start (gensym "scope"))
+           (def t (typed-type b))
+           (def start-type (tfun '() t ESync))
+           (: (-> TExprNode TypedExpr))
+           (defun (function node)
+             (def f (with-node b node))
+             (record-set f (type start-type)))
+           (def enter (with-node b (TApply (function (TIdent start '())) '() '())))
+           (lower-expr sc
+                       in-tail
+                       (with-node b
+                         (TLetRec (list (Tuple start #t (no-params '()) (function (TLambda '() b)))
+                                        (Tuple n #t fn helper))
+                                  enter))))
+          (None
+           (def v* (if fun? (lower-expr (scope-with sc '()) #t v) (lower-expr sc #f v)))
+           (def b* (lower-expr (scope-with sc (shadow targets (list n))) in-tail b))
+           (if (and (eq? v* v) (eq? b* b))
+               e
+               (with-node e (TLet n fun? fn v* b*))))))))
     ((TLetRec bindings b) (lower-let-rec sc in-tail e bindings b))
     ;; No child of any other node is in tail position.
     (_ (map-children (record-ref sc not-tail) e))))
+
+;; The local function `n`, `v`, where it jumps to a loop in `targets` and is only
+;; called where its scope `b` ends, so that each call can be a jump too.
+(: (-> Cells (List LoopTarget) Symbol LocalFun TypedExpr TypedExpr (Option TypedExpr)))
+(defun (jump-helper c targets n fn v b)
+  (if (and (some? (as-function (Tuple n #t fn v)))
+           (mentions-name? (fun (r)
+                             (loop (:for t targets)
+                                   (:finish (list-contains? (record-ref t names) r) #t)
+                               => #f))
+                           v)
+           (not (mentions-name? #(= & n) v))
+           (only-ends-in? n b))
+      (at-called-type c n v b)
+      None))
+
+;; `v`, the local function `n`, at the type that `b` calls it at, or `None`.
+;; - The two differ where a parameter is of any type. A block cannot be
+;;   generic, so its type at the calls is taken, if `v` never reads it.
+(: (-> Cells Symbol TypedExpr TypedExpr (Option TypedExpr)))
+(defun (at-called-type c n v b)
+  (: (-> HMType HMType bool))
+  (defun (same? t u)
+    (= (show-type c t) (show-type c u)))
+  ;; Whether `v` can be of the type `t`.
+  (: (-> HMType bool))
+  (defun (fits? t)
+    (match (Tuple (typed-node v) (typed-type v) t)
+      ((Tuple (TLambda params body) (TFun ps ret _ _) (TFun qs called _ _))
+       (and (= (list-length ps) (list-length qs))
+            (same? ret called)
+            (loop (:for x params)
+                  (:for p ps)
+                  (:for q qs)
+                  (:finish (not (or (same? p q) (not (mentions-name? #(= & x) body)))) #f)
+              => #t)))
+      (_ #f)))
+  (def called
+    (typed-fold (fun (types x)
+                  (match (typed-node x)
+                    ((TIdent m _) #:when (= m n) (Cons (followed c (typed-type x)) types))
+                    (_ types)))
+                (: '() (List HMType))
+                b))
+  (match called
+    (Nil None)
+    ((Cons t others)
+     (if (and (fits? t) (not (any? #(not (same? t &)) others)))
+         (Some (record-set v (type t)))
+         None))))
+
+;; Whether `e` names `n` only as the function of a call that `e` ends in.
+;; - A local function, or a member of a group, that is called where `e` ends
+;;   may end in such a call too.
+(: (-> Symbol TypedExpr bool))
+(defun (only-ends-in? n e)
+  (: (-> TypedExpr bool))
+  (defun (clear? x)
+    (not (mentions-name? #(= & n) x)))
+  (: (-> TypedExpr bool))
+  (defun (function-ends? v)
+    (match (typed-node v)
+      ((TLambda _ body) (only-ends-in? n body))
+      (_ (clear? v))))
+  (match (typed-node e)
+    ((TApply callee args kws) #:when (match (typed-node callee)
+                                       ((TIdent x _) (= x n))
+                                       (_ #f))
+     (and (list-empty? kws) (not (any? #(not (clear? &)) args))))
+    ((TLet _ #f _ v body) (and (clear? v) (only-ends-in? n body)))
+    ((TLet x #t _ v body)
+     (and (only-ends-in? n body) (or (clear? v) (and (function-ends? v) (only-ends-in? x body)))))
+    ((TLetMutable _ v body) (and (clear? v) (only-ends-in? n body)))
+    ((TLetTuple _ v body) (and (clear? v) (only-ends-in? n body)))
+    ((TLetRec bindings body)
+     (and (only-ends-in? n body)
+          (loop (:for (Tuple x _ _ v) bindings)
+                (:finish (not (or (clear? v) (and (function-ends? v) (only-ends-in? x body)))) #f)
+            => #t)))
+    ((TIf c yes no) (and (clear? c) (only-ends-in? n yes) (only-ends-in? n no)))
+    ((TMatch s clauses)
+     (and (clear? s)
+          (loop (:for c clauses)
+                (:finish (not (and (match (record-ref c guard)
+                                     ((Some g) (clear? g))
+                                     (None #t))
+                                   (only-ends-in? n (record-ref c body)))) #f)
+            => #t)))
+    (_ (clear? e))))
 
 ;; The group `b` with the finish member `n` moved into it, when `n` is a
 ;; lambda bound ahead of the group, it tail-calls a loop in `targets`, and
