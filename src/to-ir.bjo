@@ -89,10 +89,11 @@
   (FieldInfo (: System.Reflection.FieldInfo))
   (PropertyInfo (: System.Reflection.PropertyInfo)))
 
-;; The most tests of a case tag that a `match` makes one by one. Above it, a
-;; switch: a jump table is mispredicted about once per jump on Zen 3, where a
-;; chain costs a predicted branch per test.
-(def tag-chain-max 16)
+;; The most tests of a case tag or a number that a `match` makes one by one, in
+;; the order of the clauses. Above it, a binary search. No jump table is used:
+;; on Zen 3 it is mispredicted about once per jump, and a search is faster at
+;; every size that was measured.
+(def chain-max 8)
 
 ;; The last item of `xs`, which must not be empty.
 (: (-> (List %a) %a))
@@ -5740,24 +5741,27 @@
        (match (resolve-data-member #t "Tag" on)
          ((Ok m) (mk (clr-named "System.Byte") r (IRead m (iarray-1 v))))
          ((Err why) (mk (clr-named "System.Byte") r (not-lowered why)))))
-     (case-chain mx
-                 cases
-                 other
-                 known
-                 (fun (_ x) (decide mx x known))
-                 (fun (k x rest)
-                   (mk t r (IIf (tag-is mx tag (case-index fx k ht)) (decide mx x known) rest)))))
+     (if (> (test-count cases other) chain-max)
+         (tag-search mx ht tag cases other known (fun (_ x) (decide mx x known)))
+         (case-chain
+          mx
+          cases
+          other
+          known
+          (fun (_ x) (decide mx x known))
+          (fun (k x rest)
+            (mk t r (IIf (tag-is mx tag (case-index fx k ht)) (decide mx x known) rest))))))
     (else
      ;; A class union:
      ;; - by the case's tag where `tag-of` gives one: a comparison per case for
-     ;;   at most `tag-chain-max` of them, else a switch;
+     ;;   at most `chain-max` of them, else a binary search;
      ;; - else a type test per case, its value stored as the case's part, and
      ;;   the case that is `null` tested by the reference.
      (match (tag-of fx ht on v cases other)
        ((Some tag)
-        (if (<= (test-count cases other) tag-chain-max)
+        (if (<= (test-count cases other) chain-max)
             (tag-chain mx o v tag cases other known)
-            (tag-switch mx o v tag cases other known)))
+            (tag-search mx ht tag cases other known (fun (k x) (enter-case mx o v k x known)))))
        (None
         (def null-case
           (match ht
@@ -5869,49 +5873,57 @@
    (fun (k x rest)
      (mk t r (IIf (tag-is mx tag (case-index fx k ht)) (enter-case mx o v k x known) rest)))))
 
-;; A branch per case of `o`'s union by a switch on its case tag `tag`, the
-;; `ISwitch` of a join:
-;; - a block per case that `cases` names (`enter-case`);
-;; - a block for `other`, where the cases `cases` does not name go. Without
-;;   `other` the cases cover the union, and a tag no case has goes to the
-;;   last case's block.
-(: (-> Mx Occ IrExpr IrExpr (List (Tuple Symbol Decision)) (Option Decision) (List string) IrExpr))
-(defun (tag-switch mx o v tag cases other known)
+;; A branch per case by a binary search on the case tag `tag`: each test is
+;; whether the tag is less than a number. `enter` makes a case's branch.
+(: (-> Mx HMType IrExpr (List (Tuple Symbol Decision)) (Option Decision) (List string)
+       (-> Symbol Decision IrExpr)
+       IrExpr))
+(defun (tag-search mx ht tag cases other known enter)
   (def fx (record-ref mx fx))
   (def r (record-ref mx range))
   (def t (record-ref mx result))
-  (def ht (runtime fx (record-ref o type)))
+  (def bool-t (irt fx bool-type))
   (def names
     (match (union-of fx ht)
       ((Some (Tuple _ cs)) {listing k (:for (Tuple k _) cs)})
       (None '())))
-  (def labelled {listing (Tuple (new-label fx) k x) (:for (Tuple k x) cases)})
-  (def rest
-    (match other
-      ((Some x) (Some (Tuple (new-label fx) x)))
-      (None None)))
-  (def fallback
-    (match (Tuple rest (list-reverse labelled))
-      ((Tuple (Some (Tuple l _)) _) l)
-      ((Tuple None (Cons (Tuple l _ _) _)) l)
-      ((Tuple None Nil) -1)))
-  (: (-> Symbol int))
-  (defun (target k)
-    (loop (:for (Tuple l c _) labelled)
-          (:finish (= c k) l)
-      => fallback))
-  (def entry
-    (in-order r
-              [(mk void-type r (ISwitch tag {listing (target k) (:for k names)}))
-               (mk t r (IGoto fallback))]))
-  (mk t
-      r
-      (IJoin entry
-             (list-append {listing (Tuple l (enter-case mx o v k x known))
-                                   (:for (Tuple l k x) labelled)}
-                          (match rest
-                            ((Some (Tuple l x)) (list (Tuple l (decide mx x known))))
-                            (None '()))))))
+  (def rest-label (new-label fx))
+  ;; The first tag of each run that goes to one branch, in order, and the
+  ;; case, which is none for `other`.
+  (def runs
+    (loop (:for k names)
+          (:let here (loop (:for (Tuple c x) cases)
+                           (:finish (= c k) (Some (Tuple c x)))
+                       => None))
+          (:acc acc (folding (: '() (List (Tuple int (Option (Tuple Symbol Decision)))))
+                             (match (Tuple here acc)
+                               ((Tuple None (Cons (Tuple _ None) _)) acc)
+                               (_ (Cons (Tuple (case-index fx k ht) here) acc)))))
+      => (list->vec (list-reverse acc))))
+  (: (-> IrExpr int IrExpr))
+  (defun (less tag n)
+    (match (resolve-operator (record-ref fx cells)
+                             (record-ref fx reg)
+                             "op_LessThan"
+                             (list int-type int-type)
+                             bool-type)
+      ((Ok m) (mk bool-t r (ICall m [tag (int-const r n)])))
+      ((Err why) (mk bool-t r (not-lowered why)))))
+  (: (-> int int IrExpr))
+  (defun (search lo hi)
+    (cond
+      ((= (- hi lo) 1)
+       (match (vec-ref runs lo)
+         ((Tuple _ (Some (Tuple k x))) (enter k x))
+         ((Tuple _ None) (mk t r (IGoto rest-label)))))
+      (else
+       (def mid (+ lo (/ (- hi lo) 2)))
+       (def at (match (vec-ref runs mid) ((Tuple n _) n)))
+       (mk t r (IIf (less tag at) (search lo mid) (search mid hi))))))
+  (def entry (search 0 (vec-length runs)))
+  (match other
+    ((Some x) (mk t r (IJoin entry (list (Tuple rest-label (decide mx x known))))))
+    (None entry)))
 
 ;; Thresholds for `DLiteral` dispatch (strings and integer/char/long keys).
 (def dispatch-min-cases 4)
@@ -5922,19 +5934,14 @@
 ;; Shared integer/64-bit dispatcher for `DLiteral`:
 ;; - Sorts `arms` deterministically by key (`bigint`).
 ;; - Uses a linear `if` chain for <= 3 arms or when `budget` is exhausted.
-;; - Uses an IL `switch` jump table when `(max - min) <= dispatch-max-span`
-;;   (with an explicit range check + `conv.i4` for `long`).
-;; - Uses binary search at the median when `(max - min) > dispatch-max-span`,
-;;   so dense sub-ranges still lower to `switch`.
+;; - Uses binary search at the median above that.
 ;; - All misses jump to `fallback` in the enclosing `IJoin`.
-(: (-> Mx HMType IrType IrExpr (List (Tuple bigint IrExpr)) int int bool (Option IrExpr)))
-(defun (dispatch-int mx key-ht key-ir-t key-expr arms fallback budget use-switch?)
+(: (-> Mx HMType IrType IrExpr (List (Tuple bigint IrExpr)) int int (Option IrExpr)))
+(defun (dispatch-int mx key-ht key-ir-t key-expr arms fallback budget)
   (def fx (record-ref mx fx))
   (def r (record-ref mx range))
   (def t (record-ref mx result))
-  (def int-t (irt fx int-type))
   (def bool-t (irt fx bool-type))
-  (def is-long (= key-ht long-type))
   (: (-> IrExpr))
   (defun (fail-goto) (mk t r (IGoto fallback)))
   (: (-> bigint IrExpr))
@@ -5949,23 +5956,8 @@
                                   (record-ref fx reg)
                                   "op_LessThan"
                                   (list key-ht key-ht)
-                                  bool-type)
-                (resolve-operator (record-ref fx cells)
-                                  (record-ref fx reg)
-                                  "op_Subtraction"
-                                  (list key-ht key-ht)
-                                  key-ht)
-                (resolve-operator (record-ref fx cells)
-                                  (record-ref fx reg)
-                                  "op_GreaterThanOrEqual"
-                                  (list key-ht key-ht)
-                                  bool-type)
-                (resolve-operator (record-ref fx cells)
-                                  (record-ref fx reg)
-                                  "op_LessThanOrEqual"
-                                  (list key-ht key-ht)
                                   bool-type))
-    ((Tuple (Ok eq-m) (Ok lt-m) (Ok sub-m) (Ok ge-m) (Ok le-m))
+    ((Tuple (Ok eq-m) (Ok lt-m))
      ;; Deduplicate (first arm wins) and sort deterministically by key.
      (def arm-map (mutablemap))
      (def uniq-keys
@@ -6000,48 +5992,14 @@
                                                   rest))))
                  => rest)))
          (else
-          (def min-k (match (array-ref sorted-arr lo) ((Tuple k _) k)))
-          (def max-k (match (array-ref sorted-arr (- hi 1)) ((Tuple k _) k)))
-          (def span (- max-k min-k))
-          (if (and use-switch? (<= span (cast bigint dispatch-max-span)))
-              (let ((span-i (cast int span))
-                    (slot-map (mutablemap)))
-                (def labelled
-                  {listing (match (array-ref sorted-arr i)
-                             ((Tuple k arm)
-                              (def l (new-label fx))
-                              (mutablemap-set! slot-map (cast int (- k min-k)) l)
-                              (Tuple l arm)))
-                           (:for i (range lo hi))})
-                (def targets
-                  {listing (mutablemap-ref-or slot-map i fallback) (:for i (range 0 (+ span-i 1)))})
-                (def diff
-                  (if (= min-k (cast bigint 0))
-                      key-expr
-                      (mk key-ir-t r (ICall sub-m [key-expr (num-lit min-k)]))))
-                (def sw
-                  (if is-long
-                      (let ((idx32 (mk int-t r (ICast int-t diff))))
-                        (def jump (in-order r [(mk void-type r (ISwitch idx32 targets)) (fail-goto)]))
-                        (mk t
-                            r
-                            (IIf (mk bool-t r (ICall ge-m [key-expr (num-lit min-k)]))
-                                 (mk t
-                                     r
-                                     (IIf (mk bool-t r (ICall le-m [key-expr (num-lit max-k)]))
-                                          jump
-                                          (fail-goto)))
-                                 (fail-goto))))
-                      (in-order r [(mk void-type r (ISwitch diff targets)) (fail-goto)])))
-                (mk t r (IJoin sw labelled)))
-              (let ((mid (+ lo (quotient count 2)))
-                    (mid-k (match (array-ref sorted-arr (+ lo (quotient count 2))) ((Tuple k _) k)))
-                    (half (quotient (- rem 1) 2)))
-                (mk t
-                    r
-                    (IIf (mk bool-t r (ICall lt-m [key-expr (num-lit mid-k)]))
-                         (emit-range lo mid half)
-                         (emit-range mid hi half))))))))
+          (def mid (+ lo (quotient count 2)))
+          (def mid-k (match (array-ref sorted-arr (+ lo (quotient count 2))) ((Tuple k _) k)))
+          (def half (quotient (- rem 1) 2))
+          (mk t
+              r
+              (IIf (mk bool-t r (ICall lt-m [key-expr (num-lit mid-k)]))
+                   (emit-range lo mid half)
+                   (emit-range mid hi half))))))
      (Some (emit-range 0 (array-length sorted-arr) budget)))
     (_ None)))
 
@@ -6148,14 +6106,7 @@
                  (def b-arms
                    {listing (Tuple (cast bigint (cast int (.ByteAt s 0))) (decide mx x known))
                             (:for (Tuple s x) es)})
-                 (match (dispatch-int mx
-                                      int-type
-                                      int-t
-                                      (mk byte-t r (ILocal bn))
-                                      b-arms
-                                      fallback
-                                      rem
-                                      #t)
+                 (match (dispatch-int mx int-type int-t (mk byte-t r (ILocal bn)) b-arms fallback rem)
                    ((Some d) (in-order r [(mk void-type r (ISetLocal bn read-b)) d]))
                    (None (eq-chain es))))
                 ((or (<= (list-length es) 1) (>= depth string-split-max-depth) (<= rem 0))
@@ -6199,8 +6150,7 @@
                                                (mk byte-t r (ILocal bn))
                                                b-arms
                                                fallback
-                                               rem
-                                               #t)
+                                               rem)
                             ((Some d) (in-order r [(mk void-type r (ISetLocal bn read-b)) d]))
                             (None (eq-chain es))))))))))
             (def len-n (new-local fx "__len" int-t #t))
@@ -6218,8 +6168,7 @@
                                  (mk int-t r (ILocal len-n))
                                  len-arms
                                  fallback
-                                 dispatch-node-budget
-                                 #t)
+                                 dispatch-node-budget)
               ((Some dispatched)
                (def entry (in-order r [(mk void-type r (ISetLocal len-n read-len)) dispatched]))
                (Some (mk t r (IJoin entry (list (Tuple fallback (decide mx other known)))))))
@@ -6270,10 +6219,9 @@
      (match (extract-ints cases)
        (None None)
        ((Some entries)
-        ;; Dense 32-bit int/char keys keep their chain of comparisons: at 16
-        ;; keys it beats an IL `switch` (`tag-chain-max`). Dispatch when
-        ;; sparse (`span > dispatch-max-span`) via binary search, or for
-        ;; `long` (where 64-bit binary search avoids O(N) compares).
+        ;; A chain of comparisons for at most `chain-max` dense 32-bit keys.
+        ;; Else a binary search: for more keys, for sparse ones
+        ;; (`span > dispatch-max-span`) and for `long`.
         (def first-n
           (match entries
             ((Cons (Tuple n _) _) n)
@@ -6287,11 +6235,11 @@
                 (:acc m (folding first-n (if (> n m) n m)))
             => m))
         (def sparse? (> (- max-n min-n) (cast bigint dispatch-max-span)))
-        (if (and (not sparse?) (not (= key-ht long-type)))
+        (if (and (<= (list-length entries) chain-max) (not sparse?) (not (= key-ht long-type)))
             None
             (let ((fallback (new-label fx))
                   (arms {listing (Tuple n (decide mx x known)) (:for (Tuple n x) entries)}))
-              (match (dispatch-int mx key-ht key-ir-t key-expr arms fallback dispatch-node-budget #f)
+              (match (dispatch-int mx key-ht key-ir-t key-expr arms fallback dispatch-node-budget)
                 ((Some dispatched)
                  (def entry
                    (match prelude-store
