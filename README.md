@@ -10,10 +10,10 @@ Bjolang needs .NET 11. Running programs only needs the runtime, while building f
 
 ### From a release
 
-Prebuilt tarballs are available on [the releases page](https://github.com/bjoli/bjoc/releases) (latest: [v0.5.3](https://github.com/bjoli/bjoc/releases/tag/v0.5.3)): one for `linux-x64`, one for `linux-arm64`, and `any`, which has no precompiled code. That one runs wherever .NET 11 does, but starts slower. Download and unpack one:
+Prebuilt tarballs are available on [the releases page](https://github.com/bjoli/bjoc/releases) (latest: [v0.5.4](https://github.com/bjoli/bjoc/releases/tag/v0.5.4)): one for `linux-x64`, one for `linux-arm64`, and `any`, which has no precompiled code. That one runs wherever .NET 11 does, but starts slower. Download and unpack one:
 
 ```sh
-VERSION=v0.5.3
+VERSION=v0.5.4
 RID=linux-x64   # or linux-arm64, or any
 curl -fLO https://github.com/bjoli/bjoc/releases/download/$VERSION/bjolang-$VERSION-$RID.tar.gz
 curl -fLO https://github.com/bjoli/bjoc/releases/download/$VERSION/SHA256SUMS
