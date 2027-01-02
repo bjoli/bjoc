@@ -7,6 +7,11 @@
 ;;   length test).
 ;; - Pure pattern tests (`DSwitch`, `DLiteral`, `DTest`) run at most once per
 ;;   occurrence on any path and may be reordered freely.
+;; - A guard can change what the clauses after it look at. The clauses that are
+;;   left when a guard that may write fails go back to what they were before any
+;;   test of a `#:mutable` field or an array element, and those parts are read
+;;   again (`Occ`'s `changes?`, `spare` in `compile`). What was learned about
+;;   the other parts is kept.
 ;; - Side-effecting steps (views and guards) run only after a clause's pure tests
 ;;   succeed: views in source order (each followed by its inner pattern's tests,
 ;;   with nested views queued after pending ones), then the guard.
@@ -25,6 +30,7 @@
   MatchTree
   decision-number
   compile-match
+  may-write?
   tree-size
   access-key
   literal-key
@@ -83,10 +89,13 @@
                    (: ACast string)
                    (: AView int TypedExpr)))
   ;; Unique occurrence ID within a match, its parent occurrence, access step, and pattern type.
+  ;; `changes?`: it is reached through a `#:mutable` field or an array element,
+  ;; so a guard can change it.
   (: Occ (Record (: id int)
                  (: parent (Option Occ))
                  (: access Access)
-                 (: type HMType))))
+                 (: type HMType)
+                 (: changes? bool))))
 
 ;; Literal value for equality and range tests:
 ;; - `LInt`: integer literal or `char` code point.
@@ -322,14 +331,16 @@
 
 ;; Compilation state for a single match: caches occurrences by `(parent, access)`,
 ;; view indices by `(path, started)`, structural decision IDs by key, and the
-;; tree of each list of rows by `rows-key`.
+;; tree of each list of rows by `rows-key`. `rereads?` is true if some guard
+;; before the last clause may write.
 (type (: Builder (Record (: cells Cells)
                          (: reg Registry)
                          (: occs (MutableMap (Tuple int int int string) Occ))
                          (: next int #:mutable)
                          (: views (MutableMap string int))
                          (: decisions (MutableMap string int))
-                         (: compiled (MutableMap string Decision)))))
+                         (: compiled (MutableMap string Decision))
+                         (: rereads? bool))))
 
 ;; Returns the structural node ID for `key`, assigning a new ID if unseen.
 (: (-> Builder string int))
@@ -404,6 +415,24 @@
          yes
          no))
 
+;; Whether what `access` reads from `parent` can be changed: a `#:mutable`
+;; field of a record, or an element of an `Array`.
+(: (-> Builder Occ Access bool))
+(defun (changeable? b parent access)
+  (: (-> (-> Symbol bool) bool))
+  (defun (type-is? f)
+    (match (runtime-type (record-ref b cells) (record-ref b reg) (record-ref parent type))
+      ((TCon name _ _) (f name))
+      (_ #f)))
+  (match access
+    ((ARecord field)
+     (type-is? (fun (name)
+                 (match (table-ref (record-ref (record-ref b reg) mutable-record-fields) name)
+                   ((Some fields) (list-contains? fields field))
+                   (None #f)))))
+    ((or (AIndex _) (ASlice _)) (type-is? (fun (name) (= (symbol->string name) "Array"))))
+    (_ #f)))
+
 ;; Returns the cached child occurrence for `(parent, access)` with type `t`, creating it if needed.
 (: (-> Builder Occ Access HMType Occ))
 (defun (child b parent access t)
@@ -411,7 +440,12 @@
   (match (mutablemap-try-ref (record-ref b occs) key)
     ((Some o) o)
     (None
-     (def o (Occ (id (record-ref b next)) (parent (Some parent)) (access access) (type t)))
+     (def o
+       (Occ (id (record-ref b next))
+            (parent (Some parent))
+            (access access)
+            (type t)
+            (changes? (or (record-ref parent changes?) (changeable? b parent access)))))
      (record-set! b (next (+ (record-ref b next) 1)))
      (mutablemap-set! (record-ref b occs) key o)
      o)))
@@ -714,60 +748,130 @@
              (add! ";")))
   (stringbuilder->string sb))
 
+;; Number types whose operators are .NET's own, and the operators that only
+;; compute a value from them.
+(: plain-numbers (List string))
+(def plain-numbers (list "System.Int32" "System.Int64" "System.Double" "System.Single" "Char"))
+(: plain-operators (List string))
+(def plain-operators (list "<" ">" "<=" ">=" "=" "clr-eq" "+" "-" "*"))
+
+;; Whether evaluating `guard` may change something. It cannot when it is made
+;; of variables, literals, field reads, `if`, and comparisons and arithmetic on
+;; plain numbers. Any other call may.
+(: (-> Cells TypedExpr bool))
+(defun (may-write? c guard)
+  (: (-> TypedExpr bool))
+  (defun (plain? e)
+    (match (followed c (record-ref e type))
+      ((TCon name Nil _) (list-contains? plain-numbers (symbol->string name)))
+      (_ #f)))
+  (match (record-ref guard node)
+    ((or (TInt _) (TBool _) (TString _) (TChar _) (TKeyword _) (TSymbol _) (TIdent _ _)) #f)
+    ((TGetField e _) (may-write? c e))
+    ((TIf a x y) (or (may-write? c a) (may-write? c x) (may-write? c y)))
+    ((TApply callee args Nil)
+     (match (record-ref callee node)
+       ((TIdent op _) #:when (list-contains? plain-operators (symbol->string op))
+        (loop (:for a args)
+              (:finish (or (not (plain? a)) (may-write? c a)) #t)
+          => #f))
+       (_ #t)))
+    (_ #t)))
+
+;; Whether `r` has a guard that may write.
+(: (-> Builder Row bool))
+(defun (row-writes? b r)
+  (match (record-ref r guard)
+    ((Some g) (may-write? (record-ref b cells) g))
+    (None #f)))
+
+;; The rows of `rows` that belong to a clause after `i`.
+(: (-> int (List Row) (List Row)))
+(defun (rows-after i rows)
+  {listing x (:for x rows) (:when (> (record-ref x clause) i))})
+
+;; Compiles `rows` after a test of `o`, which `decide` gives the outcome of.
+;; `spare` is as in `compile`: a test of a part that can change leaves it alone.
+(: (-> Builder Occ (-> Need Verdict) (List Row) (Option (List Row)) Decision))
+(defun (compile-refined b o decide rows spare)
+  (def spare-after
+    (cond
+      ((not (record-ref b rereads?)) None)
+      ((record-ref o changes?) (Some (option-ref-or spare rows)))
+      (else
+       (match spare
+         ((Some kept) (Some (refine b o decide kept)))
+         (None None)))))
+  (compile b (refine b o decide rows) spare-after))
+
 ;; Compiles the active `rows` into a `Decision` tree.
+;;
+;; `spare` is what `rows` would be if no part that can change had been tested,
+;; or `None` if that is `rows` itself. The clauses after a guard that may write
+;; are compiled from it.
 ;;
 ;; The tree is kept by `rows-key`. When a test or a view of the first row fails,
 ;; the rows after it are often the same as when another one fails. Compiling them
 ;; each time made the work exponential in the number of clauses.
-(: (-> Builder (List Row) Decision))
-(defun (compile b rows)
-  (match rows
-    ((Cons _ (Cons _ _))
-     (def key (rows-key rows))
-     (match (mutablemap-try-ref (record-ref b compiled) key)
-       ((Some d) d)
-       (None
-        (def d (compile-rows b rows))
-        (mutablemap-set! (record-ref b compiled) key d)
-        d)))
-    (_ (compile-rows b rows))))
-
-;; `compile`, without looking for a kept tree of `rows` itself.
-(: (-> Builder (List Row) Decision))
-(defun (compile-rows b rows)
+(: (-> Builder (List Row) (Option (List Row)) Decision))
+(defun (compile b rows spare)
   (match rows
     (Nil DFail)
     ((Cons r rest)
-     (match (Tuple (record-ref r needs) (record-ref r views))
-       ((Tuple Nil (Cons (Tuple arg step inner) more))
-        (def v (view-occ b r arg step (record-ref inner type)))
-        (def ran (record-set r (views more) (started (+ (record-ref r started) 1))))
-        (viewed b v (compile b (list-append (settle b ran (list (Tuple v inner))) rest))))
-       ((Tuple Nil Nil)
-        (def (Some g) (record-ref r guard)
-          :leave-with (leaf b (record-ref r clause) (record-ref r binds)))
-        (def i (record-ref r clause))
-        (guarded b
-                 i
-                 (record-ref r binds)
-                 g
-                 (compile b {listing x (:for x rest) (:when (not (= (record-ref x clause) i)))})))
-       (_ (branch b r rows))))))
+     ;; Only a guard that may write uses the spare rows, and only those of the
+     ;; clauses after it.
+     (def kept
+       (match spare
+         ((Some xs) #:when (any? #(row-writes? b &) rows)
+          (Some (rows-after (record-ref r clause) xs)))
+         (_ None)))
+     (if (and (list-empty? rest) (none? kept))
+         (compile-rows b r rest kept)
+         (let ()
+           (def key
+             (match kept
+               ((Some xs) (string-append/3 (rows-key rows) "spare " (rows-key xs)))
+               (None (rows-key rows))))
+           (match (mutablemap-try-ref (record-ref b compiled) key)
+             ((Some d) d)
+             (None
+              (def d (compile-rows b r rest kept))
+              (mutablemap-set! (record-ref b compiled) key d)
+              d)))))))
+
+;; `compile` of `r` and the rows `rest` after it, without looking for a kept tree.
+(: (-> Builder Row (List Row) (Option (List Row)) Decision))
+(defun (compile-rows b r rest spare)
+  (match (Tuple (record-ref r needs) (record-ref r views))
+    ((Tuple Nil (Cons (Tuple arg step inner) more))
+     (def v (view-occ b r arg step (record-ref inner type)))
+     (def ran (record-set r (views more) (started (+ (record-ref r started) 1))))
+     (viewed b v (compile b (list-append (settle b ran (list (Tuple v inner))) rest) spare)))
+    ((Tuple Nil Nil)
+     (def (Some g) (record-ref r guard)
+       :leave-with (leaf b (record-ref r clause) (record-ref r binds)))
+     (def i (record-ref r clause))
+     (def else
+       (if (row-writes? b r)
+           (compile b (rows-after i (option-ref-or spare rest)) None)
+           (compile b (rows-after i rest) spare)))
+     (guarded b i (record-ref r binds) g else))
+    (_ (branch b r (Cons r rest) spare))))
 
 ;; Dispatches to a test node for the occurrence selected by `pick`.
-(: (-> Builder Row (List Row) Decision))
-(defun (branch b r rows)
+(: (-> Builder Row (List Row) (Option (List Row)) Decision))
+(defun (branch b r rows spare)
   (def o (pick r rows))
   (match (list-head (needs-at r o))
-    ((NCon _ _) (switch b o rows))
-    ((NLit _) (literals b o rows))
-    ((NRange bounds) (range-test b o bounds rows))
-    ((NSeq items tail) (length-test b o (none? tail) (list-length items) rows))
-    ((NType t _) (type-test b o t rows))))
+    ((NCon _ _) (switch b o rows spare))
+    ((NLit _) (literals b o rows spare))
+    ((NRange bounds) (range-test b o bounds rows spare))
+    ((NSeq items tail) (length-test b o (none? tail) (list-length items) rows spare))
+    ((NType t _) (type-test b o t rows spare))))
 
 ;; Compiles a `DSwitch` on union occurrence `o`.
-(: (-> Builder Occ (List Row) Decision))
-(defun (switch b o rows)
+(: (-> Builder Occ (List Row) (Option (List Row)) Decision))
+(defun (switch b o rows spare)
   (def needed
     (loop (:for r rows)
           (:subloop)
@@ -791,21 +895,21 @@
         (_ Unknown))))
   (switched b
             o
-            {listing (Tuple k (compile b (refine b o (on k) rows))) (:for k cases)}
+            {listing (Tuple k (compile-refined b o (on k) rows spare)) (:for k cases)}
             (if complete?
                 None
-                (Some (compile b
-                               (refine b
+                (Some (compile-refined b
                                        o
                                        (fun (nd)
                                          (match nd
-                                           ((NCon _ _) Fails)
+                                           ((NCon k _) (if (list-contains? cases k) Fails Unknown))
                                            (_ Unknown)))
-                                       rows))))))
+                                       rows
+                                       spare)))))
 
 ;; Compiles a `DLiteral` switch on occurrence `o`.
-(: (-> Builder Occ (List Row) Decision))
-(defun (literals b o rows)
+(: (-> Builder Occ (List Row) (Option (List Row)) Decision))
+(defun (literals b o rows spare)
   (def lits
     (loop (:for r rows)
           (:subloop)
@@ -829,21 +933,25 @@
            ((Some #f) Fails)
            (None Unknown)))
         (_ Unknown))))
+  ;; A literal that only a spare row has is not among those tested.
+  (: (-> Literal bool))
+  (defun (tested? l)
+    (any? (fun (x) (= (literal-key x) (literal-key l))) lits))
   (literal-switched b
                     o
-                    {listing (Tuple l (compile b (refine b o (on l) rows))) (:for l lits)}
-                    (compile b
-                             (refine b
+                    {listing (Tuple l (compile-refined b o (on l) rows spare)) (:for l lits)}
+                    (compile-refined b
                                      o
                                      (fun (nd)
                                        (match nd
-                                         ((NLit _) Fails)
+                                         ((NLit l) (if (tested? l) Fails Unknown))
                                          (_ Unknown)))
-                                     rows))))
+                                     rows
+                                     spare)))
 
 ;; Compiles a `TRange` test on occurrence `o`.
-(: (-> Builder Occ (List (Tuple string Literal)) (List Row) Decision))
-(defun (range-test b o bounds rows)
+(: (-> Builder Occ (List (Tuple string Literal)) (List Row) (Option (List Row)) Decision))
+(defun (range-test b o bounds rows spare)
   (def key (bounds-key bounds))
   (: (-> bool (-> Need Verdict)))
   (defun (on holds?)
@@ -858,12 +966,12 @@
   (tested b
           o
           (TRange bounds)
-          (compile b (refine b o (on #t) rows))
-          (compile b (refine b o (on #f) rows))))
+          (compile-refined b o (on #t) rows spare)
+          (compile-refined b o (on #f) rows spare)))
 
 ;; Compiles a `TLength` test on sequence occurrence `o`.
-(: (-> Builder Occ bool int (List Row) Decision))
-(defun (length-test b o exact? n rows)
+(: (-> Builder Occ bool int (List Row) (Option (List Row)) Decision))
+(defun (length-test b o exact? n rows spare)
   ;; Produces a `Holds` verdict opening element occurrences and optional tail slice.
   (: (-> (List TypedPattern) (Option TypedPattern) Verdict))
   (defun (opens items tail)
@@ -895,11 +1003,15 @@
          ((and (not exact?) (>= m n)) Fails)
          (else Unknown)))
       (_ Unknown)))
-  (tested b o (TLength exact? n) (compile b (refine b o yes rows)) (compile b (refine b o no rows))))
+  (tested b
+          o
+          (TLength exact? n)
+          (compile-refined b o yes rows spare)
+          (compile-refined b o no rows spare)))
 
 ;; Compiles a `TType` test on `o`, binding any type-test binder to `(ACast t)` on success.
-(: (-> Builder Occ string (List Row) Decision))
-(defun (type-test b o t rows)
+(: (-> Builder Occ string (List Row) (Option (List Row)) Decision))
+(defun (type-test b o t rows spare)
   (def cast (child b o (ACast t) (record-ref o type)))
   (: (-> bool (-> Need Verdict)))
   (defun (on holds?)
@@ -912,7 +1024,11 @@
                       (None '())))
              Fails))
         (_ Unknown))))
-  (tested b o (TType t) (compile b (refine b o (on #t) rows)) (compile b (refine b o (on #f) rows))))
+  (tested b
+          o
+          (TType t)
+          (compile-refined b o (on #t) rows spare)
+          (compile-refined b o (on #f) rows spare)))
 
 ;; Compiles a match of scrutinee type `t` against `(pattern, guard)` `clauses` into a `MatchTree`.
 (: (-> Cells Registry HMType (List (Tuple TypedPattern (Option TypedExpr))) MatchTree))
@@ -924,8 +1040,14 @@
              (next 1)
              (views (mutablemap))
              (decisions (mutablemap))
-             (compiled (mutablemap))))
-  (def root (Occ (id 0) (parent None) (access AScrutinee) (type t)))
+             (compiled (mutablemap))
+             (rereads? (loop (:for (Tuple _ g) clauses)
+                             (:with left (list-length clauses) (- left 1))
+                             (:finish (match g
+                                        ((Some x) (and (> left 1) (may-write? c x)))
+                                        (None #f)) #t)
+                         => #f))))
+  (def root (Occ (id 0) (parent None) (access AScrutinee) (type t) (changes? #f)))
   (def rows
     {listing r
              (:for (Tuple p g) clauses)
@@ -940,4 +1062,4 @@
                                   (binds '())
                                   (guard g))
                              (list (Tuple root p))))})
-  (MatchTree (root root) (decision (compile b rows))))
+  (MatchTree (root root) (decision (compile b rows None))))
